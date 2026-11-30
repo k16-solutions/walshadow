@@ -240,6 +240,14 @@ struct Ledger {
 }
 
 impl Ledger {
+    /// k16 fork: whether `r` is still the load `mode` owes: the table was
+    /// neither opted out nor selected again under another mode or S
+    fn still_requested(&self, mode: InitialLoadMode, r: &BackupRequest) -> bool {
+        self.entries
+            .get(&r.desc.rel_name)
+            .is_some_and(|rec| rec.mode == mode && rec.s_lsn.get() == r.s_lsn)
+    }
+
     /// Absent file is an empty ledger. An unreadable one is an error: its
     /// entries name staging tables and swap phases nothing else records
     async fn load(spill_dir: &Path, system_id: u64) -> std::io::Result<Self> {
@@ -1204,7 +1212,7 @@ impl CopyBackfiller {
             }
             Err(PassError::Preflight(e)) => {
                 let tables = reqs.len();
-                let delay = self.requeue_after_preflight(mode, reqs).await;
+                let (delay, reselected) = self.requeue_after_preflight(mode, reqs).await;
                 tracing::error!(
                     target: "walshadow::backfill",
                     mode = mode.as_str(),
@@ -1213,6 +1221,14 @@ impl CopyBackfiller {
                     error = %format!("{e:#}"),
                     "backup backfill pass failed before reading the backup; tables stay pending",
                 );
+                // k16 fork: start the loads the `active` guard turned away
+                // while this pass held them (see `requeue_after_preflight`)
+                for (rel, mode, s_lsn) in reselected {
+                    let current = self.log.active_present_at(s_lsn);
+                    if let Some(desc) = current.iter().find(|d| d.rel_name == rel) {
+                        CopyBackfiller::note_opt_in(&self, desc, mode, s_lsn).await;
+                    }
+                }
                 let this = self.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
@@ -1254,17 +1270,34 @@ impl CopyBackfiller {
         self.refresh_gauges(&inner.ledger);
     }
 
+    /// Queue a failed preflight's requests for the retry, returning its
+    /// delay. k16 fork: a table opted out while the pass ran had already left
+    /// `queued`, so `note_opt_out` could neither withdraw it nor release
+    /// `active`. Requeue only requests the ledger still holds, and release
+    /// the rest. Tables selected again in the meantime come back with the
+    /// ledger's mode and S: their opt-in hit the `active` guard
     async fn requeue_after_preflight(
         &self,
         mode: InitialLoadMode,
         reqs: Vec<BackupRequest>,
-    ) -> Duration {
+    ) -> (Duration, Vec<(RelName, InitialLoadMode, u64)>) {
         let mut inner = self.inner.lock().await;
         let (first, max) = inner.preflight_retry;
         let delay = inner.preflight_backoff.get(&mode).copied().unwrap_or(first);
         inner.preflight_backoff.insert(mode, (delay * 2).min(max));
-        inner.queued.entry(mode).or_default().extend(reqs);
-        delay
+        let (keep, released): (Vec<_>, Vec<_>) = reqs
+            .into_iter()
+            .partition(|r| inner.ledger.still_requested(mode, r));
+        let mut reselected = Vec::new();
+        for r in released {
+            inner.active.remove(&r.desc.rel_name);
+            if let Some(rec) = inner.ledger.entries.get(&r.desc.rel_name) {
+                reselected.push((r.desc.rel_name.clone(), rec.mode, rec.s_lsn.get()));
+            }
+        }
+        inner.queued.entry(mode).or_default().extend(keep);
+        self.refresh_gauges(&inner.ledger);
+        (delay, reselected)
     }
 
     async fn prepare_copy_fallback(&self, mode: InitialLoadMode, req: &BackupRequest) -> bool {
@@ -2497,6 +2530,44 @@ mod tests {
         assert_eq!(resumed.entries[&rel].mode, InitialLoadMode::Copy);
         assert_eq!(resumed.entries[&rel].s_lsn.get(), 100);
         assert!(!resumed.entries[&rel].done());
+    }
+
+    /// k16 fork: a preflight retry keeps only the loads the ledger still owes
+    #[tokio::test]
+    async fn preflight_retry_keeps_only_requests_the_ledger_owes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = InitialLoadMode::ObjectStore;
+        let mut ledger = Ledger::load(tmp.path(), 7).await.unwrap();
+        let req = |name: &str| BackupRequest {
+            desc: Arc::new(RelDescriptor {
+                rel_name: RelName::new("app", name),
+                ..desc(Vec::new())
+            }),
+            s_lsn: 100,
+        };
+        let rec = |mode, s_lsn: u64| LedgerRec {
+            s_lsn: s_lsn.into(),
+            mode,
+            phase: Phase::Pending { copy: None },
+            toast_seeded: false,
+        };
+        ledger
+            .entries
+            .insert(RelName::new("app", "kept"), rec(mode, 100));
+        ledger.entries.insert(
+            RelName::new("app", "reselected"),
+            rec(InitialLoadMode::Copy, 200),
+        );
+        assert!(ledger.still_requested(mode, &req("kept")));
+        assert!(
+            !ledger.still_requested(mode, &req("withdrawn")),
+            "opted out"
+        );
+        assert!(
+            !ledger.still_requested(mode, &req("reselected")),
+            "selected again under another mode and S"
+        );
+        assert!(!ledger.still_requested(InitialLoadMode::BaseBackup, &req("kept")));
     }
 
     #[tokio::test]

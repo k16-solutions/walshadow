@@ -2278,6 +2278,28 @@ impl DrainedBatch {
     }
 }
 
+/// k16 fork: admission for a sealed chunk generation. A drain holds every
+/// generation it sealed until it finishes, and `build_budget`'s drain floor
+/// reserves room only for the body-spool cap. Bodies stay under that cap
+/// cumulatively; ref metadata grows with the chunk count. Reserve admission
+/// up to the cap across the drain's generations and meter the rest as
+/// overshoot, so a TOAST-heavy transaction never waits for units it holds
+/// itself
+async fn admit_generation<E>(
+    sealed: &ChunkGeneration,
+    held: &[Arc<ChunkGeneration>],
+    body_mem_max: usize,
+    admit: impl AsyncFnOnce(usize) -> std::result::Result<Option<crate::budget::MemoryPermit>, E>,
+) -> std::result::Result<Option<crate::budget::MemoryPermit>, E> {
+    let resident = sealed.resident_bytes();
+    let held: usize = held.iter().map(|g| g.resident_bytes()).sum();
+    let mut permit = admit(resident.min(body_mem_max.saturating_sub(held))).await?;
+    if let Some(p) = permit.as_mut() {
+        p.settle(resident as u64);
+    }
+    Ok(permit)
+}
+
 /// Streaming handle for one committed xact: pull [`DrainedBatch`] slices,
 /// then [`Self::finish`] to unlink spill files once dispatch completes.
 pub struct CommittedDrain {
@@ -2367,7 +2389,8 @@ impl CommittedDrain {
         let sealed_empty = sealed.map.is_empty();
         let new_rows = m.take_rows();
         if !sealed_empty {
-            sealed._permit = admit(sealed.resident_bytes()).await?;
+            sealed._permit =
+                admit_generation(&sealed, &self.generations, m.body_mem_max, admit).await?;
             self.generations.push(Arc::new(sealed));
         }
         if heaps.is_empty() && ordered_events.is_empty() && sealed_empty && new_rows.is_empty() {
@@ -6666,6 +6689,58 @@ mod tests {
             .err()
             .expect("admission error ignored");
         assert!(matches!(err, SinkError::Other(m) if m == "pool closed"));
+    }
+
+    /// k16 fork: sealed generations reserve admission only up to the body
+    /// cap the drain floor budgets for, and meter ref metadata past it as
+    /// overshoot. A drain whose generations outgrow admission finishes
+    /// instead of waiting for units it holds itself
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_generations_reserve_at_most_the_body_cap() {
+        let tmp = tempdir().unwrap();
+        let mut c = cfg(tmp.path().to_path_buf());
+        c.toast_body_mem_max = 512;
+        let mut b = XactBuffer::new(c).unwrap();
+        let n = 8u32;
+        let body = [7u8; 64];
+        for i in 0..n {
+            let lsn = 100 + 2 * u64::from(i);
+            b.on_toast_chunk(chunk(50 + i, 0, lsn, &body), 9)
+                .await
+                .unwrap();
+            b.on_heap(heap_with_value(9, lsn + 1, 16)).await.unwrap();
+        }
+        let mut drain = b
+            .drain_committed(StashResolved::nothing_stashed(9), 0, 0x9000, &[], true)
+            .await
+            .unwrap();
+        // Room for the body cap's reservations, not for all eight generations
+        let budget = crate::budget::MemoryBudget::new(1024);
+        let mut asked = Vec::new();
+        let mut held = Vec::new();
+        loop {
+            let pull = drain.next_batch_admitting(1, usize::MAX, async |bytes| {
+                asked.push(bytes);
+                Ok::<_, XactBufferError>(Some(budget.admit(bytes).await))
+            });
+            let batch = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
+                .await
+                .expect("drain waited for units its own generations hold")
+                .unwrap();
+            let Some(batch) = batch else { break };
+            let is_final = batch.is_final;
+            held.push(batch);
+            if is_final {
+                break;
+            }
+        }
+        let total = u64::from(n) * (64 + CHUNK_REF_META as u64);
+        assert_eq!(asked.len(), n as usize, "one generation per slice");
+        assert_eq!(asked.iter().sum::<usize>(), 512, "{asked:?}");
+        assert_eq!(budget.resident_bytes(), total, "overshoot still meters");
+        drain.finish().await.unwrap();
+        held.clear();
+        assert_eq!(budget.resident_bytes(), 0);
     }
 
     fn toastbody_files(dir: &std::path::Path) -> Vec<String> {

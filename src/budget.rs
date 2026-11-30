@@ -579,6 +579,19 @@ impl MemoryPermit {
             .fetch_sub(self.bytes - bytes, Ordering::Relaxed);
         self.bytes = bytes;
     }
+
+    /// Set held bytes to `bytes` once known: shrink, or account growth past
+    /// what was reserved as overshoot. Growth never waits, so an owner can
+    /// always finish output it already started
+    pub fn settle(&mut self, bytes: u64) {
+        if bytes <= self.bytes {
+            self.shrink(bytes);
+            return;
+        }
+        self.inner.overshoots.fetch_add(1, Ordering::Relaxed);
+        self.inner.meter(bytes - self.bytes);
+        self.bytes = bytes;
+    }
 }
 
 impl Drop for MemoryPermit {
