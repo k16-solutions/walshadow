@@ -24,10 +24,12 @@ mod fx;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats, InstanceConfig};
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, InstanceConfig};
 use walshadow::spill::ToastDelete;
+use walshadow::toast::fetched::FetchedValue;
 use walshadow::toast::{
-    ChunkStore, ChunkStoreError, ClickHouseChunkStore, FetchedValue, ToastResolver, ToastRow,
+    ChunkStore, ChunkStoreError, ClickHouseChunkStore, ToastResolver, ToastRow,
 };
 
 fn assembled(body: &[u8]) -> FetchedValue {
@@ -684,74 +686,6 @@ async fn ch_chunk_store_isolates_source_databases() {
         store.fetch(SRC_DB, 16500, 7, 0x2fff, 5).await.unwrap(),
         assembled(b"first")
     );
-}
-
-/// Rename older mirrors when following one database; reject ambiguous ownership
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_mirrors_rename_to_sole_database() {
-    if !fx::tools::clickhouse_available() {
-        return;
-    }
-    let slot = fx::Ports::alloc();
-    let ch_tmp = tempfile::tempdir().unwrap();
-    let ch = fx::ChServer::spawn(ch_tmp, slot.ch_tcp, slot.ch_http).expect("spawn ch");
-    ch.query(&format!("CREATE DATABASE IF NOT EXISTS {DB}"))
-        .expect("create db");
-    let cfg = config(ch.port);
-    let store = ClickHouseChunkStore::new(walshadow::config::DestEmitter::new(
-        std::sync::Arc::new(cfg.clone()),
-        None,
-    ));
-    store
-        .put(&[
-            row(16500, 7, 0, (1, 1), 0x1000, b"seven"),
-            row(16600, 8, 0, (1, 1), 0x1000, b"eight"),
-        ])
-        .await
-        .unwrap();
-    for relid in [16500, 16600] {
-        ch.query(&format!(
-            "RENAME TABLE {DB}.pg_toast_{SRC_DB}_{relid} TO {DB}.pg_toast_{relid}"
-        ))
-        .unwrap();
-    }
-    let err = walshadow::toast::adopt_legacy_mirrors(&cfg, None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("pg_toast_16500, pg_toast_16600"), "{err}");
-
-    assert_eq!(
-        walshadow::toast::adopt_legacy_mirrors(&cfg, Some(SRC_DB))
-            .await
-            .unwrap(),
-        2
-    );
-    let fresh = ClickHouseChunkStore::new(walshadow::config::DestEmitter::new(
-        std::sync::Arc::new(cfg.clone()),
-        None,
-    ));
-    assert_eq!(
-        fresh.fetch(SRC_DB, 16500, 7, u64::MAX, 5).await.unwrap(),
-        assembled(b"seven")
-    );
-    assert_eq!(
-        walshadow::toast::adopt_legacy_mirrors(&cfg, Some(SRC_DB))
-            .await
-            .unwrap(),
-        0,
-        "rerun finds nothing to rename"
-    );
-
-    ch.query(&format!(
-        "CREATE TABLE {DB}.pg_toast_16500 AS {DB}.pg_toast_{SRC_DB}_16500"
-    ))
-    .unwrap();
-    let err = walshadow::toast::adopt_legacy_mirrors(&cfg, Some(SRC_DB))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("already exists"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

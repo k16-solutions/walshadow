@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use walshadow::ch_emitter::{BootstrapMode, EmitterConfig};
 use walshadow::config::cli_over_toml;
+use walshadow::emitter_config::{BootstrapMode, EmitterConfig};
 use walshadow::mapping::DropTableStrategy;
 use walshadow::retention::DEFAULT_RETENTION_BYTES;
 use walshadow::schema::RelName;
@@ -312,6 +312,11 @@ pub(crate) struct Args {
     /// config, starts and supervises postmaster, then stops it on exit
     #[arg(long)]
     pub(crate) bootstrap_shadow_data_dir: PathBuf,
+    /// Load shadow PostgreSQL settings from `*.conf` files.
+    /// Required walshadow settings take precedence.
+    /// Use a separate directory from `--bootstrap-shadow-data-dir`
+    #[arg(long, value_parser = absolute_path)]
+    pub(crate) shadow_conf_dir: Option<PathBuf>,
     /// Object-store backup name. `LATEST` resolves to newest sentinel;
     /// otherwise the literal `base_TTTTTTTTLLLLLLLLSSSSSSSS` form. Unset
     /// falls through to `[bootstrap] backup_name`, then to `LATEST`.
@@ -349,6 +354,11 @@ pub(crate) struct Args {
     pub(crate) bootstrap_wal_from_archive: bool,
 }
 
+/// PostgreSQL resolves relative `include_dir` paths from the including file's directory
+fn absolute_path(s: &str) -> std::io::Result<PathBuf> {
+    std::path::absolute(s)
+}
+
 impl Args {
     pub(crate) fn bridge_socket_path(&self) -> PathBuf {
         self.bridge_socket
@@ -379,7 +389,7 @@ pub(crate) fn cli_base(args: &Args) -> toml::Table {
     s.insert("sslmode".into(), args.sslmode.clone().into());
     let mut root = toml::Table::new();
     root.insert("source".into(), toml::Value::Table(s));
-    walshadow::ch_emitter::merge_tables(&mut root, args.url_base.clone());
+    walshadow::emitter_config::merge_tables(&mut root, args.url_base.clone());
     root
 }
 

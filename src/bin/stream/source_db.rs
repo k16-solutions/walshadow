@@ -8,10 +8,11 @@ use anyhow::Context;
 use foldhash::HashSet;
 use tokio::sync::Mutex;
 use walrus::pg::backup::format_pg_lsn;
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats};
-use walshadow::config::{CliOverrides, ConfigResolver, ResolverBoot, SourceConn};
+use walshadow::config::{CliOverrides, ConfigResolver, ResolverBoot};
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, SourceConn};
+use walshadow::mapping::InitialLoadMode;
 use walshadow::pos::{Floor, Pos, RawStart};
-use walshadow::runtime_config::InitialLoadMode;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, SourceDb};
@@ -165,7 +166,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         cfg.row_budget = rc.row_budget;
         cfg.byte_budget = rc.byte_budget;
         cfg.flush_timeout = rc.flush_timeout;
-        cfg.conn.compression = rc.conn.compression;
+        cfg.compression = rc.compression;
         cfg.retry.max_attempts = rc.retry_max_attempts;
     }
     // DDL applicator owned by the reorder coordinator so ALTER /
@@ -499,12 +500,9 @@ pub(crate) async fn list_databases(
     client: &tokio_postgres::Client,
 ) -> anyhow::Result<foldhash::HashMap<String, u32>> {
     let rows = client
-        .query("SELECT datname::text, oid::int8 FROM pg_database", &[])
+        .query("SELECT datname, oid FROM pg_database", &[])
         .await?;
-    Ok(rows
-        .iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u32))
-        .collect())
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
 /// Source sidecar connection to one database, for config seeding and COPY

@@ -23,13 +23,15 @@ use walrus::pg::replication::conn::PgConfig;
 use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats};
-use walshadow::config::{ConfigResolver, SourceConn};
+use walshadow::config::ConfigResolver;
 use walshadow::desc_log::DescriptorLog;
+use walshadow::emit::pipeline::fatal::Fatal;
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, SourceConn};
 use walshadow::filter::shadow_relations::ShadowHeld;
 use walshadow::pg::socket_conninfo;
 use walshadow::pipeline::ack::AckSnapshot;
-use walshadow::pipeline::{Fatal, PipelineConfig, PipelineHandle, TailKind};
+use walshadow::pipeline::{PipelineConfig, PipelineHandle, TailKind};
 use walshadow::pos::{Durable, EmitterAck, FilterDurable, Floor, Gate, Monotone, Pos, RawStart};
 use walshadow::queueing_record_sink::QueueingRecordSink;
 use walshadow::record::WAL_SEG_SIZE;
@@ -106,9 +108,6 @@ pub(crate) struct TenantBoot<'a> {
     /// Tables the tenant started with and their initial loads, re-applied
     /// so an unfinished load resumes
     pub activation_opt_ins: foldhash::HashMap<RelName, walshadow::runtime_config::TableRow>,
-    /// Database owning TOAST mirrors and retire entries written before they
-    /// carried a database oid. A declared tenant owns its own
-    pub legacy_owner: Option<u32>,
     /// Databases the shadow has yet to replay, attached by a session restart
     pub pending: PendingDatabases,
     /// Session I/O tracker, waited out before an attach restart reopens files
@@ -189,7 +188,6 @@ impl SessionShared {
             min_commit_lsn: 0,
             priming: false,
             activation_opt_ins: Default::default(),
-            legacy_owner: None,
             pending: PendingDatabases::default(),
             io: self.io.clone(),
             metrics: self.metrics.clone(),
@@ -442,7 +440,6 @@ pub(crate) async fn open_tenant(
         min_commit_lsn,
         priming,
         activation_opt_ins,
-        legacy_owner,
         pending,
         io,
         metrics,
@@ -488,32 +485,6 @@ pub(crate) async fn open_tenant(
     }
     let primary_oid = db_conns[primary].oid;
     let dbname = db_conns[primary].name.clone();
-    let legacy_owner = if legacy {
-        legacy_owner
-    } else {
-        Some(primary_oid)
-    };
-    // Assign older TOAST mirrors to their database oid
-    // TODO(0.2.0): remove with adopt_legacy_mirrors and legacy ledger load
-    if !legacy
-        && let Some(cfg) = db_conns[primary]
-            .emitter
-            .as_ref()
-            .filter(|c| c.snowflake.is_none())
-            .filter(|c| c.toast.mode == walshadow::ch_emitter::ToastMode::Clickhouse)
-    {
-        let renamed = walshadow::toast::adopt_legacy_mirrors(cfg, legacy_owner)
-            .await
-            .with_context(|| format!("tenant {id}: rename TOAST mirrors"))?;
-        if renamed > 0 {
-            tracing::info!(
-                target: "walshadow",
-                tenant = %id,
-                renamed,
-                "renamed TOAST mirrors to include source database oid",
-            );
-        }
-    }
 
     // Every followed database's source SQL session: runtime-config seeds and
     // pre-flight read the tenant's database, not the admin one the pump
@@ -609,11 +580,6 @@ pub(crate) async fn open_tenant(
     );
     let xact_buffer = Arc::new(Mutex::new(xact_buffer));
 
-    let pending_cfg = db_conns[primary]
-        .emitter
-        .as_ref()
-        .map(|c| c.pending_capture)
-        .unwrap_or_default();
     let pending_catalog = Arc::new(walshadow::pending::PendingCatalog::default());
     // One log per database, each in its own subdirectory; the root database
     // keeps the tenant dir so a single-database resume reads where it wrote
@@ -682,7 +648,7 @@ pub(crate) async fn open_tenant(
     // replay their drop, so the post-spawn flush below is their only route
     // to the wipe. Loaded in metrics-only runs too (inert without a chunk
     // store), preserved for a later CH run over the same spill dir.
-    let retires = walshadow::toast_retire::RetireLedger::load(&dir, sysid_num, legacy_owner)
+    let retires = walshadow::toast_retire::RetireLedger::load(&dir, sysid_num)
         .await
         .context("load toast retire ledger")?;
     // Pending tables a bootstrap or backup pass left holding undecided rows.
@@ -717,7 +683,7 @@ pub(crate) async fn open_tenant(
             walshadow::pipeline::build_budget(&emitter_cfg, emitter_cfg.decoder_pool_size)
                 .map_err(|e| anyhow::anyhow!("memory budget: {e}"))?;
         let mut dbs: Vec<Arc<SourceDb>> = Vec::with_capacity(db_conns.len());
-        let mut ddl: HashMap<Oid, walshadow::pipeline::DbDdl> = HashMap::new();
+        let mut ddl: HashMap<Oid, walshadow::pipeline::reorder::DbDdl> = HashMap::new();
         let activation = walshadow::config::Activation {
             priming,
             opt_ins: activation_opt_ins,
@@ -754,10 +720,10 @@ pub(crate) async fn open_tenant(
                 emitter_cfg.row_budget = rc.row_budget;
                 emitter_cfg.byte_budget = rc.byte_budget;
                 emitter_cfg.flush_timeout = rc.flush_timeout;
-                emitter_cfg.conn.compression = rc.conn.compression;
+                emitter_cfg.compression = rc.compression;
                 emitter_cfg.retry.max_attempts = rc.retry_max_attempts;
             }
-            let db_ddl = walshadow::pipeline::DbDdl {
+            let db_ddl = walshadow::pipeline::reorder::DbDdl {
                 applicator: built.applicator,
                 backfiller: built.backfiller.clone(),
                 resolver: built.resolver.clone(),
@@ -815,12 +781,12 @@ pub(crate) async fn open_tenant(
         let decoders = positive_usize(
             "decoder_pool_size",
             args.decoder_pool_size,
-            walshadow::ch_emitter::DEFAULT_DECODER_POOL,
+            walshadow::emitter_config::DEFAULT_DECODER_POOL,
         );
         let inserters = positive_usize(
             "inserter_pool_size",
             args.inserter_pool_size,
-            walshadow::ch_emitter::default_inserter_pool(),
+            walshadow::emitter_config::default_inserter_pool(),
         );
         tracing::info!(
             target: "walshadow::pipeline",
@@ -867,10 +833,10 @@ pub(crate) async fn open_tenant(
             raw_start.get(),
         )
         .await?;
-    // Predecode off this tenant's own decoder: its descriptor logs answer for
+    // Prescan off this tenant's own decoder: its descriptor logs answer for
     // the relations the router hands it
     let mirror_resolver = reorder_sink.planning_resolver();
-    let predecode = Arc::new(decoder.predecoder(reorder_sink.planning_resolver()));
+    let prescan = Arc::new(decoder.prescan(reorder_sink.planning_resolver()));
     let decoder_xact = QueueingRecordSink::spawn(
         DecoderXactPair {
             decoder,
@@ -880,7 +846,10 @@ pub(crate) async fn open_tenant(
         decoder_queue_capacity,
         span_registry.clone(),
     )
-    .with_predecode(predecode);
+    .with_prescan(prescan);
+    decoder_xact
+        .worker_clock()
+        .watch_blocked(emitter_stats.queue_blocked_out_nanos.clone());
     let boundary_gate = CatalogBoundaryGate::new(
         shadow_state,
         BoundaryGateConfig {
@@ -902,7 +871,6 @@ pub(crate) async fn open_tenant(
                 xact_buffer.clone(),
                 smgr_markers.clone(),
                 pending_catalog.clone(),
-                pending_cfg,
             ),
         );
     }
@@ -926,7 +894,7 @@ pub(crate) async fn open_tenant(
 
     // Descriptor-log GC off the pump task: the session publishes each
     // persisted floor, the tasks compact
-    let gc_fatal = walshadow::pipeline::Fatal::new();
+    let gc_fatal = walshadow::emit::pipeline::fatal::Fatal::new();
     let gc_floor = Monotone::<Floor>::default();
     let gc_tasks = desc_logs
         .iter()
@@ -1329,7 +1297,7 @@ pub(crate) async fn activate(
                 .or(rule.replicate)
                 .unwrap_or(
                     snap.replicate_all
-                        && !walshadow::ch_ddl::is_system_namespace(&rel.namespace, schema),
+                        && !walshadow::pg::is_system_namespace(&rel.namespace, schema),
                 );
             if !replicate {
                 continue;
@@ -1687,7 +1655,7 @@ pub(crate) fn spawn_registry_poller(
     tokio::spawn(async move {
         loop {
             let pass = async {
-                let root = walshadow::ch_emitter::load_effective(&config, cli_base.clone())
+                let root = walshadow::emitter_config::load_effective(&config, cli_base.clone())
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 walshadow::tenant::ctl::mirror_registry(&config, &root, &schema).await

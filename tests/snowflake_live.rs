@@ -426,8 +426,8 @@ fn runtime_descriptor() -> RelDescriptor {
         type_name: String::new(),
         type_byval: true,
         type_len: 8,
-        type_align: 'd',
-        type_storage: 'p',
+        type_align: b'd',
+        type_storage: b'p',
         missing_default: None,
     };
     let mut desc = RelDescriptor {
@@ -437,8 +437,8 @@ fn runtime_descriptor() -> RelDescriptor {
         toast_oid: 0,
         namespace_oid: 2200,
         rel_name: RelName::new("public", "ROWS"),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         replident: ReplIdent::Default {
             pk_attnums: Some(vec![1]),
         },

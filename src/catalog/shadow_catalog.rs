@@ -90,8 +90,6 @@ pub struct ShadowCatalog {
     /// DB oid this client is connected to; survives `reconnect` since
     /// `conninfo` pins the DB
     current_db_oid: Option<Oid>,
-    /// `pg_database.dattablespace`, memoized for the same reason
-    default_tablespace: Option<Oid>,
     bridge: Arc<Bridge>,
     stats: ShadowCatalogStats,
 }
@@ -137,7 +135,6 @@ impl ShadowCatalog {
             client,
             conninfo: conninfo.to_string(),
             current_db_oid: None,
-            default_tablespace: None,
             bridge,
             stats: ShadowCatalogStats::default(),
         })
@@ -533,20 +530,15 @@ impl ShadowCatalog {
     }
 
     /// What `pg_class.reltablespace = 0` means, and what WAL locators carry.
-    /// Memoized alongside [`Self::current_db_oid`].
+    /// Read per fetch: `ALTER DATABASE SET TABLESPACE` moves it
     async fn default_tablespace_oid(&mut self) -> Result<Oid> {
-        if let Some(oid) = self.default_tablespace {
-            return Ok(oid);
-        }
         let row = self
             .query_one_retry(
                 "SELECT dattablespace::oid FROM pg_database WHERE datname = current_database()",
                 &[],
             )
             .await?;
-        let oid = row.get(0);
-        self.default_tablespace = Some(oid);
-        Ok(oid)
+        Ok(row.get(0))
     }
 }
 
@@ -747,7 +739,7 @@ enum Scope<'a> {
 /// (heap, partitioned parent, matview, toast). Indexes, sequences and views
 /// never decode.
 fn eligible(class: &ClassRow) -> bool {
-    class.oid >= FIRST_NORMAL_OBJECT_ID && matches!(class.relkind, 'r' | 'p' | 'm' | 't')
+    class.oid >= FIRST_NORMAL_OBJECT_ID && matches!(class.relkind, b'r' | b'p' | b'm' | b't')
 }
 
 /// One catalog's projection rows off the worker. First scan of a read fixes
@@ -1008,11 +1000,12 @@ fn descriptor_from_rows(
             type_name: types.get(&attr.atttypid).cloned(),
             type_byval: attr.attbyval,
             type_len: attr.attlen,
-            type_align: attr.attalign.to_string(),
-            type_storage: attr.attstorage.to_string(),
+            type_align: attr.attalign,
+            type_storage: attr.attstorage,
             missing: None,
+            missing_send: None,
         };
-        let mut rel_attr = raw.build().map_err(CatalogError::Parse)?;
+        let mut rel_attr = raw.build();
         if let Some(hex) = attr.attmissingval.as_deref()
             && let Some(bytes) = decode_hex(hex)
         {
@@ -1067,11 +1060,11 @@ mod tests {
             relkind: kind,
             ..class_row()
         };
-        for kind in ['r', 'p', 'm', 't'] {
-            assert!(eligible(&user(kind)), "{kind}");
+        for kind in *b"rpmt" {
+            assert!(eligible(&user(kind)), "{}", char::from(kind));
         }
-        for kind in ['i', 'S', 'v', 'c'] {
-            assert!(!eligible(&user(kind)), "{kind}");
+        for kind in *b"iSvc" {
+            assert!(!eligible(&user(kind)), "{}", char::from(kind));
         }
         assert!(!eligible(&ClassRow {
             oid: FIRST_NORMAL_OBJECT_ID - 1,
@@ -1087,9 +1080,9 @@ mod tests {
             oid: 16384,
             relnamespace: 2200,
             relname: "t".into(),
-            relkind: 'r',
-            relpersistence: 'p',
-            relreplident: 'd',
+            relkind: b'r',
+            relpersistence: b'p',
+            relreplident: b'd',
             reltoastrelid: 16387,
             reltablespace: 0,
             relfilenode: 16384,
@@ -1108,8 +1101,8 @@ mod tests {
             attisdropped: type_oid == 0,
             attbyval: type_oid == 23,
             attlen: if type_oid == 23 { 4 } else { -1 },
-            attalign: 'i',
-            attstorage: if type_oid == 23 { 'p' } else { 'x' },
+            attalign: b'i',
+            attstorage: if type_oid == 23 { b'p' } else { b'x' },
             attmissingval: None,
         }
     }
@@ -1185,13 +1178,13 @@ mod tests {
         assert!(slot.dropped);
         assert_eq!(slot.type_name, "", "no pg_type row for a zeroed atttypid");
         assert_eq!(slot.type_len, -1);
-        assert_eq!(slot.type_storage, 'x');
+        assert_eq!(slot.type_storage, b'x');
     }
 
     #[test]
     fn overlay_descriptor_picks_replident_index() {
         let class = ClassRow {
-            relreplident: 'i',
+            relreplident: b'i',
             ..class_row()
         };
         let indexes = [
@@ -1243,10 +1236,10 @@ mod tests {
         };
         let rows = DescriptorRows {
             class: vec![
-                class(16500, "a1", 'r', true),
-                class(16510, "kid", 'r', false),
-                class(16490, "a", 'p', true),
-                class(16480, "m", 'p', false),
+                class(16500, "a1", b'r', true),
+                class(16510, "kid", b'r', false),
+                class(16490, "a", b'p', true),
+                class(16480, "m", b'p', false),
             ],
             attrs: [16500, 16510, 16490, 16480].map(attrs).to_vec(),
             inherits: vec![
@@ -1404,7 +1397,7 @@ mod tests {
     #[test]
     fn descriptor_rejects_unknown_replica_identity() {
         let class = ClassRow {
-            relreplident: 'x',
+            relreplident: b'x',
             ..class_row()
         };
         let err = overlay(&class, &[], &[], &names(&[(2200, "public")])).unwrap_err();

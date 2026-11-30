@@ -6,13 +6,13 @@ use super::publication::{
     schema_fingerprint,
 };
 use super::*;
-use crate::decode::heap_decoder::missing_value_for;
+use crate::decode::datum::DatumRef;
 use crate::schema::RelName;
 use crate::schema::{RelAttr, SchemaDiff};
 use crate::snowflake::generation::GenerationSqlPlan;
 use crate::snowflake::sql::{quote_ident, quote_literal};
 use crate::snowflake::state::{GenerationPhase, PendingPhase};
-use crate::snowflake::types::{SnowflakeValue, convert};
+use crate::snowflake::types::{Cell, SnowflakeValue, cell};
 use std::collections::{HashMap as StdHashMap, HashSet as StdHashSet};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -882,7 +882,16 @@ fn default_expression(
     if attr.missing_default.is_none() {
         return Ok("NULL".into());
     }
-    let value = convert(&missing_value_for(attr), column).map_err(anyhow::Error::msg)?;
+    let value = match cell(DatumRef::Missing, attr, column).map_err(anyhow::Error::msg)? {
+        Some(Cell::Value(v)) => v,
+        Some(Cell::Render(_)) => {
+            bail!(
+                "fast default of {} needs the shadow's typoutput",
+                column.source_name
+            )
+        }
+        None => return Ok("NULL".into()),
+    };
     let text = match value {
         SnowflakeValue::Null => return Ok("NULL".into()),
         SnowflakeValue::Boolean(v) => v.to_string(),
@@ -946,8 +955,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 1,
             rel_name: RelName::new("public", "t"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             replident: ReplIdent::Default {
                 pk_attnums: Some(vec![1]),
             },
@@ -970,8 +979,8 @@ mod tests {
             type_name: "int4".into(),
             type_byval: true,
             type_len: 4,
-            type_align: 'i',
-            type_storage: 'p',
+            type_align: b'i',
+            type_storage: b'p',
             missing_default: Some(MissingDefault::Text("7".into())),
         });
         let projection = SchemaProjection::new(&old, &new, &desc, &SchemaDiff::default()).unwrap();

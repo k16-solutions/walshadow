@@ -116,6 +116,10 @@ pub trait TenantSink: RecordSink + Send {
     fn in_flight(&self) -> u64;
     fn processed(&self) -> u64;
     fn send_wait_seconds(&self) -> f64;
+    /// Queueing worker's busy, idle, prescan and blocked-out seconds
+    fn queue_seconds(&self) -> [f64; 4] {
+        [0.0; 4]
+    }
 }
 
 impl TenantSink for BoundaryHoldSink {
@@ -133,6 +137,10 @@ impl TenantSink for BoundaryHoldSink {
 
     fn send_wait_seconds(&self) -> f64 {
         self.inner.send_wait_seconds()
+    }
+
+    fn queue_seconds(&self) -> [f64; 4] {
+        self.inner.worker_clock().seconds()
     }
 }
 
@@ -336,6 +344,16 @@ impl<S: TenantSink> TenantRouter<S> {
             .iter()
             .map(|t| t.sink.send_wait_seconds())
             .sum()
+    }
+
+    /// Every tenant's queueing worker seconds, summed per state
+    pub fn queue_seconds(&self) -> [f64; 4] {
+        self.tenants.iter().fold([0.0; 4], |mut sum, t| {
+            for (acc, s) in sum.iter_mut().zip(t.sink.queue_seconds()) {
+                *acc += s;
+            }
+            sum
+        })
     }
 
     async fn deliver(&mut self, record: &Record<'_>) -> Result<(), SinkError> {

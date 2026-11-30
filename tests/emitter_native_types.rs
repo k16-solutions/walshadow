@@ -19,15 +19,19 @@ use std::sync::Arc;
 
 use walrus::pg::walparser::RelFileNode;
 use walshadow::ch::CompressionChoice;
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats, InstanceConfig};
-use walshadow::codecs::NumericKind;
-use walshadow::heap_decoder::{ColumnValue, CommittedTuple, DecodedHeap, DecodedTuple, HeapOp};
+use walshadow::datum::build;
+use walshadow::emit::pipeline::fatal::Fatal;
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, InstanceConfig};
+use walshadow::heap_decoder::{CommittedTuple, DecodedHeap, DecodedTuple, HeapOp};
 use walshadow::mapping::{ColumnMapping, TableMapping, TableTarget};
 use walshadow::pipeline::ack::Publish;
-use walshadow::pipeline::batcher::{BatcherMsg, RoutedRow, RowChunk, RowTable};
-use walshadow::pipeline::{Fatal, tail};
+use walshadow::pipeline::batcher::{BatcherMsg, PlacedSegment};
+use walshadow::pipeline::tail;
 use walshadow::pos::{EmitterAck, Monotone};
-use walshadow::schema::{RelDescriptor, RelName, ReplIdent};
+use walshadow::schema::{
+    INT4OID, NUMERICOID, RelAttr, RelDescriptor, RelName, ReplIdent, TIMEOID, TIMETZOID,
+};
 
 const RFN: RelFileNode = RelFileNode {
     spc_node: 1663,
@@ -38,20 +42,46 @@ const RFN: RelFileNode = RelFileNode {
 // 12:34:56 = 45296 s = 45_296_000_000 µs since midnight.
 const MICROS: i64 = 45_296_000_000;
 
+/// Source attribute of `type_oid` stored `type_len` wide; encoding follows it
+fn attr(attnum: i16, name: &str, type_oid: u32, type_len: i16) -> RelAttr {
+    RelAttr {
+        attnum,
+        name: name.into(),
+        type_oid,
+        typmod: -1,
+        not_null: false,
+        dropped: false,
+        type_name: String::new(),
+        type_byval: type_len > 0 && type_len <= 8,
+        type_len,
+        type_align: if type_len == 8 || type_len == 12 {
+            b'd'
+        } else {
+            b'i'
+        },
+        type_storage: if type_len < 0 { b'x' } else { b'p' },
+        missing_default: None,
+    }
+}
+
 fn rel_descriptor() -> RelDescriptor {
-    // Encoding reads the mapping's target types, not these attributes,
-    // so a minimal descriptor (qualified_name + rfn) suffices.
     RelDescriptor {
         rfn: RFN,
         oid: 16385,
         toast_oid: 0,
         namespace_oid: 2200,
         rel_name: RelName::new("public", "things"),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         ancestors: Vec::new(),
         replident: ReplIdent::Default { pk_attnums: None },
-        attributes: vec![],
+        attributes: vec![
+            attr(1, "id", INT4OID, 4),
+            attr(2, "n", NUMERICOID, -1),
+            attr(3, "nw", NUMERICOID, -1),
+            attr(4, "t", TIMEOID, 8),
+            attr(5, "tz", TIMETZOID, 12),
+        ],
     }
 }
 
@@ -85,9 +115,9 @@ async fn native_numeric_time_timetz_round_trip() {
             host: "127.0.0.1".into(),
             port: slot.ch_tcp,
             database: "walshadow_test".into(),
-            compression: CompressionChoice::Lz4,
             ..Default::default()
         },
+        compression: CompressionChoice::Lz4,
         ..Default::default()
     };
 
@@ -151,17 +181,14 @@ async fn native_numeric_time_timetz_round_trip() {
             op: HeapOp::Insert,
             new: Some(DecodedTuple {
                 columns: vec![
-                    Some(ColumnValue::Int4(1)),
-                    Some(ColumnValue::Numeric(NumericKind::Finite("1.50".into()))),
-                    Some(ColumnValue::Numeric(NumericKind::Finite(
-                        "123456789012345678901234567890123456789012345678.12".into(),
-                    ))),
-                    Some(ColumnValue::Time(MICROS)),
+                    Some(build::int4(1)),
+                    Some(build::numeric("1.50")),
+                    Some(build::numeric(
+                        "123456789012345678901234567890123456789012345678.12",
+                    )),
+                    Some(build::micros(MICROS)),
                     // UTC+2 → PG stores tz_seconds west-positive = -7200.
-                    Some(ColumnValue::TimeTz {
-                        micros: MICROS,
-                        tz_seconds: -7200,
-                    }),
+                    Some(build::timetz(MICROS, -7200)),
                 ],
                 partial: false,
             }),
@@ -174,25 +201,21 @@ async fn native_numeric_time_timetz_round_trip() {
     // Drive the single row through the tail: register the seq, route the
     // row, seal with FlushAll, wait for it durable, then drain.
     let mut seqs = ack.seqs(0);
-    let seq = seqs.open(tuple.commit_lsn, Publish::Commit);
+    let seq = seqs.open(tuple.commit_lsn, None, Publish::Commit);
     msg_tx
-        .send(BatcherMsg::Rows(RowChunk {
-            tables: vec![RowTable {
-                rel,
-                route: walshadow::emit::route::RouteSnapshot::freeze(
+        .send(BatcherMsg::Segments(vec![
+            PlacedSegment::of_rows(
+                seq.seq(),
+                &rel,
+                &walshadow::emit::route::RouteSnapshot::freeze(
                     mapping,
                     Arc::default(),
                     Default::default(),
                 ),
-            }],
-            rows: vec![RoutedRow {
-                seq: seq.seq(),
-                table: 0,
-                committed: tuple,
-                value_permit: None,
-            }],
-            permit: None,
-        }))
+                &[tuple],
+            )
+            .expect("encode row"),
+        ]))
         .await
         .expect("route row");
     seqs.place(seq, 1);
@@ -227,5 +250,49 @@ async fn native_numeric_time_timetz_round_trip() {
     assert_eq!(
         row.trim(),
         "123456789012345678901234567890123456789012345678.12"
+    );
+}
+
+/// walshadow's DDL enables `Time64` itself, so it works, `CREATE … AS` clones
+/// included, for a user whose profile leaves it off
+#[tokio::test]
+async fn ddl_creates_time64_without_profile_setting() {
+    if !fx::tools::clickhouse_available() {
+        return;
+    }
+
+    let slot = fx::Ports::alloc();
+    let ch_tmp = tempfile::tempdir().unwrap();
+    let ch = fx::ChServer::spawn(ch_tmp, slot.ch_tcp, slot.ch_http).expect("spawn ch");
+    let cfg = EmitterConfig {
+        conn: InstanceConfig {
+            host: "127.0.0.1".into(),
+            port: slot.ch_tcp,
+            database: "default".into(),
+            user: "no_time64".into(),
+            ..Default::default()
+        },
+        compression: CompressionChoice::None,
+        ..Default::default()
+    };
+    let mut client = walshadow::ch::connect_client(&cfg).await.expect("connect");
+    for sql in [
+        "CREATE TABLE shifts (id Int32, starts Nullable(Time64(6))) \
+         ENGINE = ReplacingMergeTree ORDER BY (id, starts) SETTINGS allow_nullable_key = 1",
+        "CREATE TABLE shifts__wsstaging AS shifts",
+        "ALTER TABLE shifts ADD COLUMN ends Time64(3)",
+    ] {
+        walshadow::ch::exec_drain(&mut client, sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let engine = ch
+        .query("SELECT engine_full FROM system.tables WHERE name = 'shifts__wsstaging'")
+        .expect("read staging engine");
+    assert!(
+        engine.starts_with(
+            "ReplacingMergeTree ORDER BY (id, starts) SETTINGS allow_nullable_key = 1"
+        ),
+        "{engine}"
     );
 }

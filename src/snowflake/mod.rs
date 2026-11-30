@@ -5,6 +5,7 @@
 //! The files under `src/snowflake/ext/` are not part of this module. Each
 //! extends the upstream module at the same path as its `snowflake` child
 //! module; see FORK.md.
+pub mod changes;
 pub mod config;
 pub mod generation;
 pub mod http;

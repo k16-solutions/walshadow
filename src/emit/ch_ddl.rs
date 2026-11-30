@@ -33,23 +33,27 @@ use clickhouse_c::Kind;
 use tokio::sync::watch;
 
 use crate::catalog::type_bridge::{self, ResolvedColumn};
-use crate::ch::{
-    ChConn, EmitterError, connect_creating_database, exec_drain, is_retryable, quote_ident, types,
-};
+use crate::ch::conn::{ChConn, connect_creating_database};
+use crate::ch::{EmitterError, exec_drain, is_retryable, quote_ident, types};
 use crate::column_rules::ColumnRules;
 use crate::config::{ConfigResolver, DestEmitter, ResolvedConfig};
 #[cfg(feature = "test-support")]
 use crate::crash_test;
-use crate::decode::heap_decoder::{self, ColumnValue};
-use crate::emit::ch_emitter::{DATETIME64_PG_EPOCH_US, EmitterConfig};
+use crate::decode::datum::DatumRef;
+use crate::decode::heap_decoder;
+use crate::emit::column::DATETIME64_PG_EPOCH_US;
 use crate::emit::route::{Routing, routing};
+use crate::emitter_config::EmitterConfig;
+use crate::mapping::InitialLoadMode;
+use crate::mapping::derive::{
+    Retype, RetypeKind, apply_column_rule, fold_diff_into_mapping, retyped_target,
+};
 use crate::mapping::{
     ColumnMapping, DropTableStrategy, MappingHandle, MappingSnapshot, NameTemplate,
-    NamespaceMapping, Retype, RetypeKind, SystemColumns, TableMapping, TableTarget, Tee,
-    apply_column_rule, fold_diff_into_mapping, named_instance, retyped_target,
+    NamespaceMapping, SystemColumns, TableMapping, TableTarget, Tee, named_instance,
 };
 use crate::ops::oracle::{Oracle, OracleCell};
-use crate::runtime_config::InitialLoadMode;
+use crate::pg::is_system_namespace;
 use crate::schema::{
     DroppedPartition, INT2OID, INT4OID, INT8OID, MissingDefault, RelAttr, RelDescriptor, RelName,
     ReplIdent, SchemaDiff, SchemaEvent, replident_key_attnums,
@@ -64,9 +68,10 @@ use tokio_postgres::types::Oid;
 /// restart.
 #[derive(Debug, Clone)]
 pub struct DdlConfig {
-    pub instances: std::collections::BTreeMap<String, crate::emit::ch_emitter::InstanceConfig>,
+    pub instances: std::collections::BTreeMap<String, crate::emitter_config::InstanceConfig>,
     pub drop_table_strategy: DropTableStrategy,
     pub detach_strategy: DropTableStrategy,
+    pub truncate_strategy: DropTableStrategy,
     /// Namespaces whose `Added` events run `CREATE TABLE IF NOT EXISTS`
     /// automatically (`auto_create = true`)
     pub auto_create_namespaces: HashSet<String>,
@@ -110,7 +115,7 @@ pub struct DdlBoot {
 }
 
 impl DdlBoot {
-    pub fn from_emitter(cfg: &crate::emit::ch_emitter::EmitterConfig) -> Self {
+    pub fn from_emitter(cfg: &crate::emitter_config::EmitterConfig) -> Self {
         Self {
             target_database: cfg.conn.database.clone(),
             source_database: cfg.source.dbname.clone(),
@@ -145,6 +150,7 @@ impl DdlConfig {
             instances: resolved.instances.clone(),
             drop_table_strategy: resolved.drop_table_strategy,
             detach_strategy: resolved.detach_strategy,
+            truncate_strategy: resolved.truncate_strategy,
             auto_create_namespaces,
             replicate_all,
             auto_create_name_all,
@@ -172,7 +178,7 @@ impl DdlConfig {
     }
 
     fn target_database_for(&self, namespace: &str, instance: Option<&str>) -> &str {
-        crate::emit::ch_emitter::default_database(
+        crate::emitter_config::default_database(
             &self.namespaces,
             &self.instances,
             &self.target_database,
@@ -320,14 +326,6 @@ impl CreateShape<'_> {
             partition_by: None,
         }
     }
-}
-
-pub fn is_system_namespace(ns: &str, runtime_config_schema: Option<&str>) -> bool {
-    ns == "pg_catalog"
-        || ns == "information_schema"
-        || ns == "pg_toast"
-        || ns.starts_with("pg_")
-        || runtime_config_schema.is_some_and(|s| !s.is_empty() && s == ns)
 }
 
 /// CH-side DDL writer. Owns one BoxedAsyncClient over its own TCP.
@@ -682,15 +680,11 @@ impl DdlApplicator {
             self.alter(&targets, &add_column_clause(&name, &resolved))
                 .await?;
         }
-        // diff lists attnums only; resolve CH column name from old descriptor
-        let dropped = old
-            .attributes
+        let dropped = columns
             .iter()
-            .filter(|a| diff.dropped_columns.contains(&a.attnum));
-        for att in dropped {
-            // Surface the drop on CH even if TOML still references the
-            // column; emitter then encodes NULL for the vanished attnum
-            let clause = format!("DROP COLUMN IF EXISTS {}", quote_ident(&att.name));
+            .filter(|c| diff.dropped_columns.contains(&c.src_attnum));
+        for column in dropped {
+            let clause = format!("DROP COLUMN IF EXISTS {}", quote_ident(&column.target_name));
             self.alter(&targets, &clause).await?;
         }
         // Auto-extend the TableMapping so the emitter ships post-DDL
@@ -793,7 +787,7 @@ impl DdlApplicator {
             Routing::Excluded => return Ok(()),
             // A partitioned relation holds no rows; its partitions share
             // the record
-            Routing::Ancestor(_) if desc.kind == 'p' => return Ok(()),
+            Routing::Ancestor(_) if desc.kind == b'p' => return Ok(()),
             Routing::Ancestor(root) => {
                 let Some(mapping) = self.mapping_for(&root.rel_name) else {
                     return Ok(());
@@ -802,6 +796,7 @@ impl DdlApplicator {
                     .truncated
                     .as_ref()
                     .is_some_and(|(lsn, t)| *lsn == at.lsn && *t == mapping.target)
+                    || !self.truncates(&cfg, desc, &mapping.target)
                 {
                     return Ok(());
                 }
@@ -813,6 +808,9 @@ impl DdlApplicator {
         let Some((_, mapping)) = self.mapping_snapshot(&desc.rel_name) else {
             return Ok(());
         };
+        if !self.truncates(&cfg, desc, &mapping.target) {
+            return Ok(());
+        }
         if let Some(snowflake) = &self.snowflake {
             // Snowflake publishes an empty generation at the record LSN
             return snowflake
@@ -826,6 +824,27 @@ impl DdlApplicator {
         }
         self.truncated = Some((at.lsn, mapping.target));
         Ok(())
+    }
+
+    fn truncates(&mut self, cfg: &DdlConfig, desc: &RelDescriptor, dest: &TableTarget) -> bool {
+        let source = &desc.rel_name;
+        match cfg.truncate_strategy {
+            DropTableStrategy::Drop => return true,
+            DropTableStrategy::Retain => tracing::info!(
+                target: "walshadow::ch_ddl",
+                source = %source,
+                dest = %dest,
+                "Kept ClickHouse rows after source TRUNCATE (truncate_strategy=retain)",
+            ),
+            DropTableStrategy::Warn => tracing::warn!(
+                target: "walshadow::ch_ddl",
+                source = %source,
+                dest = %dest,
+                "Kept ClickHouse rows after source TRUNCATE (truncate_strategy=warn)",
+            ),
+        }
+        self.stats.skipped += 1;
+        false
     }
 
     /// Check routing requirements. Return `false` for excluded partitions
@@ -1224,7 +1243,7 @@ fn check_partition(
             )));
         }
     }
-    if desc.persistence == 'u' {
+    if desc.persistence == b'u' {
         return Err(EmitterError::Config(format!(
             "unlogged partition `{}` of `{}` writes no WAL; make it logged or exclude it \
              with `replicate = false`",
@@ -1340,7 +1359,7 @@ fn partition_removal_sql(
 
 /// Name of `UInt32` partition column in a partitioned table's destination
 fn leaf_column<'a>(desc: &RelDescriptor, shape: &'a CreateShape<'_>) -> Option<&'a str> {
-    shape.system.leaf.as_deref().filter(|_| desc.kind == 'p')
+    shape.system.leaf.as_deref().filter(|_| desc.kind == b'p')
 }
 
 /// ClickHouse `ALTER_OF_COLUMN_IS_FORBIDDEN`, including rejected key retypes
@@ -1535,14 +1554,24 @@ async fn resolve_disk_default<'a>(
     db: Oid,
     att: &'a RelAttr,
 ) -> Cow<'a, RelAttr> {
-    let ColumnValue::PgPending { raw, .. } = heap_decoder::missing_value_for(att) else {
+    if heap_decoder::local_matrix_covers(att.type_oid, att.type_len) {
+        return Cow::Borrowed(att);
+    }
+    let (DatumRef::Fixed(raw) | DatumRef::Varlena(raw) | DatumRef::Cstring(raw)) =
+        heap_decoder::missing_datum(att)
+    else {
         return Cow::Borrowed(att);
     };
     let Some(oracle) = oracle else {
         return Cow::Borrowed(att);
     };
     match oracle
-        .text_value(db, att.type_oid, att.typmod, OracleCell::DiskRaw(raw))
+        .text_value(
+            db,
+            att.type_oid,
+            att.typmod,
+            OracleCell::DiskRaw(raw.to_vec()),
+        )
         .await
     {
         Ok(text) => {
@@ -1761,7 +1790,7 @@ fn render_create_table(
         cols.iter()
             .map(|c| (c.attnum, c.name.as_str(), c.resolved.ch_type.as_str())),
     );
-    if desc.kind == 'p' && !shape.order_by.is_empty() {
+    if desc.kind == b'p' && !shape.order_by.is_empty() {
         warn_partition_order_by(&target, desc, cols, shape.order_by);
     }
     let key = resolve_order_by(&target, shape.order_by, &orderable, derived);
@@ -1815,7 +1844,8 @@ async fn ensure_instance_database(cfg: &EmitterConfig) -> Result<bool, EmitterEr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapping::{ColumnMapping, TableMapping, derive_columns_for_mapping};
+    use crate::mapping::derive::derive_columns_for_mapping;
+    use crate::mapping::{ColumnMapping, TableMapping};
     use foldhash::HashSetExt;
     use std::sync::LazyLock;
 
@@ -1826,7 +1856,7 @@ mod tests {
         let sql = "CREATE DATABASE IF NOT EXISTS retry_test";
         for (retries, idle) in [(0, false), (1, false), (2, false), (1, true)] {
             let (config, server) =
-                crate::ch::test_support::retry_server(retries, sql, false, idle).await;
+                crate::ch::test_support::retry_server(retries, sql, true, 0, idle, None).await;
             let resolved = Arc::new(ResolvedConfig::default());
             let ddl = DdlConfig::from_resolved(
                 &resolved,
@@ -1891,21 +1921,10 @@ mod tests {
             partition_by: None,
         }
     }
-    use crate::schema::{INT4OID, TEXTOID, TIMESTAMPTZOID};
-    use crate::schema::{RelAttr, RelDescriptor, ReplIdent, SchemaDiff};
-    use crate::table_rules::MatchKind;
-
-    #[test]
-    fn system_namespaces_excluded_from_replicate_all() {
-        assert!(is_system_namespace("pg_catalog", None));
-        assert!(is_system_namespace("pg_toast", None));
-        assert!(is_system_namespace("information_schema", None));
-        assert!(is_system_namespace("pg_temp_3", None));
-        assert!(!is_system_namespace("public", None));
-        assert!(is_system_namespace("walshadow", Some("walshadow")));
-        assert!(!is_system_namespace("walshadow", Some("")));
-        assert!(!is_system_namespace("public", Some("walshadow")));
-    }
+    use crate::runtime_config::MatchKind;
+    use crate::schema::{
+        INT4OID, RelAttr, RelDescriptor, ReplIdent, SchemaDiff, TEXTOID, TIMESTAMPTZOID,
+    };
 
     fn namespaces_with_bare_prefix(cfg: &mut DdlConfig) {
         cfg.namespaces.insert(
@@ -1941,6 +1960,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Retain,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: false,
             auto_create_name_all: None,
@@ -1991,6 +2011,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Retain,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: true,
             auto_create_name_all: Some(NameTemplate::parse("$database$_$schema$_$table$").unwrap()),
@@ -2057,6 +2078,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Retain,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: false,
             auto_create_name_all: None,
@@ -2087,6 +2109,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Retain,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: false,
             auto_create_name_all: None,
@@ -2120,8 +2143,8 @@ mod tests {
             type_name: "test".into(),
             type_byval: true,
             type_len: 4,
-            type_align: 'i',
-            type_storage: 'p',
+            type_align: b'i',
+            type_storage: b'p',
             missing_default: missing.map(|s| crate::schema::MissingDefault::Text(s.into())),
         }
     }
@@ -2137,8 +2160,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", name),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: pk },
             attributes: attrs,
@@ -2185,6 +2208,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Retain,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: false,
             auto_create_name_all: None,
@@ -2198,7 +2222,7 @@ mod tests {
             column_rules: Arc::default(),
         };
         let auto_creates = |namespace: &str, name: &str| {
-            let mut desc = crate::schema::int4_rel(16384, name, 'r', &[]);
+            let mut desc = crate::schema::int4_rel(16384, name, b'r', &[]);
             desc.rel_name = RelName::new(namespace, name);
             cfg.auto_creates(&desc)
         };
@@ -2355,7 +2379,7 @@ mod tests {
         labels.type_name = "tsvector".into();
         labels.type_byval = false;
         labels.type_len = -1;
-        labels.type_storage = 'x';
+        labels.type_storage = b'x';
         labels.missing_default = Some(MissingDefault::Raw(raw_missing_array(
             TSVECTOROID,
             &short_varlena(&[0x01, 0x20, 0x00]),
@@ -2387,7 +2411,7 @@ mod tests {
         let mut labels = att(2, "labels", JSONBOID, true, Some(r#"{"a": 1}"#));
         labels.type_byval = false;
         labels.type_len = -1;
-        labels.type_storage = 'x';
+        labels.type_storage = b'x';
         let resolved = type_bridge::map(&labels, false);
         assert_eq!(
             add_column_clause("labels", &resolved),
@@ -2420,11 +2444,17 @@ mod tests {
         let mut tsv = att(2, "tsv", TSVECTOROID, false, None);
         tsv.type_byval = false;
         tsv.type_len = -1;
-        tsv.type_storage = 'x';
+        tsv.type_storage = b'x';
         tsv.missing_default = Some(MissingDefault::Raw(raw_missing_array(
             TSVECTOROID,
             &short_varlena(b"\x01\x00\x00\x00"),
         )));
+        let bare = RelAttr {
+            missing_default: None,
+            ..tsv.clone()
+        };
+        let no_default = resolve_disk_default(Some(&oracle), 5, &bare).await;
+        assert!(matches!(no_default, Cow::Borrowed(_)));
         let unresolved = resolve_disk_default(None, 5, &tsv).await;
         assert!(matches!(unresolved, Cow::Borrowed(_)));
         let rendered = resolve_disk_default(Some(&oracle), 5, &tsv).await;
@@ -3116,6 +3146,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Drop,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: false,
             auto_create_name_all: None,
@@ -3153,6 +3184,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Retain,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: true,
             auto_create_name_all: None,
@@ -3221,11 +3253,11 @@ mod tests {
 
     /// `m (id, region)` keyed on both, partitioned into `m_eu`
     fn partition_pair() -> (RelDescriptor, RelDescriptor) {
-        let mut m = crate::schema::int4_rel(16480, "m", 'p', &[(1, "id"), (2, "region")]);
+        let mut m = crate::schema::int4_rel(16480, "m", b'p', &[(1, "id"), (2, "region")]);
         m.replident = ReplIdent::Default {
             pk_attnums: Some(vec![1, 2]),
         };
-        let mut leaf = crate::schema::int4_rel(16500, "m_eu", 'r', &[(1, "region"), (2, "id")]);
+        let mut leaf = crate::schema::int4_rel(16500, "m_eu", b'r', &[(1, "region"), (2, "id")]);
         leaf.replident = ReplIdent::Default {
             pk_attnums: Some(vec![2, 1]),
         };
@@ -3256,7 +3288,7 @@ mod tests {
         assert!(err.contains("may set only"), "{err}");
 
         let unlogged = RelDescriptor {
-            persistence: 'u',
+            persistence: b'u',
             ..leaf.clone()
         };
         let err = check_partition(&unlogged, &m, &none)
@@ -3411,6 +3443,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Retain,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: true,
             auto_create_name_all: None,
@@ -3479,6 +3512,7 @@ mod tests {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Warn,
             detach_strategy: DropTableStrategy::Retain,
+            truncate_strategy: DropTableStrategy::Drop,
             auto_create_namespaces: HashSet::new(),
             replicate_all: false,
             auto_create_name_all: None,
@@ -3497,12 +3531,12 @@ mod tests {
     /// reaches ClickHouse fails the test
     fn offline(cfg: DdlConfig, map: foldhash::HashMap<RelName, TableMapping>) -> DdlApplicator {
         let emitter = EmitterConfig {
-            conn: crate::emit::ch_emitter::InstanceConfig {
+            conn: crate::emitter_config::InstanceConfig {
                 host: "127.0.0.1".into(),
                 port: 1,
                 ..Default::default()
             },
-            retry: crate::emit::ch_emitter::RetryConfig {
+            retry: crate::emitter_config::RetryConfig {
                 max_attempts: 0,
                 ..Default::default()
             },
@@ -3668,6 +3702,48 @@ mod tests {
         app.truncated = Some((STAMP.lsn, target));
         app.truncate(&leaf, STAMP).await.unwrap();
         assert_eq!(app.stats.alters_applied, 0);
+    }
+
+    #[tokio::test]
+    async fn truncate_strategy_retains_rows_unless_drop() {
+        let orders = desc(
+            "orders",
+            vec![att(1, "id", INT4OID, true, None)],
+            Some(vec![1]),
+        );
+        let (_, map) = orders_mapping();
+        let mut app = offline(base_cfg(), map);
+        // Any ClickHouse query fails in this test
+        assert!(
+            app.truncate(&orders, STAMP).await.is_err(),
+            "drop should send a query to ClickHouse"
+        );
+
+        for truncate_strategy in [DropTableStrategy::Retain, DropTableStrategy::Warn] {
+            let cfg = DdlConfig {
+                truncate_strategy,
+                ..base_cfg()
+            };
+            let (_, map) = orders_mapping();
+            let mut app = offline(cfg, map);
+            app.truncate(&orders, STAMP).await.unwrap();
+            assert_eq!(app.stats.skipped, 1);
+            assert!(app.truncated.is_none());
+        }
+
+        let (m, leaf) = partition_pair();
+        let mapping = TableMapping {
+            target: TableTarget::new("default", "m"),
+            columns: Vec::new(),
+            tees: Vec::new(),
+        };
+        let cfg = DdlConfig {
+            truncate_strategy: DropTableStrategy::Retain,
+            ..base_cfg()
+        };
+        let mut app = offline(cfg, [(m.rel_name.clone(), mapping)].into_iter().collect());
+        app.truncate(&leaf, STAMP).await.unwrap();
+        assert_eq!((app.stats.skipped, app.stats.alters_applied), (1, 0));
     }
 }
 

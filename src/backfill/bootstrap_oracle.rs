@@ -15,6 +15,7 @@ use crate::catalog::shadow::{BridgeConf, Shadow, ShadowConfig};
 use crate::column_rules::ColumnRules;
 use crate::emit::ch_emitter::TablePlan;
 use crate::mapping::{MappingSnapshot, SystemColumns};
+use crate::mimalloc;
 use crate::ops::oracle::Oracle;
 use crate::schema::FIRST_NORMAL_OBJECT_ID;
 
@@ -556,23 +557,15 @@ pub fn mapped_types(catalog: &CatalogMap, tables: &MappingSnapshot) -> Vec<Oid> 
 
 /// Include every mapped relation, window WAL also emits snapshot opt-outs
 pub fn snowflake_needs_oracle(catalog: &CatalogMap, tables: &MappingSnapshot) -> bool {
-    use crate::decode::heap_decoder::{ColumnValue, local_matrix_covers, missing_value_for};
-    // Snowflake SQL types are not ClickHouse planner types. Only unresolved
-    // PostgreSQL values require the helper's typinput/typoutput functions.
+    // Snowflake SQL types are not ClickHouse planner types. Only values
+    // Snowflake can't read locally require the helper's typoutput functions
     catalog.descriptors().any(|desc| {
         tables.contains_key(&desc.rel_name)
             && desc
                 .attributes
                 .iter()
                 .filter(|attr| !attr.dropped)
-                .any(|attr| {
-                    !local_matrix_covers(attr.type_oid, attr.type_len)
-                        || crate::snowflake::types::renders_through_oracle(attr.type_oid)
-                        || matches!(
-                            missing_value_for(attr),
-                            ColumnValue::PgPending { .. } | ColumnValue::PgPendingText { .. }
-                        )
-                })
+                .any(crate::snowflake::types::needs_oracle)
     })
 }
 
@@ -601,11 +594,12 @@ mod tests {
     use super::*;
     use crate::column_rules::{ColumnRule, ColumnRulesBuilder};
     use crate::decode::heap_decoder::local_matrix_covers;
-    use crate::mapping::{TableMapping, TableTarget, derive_columns_for_mapping};
+    use crate::mapping::derive::derive_columns_for_mapping;
+    use crate::mapping::{TableMapping, TableTarget};
+    use crate::runtime_config::MatchKind;
     use crate::schema::{
         INT4OID, JSONBOID, JSONOID, RelAttr, RelDescriptor, RelName, ReplIdent, TEXTOID,
     };
-    use crate::table_rules::MatchKind;
 
     #[test]
     fn present_sockets_counts_each_worker_socket() {
@@ -645,8 +639,8 @@ mod tests {
             type_name: type_name.into(),
             type_byval: type_len > 0,
             type_len,
-            type_align: 'i',
-            type_storage: if type_len < 0 { 'x' } else { 'p' },
+            type_align: b'i',
+            type_storage: if type_len < 0 { b'x' } else { b'p' },
             missing_default: None,
         }
     }
@@ -662,8 +656,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", "foo"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: attrs,

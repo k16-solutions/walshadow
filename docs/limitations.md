@@ -15,7 +15,11 @@ Review these limits before production use
 - prepared transactions are not supported for production use; commit and abort
   records are handled, but full restart and bootstrap cases are unvalidated
 - sequence state is not replicated, values already stored in table rows still replicate
-- non-default tablespaces are unsafe for bootstrap and managed-shadow lifecycle
+- shadow keeps every tablespace inside its own data dir, as PostgreSQL's
+  in-place tablespace, so catalogs of a database stored in a user tablespace
+  count toward shadow disk use. `ALTER DATABASE … SET TABLESPACE` fails on
+  source while a bootstrap or backfill session holds that database; retry
+  once it finishes
 - partitions replicate through their root only; see
   [partitioned tables](table-selection.md#replicate-partitioned-tables). Root
   renames, root replica identity changes, and attaching a partitioned table as
@@ -56,8 +60,10 @@ and workload limits before attaching
 ## Types shadow PostgreSQL converts
 
 Values outside walshadow's own codec set (arrays, `hstore`, enums, ranges,
-domains, extension types) are converted by shadow PostgreSQL, one request per
-insert batch
+domains, extension types) are converted by shadow PostgreSQL in batches, one
+request per Native block needing conversion. Native array or map destination
+types still require this conversion; prepared sending and compression do not
+remove shadow requests
 
 - a value shadow PostgreSQL cannot convert stops the batch and names the
   column and row, rather than writing a substituted value
@@ -158,12 +164,14 @@ old values until merges finish
 [configuration](configuration.md#value-mode)) serves both a greenfield
 bootstrap and live CDC. It has three important limitations:
 
-- **No reclamation fence.** walshadow does not delay prune, vacuum,
-  `TRUNCATE`, `DROP TABLE`, or rewrite records during shadow replay. Shadow
-  applies them as soon as WAL arrives, while rows wait for ClickHouse. If
-  shadow removes a value before ClickHouse writes its row, the value becomes
-  NULL and increments `toast_values_filled_superseded`. Restart from a
-  position below durable processing progress has the same risk
+- **Partial reclamation fence.** `[toast] source_horizon_pin` holds source
+  xmin so prune and vacuum keep values pending rows reference. It does not
+  cover `TRUNCATE`, `DROP TABLE`, rewrites, bootstrap window, slot
+  invalidation, or time disconnected without `[source] slot`. Shadow applies those
+  as soon as WAL arrives, while rows wait for ClickHouse. If shadow removes a
+  value before ClickHouse writes its row, the value becomes NULL and increments
+  `toast_values_filled_superseded`. Pin also delays cleanup and freezing
+  across source cluster for as long as ClickHouse lags
 - **Shadow stores required data, not only catalog state.** Losing shadow does
   not lose a ClickHouse chunk mirror, but it does lose values stored by this
   mode. Recovery requires a fresh bootstrap

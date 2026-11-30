@@ -115,7 +115,7 @@ pub struct TenantsConfig {
 pub type ChScopes = std::collections::BTreeSet<(String, String)>;
 
 /// One ClickHouse scope: the endpoint `conn` names and `database` on it
-pub fn ch_scope(conn: &crate::ch_emitter::InstanceConfig, database: &str) -> (String, String) {
+pub fn ch_scope(conn: &crate::emitter_config::InstanceConfig, database: &str) -> (String, String) {
     (
         format!("{}:{}", conn.host.to_ascii_lowercase(), conn.port),
         database.to_owned(),
@@ -127,7 +127,7 @@ pub fn ch_scope(conn: &crate::ch_emitter::InstanceConfig, database: &str) -> (St
 /// override could land on several connections, so two tenants never share
 /// a table through any route (runtime `config_*` rows included, which the
 /// DDL applicator holds to these scopes)
-pub fn clickhouse_scopes(cfg: &crate::ch_emitter::EmitterConfig) -> ChScopes {
+pub fn clickhouse_scopes(cfg: &crate::emitter_config::EmitterConfig) -> ChScopes {
     let conn_of = |instance: Option<&str>| {
         instance
             .and_then(|name| cfg.instances.get(name))
@@ -296,7 +296,7 @@ impl TenantDecl {
         let initial_load = match body.remove("initial_load") {
             None => "copy".to_string(),
             Some(toml::Value::String(mode)) => {
-                mode.parse::<crate::runtime_config::InitialLoadMode>()
+                mode.parse::<crate::mapping::InitialLoadMode>()
                     .map_err(|e| anyhow::anyhow!("[tenant.{id}] initial_load: {e}"))?;
                 mode
             }

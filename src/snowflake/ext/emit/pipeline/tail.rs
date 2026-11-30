@@ -1,16 +1,24 @@
 //! k16 fork: Snowflake delivery tail, attached to `emit::pipeline::tail` as
 //! its `snowflake` child module so the upstream file carries only the hook. See
 //! FORK.md before moving code back into upstream-owned files.
+//!
+//! Upstream's tail merges ClickHouse column chunks. Snowflake instead takes
+//! source bytes: live and replayed WAL records as pending segments
+//! ([`BatcherMsg::Pending`]) and bootstrap, backup and COPY rows as load
+//! slabs, and reads them through [`crate::snowflake::types`].
 
 use super::*;
 
-use crate::decode::heap_decoder::HeapOp;
-use crate::emit::ch_emitter::EmitterConfig;
-use crate::emit::pipeline::batcher::{RoutedRow, RowChunk};
+use crate::backfill::tuple::approx_bytes;
+use crate::emit::pipeline::batcher::LoadRow;
+use crate::emit::pipeline::encode::PendingSegment;
+use crate::emit::pipeline::plan_spool::PendingHeap;
+use crate::emitter_config::EmitterConfig;
 use crate::ops::oracle::Oracle;
-use crate::schema::RelName;
+use crate::schema::{RelDescriptor, RelName};
+use crate::snowflake::changes::{backfill_change, record_changes, record_images};
 use crate::snowflake::runtime::SnowflakeRuntime;
-use crate::snowflake::types::{SnowflakeRow, TableSchema};
+use crate::snowflake::types::{Change, Lineage, SnowflakeRow, TableSchema, change_rows};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -36,7 +44,7 @@ pub(super) fn snowflake_tail(
 }
 
 struct SnowflakeLookup {
-    rel: Arc<crate::schema::RelDescriptor>,
+    rel: Arc<RelDescriptor>,
     route: Arc<crate::emit::route::RouteSnapshot>,
     schema: TableSchema,
     lineage: (u64, u64),
@@ -52,21 +60,54 @@ struct SnowflakeBatch {
     deadline: Instant,
 }
 
-/// A placed row with the table its chunk resolved it to
+/// Source bytes of one routed change
+enum SnowflakeInput {
+    /// WAL record with resolved external values, committed at `commit_lsn`
+    Record { heap: PendingHeap, commit_lsn: u64 },
+    /// Bootstrap, backup or COPY tuple
+    Load(LoadRow),
+}
+
+/// A routed input with the table it resolved to and the ack rows it counts
 struct SnowflakeRouted {
-    rel: Arc<crate::schema::RelDescriptor>,
+    rel: Arc<RelDescriptor>,
     route: Arc<crate::emit::route::RouteSnapshot>,
-    row: RoutedRow,
+    seq: u64,
+    /// Rows the producer placed under `seq` for this input
+    weight: u64,
+    input: SnowflakeInput,
+}
+
+impl SnowflakeRouted {
+    fn bytes(&self) -> usize {
+        match &self.input {
+            SnowflakeInput::Record { heap, .. } => heap.input().approx_bytes(),
+            SnowflakeInput::Load(row) => approx_bytes(row.snowflake_parts().0),
+        }
+    }
 }
 
 enum SnowflakeTableMsg {
-    /// One relation's rows of one placement chunk, in placement order,
-    /// sharing that chunk's memory permit
+    /// One relation's inputs of one message, in placement order, sharing
+    /// that message's memory permit
     Rows(
         Vec<SnowflakeRouted>,
         Option<Arc<crate::budget::MemoryPermit>>,
     ),
     Flush(oneshot::Sender<()>),
+}
+
+/// Per-relation worker channels and the tasks behind them
+struct SnowflakeRouter<'a> {
+    senders: HashMap<RelName, mpsc::Sender<SnowflakeTableMsg>>,
+    workers: tokio::task::JoinSet<()>,
+    runtime: &'a Arc<SnowflakeRuntime>,
+    snapshot_operations: &'a HashMap<RelName, String>,
+    stats: &'a Arc<EmitterStats>,
+    oracle: Option<&'a Arc<Oracle>>,
+    ack: &'a AckHandle,
+    fatal: &'a Fatal,
+    budgets: (usize, usize, Duration),
 }
 
 fn spawn_snowflake_tail(
@@ -81,79 +122,54 @@ fn spawn_snowflake_tail(
     let (msg_tx, mut rx) = mpsc::channel::<BatcherMsg>(256);
     let worker_ack = ack.clone();
     let snapshot_operations = emitter.snowflake_snapshots.clone();
-    let row_budget = runtime.config.batch_rows;
-    let byte_budget = runtime.config.batch_bytes;
-    let timeout = Duration::from_millis(runtime.config.flush_interval_ms);
+    let budgets = (
+        runtime.config.batch_rows,
+        runtime.config.batch_bytes,
+        Duration::from_millis(runtime.config.flush_interval_ms),
+    );
     let worker = tokio::spawn(async move {
-        let mut senders: HashMap<RelName, mpsc::Sender<SnowflakeTableMsg>> = HashMap::new();
-        let mut workers = tokio::task::JoinSet::new();
+        let mut router = SnowflakeRouter {
+            senders: HashMap::new(),
+            workers: tokio::task::JoinSet::new(),
+            runtime: &runtime,
+            snapshot_operations: &snapshot_operations,
+            stats: &stats,
+            oracle: oracle.as_ref(),
+            ack: &worker_ack,
+            fatal: &fatal,
+            budgets,
+        };
         while let Some(msg) = rx.recv().await {
-            match msg {
-                BatcherMsg::Rows(chunk) => {
-                    if let Err(e) = route_chunks(
-                        &mut senders,
-                        &mut workers,
-                        &runtime,
-                        &snapshot_operations,
-                        &stats,
-                        oracle.as_ref(),
-                        &worker_ack,
-                        &fatal,
-                        vec![chunk],
-                        (row_budget, byte_budget, timeout),
-                    )
-                    .await
-                    {
-                        fatal.set(format!("snowflake tail route: {e}"));
-                        break;
-                    }
+            let routed = match msg {
+                BatcherMsg::Pending(segments, permit) => {
+                    router.route_pending(segments, permit).await
                 }
-                BatcherMsg::Chunks(chunks) => {
-                    if let Err(e) = route_chunks(
-                        &mut senders,
-                        &mut workers,
-                        &runtime,
-                        &snapshot_operations,
-                        &stats,
-                        oracle.as_ref(),
-                        &worker_ack,
-                        &fatal,
-                        chunks,
-                        (row_budget, byte_budget, timeout),
-                    )
-                    .await
-                    {
-                        fatal.set(format!("snowflake tail route: {e}"));
-                        break;
+                BatcherMsg::Load(slab) => router.route_load(slab).await,
+                // Snowflake plans stay resident; only a transaction past
+                // `[ch] plan_disk_max` spills to column chunks
+                BatcherMsg::Segments(_) | BatcherMsg::Encoded(_) => Err(
+                    "ClickHouse-encoded rows reached the Snowflake tail: a transaction \
+                     outgrew `[ch] plan_disk_max`"
+                        .into(),
+                ),
+                BatcherMsg::FlushAll(reply) => match router.flush().await {
+                    Ok(()) => {
+                        let _ = reply.send(());
+                        Ok(())
                     }
-                }
-                BatcherMsg::FlushAll(reply) => {
-                    let mut replies = Vec::with_capacity(senders.len());
-                    let mut error = None;
-                    for tx in senders.values() {
-                        let (done_tx, done_rx) = oneshot::channel();
-                        if tx.send(SnowflakeTableMsg::Flush(done_tx)).await.is_err() {
-                            error = Some("table worker closed before flush".to_string());
-                            break;
-                        }
-                        replies.push(done_rx);
-                    }
-                    if error.is_none() {
-                        for result in futures::future::join_all(replies).await {
-                            if result.is_err() {
-                                error = Some("table worker failed during flush".into());
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(e) = error {
-                        fatal.set(format!("snowflake tail flush: {e}"));
-                        break;
-                    }
-                    let _ = reply.send(());
-                }
+                    Err(e) => Err(format!("flush: {e}")),
+                },
+            };
+            if let Err(e) = routed {
+                fatal.set(format!("snowflake tail: {e}"));
+                break;
             }
         }
+        let SnowflakeRouter {
+            senders,
+            mut workers,
+            ..
+        } = router;
         drop(senders);
         while let Some(result) = workers.join_next().await {
             if let Err(e) = result {
@@ -173,105 +189,131 @@ fn spawn_snowflake_tail(
     )
 }
 
-/// Route every row of `chunks`, each sharing its chunk's memory permit
-#[allow(clippy::too_many_arguments)]
-async fn route_chunks(
-    senders: &mut HashMap<RelName, mpsc::Sender<SnowflakeTableMsg>>,
-    workers: &mut tokio::task::JoinSet<()>,
-    runtime: &Arc<SnowflakeRuntime>,
-    snapshot_operations: &HashMap<RelName, String>,
-    stats: &Arc<EmitterStats>,
-    oracle: Option<&Arc<Oracle>>,
-    ack: &AckHandle,
-    fatal: &Fatal,
-    chunks: Vec<RowChunk>,
-    (row_budget, byte_budget, timeout): (usize, usize, Duration),
-) -> Result<(), String> {
-    for RowChunk {
-        tables,
-        rows,
-        permit,
-    } in chunks
-    {
-        // One send per relation per chunk, not per row. Grouping by source
-        // name keeps each relation's rows in placement order even when the
-        // chunk lists it under more than one table entry
+impl SnowflakeRouter<'_> {
+    /// Route every record of `segments`, which share `permit`
+    async fn route_pending(
+        &mut self,
+        segments: Vec<PendingSegment>,
+        permit: Option<crate::budget::MemoryPermit>,
+    ) -> Result<(), String> {
+        let permit = permit.map(Arc::new);
+        let mut routed = Vec::new();
+        for PendingSegment { seq, rows, records } in segments {
+            let commit_lsn = records.commit_lsn();
+            let mut counted = 0;
+            for heap in records.into_heaps() {
+                let weight = heap.planned_rows().map_err(|e| e.to_string())?;
+                counted += weight;
+                routed.push(SnowflakeRouted {
+                    rel: heap.input().descriptor.clone(),
+                    route: heap.route().clone(),
+                    seq,
+                    weight,
+                    input: SnowflakeInput::Record { heap, commit_lsn },
+                });
+            }
+            if counted != rows {
+                return Err(format!(
+                    "seq {seq} carries {counted} rows, {rows} were placed"
+                ));
+            }
+        }
+        self.route(routed, permit).await
+    }
+
+    /// Route every row of `slab`, which share its leaf permit
+    async fn route_load(
+        &mut self,
+        slab: crate::emit::pipeline::batcher::Slab,
+    ) -> Result<(), String> {
+        let crate::emit::pipeline::batcher::Slab {
+            tables,
+            rows,
+            permit,
+            queued,
+            ..
+        } = slab;
+        let routed = rows
+            .into_iter()
+            .map(|row| {
+                let table = &tables[row.table as usize];
+                SnowflakeRouted {
+                    rel: table.rel.clone(),
+                    route: table.route.clone(),
+                    seq: row.seq,
+                    weight: 1,
+                    input: SnowflakeInput::Load(row),
+                }
+            })
+            .collect();
+        let routed = self.route(routed, permit).await;
+        // The lane may queue its next slab once this one is with the workers
+        drop(queued);
+        routed
+    }
+
+    /// One send per relation per message, not per row. Grouping by source
+    /// name keeps each relation's rows in placement order even when the
+    /// message lists it under more than one descriptor version
+    async fn route(
+        &mut self,
+        rows: Vec<SnowflakeRouted>,
+        permit: Option<Arc<crate::budget::MemoryPermit>>,
+    ) -> Result<(), String> {
         let mut groups: Vec<(RelName, Vec<SnowflakeRouted>)> = Vec::new();
         let mut slot_of: HashMap<RelName, usize> = HashMap::new();
         for row in rows {
-            let t = &tables[row.table as usize];
-            let slot = *slot_of.entry(t.rel.rel_name.clone()).or_insert_with(|| {
-                groups.push((t.rel.rel_name.clone(), Vec::new()));
+            let slot = *slot_of.entry(row.rel.rel_name.clone()).or_insert_with(|| {
+                groups.push((row.rel.rel_name.clone(), Vec::new()));
                 groups.len() - 1
             });
-            groups[slot].1.push(SnowflakeRouted {
-                rel: t.rel.clone(),
-                route: t.route.clone(),
-                row,
-            });
+            groups[slot].1.push(row);
         }
         for (rel, group) in groups {
-            snowflake_route(
-                senders,
-                workers,
-                runtime,
-                snapshot_operations,
-                stats,
-                oracle,
-                ack,
-                fatal,
-                rel,
-                group,
-                permit.clone(),
-                row_budget,
-                byte_budget,
-                timeout,
-            )
-            .await?;
+            let tx = self.sender(rel);
+            tx.send(SnowflakeTableMsg::Rows(group, permit.clone()))
+                .await
+                .map_err(|_| "Snowflake table worker closed".to_string())?;
         }
+        Ok(())
     }
-    Ok(())
-}
 
-#[allow(clippy::too_many_arguments)]
-async fn snowflake_route(
-    senders: &mut HashMap<RelName, mpsc::Sender<SnowflakeTableMsg>>,
-    workers: &mut tokio::task::JoinSet<()>,
-    runtime: &Arc<SnowflakeRuntime>,
-    snapshot_operations: &HashMap<RelName, String>,
-    stats: &Arc<EmitterStats>,
-    oracle: Option<&Arc<Oracle>>,
-    ack: &AckHandle,
-    fatal: &Fatal,
-    key: RelName,
-    rows: Vec<SnowflakeRouted>,
-    chunk_permit: Option<Arc<crate::budget::MemoryPermit>>,
-    row_budget: usize,
-    byte_budget: usize,
-    timeout: Duration,
-) -> Result<(), String> {
-    let tx = if let Some(tx) = senders.get(&key) {
-        tx.clone()
-    } else {
+    fn sender(&mut self, key: RelName) -> mpsc::Sender<SnowflakeTableMsg> {
+        if let Some(tx) = self.senders.get(&key) {
+            return tx.clone();
+        }
         let (tx, rx) = mpsc::channel(32);
-        workers.spawn(snowflake_table_worker(
-            runtime.clone(),
-            snapshot_operations.get(&key).cloned(),
-            stats.clone(),
-            oracle.cloned(),
-            ack.clone(),
-            fatal.clone(),
+        self.workers.spawn(snowflake_table_worker(
+            self.runtime.clone(),
+            self.snapshot_operations.get(&key).cloned(),
+            self.stats.clone(),
+            self.oracle.cloned(),
+            self.ack.clone(),
+            self.fatal.clone(),
             rx,
-            row_budget,
-            byte_budget,
-            timeout,
+            self.budgets,
         ));
-        senders.insert(key, tx.clone());
+        self.senders.insert(key, tx.clone());
         tx
-    };
-    tx.send(SnowflakeTableMsg::Rows(rows, chunk_permit))
-        .await
-        .map_err(|_| "Snowflake table worker closed".to_string())
+    }
+
+    /// Deliver every open batch, then reply
+    async fn flush(&mut self) -> Result<(), String> {
+        let mut replies = Vec::with_capacity(self.senders.len());
+        for tx in self.senders.values() {
+            let (done_tx, done_rx) = oneshot::channel();
+            if tx.send(SnowflakeTableMsg::Flush(done_tx)).await.is_err() {
+                return Err("table worker closed before flush".into());
+            }
+            replies.push(done_rx);
+        }
+        for result in futures::future::join_all(replies).await {
+            if result.is_err() {
+                return Err("table worker failed during flush".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -283,9 +325,7 @@ async fn snowflake_table_worker(
     ack: AckHandle,
     fatal: Fatal,
     mut rx: mpsc::Receiver<SnowflakeTableMsg>,
-    row_budget: usize,
-    byte_budget: usize,
-    timeout: Duration,
+    (row_budget, byte_budget, timeout): (usize, usize, Duration),
 ) {
     let mut batch: Option<SnowflakeBatch> = None;
     let mut lookup: Option<SnowflakeLookup> = None;
@@ -297,8 +337,8 @@ async fn snowflake_table_worker(
             msg=rx.recv()=>match msg {
                 Some(SnowflakeTableMsg::Rows(rows,permit))=>{
                     let mut failed=false;
-                    for row in rows {
-                        if let Err(e)=snowflake_add(&runtime,snapshot.as_deref(),oracle.as_ref(),&mut batch,&mut lookup,row,permit.as_ref(),timeout).await {
+                    for run in runs(rows) {
+                        if let Err(e)=snowflake_add(&runtime,snapshot.as_deref(),oracle.as_deref(),&mut batch,&mut lookup,run,permit.as_ref(),timeout).await {
                             fatal.set(format!("snowflake table: {e}"));failed=true;break;
                         }
                         if batch.as_ref().is_some_and(|b| b.rows.len() >= row_budget || b.bytes >= byte_budget)
@@ -335,22 +375,35 @@ async fn snowflake_table_worker(
     }
 }
 
+/// Split a relation's inputs into runs sharing one descriptor and route
+fn runs(rows: Vec<SnowflakeRouted>) -> Vec<Vec<SnowflakeRouted>> {
+    let mut runs: Vec<Vec<SnowflakeRouted>> = Vec::new();
+    for row in rows {
+        match runs.last_mut() {
+            Some(run)
+                if Arc::ptr_eq(&run[0].rel, &row.rel) && Arc::ptr_eq(&run[0].route, &row.route) =>
+            {
+                run.push(row)
+            }
+            _ => runs.push(vec![row]),
+        }
+    }
+    runs
+}
+
+/// Encode one run of a relation's inputs into the open batch
 #[allow(clippy::too_many_arguments)]
 async fn snowflake_add(
     runtime: &SnowflakeRuntime,
     snapshot: Option<&str>,
-    oracle: Option<&Arc<Oracle>>,
+    oracle: Option<&Oracle>,
     batch: &mut Option<SnowflakeBatch>,
     lookup: &mut Option<SnowflakeLookup>,
-    routed: SnowflakeRouted,
+    run: Vec<SnowflakeRouted>,
     chunk_permit: Option<&Arc<crate::budget::MemoryPermit>>,
     timeout: Duration,
 ) -> Result<(), String> {
-    let SnowflakeRouted {
-        rel,
-        route,
-        mut row,
-    } = routed;
+    let (rel, route) = (run[0].rel.clone(), run[0].route.clone());
     if !lookup
         .as_ref()
         .is_some_and(|cached| Arc::ptr_eq(&cached.rel, &rel) && Arc::ptr_eq(&cached.route, &route))
@@ -378,41 +431,39 @@ async fn snowflake_add(
     let cached = lookup.as_ref().expect("lookup populated");
     let schema = cached.schema.clone();
     let (incarnation, generation) = cached.lineage;
-    if let Some(oracle) = oracle {
-        crate::snowflake::types::render_source_text(oracle, &mut row.committed, &rel)
-            .await
-            .map_err(|e| e.to_string())?;
+    // Record images borrow their record; build every view before the changes
+    let images = run
+        .iter()
+        .map(|r| match &r.input {
+            SnowflakeInput::Record { heap, .. } => record_images(heap.input()).map(Some),
+            SnowflakeInput::Load(_) => Ok(None),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut changes: Vec<Change<'_>> = Vec::with_capacity(run.len());
+    for (r, images) in run.iter().zip(&images) {
+        match (&r.input, images) {
+            (SnowflakeInput::Record { heap, commit_lsn }, Some(images)) => {
+                changes.extend(record_changes(
+                    images,
+                    heap.patches(),
+                    heap.input().input.source_lsn,
+                    *commit_lsn,
+                )?);
+            }
+            (SnowflakeInput::Load(row), _) => {
+                let (tuple, patch) = row.snowflake_parts();
+                changes.push(backfill_change(tuple, patch, &rel, 0)?);
+            }
+            (SnowflakeInput::Record { .. }, None) => unreachable!("record images built above"),
+        }
     }
-    let encoded = match row.committed.decoded.op {
-        HeapOp::Insert => vec![SnowflakeRow::from_committed_with_lineage(
-            &schema,
-            &row.committed,
-            0,
-            false,
-            &runtime.source_identity,
-            incarnation,
-            generation,
-        )?],
-        HeapOp::Update | HeapOp::HotUpdate => SnowflakeRow::update_rows_with_lineage(
-            &schema,
-            &row.committed,
-            0,
-            &runtime.source_identity,
-            incarnation,
-            generation,
-        )?,
-        HeapOp::Delete => vec![SnowflakeRow::from_committed_with_lineage(
-            &schema,
-            &row.committed,
-            0,
-            true,
-            &runtime.source_identity,
-            incarnation,
-            generation,
-        )?],
-        HeapOp::Truncate => return Err("TRUNCATE requires a Snowflake generation barrier".into()),
+    let lineage = Lineage {
+        source_identity: &runtime.source_identity,
+        relation_incarnation: incarnation,
+        load_generation: generation,
     };
-    let bytes = row.committed.decoded.approx_bytes();
+    let encoded = change_rows(&schema, &rel, &changes, lineage, oracle).await?;
+    drop(changes);
     let held = batch.get_or_insert_with(|| SnowflakeBatch {
         snapshot: snapshot.map(str::to_owned),
         schema: schema.clone(),
@@ -426,12 +477,13 @@ async fn snowflake_add(
         return Err("Snowflake schema changed inside open batch".into());
     }
     held.rows.extend(encoded);
-    *held.per_seq.entry(row.seq).or_insert(0) += 1;
-    held.bytes = held.bytes.saturating_add(bytes);
-    if let Some(p) = row.value_permit {
-        held.permits.push(p);
+    for r in &run {
+        if r.weight > 0 {
+            *held.per_seq.entry(r.seq).or_insert(0) += r.weight;
+        }
+        held.bytes = held.bytes.saturating_add(r.bytes());
     }
-    // A chunk's rows arrive together: hold its permit once per batch
+    // A message's rows arrive together: hold its permit once per batch
     if let Some(p) = chunk_permit
         && !held.permits.last().is_some_and(|last| Arc::ptr_eq(last, p))
     {
@@ -534,8 +586,8 @@ mod tests {
         let (ack, collector) = ack::spawn(watermark.clone(), Fatal::new());
         let mut seqs = ack.seqs(0);
         let (first, second) = (
-            seqs.open(100, ack::Publish::Commit),
-            seqs.open(200, ack::Publish::Commit),
+            seqs.open(100, None, ack::Publish::Commit),
+            seqs.open(200, None, ack::Publish::Commit),
         );
         seqs.place(first, 1);
         seqs.place(second, 1);
@@ -573,8 +625,8 @@ mod tests {
         let (ack, collector) = ack::spawn(watermark.clone(), Fatal::new());
         let mut seqs = ack.seqs(0);
         let (first, second) = (
-            seqs.open(100, ack::Publish::Commit),
-            seqs.open(200, ack::Publish::Commit),
+            seqs.open(100, None, ack::Publish::Commit),
+            seqs.open(200, None, ack::Publish::Commit),
         );
         seqs.place(first, 1);
         seqs.place(second, 1);

@@ -1,11 +1,12 @@
 //! Neutral, lossless row vocabulary for Snowflake staging.
-use crate::decode::codecs::NumericKind;
-use crate::decode::codecs::{macaddr_to_text, macaddr8_to_text, tid_to_text};
-use crate::decode::heap_decoder::{ColumnValue, CommittedTuple, HeapOp};
+use crate::decode::codecs::{decode_tid, macaddr_to_text, macaddr8_to_text, tid_to_text};
+use crate::decode::datum::DatumRef;
+use crate::decode::heap_decoder::{HeapOp, TextDatum, inflate, resolve, text_datum};
+use crate::ops::oracle::OracleCell;
 use crate::schema::{
     self, BOOLOID, BPCHAROID, BYTEAOID, CHAROID, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID,
-    INT8OID, MONEYOID, NAMEOID, NUMERICOID, OIDOID, PG_LSNOID, RelDescriptor, TEXTOID, TIMEOID,
-    TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID, replident_key_attnums,
+    INT8OID, MONEYOID, NAMEOID, NUMERICOID, OIDOID, PG_LSNOID, RelAttr, RelDescriptor, TEXTOID,
+    TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID, replident_key_attnums,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -171,54 +172,473 @@ impl TableSchema {
         })
     }
 }
-/// Render a row's source-dependent values through the shadow oracle.
-///
-/// The heap decoder reads `money` and `pg_lsn` natively, but their text
-/// depends on the source (`lc_monetary`, the server's LSN format), and
-/// Snowflake keeps them as `VARCHAR`. Hand those back to the oracle as
-/// on-disk datums so the warehouse keeps the source's own typoutput, then
-/// render every pending value in one round trip
-pub async fn render_source_text(
-    oracle: &crate::ops::oracle::Oracle,
-    tuple: &mut CommittedTuple,
-    desc: &RelDescriptor,
-) -> Result<usize, crate::ops::oracle::OracleError> {
-    for image in [&mut tuple.decoded.new, &mut tuple.decoded.old]
-        .into_iter()
-        .flatten()
-    {
-        defer_source_rendered(desc, &mut image.columns);
-    }
-    oracle.render_text_columns(tuple, desc).await
-}
-
 /// Types the decoder reads natively whose Snowflake text only the source's
 /// own typoutput can produce
 pub fn renders_through_oracle(type_oid: u32) -> bool {
     matches!(type_oid, MONEYOID | PG_LSNOID)
 }
 
-pub(crate) fn defer_source_rendered(desc: &RelDescriptor, columns: &mut [Option<ColumnValue>]) {
-    for attr in &desc.attributes {
-        if attr.dropped || !renders_through_oracle(attr.type_oid) {
-            continue;
-        }
-        let Some(Some(cell)) = usize::try_from(attr.attnum - 1)
-            .ok()
-            .and_then(|idx| columns.get_mut(idx))
-        else {
-            continue;
-        };
-        let raw = match cell {
-            ColumnValue::Int8(v) if attr.type_oid == MONEYOID => v.to_le_bytes(),
-            ColumnValue::Oid8(v) if attr.type_oid == PG_LSNOID => v.to_le_bytes(),
-            _ => continue,
-        };
-        *cell = ColumnValue::PgPending {
-            type_oid: attr.type_oid,
-            raw: raw.to_vec(),
-        };
+/// Whether [`cell`] reads `attr`'s stored values without the shadow's
+/// typoutput: the local type matrix, less the source-rendered types
+pub fn reads_locally(attr: &RelAttr) -> bool {
+    use schema::*;
+    attr.type_len == -2
+        || matches!(
+            attr.type_oid,
+            BOOLOID
+                | CHAROID
+                | INT2OID
+                | INT4OID
+                | INT8OID
+                | OIDOID
+                | XIDOID
+                | CIDOID
+                | OID8OID
+                | XID8OID
+                | FLOAT4OID
+                | FLOAT8OID
+                | BYTEAOID
+                | TEXTOID
+                | VARCHAROID
+                | BPCHAROID
+                | JSONOID
+                | JSONBOID
+                | NAMEOID
+                | UUIDOID
+                | MACADDROID
+                | MACADDR8OID
+                | TIDOID
+                | NUMERICOID
+                | INETOID
+                | CIDROID
+                | INTERVALOID
+                | TIMETZOID
+                | DATEOID
+                | TIMEOID
+                | TIMESTAMPOID
+                | TIMESTAMPTZOID
+        )
+}
+
+/// Whether Snowflake reads of `attr` need the shadow: types read through
+/// its typoutput, and fast defaults whose text only the type's typinput
+/// parses
+pub fn needs_oracle(attr: &RelAttr) -> bool {
+    if renders_through_oracle(attr.type_oid) || !reads_locally(attr) {
+        return true;
     }
+    matches!(
+        crate::decode::heap_decoder::missing_datum(attr),
+        DatumRef::Text(t) if matches!(text_datum(attr.type_oid, t), TextDatum::Opaque)
+            && attr.type_oid != NUMERICOID
+            && type_for(attr.type_oid, attr.typmod) != SnowflakeType::Text
+    )
+}
+
+/// One source value for a Snowflake column: read locally, or a source datum
+/// only the shadow's typoutput can render (it renders as `VARCHAR` text)
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cell {
+    Value(SnowflakeValue),
+    Render(OracleCell),
+}
+
+/// Value of `datum`, a stored or COPY form of `attr`, for column `c`. `None`
+/// when the image omits it: WAL prefix/suffix elision or a key-only delete
+pub fn cell(
+    datum: DatumRef<'_>,
+    attr: &RelAttr,
+    c: &SnowflakeColumn,
+) -> Result<Option<Cell>, String> {
+    let unresolved = |what: &str| format!("column {} holds {what}", c.source_name);
+    let body = match datum {
+        DatumRef::Absent => return Ok(None),
+        DatumRef::Null | DatumRef::Dropped => return Ok(Some(Cell::Value(SnowflakeValue::Null))),
+        DatumRef::Missing => {
+            return match resolve(attr, datum) {
+                Some(d) => cell(d.view(), attr, c),
+                None => Ok(None),
+            };
+        }
+        DatumRef::External(_) => return Err(unresolved("an unresolved TOAST pointer")),
+        DatumRef::BadTag(_) => return Err(unresolved("a malformed varlena")),
+        DatumRef::Compressed(d) => {
+            let raw = inflate(d).ok_or_else(|| unresolved("a corrupt compressed value"))?;
+            return cell(DatumRef::Varlena(&raw), attr, c);
+        }
+        // COPY keeps types outside the wire matrix in `typsend` form
+        DatumRef::Send(b) => return rendered(Cell::Render(OracleCell::BinaryInput(b.to_vec())), c),
+        DatumRef::Text(t) => return text_cell(t, attr, c).map(Some),
+        DatumRef::Fixed(b) | DatumRef::Varlena(b) | DatumRef::Cstring(b) => b,
+    };
+    stored_cell(body, attr, c).map(Some)
+}
+
+/// Rendered text lands only in `VARCHAR` columns
+fn rendered(cell: Cell, c: &SnowflakeColumn) -> Result<Option<Cell>, String> {
+    if c.data_type == SnowflakeType::Text {
+        Ok(Some(cell))
+    } else {
+        Err(format!(
+            "column {} (OID {}) needs the shadow's typoutput but maps to {}",
+            c.source_name,
+            c.type_oid,
+            c.data_type.sql()
+        ))
+    }
+}
+
+/// `typoutput` text: fast defaults read over SQL, COPY fields cast to text
+fn text_cell(t: &[u8], attr: &RelAttr, c: &SnowflakeColumn) -> Result<Cell, String> {
+    match text_datum(attr.type_oid, t) {
+        TextDatum::Datum(d) => match d.view() {
+            DatumRef::Fixed(b) => stored_cell(b, attr, c),
+            _ => Err(format!("column {}: unexpected text reading", c.source_name)),
+        },
+        TextDatum::Null => Err(format!(
+            "column {} text {:?} does not parse as its type",
+            c.source_name,
+            String::from_utf8_lossy(t)
+        )),
+        TextDatum::Opaque => match c.data_type {
+            SnowflakeType::Text => Ok(Cell::Value(SnowflakeValue::Text(utf8(t, c)?))),
+            SnowflakeType::Number { .. } if attr.type_oid == NUMERICOID => {
+                let body = crate::decode::codecs::numeric_from_text(&utf8(t, c)?)
+                    .ok_or_else(|| format!("column {}: malformed numeric text", c.source_name))?;
+                stored_cell(&body, attr, c)
+            }
+            _ => Err(format!(
+                "column {} (OID {}) text value cannot be encoded losslessly as {}",
+                c.source_name,
+                c.type_oid,
+                c.data_type.sql()
+            )),
+        },
+    }
+}
+
+fn utf8(b: &[u8], c: &SnowflakeColumn) -> Result<String, String> {
+    simdutf8::basic::from_utf8(b)
+        .map(str::to_owned)
+        .map_err(|_| format!("column {} holds invalid UTF-8", c.source_name))
+}
+
+fn fixed<const N: usize>(b: &[u8], c: &SnowflakeColumn) -> Result<[u8; N], String> {
+    b.try_into().map_err(|_| {
+        format!(
+            "column {} stored width {} differs from its type's {N}",
+            c.source_name,
+            b.len()
+        )
+    })
+}
+
+/// Stored body (varlena header stripped) of `attr` as `c`'s value
+fn stored_cell(b: &[u8], attr: &RelAttr, c: &SnowflakeColumn) -> Result<Cell, String> {
+    use SnowflakeType as T;
+    use SnowflakeValue as V;
+    use schema::*;
+    let lossy = || {
+        format!(
+            "column {} (OID {}) cannot be encoded losslessly as {}; resolve with the shadow oracle",
+            c.source_name,
+            c.type_oid,
+            c.data_type.sql()
+        )
+    };
+    if renders_through_oracle(attr.type_oid) || !reads_locally(attr) {
+        return rendered(Cell::Render(OracleCell::DiskRaw(b.to_vec())), c)
+            .map(|cell| cell.expect("rendered cell"));
+    }
+    let text = |s: String| Ok(Cell::Value(V::Text(s)));
+    let value = match (attr.type_oid, c.data_type) {
+        // `cstring` columns (typlen -2), whatever their OID
+        (_, T::Text) if attr.type_len == -2 => V::Text(utf8(b, c)?),
+        (BOOLOID, T::Boolean) => V::Boolean(fixed::<1>(b, c)?[0] != 0),
+        (CHAROID, T::Number { .. }) => V::Number((fixed::<1>(b, c)?[0] as i8).to_string()),
+        (INT2OID, T::Number { .. }) => V::Number(i16::from_le_bytes(fixed(b, c)?).to_string()),
+        (INT4OID, T::Number { .. }) => V::Number(i32::from_le_bytes(fixed(b, c)?).to_string()),
+        (INT8OID, T::Number { .. }) => V::Number(i64::from_le_bytes(fixed(b, c)?).to_string()),
+        (OIDOID, T::Number { .. }) => V::Number(u32::from_le_bytes(fixed(b, c)?).to_string()),
+        // `xid`, `cid` and `xid8`/`oid8` print as plain unsigned decimals
+        (OIDOID | XIDOID | CIDOID, T::Text) => {
+            return text(u32::from_le_bytes(fixed(b, c)?).to_string());
+        }
+        (OID8OID | XID8OID, T::Text) => return text(u64::from_le_bytes(fixed(b, c)?).to_string()),
+        (FLOAT4OID, T::Float) => V::Float(finite_float(f32::from_le_bytes(fixed(b, c)?) as f64)?),
+        (FLOAT8OID, T::Float) => V::Float(finite_float(f64::from_le_bytes(fixed(b, c)?))?),
+        (BYTEAOID, T::Binary) => V::Binary(b.to_vec()),
+        (TEXTOID | VARCHAROID | BPCHAROID | JSONOID, T::Text) => V::Text(utf8(b, c)?),
+        // NUL-padded to NAMEDATALEN
+        (NAMEOID, T::Text) => {
+            let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
+            V::Text(utf8(&b[..end], c)?)
+        }
+        (JSONBOID, T::Text) => {
+            let mut out = String::new();
+            crate::decode::codecs::render_jsonb_text(b, &mut out)
+                .map_err(|e| format!("column {}: malformed jsonb: {e}", c.source_name))?;
+            V::Text(out)
+        }
+        (UUIDOID, T::Text) => V::Text(format_uuid(&fixed(b, c)?)),
+        (MACADDROID, T::Text) => V::Text(macaddr_to_text(&fixed(b, c)?).as_str().to_owned()),
+        (MACADDR8OID, T::Text) => V::Text(macaddr8_to_text(&fixed(b, c)?).as_str().to_owned()),
+        (TIDOID, T::Text) => {
+            let (block, offset) = decode_tid(&fixed(b, c)?);
+            V::Text(tid_to_text(block, offset).as_str().to_owned())
+        }
+        (NUMERICOID, T::Number { precision, scale }) => {
+            let x = numeric_text(b, c)?;
+            validate_decimal(&x, precision, scale)?;
+            V::Number(x)
+        }
+        (NUMERICOID, T::Text) => V::Text(numeric_text(b, c)?),
+        (INETOID | CIDROID, T::Text) => {
+            let v = crate::decode::codecs::decode_inet(b, attr.type_oid == CIDROID)
+                .map_err(|e| format!("column {}: malformed inet: {e}", c.source_name))?;
+            V::Text(v.to_text().to_string())
+        }
+        (INTERVALOID, T::Text) => {
+            let v = crate::decode::codecs::decode_interval(b)
+                .map_err(|e| format!("column {}: malformed interval: {e}", c.source_name))?;
+            V::Text(v.to_text().to_string())
+        }
+        (TIMETZOID, T::Text) => {
+            let b: [u8; 12] = fixed(b, c)?;
+            let micros = i64::from_le_bytes(b[..8].try_into().expect("8 bytes"));
+            let tz_seconds = i32::from_le_bytes(b[8..].try_into().expect("4 bytes"));
+            V::Text(format_timetz(micros, tz_seconds)?)
+        }
+        (DATEOID, T::Date) => V::Date(format_date(i32::from_le_bytes(fixed(b, c)?))?),
+        (TIMEOID, T::Time) => V::Time(format_time(i64::from_le_bytes(fixed(b, c)?))?),
+        (TIMESTAMPOID, T::TimestampNtz) => {
+            V::TimestampNtz(format_timestamp(i64::from_le_bytes(fixed(b, c)?), false)?)
+        }
+        (TIMESTAMPTZOID, T::TimestampTz) => {
+            V::TimestampTz(format_timestamp(i64::from_le_bytes(fixed(b, c)?), true)?)
+        }
+        _ => return Err(lossy()),
+    };
+    Ok(Cell::Value(value))
+}
+
+/// `numeric_out` text; NaN and infinities print as PostgreSQL spells them
+fn numeric_text(b: &[u8], c: &SnowflakeColumn) -> Result<String, String> {
+    let mut out = String::new();
+    crate::decode::codecs::render_numeric_text(b, &mut out)
+        .map_err(|e| format!("column {}: malformed numeric: {e}", c.source_name))?;
+    Ok(out)
+}
+
+/// `timetz` with its zone as a `±HH:MM[:SS]` offset east of UTC; PostgreSQL
+/// stores seconds west
+fn format_timetz(micros: i64, tz_seconds: i32) -> Result<String, String> {
+    let offset = -i64::from(tz_seconds);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let abs = offset.abs();
+    if abs > 15 * 3600 + 59 * 60 + 59 {
+        return Err(format!(
+            "timetz offset {tz_seconds} outside PostgreSQL range"
+        ));
+    }
+    let zone = if abs % 60 == 0 {
+        format!("{sign}{:02}:{:02}", abs / 3600, (abs / 60) % 60)
+    } else {
+        format!(
+            "{sign}{:02}:{:02}:{:02}",
+            abs / 3600,
+            (abs / 60) % 60,
+            abs % 60
+        )
+    };
+    Ok(format!("{}{}", format_time(micros)?, zone))
+}
+
+/// Cells of one tuple image, one per schema column. Columns a delete's image
+/// omits read NULL unless they belong to the key
+pub fn image_cells(
+    schema: &TableSchema,
+    desc: &RelDescriptor,
+    image: &[DatumRef<'_>],
+    deleted: bool,
+) -> Result<Vec<Cell>, String> {
+    let mut cells = Vec::with_capacity(schema.columns.len());
+    for (idx, c) in schema.columns.iter().enumerate() {
+        let at = usize::try_from(c.attnum - 1).map_err(|_| format!("bad attnum {}", c.attnum))?;
+        let attr = desc
+            .attributes
+            .get(at)
+            .filter(|a| a.attnum == c.attnum)
+            .or_else(|| desc.attributes.iter().find(|a| a.attnum == c.attnum))
+            .ok_or_else(|| format!("column {} is not in the descriptor", c.source_name))?;
+        let datum = image.get(at).copied().unwrap_or(DatumRef::Absent);
+        match cell(datum, attr, c)? {
+            Some(cell) => cells.push(cell),
+            None if deleted && !schema.key_indexes.contains(&idx) => {
+                cells.push(Cell::Value(SnowflakeValue::Null))
+            }
+            None => return Err(format!("WAL image omits required column {}", c.source_name)),
+        }
+    }
+    Ok(cells)
+}
+
+/// Render every [`Cell::Render`] of `rows` through the shadow in one round
+/// trip per request-size batch, leaving only values
+pub async fn render_cells(
+    oracle: Option<&crate::ops::oracle::Oracle>,
+    schema: &TableSchema,
+    desc: &RelDescriptor,
+    rows: &mut [Vec<Cell>],
+) -> Result<(), String> {
+    let mut pending = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (i, cell) in row.iter().enumerate() {
+            if let Cell::Render(raw) = cell {
+                let c = &schema.columns[i];
+                let typmod = desc
+                    .attributes
+                    .iter()
+                    .find(|a| a.attnum == c.attnum)
+                    .map_or(-1, |a| a.typmod);
+                pending.push((r, i, c.type_oid, typmod, raw.clone()));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let oracle = oracle.ok_or_else(|| {
+        let c = &schema.columns[pending[0].1];
+        format!(
+            "column {} (OID {}) needs the shadow's typoutput, but no shadow oracle is wired",
+            c.source_name, c.type_oid
+        )
+    })?;
+    let cells: Vec<_> = pending
+        .iter()
+        .map(|(_, _, oid, typmod, cell)| (*oid, *typmod, cell))
+        .collect();
+    let texts = oracle
+        .render_text_cells(desc.rfn.db_node, &cells)
+        .await
+        .map_err(|e| format!("render {}: {e}", desc.rel_name))?;
+    for ((r, i, ..), text) in pending.into_iter().zip(texts) {
+        rows[r][i] = Cell::Value(SnowflakeValue::Text(text));
+    }
+    Ok(())
+}
+
+/// Values of rendered cells; a cell left unrendered is a bug upstream of here
+pub fn cell_values(cells: Vec<Cell>) -> Result<Vec<SnowflakeValue>, String> {
+    cells
+        .into_iter()
+        .map(|cell| match cell {
+            Cell::Value(v) => Ok(v),
+            Cell::Render(_) => Err("source value left unrendered".into()),
+        })
+        .collect()
+}
+
+/// One source change: its operation and tuple images, external values
+/// already patched in
+pub struct Change<'a> {
+    pub op: HeapOp,
+    pub new: Option<Vec<DatumRef<'a>>>,
+    pub old: Option<Vec<DatumRef<'a>>>,
+    /// WAL position of the change's record
+    pub record_lsn: u64,
+    pub commit_lsn: u64,
+    /// Breaks ties between rows of one record; 0 for live and replayed WAL
+    pub ordinal: u32,
+}
+
+/// Lineage every row of one relation's load or stream carries
+#[derive(Clone, Copy, Debug)]
+pub struct Lineage<'a> {
+    pub source_identity: &'a str,
+    pub relation_incarnation: u64,
+    pub load_generation: u64,
+}
+
+/// Rows `changes` write, in order. An insert or update writes its new image,
+/// a delete a tombstone of its old (or only) image, and an update that
+/// changes replica identity an old-key tombstone ahead of the new row
+pub async fn change_rows(
+    schema: &TableSchema,
+    desc: &RelDescriptor,
+    changes: &[Change<'_>],
+    lineage: Lineage<'_>,
+    oracle: Option<&crate::ops::oracle::Oracle>,
+) -> Result<Vec<SnowflakeRow>, String> {
+    // Images to encode, as (change, deleted) per row
+    let mut planned = Vec::with_capacity(changes.len());
+    let mut cells = Vec::with_capacity(changes.len());
+    for (n, change) in changes.iter().enumerate() {
+        let missing = || "WAL tuple image is missing".to_string();
+        match change.op {
+            HeapOp::Insert => {
+                cells.push(image_cells(
+                    schema,
+                    desc,
+                    change.new.as_deref().ok_or_else(missing)?,
+                    false,
+                )?);
+                planned.push((n, false));
+            }
+            HeapOp::Update | HeapOp::HotUpdate => {
+                if let Some(old) = &change.old {
+                    cells.push(image_cells(schema, desc, old, true)?);
+                    planned.push((n, true));
+                }
+                cells.push(image_cells(
+                    schema,
+                    desc,
+                    change.new.as_deref().ok_or_else(missing)?,
+                    false,
+                )?);
+                planned.push((n, false));
+            }
+            HeapOp::Delete => {
+                let image = change
+                    .old
+                    .as_deref()
+                    .or(change.new.as_deref())
+                    .ok_or_else(missing)?;
+                cells.push(image_cells(schema, desc, image, true)?);
+                planned.push((n, true));
+            }
+            HeapOp::Truncate => return Err("TRUNCATE requires a table generation barrier".into()),
+        }
+    }
+    render_cells(oracle, schema, desc, &mut cells).await?;
+    let mut rows: Vec<SnowflakeRow> = Vec::with_capacity(cells.len());
+    // Change and kind of `rows.last()`
+    let mut last: Option<(usize, bool)> = None;
+    for ((n, deleted), cells) in planned.into_iter().zip(cells) {
+        let change = &changes[n];
+        let row = SnowflakeRow::from_values(
+            schema,
+            cell_values(cells)?,
+            lineage,
+            RowAt {
+                commit_lsn: change.commit_lsn,
+                record_lsn: change.record_lsn,
+                ordinal: change.ordinal,
+            },
+            deleted,
+        )?;
+        // An update keeping its key writes only the new row
+        if !deleted
+            && last == Some((n, true))
+            && rows.last().is_some_and(|tomb| tomb.key == row.key)
+        {
+            rows.pop();
+        }
+        rows.push(row);
+        last = Some((n, deleted));
+    }
+    Ok(rows)
 }
 
 pub fn type_for(oid: u32, typmod: i32) -> SnowflakeType {
@@ -262,85 +682,30 @@ pub struct SnowflakeRow {
     pub event_id: String,
     pub deleted: bool,
 }
+/// Where a row sits in the source stream
+#[derive(Clone, Copy, Debug)]
+pub struct RowAt {
+    pub commit_lsn: u64,
+    pub record_lsn: u64,
+    pub ordinal: u32,
+}
+
 impl SnowflakeRow {
-    pub fn from_committed(
+    /// Row of `values` (one per schema column), with its key and an event id
+    /// stable across redelivery of the same source change
+    pub fn from_values(
         schema: &TableSchema,
-        tuple: &CommittedTuple,
-        ordinal: u32,
+        values: Vec<SnowflakeValue>,
+        lineage: Lineage<'_>,
+        at: RowAt,
         deleted: bool,
     ) -> Result<Self, String> {
-        Self::from_committed_with_lineage(schema, tuple, ordinal, deleted, "", 0, 0)
-    }
-    /// An UPDATE that changes replica identity emits an old-key tombstone first.
-    pub fn update_rows_with_lineage(
-        schema: &TableSchema,
-        tuple: &CommittedTuple,
-        ordinal: u32,
-        source_identity: &str,
-        relation_incarnation: u64,
-        load_generation: u64,
-    ) -> Result<Vec<Self>, String> {
-        if !matches!(tuple.decoded.op, HeapOp::Update | HeapOp::HotUpdate) {
-            return Err("update_rows_with_lineage requires UPDATE".into());
-        }
-        let new = Self::from_committed_with_lineage(
-            schema,
-            tuple,
-            ordinal,
-            false,
-            source_identity,
-            relation_incarnation,
-            load_generation,
-        )?;
-        if tuple.decoded.old.is_none() {
-            return Ok(vec![new]);
-        }
-        let old = Self::from_committed_with_lineage(
-            schema,
-            tuple,
-            ordinal,
-            true,
-            source_identity,
-            relation_incarnation,
-            load_generation,
-        )?;
-        if old.key == new.key {
-            Ok(vec![new])
-        } else {
-            Ok(vec![old, new])
-        }
-    }
-    pub fn from_committed_with_lineage(
-        schema: &TableSchema,
-        tuple: &CommittedTuple,
-        ordinal: u32,
-        deleted: bool,
-        source_identity: &str,
-        relation_incarnation: u64,
-        load_generation: u64,
-    ) -> Result<Self, String> {
-        if tuple.decoded.op == HeapOp::Truncate {
-            return Err("TRUNCATE requires a table generation barrier".into());
-        }
-        let image = if deleted {
-            tuple.decoded.old.as_ref().or(tuple.decoded.new.as_ref())
-        } else {
-            tuple.decoded.new.as_ref()
-        }
-        .ok_or("WAL tuple image is missing")?;
-        let mut values = Vec::with_capacity(schema.columns.len());
-        for (idx, c) in schema.columns.iter().enumerate() {
-            let value = image
-                .columns
-                .get((c.attnum - 1) as usize)
-                .and_then(Option::as_ref);
-            match value {
-                Some(v) => values.push(convert(v, c)?),
-                None if deleted && !schema.key_indexes.contains(&idx) => {
-                    values.push(SnowflakeValue::Null)
-                }
-                None => return Err(format!("WAL image omits required column {}", c.source_name)),
-            }
+        if values.len() != schema.columns.len() {
+            return Err(format!(
+                "row has {} values for {} columns",
+                values.len(),
+                schema.columns.len()
+            ));
         }
         let mut key_parts = Vec::new();
         for &i in &schema.key_indexes {
@@ -359,15 +724,15 @@ impl SnowflakeRow {
         let key = serde_json::to_string(&key_parts).map_err(|e| e.to_string())?;
         let mut digest = Sha256::new();
         for part in [
-            source_identity.as_bytes(),
+            lineage.source_identity.as_bytes(),
             schema.database.as_bytes(),
             schema.table.as_bytes(),
             &schema.relation_oid.to_be_bytes(),
-            &relation_incarnation.to_be_bytes(),
-            &load_generation.to_be_bytes(),
-            &tuple.commit_lsn.to_be_bytes(),
-            &tuple.decoded.source_lsn.to_be_bytes(),
-            &ordinal.to_be_bytes(),
+            &lineage.relation_incarnation.to_be_bytes(),
+            &lineage.load_generation.to_be_bytes(),
+            &at.commit_lsn.to_be_bytes(),
+            &at.record_lsn.to_be_bytes(),
+            &at.ordinal.to_be_bytes(),
             &[u8::from(deleted)],
             key.as_bytes(),
         ] {
@@ -378,12 +743,12 @@ impl SnowflakeRow {
         Ok(Self {
             values,
             key,
-            source_identity: source_identity.into(),
-            relation_incarnation,
-            load_generation,
-            commit_lsn: tuple.commit_lsn,
-            record_lsn: tuple.decoded.source_lsn,
-            row_ordinal: ordinal,
+            source_identity: lineage.source_identity.into(),
+            relation_incarnation: lineage.relation_incarnation,
+            load_generation: lineage.load_generation,
+            commit_lsn: at.commit_lsn,
+            record_lsn: at.record_lsn,
+            row_ordinal: at.ordinal,
             event_id,
             deleted,
         })
@@ -410,112 +775,6 @@ fn canonical_key(v: &SnowflakeValue, type_oid: u32) -> String {
         | SnowflakeValue::Time(x)
         | SnowflakeValue::TimestampNtz(x)
         | SnowflakeValue::TimestampTz(x) => format!("t:{x}"),
-    }
-}
-pub(crate) fn convert(v: &ColumnValue, c: &SnowflakeColumn) -> Result<SnowflakeValue, String> {
-    let err = || {
-        format!(
-            "column {} (OID {}) cannot be encoded losslessly from {v:?}; resolve with the shadow oracle",
-            c.source_name, c.type_oid
-        )
-    };
-    if *v == ColumnValue::Null {
-        return Ok(SnowflakeValue::Null);
-    }
-    match (v, c.data_type) {
-        (ColumnValue::Bool(x), SnowflakeType::Boolean) => Ok(SnowflakeValue::Boolean(*x)),
-        (ColumnValue::Char(x), SnowflakeType::Number { .. }) => {
-            Ok(SnowflakeValue::Number(x.to_string()))
-        }
-        (ColumnValue::Int2(x), SnowflakeType::Number { .. }) => {
-            Ok(SnowflakeValue::Number(x.to_string()))
-        }
-        (ColumnValue::Int4(x), SnowflakeType::Number { .. }) => {
-            Ok(SnowflakeValue::Number(x.to_string()))
-        }
-        (ColumnValue::Int8(x), SnowflakeType::Number { .. }) => {
-            Ok(SnowflakeValue::Number(x.to_string()))
-        }
-        (ColumnValue::Oid(x), SnowflakeType::Number { .. }) => {
-            Ok(SnowflakeValue::Number(x.to_string()))
-        }
-        (ColumnValue::Float4(x), SnowflakeType::Float) => {
-            finite_float(*x as f64).map(SnowflakeValue::Float)
-        }
-        (ColumnValue::Float8(x), SnowflakeType::Float) => {
-            finite_float(*x).map(SnowflakeValue::Float)
-        }
-        (ColumnValue::Bytea(x), SnowflakeType::Binary) => Ok(SnowflakeValue::Binary(x.clone())),
-        (
-            ColumnValue::Text(x) | ColumnValue::Name(x) | ColumnValue::Json(x),
-            SnowflakeType::Text,
-        ) => Ok(SnowflakeValue::Text(x.clone())),
-        (ColumnValue::Uuid(x), SnowflakeType::Text) => Ok(SnowflakeValue::Text(format_uuid(x))),
-        // `xid`, `cid` and `xid8`/`oid8` print as plain unsigned decimals;
-        // `pg_lsn` never reaches here decoded (see `render_source_text`)
-        (ColumnValue::Oid(x), SnowflakeType::Text) => Ok(SnowflakeValue::Text(x.to_string())),
-        (ColumnValue::Oid8(x), SnowflakeType::Text) if c.type_oid != PG_LSNOID => {
-            Ok(SnowflakeValue::Text(x.to_string()))
-        }
-        (ColumnValue::MacAddr(x), SnowflakeType::Text) => {
-            Ok(SnowflakeValue::Text(macaddr_to_text(x).as_str().to_owned()))
-        }
-        (ColumnValue::MacAddr8(x), SnowflakeType::Text) => Ok(SnowflakeValue::Text(
-            macaddr8_to_text(x).as_str().to_owned(),
-        )),
-        (ColumnValue::Tid { block, offset }, SnowflakeType::Text) => Ok(SnowflakeValue::Text(
-            tid_to_text(*block, *offset).as_str().to_owned(),
-        )),
-        (
-            ColumnValue::Numeric(NumericKind::Finite(x)),
-            SnowflakeType::Number { precision, scale },
-        ) => {
-            validate_decimal(x, precision, scale)?;
-            Ok(SnowflakeValue::Number(x.clone()))
-        }
-        (ColumnValue::Numeric(x), SnowflakeType::Text) => {
-            Ok(SnowflakeValue::Text(x.as_text().into()))
-        }
-        (ColumnValue::Inet(x), SnowflakeType::Text) => {
-            Ok(SnowflakeValue::Text(x.to_text().to_string()))
-        }
-        (ColumnValue::Interval(x), SnowflakeType::Text) => {
-            Ok(SnowflakeValue::Text(x.to_text().to_string()))
-        }
-        (ColumnValue::TimeTz { micros, tz_seconds }, SnowflakeType::Text) => {
-            let offset = -i64::from(*tz_seconds);
-            let sign = if offset < 0 { '-' } else { '+' };
-            let abs = offset.abs();
-            if abs > 15 * 3600 + 59 * 60 + 59 {
-                return Err(format!(
-                    "timetz offset {tz_seconds} outside PostgreSQL range"
-                ));
-            }
-            let zone = if abs % 60 == 0 {
-                format!("{sign}{:02}:{:02}", abs / 3600, (abs / 60) % 60)
-            } else {
-                format!(
-                    "{sign}{:02}:{:02}:{:02}",
-                    abs / 3600,
-                    (abs / 60) % 60,
-                    abs % 60
-                )
-            };
-            Ok(SnowflakeValue::Text(format!(
-                "{}{}",
-                format_time(*micros)?,
-                zone
-            )))
-        }
-        (ColumnValue::Date(x), SnowflakeType::Date) => Ok(SnowflakeValue::Date(format_date(*x)?)),
-        (ColumnValue::Time(x), SnowflakeType::Time) => Ok(SnowflakeValue::Time(format_time(*x)?)),
-        (ColumnValue::Timestamp(x), SnowflakeType::TimestampNtz) => {
-            Ok(SnowflakeValue::TimestampNtz(format_timestamp(*x, false)?))
-        }
-        (ColumnValue::TimestampTz(x), SnowflakeType::TimestampTz) => {
-            Ok(SnowflakeValue::TimestampTz(format_timestamp(*x, true)?))
-        }
-        _ => Err(err()),
     }
 }
 fn finite_float(x: f64) -> Result<f64, String> {

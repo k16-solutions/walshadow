@@ -10,7 +10,7 @@ RUN apk add --no-cache build-base clang-dev cmake linux-headers lz4-dev zstd-dev
 ENV RUSTFLAGS="-C target-feature=-crt-static"
 ENV CFLAGS="-Dunreachable()=__builtin_unreachable()"
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY bench/Cargo.toml ./bench/Cargo.toml
 COPY bench/src ./bench/src

@@ -37,7 +37,7 @@ pub fn registry_mirror_path(config: &Path) -> PathBuf {
 }
 
 async fn merged(ctx: &SharedCtx) -> Result<Table> {
-    Ok(crate::ch_emitter::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
+    Ok(crate::emitter_config::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
 }
 
 fn tenants_of(root: &Table) -> Result<TenantsConfig> {
@@ -64,7 +64,7 @@ pub fn validate(root: &Table) -> Result<()> {
 fn check_destination(root: &Table) -> Result<()> {
     let dest =
         crate::snowflake::config::DestinationConfig::from_table(root).context("destination")?;
-    let cfg = crate::ch_emitter::EmitterConfig::from_table(root).map_err(|e| anyhow!("{e}"))?;
+    let cfg = crate::emitter_config::EmitterConfig::from_table(root).map_err(|e| anyhow!("{e}"))?;
     if dest.snowflake.is_some() {
         crate::snowflake::config::check_snowflake_routing(&cfg)?;
     }
@@ -103,7 +103,7 @@ fn ensure_distinct_destinations(root: &Table, tenants: &TenantsConfig) -> Result
                 );
             }
         } else if eff.contains_key("ch") {
-            let cfg = crate::ch_emitter::EmitterConfig::from_table(&eff)
+            let cfg = crate::emitter_config::EmitterConfig::from_table(&eff)
                 .map_err(|e| anyhow!("tenant {}: {e}", decl.id))?;
             for (endpoint, database) in crate::tenant::clickhouse_scopes(&cfg) {
                 let key = (endpoint.clone(), database.clone());
@@ -200,7 +200,7 @@ pub async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
             };
             // Validate the would-be merged config before the row lands
             let mut preview = root.clone();
-            crate::ch_emitter::merge_tables(&mut preview, decl.to_fragment());
+            crate::emitter_config::merge_tables(&mut preview, decl.to_fragment());
             validate(&preview)?;
             let client = crate::control::pg_connect(&root, None).await?;
             client.batch_execute(&registry_ddl(&schema)).await?;
@@ -343,7 +343,7 @@ pub async fn mirror_registry(config: &Path, root: &Table, schema: &str) -> Resul
     let decls = decls_from_rows(&rows)?;
     let mut mirror = Table::new();
     for decl in &decls {
-        crate::ch_emitter::merge_tables(&mut mirror, decl.to_fragment());
+        crate::emitter_config::merge_tables(&mut mirror, decl.to_fragment());
     }
     let text = format!(
         "# Mirror of {schema}.tenant, rewritten by walshadow; edit the table, not this file\n{}",

@@ -18,10 +18,10 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use walrus::pg::walparser::RelFileNode;
-use walshadow::backup_page_walk::BackfillTuple;
-use walshadow::ch_emitter::EmitterStats;
+use walshadow::backfill::tuple::BackfillTuple;
 use walshadow::copy_backfill::{BlockRange, copy_rows_into};
-use walshadow::decode::heap_decoder::ColumnValue;
+use walshadow::datum::Datum;
+use walshadow::emit::stats::EmitterStats;
 use walshadow::schema::{INT8OID, RelAttr, RelDescriptor, RelName, ReplIdent, TEXTOID};
 use walshadow::source_feed::open_sql_client;
 
@@ -41,8 +41,8 @@ fn attr(attnum: i16, name: &str, type_oid: u32) -> RelAttr {
         type_name: String::new(),
         type_byval: type_oid == INT8OID,
         type_len: if type_oid == INT8OID { 8 } else { -1 },
-        type_align: 'd',
-        type_storage: 'p',
+        type_align: b'd',
+        type_storage: b'p',
         missing_default: None,
     }
 }
@@ -54,12 +54,15 @@ async fn ids(
 ) -> Vec<i64> {
     let (tx, mut rx) = mpsc::channel::<Vec<BackfillTuple>>(4);
     let stats = Arc::new(EmitterStats::default());
+    let rel = desc.clone();
     let collect = tokio::spawn(async move {
         let mut out = Vec::new();
         while let Some(slab) = rx.recv().await {
             for t in slab {
-                match t.columns.first().and_then(|c| c.as_ref()) {
-                    Some(ColumnValue::Int8(v)) => out.push(*v),
+                match t.cells(&rel).unwrap().first() {
+                    Some(Some(Datum::Fixed(v))) => {
+                        out.push(i64::from_le_bytes(v.as_slice().try_into().expect("int8")))
+                    }
                     other => panic!("unexpected id column {other:?}"),
                 }
             }
@@ -130,8 +133,8 @@ async fn chunked_copy_partitions_by_block_and_repeats_a_resumed_chunk() {
         toast_oid: 0,
         namespace_oid: 0,
         rel_name: RelName::new(SCHEMA, "chunks"),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         ancestors: Vec::new(),
         replident: ReplIdent::Nothing,
         attributes: vec![attr(1, "id", INT8OID), attr(2, "payload", TEXTOID)],

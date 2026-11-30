@@ -1,5 +1,5 @@
 //! Page-walk Tap sink. Decodes user-heap tar entries through the same
-//! heap decoder the WAL hot path uses (`decode_block_data`).
+//! heap decoder the WAL hot path uses (`view_block_data`).
 //! See [architecture/bootstrap.md](../../architecture/bootstrap.md).
 //!
 //! ## V1 limits
@@ -22,17 +22,21 @@ use std::time::Instant;
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::mpsc;
-use walrus::pg::walparser::{Oid, RelFileNode};
+use walrus::pg::walparser::RelFileNode;
 
 use crate::backfill::backup_source::{
     BackupSink, EntrySink, FileAction, FileKind, FileMeta, StartInfo,
 };
-use crate::backfill::pg_path::{BaseRelFile, RelFork, parse_base_path};
+
+use crate::backfill::pg_path::{RelFile, RelFork, parse_rel_path};
+use crate::backfill::tuple::{BackfillTuple, TupleData};
 use crate::backfill::walk_barrier::WalkBarrier;
-use crate::decode::heap_decoder::{
-    ColumnValue, CommittedTuple, DecodeError, DecodedHeap, DecodedTuple, HeapOp, decode_block_data,
+use crate::decode::heap_decoder::{DecodeError, view_block_data};
+use crate::decode::page::{
+    LP_NORMAL, SIZE_OF_ITEM_ID, SIZE_OF_PAGE_HEADER, page_max_offnum, page_pd_lsn, page_tuple_bytes,
 };
 use crate::decode::visibility::{PgMultiXactAccum, PgXactAccum, PgXactView, SealedPatch};
+use crate::emit::stats::PageWalkStats;
 use crate::schema::RelDescriptor;
 use foldhash::{HashMap, HashMapExt, HashSet};
 
@@ -42,11 +46,6 @@ pub const PAGE_BYTES: usize = 8192;
 /// default at 8 KiB pages. A `.N` file's first page is global block
 /// `N * RELSEG_BLOCKS`
 pub const RELSEG_BLOCKS: u32 = 131_072;
-/// `PageHeaderData` size, 24 bytes since PG 8.x
-pub const SIZE_OF_PAGE_HEADER: usize = 24;
-pub const SIZE_OF_ITEM_ID: usize = 4;
-/// `lp_flags` value for a live tuple slot
-pub const LP_NORMAL: u8 = 1;
 
 /// `pg_toast` regnamespace; TOAST tables ship as `pg_toast_<relid>`
 pub const PG_TOAST_NS: &str = "pg_toast";
@@ -80,68 +79,12 @@ pub enum PageWalkError {
     },
 }
 
-/// One decoded tuple from a backup page; a synthetic INSERT at
-/// `_lsn = start_lsn`.
-#[derive(Debug, Clone)]
-pub struct BackfillTuple {
-    pub rfn: RelFileNode,
-    /// `t_xmin`; sequencing not load-bearing, every backfill row shares
-    /// the same `_lsn = start_lsn`
-    pub xid: u32,
-    /// `t_xmax`, read with `infomask` by bootstrap visibility gate
-    pub xmax: u32,
-    /// `t_infomask` hint bits
-    pub infomask: u16,
-    pub source_lsn: u64,
-    /// Copied heap page's `pd_lsn`, or 0 without a page. TOAST writes precede
-    /// heap inserts; TOAST deletes follow heap deletes, so reads here match heap state
-    pub page_lsn: u64,
-    /// On-page TID; toast tuples become store rows keyed on it
-    /// ([`crate::toast::ToastRow`])
-    pub blkno: u32,
-    pub offnum: u16,
-    /// Attnum-1 indexed, matching `RelDescriptor.attributes`
-    pub columns: Vec<Option<ColumnValue>>,
-}
-
-impl BackfillTuple {
-    pub fn has_mapped_external(&self, mapping: &crate::mapping::TableMapping) -> bool {
-        mapping.columns.iter().any(|c| {
-            usize::try_from(i32::from(c.src_attnum) - 1)
-                .ok()
-                .and_then(|i| self.columns.get(i))
-                .is_some_and(|v| matches!(v, Some(ColumnValue::ExternalToast(_))))
-        })
-    }
-
-    /// start_lsn rides as both source_lsn and commit_lsn so
-    /// ReplacingMergeTree(_lsn) collapses duplicates the WAL decoder
-    /// re-emits for records in [start_lsn, end_lsn]
-    pub fn into_committed_insert(self) -> CommittedTuple {
-        CommittedTuple {
-            decoded: DecodedHeap {
-                rfn: self.rfn,
-                xid: self.xid,
-                source_lsn: self.source_lsn,
-                op: HeapOp::Insert,
-                new: Some(DecodedTuple {
-                    columns: self.columns,
-                    partial: false,
-                }),
-                old: None,
-            },
-            commit_ts: 0,
-            commit_lsn: self.source_lsn,
-        }
-    }
-}
-
-/// Resolved `(db_node, rel_node) → RelDescriptor` map. Seeded before
+/// Resolved physical relation → `RelDescriptor` map. Seeded before
 /// [`PageWalkSink`] runs from source PG's
 /// `pg_class`/`pg_attribute`/`pg_type` for relations `oid >= 16384`.
 #[derive(Debug, Default, Clone)]
 pub struct CatalogMap {
-    by_filenode: HashMap<(Oid, Oid), Arc<RelDescriptor>>,
+    by_filenode: HashMap<RelFileNode, Arc<RelDescriptor>>,
     /// Heapless, so outside the filenode index
     partitioned: Vec<Arc<RelDescriptor>>,
 }
@@ -152,16 +95,15 @@ impl CatalogMap {
     }
 
     pub fn insert(&mut self, desc: Arc<RelDescriptor>) {
-        self.by_filenode
-            .insert((desc.rfn.db_node, desc.rfn.rel_node), desc);
+        self.by_filenode.insert(desc.rfn, desc);
     }
 
     pub fn insert_partitioned(&mut self, desc: Arc<RelDescriptor>) {
         self.partitioned.push(desc);
     }
 
-    pub fn get(&self, db_node: Oid, rel_node: Oid) -> Option<Arc<RelDescriptor>> {
-        self.by_filenode.get(&(db_node, rel_node)).cloned()
+    pub fn get(&self, rfn: RelFileNode) -> Option<Arc<RelDescriptor>> {
+        self.by_filenode.get(&rfn).cloned()
     }
 
     /// Partitioned tables, which own destinations but no heap
@@ -173,9 +115,9 @@ impl CatalogMap {
         self.by_filenode.values()
     }
 
-    pub fn is_toast(&self, db_node: Oid, rel_node: Oid) -> bool {
+    pub fn is_toast(&self, rfn: RelFileNode) -> bool {
         self.by_filenode
-            .get(&(db_node, rel_node))
+            .get(&rfn)
             .is_some_and(|d| &*d.rel_name.namespace == PG_TOAST_NS)
     }
 
@@ -185,35 +127,6 @@ impl CatalogMap {
 
     pub fn is_empty(&self) -> bool {
         self.by_filenode.is_empty()
-    }
-}
-
-crate::atomic_stats! {
-    /// Per-pump counters, operator-visible. Atomic so per-entry walkers
-    /// share one handle instead of funnelling through the sink lock
-    pub struct PageWalkStats {
-        pub files_seen,
-        pub files_walked,
-        /// Filenode absent from catalog map, typically a race against the seed
-        pub files_skipped_unknown_filenode,
-        /// Filenode outside the mapped set, declined before any page decode
-        pub files_skipped_unmapped,
-        /// Walked by an earlier attempt of a resumed pass, declined here
-        pub files_resumed,
-        pub toast_files_observed,
-        pub pages_walked,
-        pub slots_seen,
-        pub tuples_emitted,
-        pub tuples_skipped_lp_flag,
-        pub tuples_skipped_truncated,
-        /// Trailing partial-page bytes; PG heap files are page-aligned so
-        /// nonzero is anomalous
-        pub tail_bytes_dropped,
-        /// `PageWalker::walk_page` CPU, decode included
-        pub decode_nanos,
-        /// Blocked on a free tuple-channel slot: the bootstrap
-        /// backpressure point, so this is emitter drain time seen by the walk
-        pub channel_block_nanos,
     }
 }
 
@@ -321,19 +234,20 @@ impl<'a> PageWalker<'a> {
                 continue;
             }
             let tuple_bytes = &page[lp_off..lp_off + lp_len];
-            match decode_on_page_tuple(tuple_bytes, self.rel) {
-                Some((xid, xmax, infomask, columns)) => {
+            match on_page_tuple(tuple_bytes, self.rel) {
+                Some((header, data)) => {
                     out.push(BackfillTuple {
                         rfn: self.rel.rfn,
-                        xid,
-                        xmax,
-                        infomask,
+                        xid: header.xmin,
+                        xmax: header.xmax,
+                        infomask: header.infomask,
                         source_lsn: self.source_lsn,
                         page_lsn,
                         blkno: block_no,
                         // OffsetNumber is 1-based (PG off/itemid.h)
                         offnum: (i + 1) as u16,
-                        columns,
+                        data: TupleData::Heap(data.into()),
+                        pending: None,
                     });
                     tally.tuples_emitted += 1;
                 }
@@ -342,49 +256,6 @@ impl<'a> PageWalker<'a> {
         }
         Ok(())
     }
-}
-
-/// Tuple bytes behind `offnum`'s line pointer, `None` unless the slot is
-/// `LP_NORMAL` and in-bounds. Serves commit-time decode of a stashed
-/// insert whose tuple rides only the FPI (`HEAP_INSERT_NO_LOGICAL` strips
-/// `REGBUF_KEEP_DATA`, so a checkpoint mid-rewrite leaves no block data)
-pub(crate) fn page_tuple_bytes(page: &[u8], offnum: u16) -> Option<&[u8]> {
-    if offnum == 0 || page.len() < SIZE_OF_PAGE_HEADER {
-        return None;
-    }
-    let pd_lower = u16::from_le_bytes(page[12..14].try_into().unwrap()) as usize;
-    let off = SIZE_OF_PAGE_HEADER + (offnum as usize - 1) * SIZE_OF_ITEM_ID;
-    if off + SIZE_OF_ITEM_ID > pd_lower.min(page.len()) {
-        return None;
-    }
-    let raw = u32::from_le_bytes(page[off..off + 4].try_into().unwrap());
-    let lp_off = (raw & 0x7FFF) as usize;
-    let lp_flags = ((raw >> 15) & 0x3) as u8;
-    let lp_len = ((raw >> 17) & 0x7FFF) as usize;
-    if lp_flags != LP_NORMAL || lp_len == 0 || lp_off + lp_len > page.len() {
-        return None;
-    }
-    Some(&page[lp_off..lp_off + lp_len])
-}
-
-/// Slots the line pointer array holds
-pub(crate) fn page_max_offnum(page: &[u8]) -> u16 {
-    if page.len() < SIZE_OF_PAGE_HEADER {
-        return 0;
-    }
-    let pd_lower = u16::from_le_bytes(page[12..14].try_into().unwrap()) as usize;
-    (pd_lower.saturating_sub(SIZE_OF_PAGE_HEADER) / SIZE_OF_ITEM_ID) as u16
-}
-
-/// Version every tuple on the page predates. In a restored image this is
-/// the version before the carrying record: PG assembles the image inside
-/// the critical section, `PageSetLSN` runs after `XLogInsert` returns.
-/// `pd_lsn` is `PageXLogRecPtr`, high word (`xlogid`) first
-pub(crate) fn page_pd_lsn(page: &[u8]) -> u64 {
-    if page.len() < SIZE_OF_PAGE_HEADER {
-        return 0;
-    }
-    u64::from_le_bytes(page[0..8].try_into().unwrap()).rotate_left(32)
 }
 
 /// Chunk rows a TOAST page holds, TID-keyed and dated `lsn`
@@ -396,42 +267,60 @@ pub(crate) fn toast_rows_from_page(
 ) -> Vec<crate::toast::ToastRow> {
     let mut rows = Vec::new();
     for offnum in 1..=page_max_offnum(page) {
-        let Some(tuple) = page_tuple_bytes(page, offnum) else {
-            continue;
-        };
-        let Some((_, _, _, mut columns)) = decode_on_page_tuple(tuple, rel) else {
-            continue;
-        };
-        let Some((chunk_id, chunk_seq, chunk_data)) =
-            crate::decode::heap_decoder::take_toast_chunk_columns(&mut columns)
+        let Some((_, data)) = page_tuple_bytes(page, offnum).and_then(|t| on_page_tuple(t, rel))
         else {
             continue;
         };
-        rows.push(crate::toast::ToastRow {
-            db_oid: rel.rfn.db_node,
-            toast_relid: rel.oid,
-            blkno,
-            offnum,
-            chunk_id,
-            chunk_seq,
-            chunk_data: bytes::Bytes::from(chunk_data),
-            lsn,
-        });
+        let Some(row) = toast_row(data, rel, blkno, offnum, lsn) else {
+            continue;
+        };
+        rows.push(row);
     }
     rows
 }
 
-/// Decode one on-page tuple into `(xmin, xmax, infomask, columns)`.
+/// Chunk row of one `pg_toast_*` tuple's `block.data` image
+pub(crate) fn toast_row(
+    data: &[u8],
+    rel: &RelDescriptor,
+    blkno: u32,
+    offnum: u16,
+    lsn: u64,
+) -> Option<crate::toast::ToastRow> {
+    let view = view_block_data(data, rel).ok()?;
+    let (chunk_id, chunk_seq, chunk_data) =
+        crate::decode::heap_decoder::toast_chunk_datums(&view.datums)?;
+    Some(crate::toast::ToastRow {
+        db_oid: rel.rfn.db_node,
+        toast_relid: rel.oid,
+        blkno,
+        offnum,
+        chunk_id,
+        chunk_seq,
+        chunk_data: bytes::Bytes::copy_from_slice(chunk_data),
+        lsn,
+    })
+}
+
+/// `HeapTupleHeaderData` fields the gate reads
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OnPageHeader {
+    pub xmin: u32,
+    pub xmax: u32,
+    pub infomask: u16,
+}
+
+/// Split one on-page tuple into its header fields and `block.data` image.
 /// On-disk shape carries a full `HeapTupleHeaderData` (23 bytes); from
 /// `t_infomask2` on it matches the `xl_heap_header` (5 bytes) shape PG
 /// strips into WAL via
 /// `XLogRegisterBufData(0, tup->t_data + SizeofHeapTupleHeader, ...)`,
 /// so the shared heap decoder reads it in place. `None` on truncated /
-/// malformed header.
-pub(crate) fn decode_on_page_tuple(
-    tuple: &[u8],
+/// malformed header or attributes.
+pub(crate) fn on_page_tuple<'a>(
+    tuple: &'a [u8],
     rel: &RelDescriptor,
-) -> Option<(u32, u32, u16, Vec<Option<ColumnValue>>)> {
+) -> Option<(OnPageHeader, &'a [u8])> {
     use crate::decode::heap_decoder::SIZE_OF_HEAP_TUPLE_HEADER;
     const T_INFOMASK2_OFF: usize = 18;
 
@@ -443,17 +332,18 @@ pub(crate) fn decode_on_page_tuple(
     //   t_infomask2 18..20  t_infomask 20..22
     //   t_hoff 22 (offset to user data, 8-byte aligned)
     //   t_bits[] 23.. (NULL bitmap, only if HEAP_HASNULL)
-    let xmin = u32::from_le_bytes(tuple[0..4].try_into().unwrap());
-    let xmax = u32::from_le_bytes(tuple[4..8].try_into().unwrap());
-    let t_infomask = u16::from_le_bytes(tuple[20..22].try_into().unwrap());
+    let header = OnPageHeader {
+        xmin: u32::from_le_bytes(tuple[0..4].try_into().unwrap()),
+        xmax: u32::from_le_bytes(tuple[4..8].try_into().unwrap()),
+        infomask: u16::from_le_bytes(tuple[20..22].try_into().unwrap()),
+    };
     let t_hoff = tuple[22] as usize;
     if t_hoff < SIZE_OF_HEAP_TUPLE_HEADER || t_hoff > tuple.len() {
         return None;
     }
-    match decode_block_data(&tuple[T_INFOMASK2_OFF..], rel) {
-        Ok(d) => Some((xmin, xmax, t_infomask, d.columns)),
-        Err(_) => None,
-    }
+    let data = &tuple[T_INFOMASK2_OFF..];
+    crate::decode::heap_decoder::scan_block_data(data, rel).ok()?;
+    Some((header, data))
 }
 
 /// Tap router: resolves a segment's descriptor at `begin` and hands back a
@@ -465,8 +355,8 @@ pub struct PageWalkSink {
     source_lsn: AtomicU64,
     /// Per-rfn `_lsn` tag overriding `source_lsn` (backup-sourced opt-in
     /// backfills tag each rel with its own boundary; greenfield leaves
-    /// this empty). Keyed `(db_node, rel_node)`.
-    lsn_overrides: HashMap<(Oid, Oid), u64>,
+    /// this empty)
+    lsn_overrides: HashMap<RelFileNode, u64>,
     pub stats: Arc<PageWalkStats>,
     /// Bounded ([`BOOTSTRAP_TUPLE_CHANNEL_CAP`]) slab channel: a full
     /// channel awaits in the entry sink, parking that entry's body read
@@ -479,7 +369,7 @@ pub struct PageWalkSink {
     /// Filenodes worth decoding, mapped relations plus their TOAST heaps.
     /// `None` taps everything the catalog map holds. A superset filter, not a
     /// second source of truth: the drain's `skip_initial` stays the authority
-    tap_filenodes: Option<Arc<HashSet<(Oid, Oid)>>>,
+    tap_filenodes: Option<Arc<HashSet<RelFileNode>>>,
     /// `pg_xact/` and `pg_multixact/` segments Tap into here for backfill
     /// visibility gate (architecture/bootstrap.md); `None` (greenfield) keeps Skip
     gate: Option<GateAccums>,
@@ -567,7 +457,7 @@ impl PageWalkSink {
 
     /// Decline filenodes outside `set` at `begin`. Bytes still drain off the
     /// wire; tuples never decode
-    pub fn with_tap_filenodes(mut self, set: Arc<HashSet<(Oid, Oid)>>) -> Self {
+    pub fn with_tap_filenodes(mut self, set: Arc<HashSet<RelFileNode>>) -> Self {
         self.tap_filenodes = Some(set);
         self
     }
@@ -580,7 +470,7 @@ impl PageWalkSink {
     }
 
     /// Tag listed rfns' rows with their own `_lsn` instead of `source_lsn`.
-    pub fn with_lsn_overrides(mut self, overrides: HashMap<(Oid, Oid), u64>) -> Self {
+    pub fn with_lsn_overrides(mut self, overrides: HashMap<RelFileNode, u64>) -> Self {
         self.lsn_overrides = overrides;
         self
     }
@@ -621,11 +511,11 @@ impl PageWalkSink {
         self.source_lsn.load(Ordering::Relaxed)
     }
 
-    fn classify(&self, meta: &FileMeta) -> Option<BaseRelFile> {
+    fn classify(&self, meta: &FileMeta) -> Option<RelFile> {
         if !matches!(meta.kind, FileKind::File) {
             return None;
         }
-        parse_base_path(&meta.path)
+        parse_rel_path(&meta.path)
     }
 
     fn classify_slru(path: &std::path::Path) -> Option<SlruSegment> {
@@ -673,7 +563,7 @@ impl BackupSink for PageWalkSink {
             })));
         }
         let Some(f) = self.classify(meta) else {
-            // Not base/<db>/<filenode>; multiplex sink falls back to lander
+            // Not a relation file; multiplex sink falls back to lander
             return Ok(FileAction::Skip);
         };
         if f.fork != RelFork::Main {
@@ -686,14 +576,14 @@ impl BackupSink for PageWalkSink {
         if self
             .tap_filenodes
             .as_ref()
-            .is_some_and(|set| !set.contains(&(f.db, f.filenode)))
+            .is_some_and(|set| !set.contains(&f.rfn))
         {
             self.stats
                 .files_skipped_unmapped
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(FileAction::Skip);
         }
-        let Some(desc) = self.catalog.get(f.db, f.filenode) else {
+        let Some(desc) = self.catalog.get(f.rfn) else {
             // Filenode absent from map: seed race (greenfield) or non-opted
             // rel (filtered backfill pass, where this is most files). Skip
             // drains body without page buffering; mux honours the decline
@@ -712,7 +602,7 @@ impl BackupSink for PageWalkSink {
         }
         let lsn = self
             .lsn_overrides
-            .get(&(desc.rfn.db_node, desc.rfn.rel_node))
+            .get(&desc.rfn)
             .copied()
             .unwrap_or_else(|| self.source_lsn());
         let path = meta.path.to_string_lossy().into_owned();
@@ -1011,14 +901,14 @@ pub(crate) fn toast_chunk_rel() -> RelDescriptor {
         type_name: String::new(),
         type_byval: type_len > 0,
         type_len,
-        type_align: 'i',
-        type_storage: 'p',
+        type_align: b'i',
+        type_storage: b'p',
         missing_default: None,
     };
     let mut rel = make_rel();
     rel.oid = 16401;
     rel.rfn.rel_node = 16401;
-    rel.kind = 't';
+    rel.kind = b't';
     rel.rel_name = RelName::new("pg_toast", "pg_toast_16400");
     rel.attributes = vec![
         attr(1, "chunk_id", OIDOID, 4),
@@ -1074,8 +964,8 @@ pub(crate) fn make_rel() -> RelDescriptor {
         toast_oid: 0,
         namespace_oid: 2200,
         rel_name: RelName::new("public", "t"),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         ancestors: Vec::new(),
         replident: ReplIdent::Default { pk_attnums: None },
         attributes: vec![RelAttr {
@@ -1088,8 +978,8 @@ pub(crate) fn make_rel() -> RelDescriptor {
             type_name: "int4".into(),
             type_byval: true,
             type_len: 4,
-            type_align: 'i',
-            type_storage: 'p',
+            type_align: b'i',
+            type_storage: b'p',
             missing_default: None,
         }],
     }
@@ -1099,9 +989,9 @@ pub(crate) fn make_rel() -> RelDescriptor {
 /// namespace, the way PostgreSQL names chunk relations
 #[cfg(test)]
 pub(crate) fn make_rel_named(
-    oid: Oid,
-    rel_node: Oid,
-    toast_oid: Oid,
+    oid: u32,
+    rel_node: u32,
+    toast_oid: u32,
     name: crate::schema::RelName,
 ) -> std::sync::Arc<RelDescriptor> {
     let mut desc = make_rel();
@@ -1109,9 +999,9 @@ pub(crate) fn make_rel_named(
     desc.oid = oid;
     desc.toast_oid = toast_oid;
     desc.kind = if &*name.namespace == PG_TOAST_NS {
-        't'
+        b't'
     } else {
-        'r'
+        b'r'
     };
     desc.rel_name = name;
     std::sync::Arc::new(desc)
@@ -1145,6 +1035,7 @@ pub(crate) fn synth_single_tuple_page(value: i32) -> [u8; PAGE_BYTES] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::datum::{Datum, build};
 
     use crate::backfill::backup_source::EndInfo;
     use crate::backfill::backup_source::testing::expect_tap;
@@ -1183,6 +1074,11 @@ mod tests {
         assert_eq!(sink.source_lsn(), 0xABCD_1234);
     }
 
+    /// Leading cell of a tuple walked against [`make_rel`]'s layout
+    fn lead(t: &BackfillTuple) -> Option<Datum> {
+        t.cells(&make_rel()).unwrap().into_iter().next().flatten()
+    }
+
     #[test]
     fn page_walker_emits_single_tuple() {
         let rel = make_rel();
@@ -1194,8 +1090,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].source_lsn, 0xABCD);
         assert_eq!(out[0].xid, 99);
-        assert_eq!(out[0].columns.len(), 1);
-        assert!(matches!(out[0].columns[0], Some(ColumnValue::Int4(42))));
+        assert_eq!(lead(&out[0]), Some(build::int4(42)));
         assert_eq!(tally.pages_walked, 1);
         assert_eq!(tally.tuples_emitted, 1);
     }
@@ -1251,15 +1146,6 @@ mod tests {
         assert!(out.is_empty());
         assert_eq!(tally.tuples_skipped_lp_flag, 1);
         assert_eq!(tally.tuples_emitted, 0);
-    }
-
-    /// Header bytes from a PG 18 heap page that `page_header()` reports as
-    /// lsn 13/1085150
-    #[test]
-    fn page_pd_lsn_reads_xlogid_then_xrecoff() {
-        let mut page = [0u8; PAGE_BYTES];
-        page[0..8].copy_from_slice(&[0x13, 0x00, 0x00, 0x00, 0x50, 0x51, 0x08, 0x01]);
-        assert_eq!(page_pd_lsn(&page), 0x13_0108_5150);
     }
 
     /// A restored image mirrors every chunk on the page, not only the tuple
@@ -1354,14 +1240,6 @@ mod tests {
     }
 
     #[test]
-    fn page_helpers_read_nothing_from_a_short_page() {
-        let short = [0u8; 8];
-        assert_eq!(page_tuple_bytes(&short, 1), None);
-        assert_eq!(page_max_offnum(&short), 0);
-        assert_eq!(page_pd_lsn(&short), 0);
-    }
-
-    #[test]
     fn toast_rows_from_page_skips_undecodable_and_non_chunk_tuples() {
         let rel = toast_chunk_rel();
         let mut page = synth_toast_chunk_page(&[(7, 0, b"first"), (8, 0, b"second")], 0x9000);
@@ -1378,6 +1256,22 @@ mod tests {
         assert!(toast_rows_from_page(&heap, &make_rel(), 0, 0x9000).is_empty());
     }
 
+    /// Relation numbers repeat across tablespaces, so two live relations can
+    /// share database and filenode
+    #[test]
+    fn catalog_map_keeps_colliding_filenodes_apart() {
+        let mut m = CatalogMap::new();
+        let here = make_rel();
+        let mut there = make_rel();
+        there.rfn.spc_node = 16385;
+        there.oid = 16401;
+        m.insert(Arc::new(here.clone()));
+        m.insert(Arc::new(there.clone()));
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.get(here.rfn).unwrap().oid, here.oid);
+        assert_eq!(m.get(there.rfn).unwrap().oid, there.oid);
+    }
+
     #[test]
     fn catalog_map_routes_filenodes_and_marks_toast() {
         let mut m = CatalogMap::new();
@@ -1389,10 +1283,23 @@ mod tests {
         toast_rel.rel_name = RelName::new("pg_toast", &toast_rel.rel_name.name);
         m.insert(Arc::new(toast_rel));
 
-        assert!(m.get(5, 16400).is_some());
-        assert!(!m.is_toast(5, 16400));
-        assert!(m.get(5, 99999).is_some());
-        assert!(m.is_toast(5, 99999));
+        let rfn = |rel_node| RelFileNode {
+            spc_node: 1663,
+            db_node: 5,
+            rel_node,
+        };
+        assert!(m.get(rfn(16400)).is_some());
+        assert!(!m.is_toast(rfn(16400)));
+        assert!(m.get(rfn(99999)).is_some());
+        assert!(m.is_toast(rfn(99999)));
+        // Same database and filenode in another tablespace is another relation
+        assert!(
+            m.get(RelFileNode {
+                spc_node: 16385,
+                ..rfn(16400)
+            })
+            .is_none()
+        );
         assert_eq!(m.len(), 2);
     }
 
@@ -1425,10 +1332,7 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].source_lsn, 0x1234_5678);
         assert_eq!(captured[0].xid, 99);
-        assert!(matches!(
-            captured[0].columns[0],
-            Some(ColumnValue::Int4(99))
-        ));
+        assert_eq!(lead(&captured[0]), Some(build::int4(99)));
         assert_eq!(ld(&sink.stats.files_seen), 1);
         assert_eq!(ld(&sink.stats.files_walked), 1);
         assert_eq!(ld(&sink.stats.pages_walked), 1);
@@ -1556,9 +1460,10 @@ mod tests {
         toast.rfn.rel_node = 16401;
         toast.oid = 16401;
         toast.rel_name = RelName::new("pg_toast", "pg_toast_16400");
+        let toast_rfn = toast.rfn;
         catalog.insert(Arc::new(toast));
         let sink = PageWalkSink::new_capturing_with_toast(catalog)
-            .with_tap_filenodes(Arc::new([(5, 16401)].into_iter().collect()));
+            .with_tap_filenodes(Arc::new([toast_rfn].into_iter().collect()));
         sink.start(&StartInfo {
             start_lsn: 0x1000,
             timeline: 1,
@@ -1590,9 +1495,8 @@ mod tests {
         });
         assert_eq!(
             m,
-            Some(BaseRelFile {
-                db: 5,
-                filenode: 16400,
+            Some(RelFile {
+                rfn: make_rel().rfn,
                 fork: RelFork::Main,
                 segno: 0,
             })
@@ -1631,7 +1535,7 @@ mod tests {
         catalog.insert(Arc::new(mapped));
         catalog.insert(Arc::new(unmapped));
         let sink = PageWalkSink::new_capturing(catalog)
-            .with_tap_filenodes(Arc::new([(5, 16400)].into_iter().collect()));
+            .with_tap_filenodes(Arc::new([make_rel().rfn].into_iter().collect()));
         sink.start(&StartInfo {
             start_lsn: 0x1000,
             timeline: 1,
@@ -1692,7 +1596,7 @@ mod tests {
         assert_eq!(ld(&sink.stats.tail_bytes_dropped), 0);
         for (i, t) in captured.iter().enumerate() {
             assert_eq!(t.blkno, i as u32, "page {i} kept its block number");
-            assert!(matches!(t.columns[0], Some(ColumnValue::Int4(v)) if v == i as i32));
+            assert_eq!(lead(t), Some(build::int4(i as i32)));
         }
     }
 
@@ -1821,18 +1725,19 @@ mod tests {
 
         // Each tuple carries its own file's rfn + value; a shared slot
         // would attribute both to rel B
-        let mut by_rel: Vec<_> = sink
-            .captured()
-            .into_iter()
-            .map(|t| (t.rfn.rel_node, t.columns))
-            .collect();
-        by_rel.sort_by_key(|(rel_node, _)| *rel_node);
+        let captured = sink.captured();
+        let by_rel: HashMap<u32, Option<Datum>> =
+            captured.iter().map(|t| (t.rfn.rel_node, lead(t))).collect();
+        assert_eq!(captured.len(), 2);
         assert_eq!(
-            by_rel,
-            [
-                (16400, vec![Some(ColumnValue::Int4(100))]),
-                (16401, vec![Some(ColumnValue::Int4(200))]),
-            ]
+            by_rel[&16400],
+            Some(build::int4(100)),
+            "entry A decoded vs rel A"
+        );
+        assert_eq!(
+            by_rel[&16401],
+            Some(build::int4(200)),
+            "entry B decoded vs rel B"
         );
     }
 
@@ -1844,6 +1749,6 @@ mod tests {
         tuple[18..20].copy_from_slice(&0x07FFu16.to_le_bytes());
         tuple[20..22].copy_from_slice(&HEAP_HASNULL.to_le_bytes());
         tuple[22] = 24;
-        assert!(decode_on_page_tuple(&tuple, &make_rel()).is_none());
+        assert!(on_page_tuple(&tuple, &make_rel()).is_none());
     }
 }

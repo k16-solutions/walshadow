@@ -63,7 +63,8 @@
 //! `(db_node, rel_node)` alone can alias two live relations after OID
 //! wraparound. Capture resolves the `pg_class.reltablespace` 0 sentinel to
 //! the database's `dattablespace`, so stored rfns compare directly against
-//! WAL locators' physical spcOid. See `plans/tablespaces.md`
+//! WAL locators' physical spcOid. `ALTER DATABASE SET TABLESPACE` moves
+//! that default, so capture recaptures the database at the move's commit
 
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
@@ -274,6 +275,48 @@ impl From<LookupMiss> for LookupResult {
             LookupMiss::Ambiguous(a) => Self::Ambiguous(a),
             LookupMiss::NotCovered => Self::NotCovered,
         }
+    }
+}
+
+/// Copy of a filenode's descriptors and ambiguity intervals covering its
+/// buffered records. Look up each record by LSN without locking the index.
+#[derive(Debug, Clone)]
+pub struct RfnHistory {
+    chain: Vec<Slot>,
+    /// Sorted by `(from_lsn, through_lsn)`.
+    fences: Vec<Arc<Ambiguity>>,
+}
+
+impl RfnHistory {
+    /// Look up the descriptor as in [`DescriptorLog::peek_spanned`], including
+    /// ambiguity intervals recorded by relation OID.
+    pub fn at(&self, lsn: u64) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupMiss> {
+        ambiguity_covering(Some(&self.fences), lsn).map_or_else(
+            || lookup_spanned(Some(&self.chain), lsn),
+            |a| Err(LookupMiss::Ambiguous(a)),
+        )
+    }
+
+    /// Build history from descriptors sorted by `valid_from`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture(
+        shapes: impl IntoIterator<Item = (u64, Arc<RelDescriptor>)>,
+        fences: Vec<Arc<Ambiguity>>,
+    ) -> Self {
+        let chain = shapes
+            .into_iter()
+            .map(|(valid_from, desc)| Slot {
+                valid_from,
+                captured_at: valid_from,
+                entry: Arc::new(LogEntry {
+                    valid_from,
+                    oid: desc.oid,
+                    rfn: desc.rfn,
+                    value: LogValue::Present(desc),
+                }),
+            })
+            .collect();
+        Self { chain, fences }
     }
 }
 
@@ -691,6 +734,21 @@ impl DescriptorLog {
         out
     }
 
+    /// Copy the entry in effect at `from` and later entries through `through`.
+    /// Include overlapping ambiguity intervals for both filenode and OID.
+    pub fn rfn_history(&self, rfn: RelFileNode, oid: Oid, from: u64, through: u64) -> RfnHistory {
+        let fences = self.ambiguities_intersecting(rfn, Some(oid), from, through);
+        let idx = self.index.read().unwrap();
+        let chain = idx.by_rfn.get(&rfn).map_or_else(Vec::new, |chain| {
+            let lo = chain
+                .partition_point(|s| s.valid_from <= from)
+                .saturating_sub(1);
+            let hi = chain.partition_point(|s| s.valid_from <= through);
+            chain[lo..hi].to_vec()
+        });
+        RfnHistory { chain, fences }
+    }
+
     /// Newest `Present` at or below `lsn` on the rfn chain, skipping
     /// tombstones. Truncate apply resolves the relation an rfn named even
     /// after its own commit retired it: rotation records `Retired` at the
@@ -777,11 +835,8 @@ impl DescriptorLog {
         self.active_present_at(lsn)
             .into_iter()
             .filter(|d| {
-                d.kind != 't'
-                    && !crate::emit::ch_ddl::is_system_namespace(
-                        &d.rel_name.namespace,
-                        config_schema,
-                    )
+                d.kind != b't'
+                    && !crate::pg::is_system_namespace(&d.rel_name.namespace, config_schema)
             })
             .map(|d| d.rel_name.clone())
             .collect()
@@ -1203,8 +1258,8 @@ fn encode_descriptor(out: &mut Vec<u8>, d: &RelDescriptor) {
     push_u32(out, *namespace_oid);
     push_str(out, namespace);
     push_str(out, name);
-    push_u8(out, *kind as u8);
-    push_u8(out, *persistence as u8);
+    push_u8(out, *kind);
+    push_u8(out, *persistence);
     match replident {
         ReplIdent::Default { pk_attnums } => {
             push_u8(out, 0);
@@ -1249,8 +1304,8 @@ fn encode_descriptor(out: &mut Vec<u8>, d: &RelDescriptor) {
         push_str(out, type_name);
         push_u8(out, *type_byval as u8);
         push_i16(out, *type_len);
-        push_u8(out, *type_align as u8);
-        push_u8(out, *type_storage as u8);
+        push_u8(out, *type_align);
+        push_u8(out, *type_storage);
         push_opt_missing(out, missing_default.as_ref());
     }
     push_u32(out, ancestors.len() as u32);
@@ -1371,9 +1426,6 @@ impl<'a> Cur<'a> {
             }
             t => return Err(self.corrupt(format!("missing_default tag {t}"))),
         })
-    }
-    fn charlike(&mut self) -> Result<char> {
-        Ok(self.u8()? as char)
     }
     fn boolish(&mut self) -> Result<bool> {
         Ok(self.u8()? != 0)
@@ -1636,6 +1688,21 @@ fn decode_batch(cur: &mut Cur<'_>, version: u16) -> Result<BatchRecord> {
     })
 }
 
+/// Logs written before 0.2.0 hold numeric fast defaults as `numeric_out`
+/// text, which replay can't encode into `Decimal`. GC writes them back raw
+fn raw_numeric_default(attr: &mut RelAttr) {
+    if attr.type_oid == crate::schema::NUMERICOID
+        && let Some(MissingDefault::Text(text)) = &attr.missing_default
+        && let Some(body) = crate::decode::codecs::numeric_from_text(text)
+    {
+        let mut elem = ((body.len() as u32 + 4) << 2).to_le_bytes().to_vec();
+        elem.extend_from_slice(&body);
+        attr.missing_default = Some(MissingDefault::Raw(
+            crate::decode::heap_decoder::raw_missing_array(attr.type_oid, &elem),
+        ));
+    }
+}
+
 fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
     let rfn = RelFileNode {
         spc_node: cur.u32()?,
@@ -1647,8 +1714,8 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
     let namespace_oid = cur.u32()?;
     let namespace = cur.string()?;
     let name = cur.string()?;
-    let kind = cur.charlike()?;
-    let persistence = cur.charlike()?;
+    let kind = cur.u8()?;
+    let persistence = cur.u8()?;
     let replident = match cur.u8()? {
         0 => ReplIdent::Default {
             pk_attnums: decode_opt_attnums(cur)?,
@@ -1666,7 +1733,7 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
     let n = cur.u32()? as usize;
     let mut attributes = Vec::with_capacity(n);
     for _ in 0..n {
-        attributes.push(RelAttr {
+        let mut attr = RelAttr {
             attnum: cur.i16()?,
             name: cur.string()?,
             type_oid: cur.u32()?,
@@ -1676,10 +1743,12 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
             type_name: cur.string()?,
             type_byval: cur.boolish()?,
             type_len: cur.i16()?,
-            type_align: cur.charlike()?,
-            type_storage: cur.charlike()?,
+            type_align: cur.u8()?,
+            type_storage: cur.u8()?,
             missing_default: cur.opt_missing()?,
-        });
+        };
+        raw_numeric_default(&mut attr);
+        attributes.push(attr);
     }
     let n = if version < ANCESTRY_VERSION {
         0
@@ -1799,8 +1868,8 @@ mod tests {
                 type_name: "int8".into(),
                 type_byval: true,
                 type_len: 8,
-                type_align: 'd',
-                type_storage: 'p',
+                type_align: b'd',
+                type_storage: b'p',
                 missing_default: None,
             },
             // Dropped slot: physical layout retained, type link severed
@@ -1814,8 +1883,8 @@ mod tests {
                 type_name: String::new(),
                 type_byval: false,
                 type_len: -1,
-                type_align: 'i',
-                type_storage: 'x',
+                type_align: b'i',
+                type_storage: b'x',
                 missing_default: None,
             },
         ];
@@ -1830,8 +1899,8 @@ mod tests {
                 type_name: "int4".into(),
                 type_byval: true,
                 type_len: 4,
-                type_align: 'i',
-                type_storage: 'p',
+                type_align: b'i',
+                type_storage: b'p',
                 missing_default: Some("42".into()),
             });
         }
@@ -1841,8 +1910,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", &format!("t{oid}")),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: if extra_col {
                 ReplIdent::UsingIndex {
@@ -3107,5 +3176,37 @@ mod tests {
         let mut bad = body.clone();
         bad[at] = 7;
         assert_eq!(corrupt_detail(decode_body(&bad)), "missing_default tag 7");
+    }
+
+    #[test]
+    fn numeric_text_default_decodes_as_live_capture() {
+        let mut d = (*desc(16401, 16401, true)).clone();
+        let base = d.attributes[2].clone();
+        let numeric = |text: &str| RelAttr {
+            type_oid: crate::schema::NUMERICOID,
+            missing_default: Some(text.into()),
+            ..base.clone()
+        };
+        d.attributes = vec![numeric("12.50"), numeric("pi"), base];
+        d.attributes[2].missing_default = Some("12.50".into());
+        let rec = batch(5, vec![present(1, &Arc::new(d))]);
+        let got = decode_body(&encode_batch(&rec)).unwrap();
+        let desc = got.entries[0].value.present().unwrap();
+        // anyarray_send(attmissingval) for numeric default 12.50
+        let hex = "0000000100000000000006a400000001000000010000000c0002000000000002000c1388";
+        let send: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let live = crate::backfill::tuple::missing_from_send(crate::schema::NUMERICOID, &send);
+        let defaults: Vec<_> = desc.attributes.iter().map(|a| &a.missing_default).collect();
+        assert_eq!(
+            defaults,
+            [
+                &live.map(MissingDefault::Raw),
+                &Some("pi".into()),
+                &Some("12.50".into())
+            ]
+        );
     }
 }

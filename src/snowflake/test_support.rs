@@ -16,8 +16,8 @@ pub(crate) fn attr(attnum: i16, name: &str, type_oid: u32) -> RelAttr {
         type_name: String::new(),
         type_byval: true,
         type_len: 8,
-        type_align: 'd',
-        type_storage: 'p',
+        type_align: b'd',
+        type_storage: b'p',
         missing_default: None,
     }
 }
@@ -34,8 +34,8 @@ pub(crate) fn desc(name: &str, attrs: Vec<RelAttr>, pk: Option<Vec<i16>>) -> Rel
         toast_oid: 0,
         namespace_oid: 2200,
         rel_name: RelName::new("public", name),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         ancestors: Vec::new(),
         replident: ReplIdent::Default { pk_attnums: pk },
         attributes: attrs,

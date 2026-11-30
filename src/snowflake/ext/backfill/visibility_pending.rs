@@ -4,9 +4,11 @@
 
 use super::*;
 
-use crate::emit::ch_emitter::EmitterConfig;
+use crate::decode::visibility::PendingXids;
+use crate::emitter_config::EmitterConfig;
+use crate::snowflake::changes::backfill_change;
 use crate::snowflake::runtime::SnowflakeRuntime;
-use crate::snowflake::types::SnowflakeRow;
+use crate::snowflake::types::{Lineage, SnowflakeRow, change_rows};
 
 /// [`ship`] hook: the live emitter when the destination is Snowflake
 pub(super) fn snowflake_emitter(dest: &crate::config::DestEmitter) -> Option<Arc<EmitterConfig>> {
@@ -23,7 +25,7 @@ pub(super) async fn ship_snowflake(
     stats: Arc<EmitterStats>,
     resolver: ToastResolver,
     oracle: Option<Arc<Oracle>>,
-    policy: crate::emit::route::RowPolicy,
+    policy: crate::mapping::RowPolicy,
 ) -> Result<Vec<PendingManifest>, String> {
     use sha2::{Digest, Sha256};
     let PendingSpool {
@@ -71,13 +73,13 @@ pub(super) async fn ship_snowflake(
         .await
         .map_err(|e| format!("pending visibility: spool seal: {e}"))?;
     let mut captured = 0u64;
-    while let Some(mut tuple) = reader
+    while let Some(tuple) = reader
         .next()
         .await
         .map_err(|e| format!("pending visibility: spool replay: {e}"))?
     {
         let desc = catalog
-            .get(tuple.rfn.db_node, tuple.rfn.rel_node)
+            .get(tuple.rfn)
             .ok_or_else(|| "Snowflake pending relation disappeared from catalog".to_string())?;
         let (route, schema) = routes.get(&desc.rel_name).ok_or_else(|| {
             format!(
@@ -85,24 +87,17 @@ pub(super) async fn ship_snowflake(
                 desc.rel_name
             )
         })?;
-        let base = metadata_base(&desc);
-        let xmin = match tuple.columns.get(base).and_then(Option::as_ref) {
-            Some(ColumnValue::Oid(x)) => *x,
-            _ => return Err("Snowflake pending xmin metadata missing".into()),
-        };
-        let xmax = match tuple.columns.get(base + 1).and_then(Option::as_ref) {
-            Some(ColumnValue::Oid(x)) => *x,
-            _ => return Err("Snowflake pending xmax metadata missing".into()),
-        };
-        tuple.columns.truncate(base);
-        if tuple.has_mapped_external(&route.mapping) {
-            if !resolver.stores_chunks() {
-                return Err("Snowflake pending row has unresolved external TOAST".into());
-            }
-            let _permit =
-                bootstrap::resolve_or_fill_toast(&mut tuple, &desc, &route.mapping, &resolver)
-                    .await?;
+        let PendingXids {
+            insert: xmin,
+            delete: xmax,
+        } = tuple
+            .pending
+            .ok_or("Snowflake pending row lost its transaction ids")?;
+        if tuple.has_external() && !resolver.stores_chunks() {
+            return Err("Snowflake pending row has unresolved external TOAST".into());
         }
+        let patch =
+            bootstrap::resolve_or_fill_toast(&tuple, &desc, &route.mapping, &resolver).await?;
         let (incarnation, _) = runtime.lineage(&desc).map_err(|e| e.to_string())?;
         let captured_generation = runtime
             .pending_capture_generation(desc.oid)
@@ -121,21 +116,16 @@ pub(super) async fn ship_snowflake(
         .map_err(|e| e.to_string())?;
         let id = hex::encode(Sha256::digest(id_input));
         let ordinal = u32::from(tuple.offnum);
-        let mut committed = tuple.into_committed_insert();
-        if let Some(oracle) = &oracle {
-            crate::snowflake::types::render_source_text(oracle, &mut committed, &desc)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        let mut row = SnowflakeRow::from_committed_with_lineage(
-            schema,
-            &committed,
-            ordinal,
-            false,
-            &runtime.source_identity,
-            incarnation,
-            captured_generation,
-        )?;
+        let change = backfill_change(&tuple, &patch, &desc, ordinal)?;
+        let lineage = Lineage {
+            source_identity: &runtime.source_identity,
+            relation_incarnation: incarnation,
+            load_generation: captured_generation,
+        };
+        let [mut row] = <[SnowflakeRow; 1]>::try_from(
+            change_rows(schema, &desc, &[change], lineage, oracle.as_deref()).await?,
+        )
+        .map_err(|rows| format!("pending row encoded to {} rows", rows.len()))?;
         row.event_id = id.clone();
         runtime
             .capture_pending(

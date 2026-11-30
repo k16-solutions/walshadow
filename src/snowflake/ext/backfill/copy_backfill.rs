@@ -4,11 +4,13 @@
 
 use super::*;
 
-use crate::emit::ch_emitter::EmitterConfig;
+use crate::backfill::tuple::approx_bytes;
 use crate::emit::route::RouteSnapshot;
+use crate::emitter_config::EmitterConfig;
+use crate::snowflake::changes::backfill_change;
 use crate::snowflake::runtime::SnowflakeRuntime;
 use crate::snowflake::state::GenerationPhase;
-use crate::snowflake::types::{SnowflakeRow, TableSchema};
+use crate::snowflake::types::{Lineage, SnowflakeRow, TableSchema, change_rows};
 use sha2::{Digest, Sha256};
 
 /// Record relations a completed greenfield bootstrap loaded at `s_lsn` as
@@ -338,25 +340,25 @@ async fn drain_snowflake_copy(
         deliveries
             .spawn(async move { runtime.deliver_snapshot(schema, batch, &operation_id).await });
     };
+    let lineage = Lineage {
+        source_identity: &runtime.source_identity,
+        relation_incarnation: incarnation,
+        load_generation: generation_id,
+    };
     while let Some(slab) = rx.recv().await {
-        for tuple in slab {
-            let mut committed = tuple.into_committed_insert();
-            if let Some(oracle) = &oracle {
-                crate::snowflake::types::render_source_text(oracle, &mut committed, &desc).await?;
-            }
-            batch_bytes = batch_bytes.saturating_add(committed.decoded.approx_bytes());
-            batch.push(
-                SnowflakeRow::from_committed_with_lineage(
-                    &schema,
-                    &committed,
-                    0,
-                    false,
-                    &runtime.source_identity,
-                    incarnation,
-                    generation_id,
-                )
-                .map_err(anyhow::Error::msg)?,
-            );
+        let changes = slab
+            .iter()
+            .map(|tuple| backfill_change(tuple, &[], &desc, 0))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(anyhow::Error::msg)?;
+        let rows = change_rows(&schema, &desc, &changes, lineage, oracle.as_deref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        drop(changes);
+        // One insert row per COPY tuple, each counting its own bytes
+        for (row, tuple) in rows.into_iter().zip(&slab) {
+            batch_bytes = batch_bytes.saturating_add(approx_bytes(tuple));
+            batch.push(row);
             if batch.len() >= row_limit || batch_bytes >= byte_limit {
                 while deliveries.len() >= in_flight {
                     ids.push(joined(deliveries.join_next().await)?);
@@ -392,6 +394,7 @@ fn joined(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::INT8OID;
     use crate::snowflake::test_support::{attr, desc};
 
     #[test]

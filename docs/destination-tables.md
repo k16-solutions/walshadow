@@ -198,9 +198,10 @@ By default, a tee uses its main destination's instance and database. Set
 use `archive`, and another copy of orders goes to `[ch]`
 
 Named connections accept `host`, `port`, `database`, `user`, `password`, `secure`,
-`tls_server_name`, and `compression`, with the same defaults as `[ch]`.
+and `tls_server_name`, with the same defaults as `[ch]`.
 Credentials from `[ch]` are not reused for named connections. All destinations
-share pipeline limits, pool sizes, retry settings, and column layout. Reload
+share pipeline limits, pool sizes, retry settings, `[ch] compression`, and column
+layout. Reload
 TOML to update connection names and table mappings. `config_table` has no instance
 column. `default` is reserved, and unknown names cause configuration errors
 
@@ -343,8 +344,13 @@ Common mappings include:
 | `inet`, `cidr`, `interval`, unknown types | `String` |
 
 Nullable source columns become `Nullable(...)` unless used as ClickHouse sort
-keys. ClickHouse deployments using PostgreSQL `time` columns must enable
-`Time64` support
+keys or mapped to arrays or maps. Default array and map mappings turn NULL into
+empty containers
+Arrays, maps, and vectors currently use shadow PostgreSQL conversion, including
+when destination uses Native container types
+
+PostgreSQL `time` columns need ClickHouse 25.6+ for `Time64`; walshadow sends
+`enable_time_time64_type` with its DDL, which 25.6 through 25.11 require
 
 Use a column rule to override an inferred type; see
 [Select tables](table-selection.md#rename-targets-or-columns). For pgvector
@@ -366,13 +372,6 @@ Each TOAST relation in a source database gets its own mirror in `[ch] database`,
 named `pg_toast_<database oid>_<toast relation oid>`. Database OIDs keep mirror
 names stable across `ALTER DATABASE ... RENAME` and separate mirrors from
 databases that reuse relation OIDs.
-
-Older binaries named mirrors `pg_toast_<toast relation oid>`. When following
-only `[source] dbname`, startup renames these mirrors to include its database
-OID. When following multiple databases, startup fails if any old mirror names
-remain, because those mirrors may contain data from more than one database.
-Start once following only their original source database to rename them, or
-drop them and bootstrap tables with external TOAST values again.
 
 Missing required mirror tables stop replication. Do not delete active mirrors
 to reduce disk use. Relation-drop cleanup can leave empty mirror tables until

@@ -127,6 +127,7 @@ Apply live:
   `partition_by`, applied when walshadow creates a table, see
   [Query destination data](destination-tables.md)
 - namespace destinations, drop policy, and detach policy
+- whether a source `TRUNCATE` clears ClickHouse rows
 - pause state
 - batch sizes, flush timeout, compression, and retry count
 - source and ClickHouse endpoints
@@ -143,7 +144,7 @@ Require restart:
 - cluster-wide `[system_columns]` names
 - soft-delete mode and TOAST buffering settings
 - worker-pool sizes, `--worker-threads`, and memory limits
-- backup and shadow bootstrap choices
+- backup and shadow bootstrap choices, `--shadow-conf-dir`
 
 Run `walshadow-stream --help` for process and recovery flags. Run
 `walshadow-stream ctl help` for live-control commands
@@ -221,6 +222,7 @@ Tune chunk-store buffering independently of inserter count, restart daemon to ap
 | `put_batch_bytes` | 67,108,864 | Seal chunk INSERT after this many body bytes |
 | `connections` | `ch.inserter_pool_size` | Limit concurrent chunk-store connections |
 | `read_ahead` | `true` | Fetch and decode external values ahead of planning |
+| `source_horizon_pin` | `true` | In `shadow` mode, hold source vacuum horizon for values still pending |
 
 Both seals apply to bootstrap and WAL chunk writes. Each bootstrap drain holds
 its own batch, so more lanes can multiply buffered chunk bodies. A byte seal
@@ -277,11 +279,15 @@ ClickHouse. Choose it only when limits below are acceptable
 - Shadow can remove a value before ClickHouse writes its row during heavy lag,
   table maintenance, truncate, drop, or restart. Affected destination value
   becomes NULL, or column default when destination column is not Nullable
+- `source_horizon_pin` stops source VACUUM from removing values pending rows
+  still reference, by reporting an xmin as hot-standby feedback. It samples
+  source snapshot every second over one more SQL connection. It holds back
+  cleanup of every table in source cluster while ClickHouse lags. Set
+  `[source] slot` so pin holds while walshadow is disconnected, and watch
+  `SELECT age(xmin) FROM pg_replication_slots` against
+  `autovacuum_freeze_max_age`. Setting it `false` releases xmin slot holds
 - Buffering settings above have no effect because this mode writes no chunks
 - Changing mode requires a fresh bootstrap
-- Only default tablespace is supported. Bootstrap refuses a mapped table whose
-  large-value storage uses another tablespace. Moving or creating such a table
-  after bootstrap is not supported
 
 See [limitations](limitations.md#shadow-value-mode) before enabling
 this mode
@@ -305,8 +311,9 @@ Both settings apply to initial load and WAL processing in every value mode
 ### Memory budget
 
 `[memory] resident_payload_max` controls backpressure for payload bytes held
-while decoding and inserting rows. New work waits when budget is full. Default
-is one half of cgroup memory limit, or host memory without a cgroup limit, with
+while decoding, planning and batching rows. A ClickHouse tail's output pool
+covers them once sealed into an INSERT. New work waits when its pool is full.
+Default is one half of cgroup memory limit, or host memory without a cgroup limit, with
 a 512 MiB minimum. This default assumes a dedicated host or container. Set an
 explicit limit in shared environments
 
@@ -335,15 +342,57 @@ ClickHouse tails bound sealed encoder buffers by startup `[ch] byte_budget`,
 including spare vector capacity. Each batch targets that budget divided by
 inserter count, keeping concurrent inserts within a byte limit. Partial batches
 across tables share another `byte_budget`; a producer waiting to hand off a
-sealed batch can hold one additional batch. A single oversized row may exceed
-these limits. Oracle responses and native client buffers remain additional costs
+sealed batch can hold one additional batch. A batch above `byte_budget` waits
+until no other batch holds budget. Native client buffers remain additional costs
 
 Sealed-buffer permits stay held through resolution, retries and insert completion.
+After resolution each Native block is serialized once, compressed with
+`[ch] compression`, and kept in that form until every destination acknowledges
+its INSERT. Its permit then settles to memory those bytes occupy, which can
+exceed their length. Output beyond what a batch reserved, such as frame overhead
+on incompressible data, is held without waiting. Each resolver also reserves
+workspace on top of `byte_budget` for one block's compressed output and frame
+scratch, plus 64 MiB for oracle request and response when the tail has an
+oracle. Resolver count follows oracle bridge concurrency, or one without an
+oracle. Blocks needing more workspace than that reserve seal one at a time.
+An INSERT carries several blocks, sealed at 1,048,576 rows, 16 MiB of column
+bytes, or once oracle request size fills, while batch limits still bound each
+INSERT. `walshadow_resident_raw_bytes_total` over
+`walshadow_resident_stored_bytes_total` reports how far sealing shrinks held
+blocks. `walshadow_buffer_bytes{buffer="insert_output"}` and
+`walshadow_buffer_bytes{buffer="batcher_open"}` report bytes held by output
+pools and open batches
 This pool is separate from decoded-payload admission to avoid circular waits.
 Live byte-budget reductions lower flush thresholds; increasing sealed-buffer
 capacity requires restarting walshadow
 
 `walshadow_process_threads` reports OS threads
+
+## Shadow PostgreSQL settings
+
+When walshadow starts shadow, it rewrites `postgresql.conf` and clears
+`postgresql.auto.conf`, discarding `ALTER SYSTEM` changes. To keep custom
+settings across restarts, set `--shadow-conf-dir` to an existing directory
+of `*.conf` files. Keep it separate from `--bootstrap-shadow-data-dir` so
+configuration files survive shadow recreation
+
+```text
+# /etc/walshadow/shadow.d/tune.conf
+shared_buffers = '4GB'
+max_wal_size = '16GB'
+checkpoint_timeout = '15min'
+```
+
+PostgreSQL loads these files through `include_dir` after walshadow's defaults
+for `shared_buffers` (256 MB), `max_wal_size` (512 MB) and `min_wal_size`
+(128 MB). Required settings for recovery, sockets, `fsync` and bridge loading
+come last and take precedence. Check `pg_settings.sourcefile` on shadow to
+see where a setting came from
+
+Run `SELECT pg_reload_conf()` after editing reloadable settings in an included
+file. A new `--shadow-conf-dir` path takes effect when walshadow next starts
+shadow PostgreSQL. With `--keep-shadow-running`, walshadow can reuse the running
+server and its existing configuration
 
 ## Backup archive
 
@@ -431,8 +480,26 @@ measures filter/dispatch time including downstream backpressure. Compare rates
 with archive segments and queue depth to locate remaining serialization.
 
 `walshadow_archive_wait_seconds_total` measures pump waits for prefetched WAL;
-`walshadow_pump_queue_wait_seconds_total` measures sends blocked behind decoder.
-These distinguish insufficient fetch concurrency from downstream backpressure.
+`walshadow_worker_seconds_total{worker="pump",state="blocked_out"}` measures
+sends blocked behind the decoder queue. These distinguish insufficient fetch
+concurrency from downstream backpressure.
+
+`walshadow_worker_seconds_total{worker,state}` is the wall time of every serial
+worker (`pump`, `queue`, `batcher`, `inserter` summed over the pool, and
+`backup_tap`, `backup_walk` during a bootstrap) split into states: `busy` (its
+own work), `idle` (waiting for input), `blocked_in` (waiting on a result it
+already requested: the queue's decode job, the pump's catalog boundary hold)
+and `blocked_out` (waiting to hand work downstream or for its memory budget). For
+`pump` and `queue` the states are disjoint and sum to ~1 s/s; the worker whose
+`busy` is near 1 s/s is the bottleneck. `batcher` is summed over every running
+tail: one live, more during a bootstrap or backfill. Time is credited when a
+span ends, so a stall longer than the scrape interval reads 0 and then one
+burst. The resolver pool between batcher and inserter, which calls the oracle
+and compresses blocks, has no row:
+`batcher` `blocked_out` with idle inserters points at it. `inserter` busy includes
+the ClickHouse round trip, failed attempts included. `backup_tap` and
+`backup_walk` run once per backup part in parallel, and `backup_tap` busy
+includes its wait on `backup_walk`. `queue` busy includes TOAST fetches.
 
 ### Object-store backfill restart
 
