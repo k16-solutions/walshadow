@@ -571,6 +571,20 @@ pub async fn change_rows(
     lineage: Lineage<'_>,
     oracle: Option<&crate::ops::oracle::Oracle>,
 ) -> Result<Vec<SnowflakeRow>, String> {
+    Ok(change_rows_ending(schema, desc, changes, lineage, oracle)
+        .await?
+        .0)
+}
+
+/// [`change_rows`], with the row count after each change: a change writes
+/// one to two rows
+pub async fn change_rows_ending(
+    schema: &TableSchema,
+    desc: &RelDescriptor,
+    changes: &[Change<'_>],
+    lineage: Lineage<'_>,
+    oracle: Option<&crate::ops::oracle::Oracle>,
+) -> Result<(Vec<SnowflakeRow>, Vec<usize>), String> {
     // Images to encode, as (change, deleted) per row
     let mut planned = Vec::with_capacity(changes.len());
     let mut cells = Vec::with_capacity(changes.len());
@@ -613,6 +627,7 @@ pub async fn change_rows(
     }
     render_cells(oracle, schema, desc, &mut cells).await?;
     let mut rows: Vec<SnowflakeRow> = Vec::with_capacity(cells.len());
+    let mut ends = vec![0; changes.len()];
     // Change and kind of `rows.last()`
     let mut last: Option<(usize, bool)> = None;
     for ((n, deleted), cells) in planned.into_iter().zip(cells) {
@@ -636,9 +651,10 @@ pub async fn change_rows(
             rows.pop();
         }
         rows.push(row);
+        ends[n] = rows.len();
         last = Some((n, deleted));
     }
-    Ok(rows)
+    Ok((rows, ends))
 }
 
 pub fn type_for(oid: u32, typmod: i32) -> SnowflakeType {
@@ -690,7 +706,37 @@ pub struct RowAt {
     pub ordinal: u32,
 }
 
+/// Staged bytes of a row's LSNs, lineage, ordinal, flags and batch id
+const STAGED_SYSTEM_BYTES: usize = 128;
+
 impl SnowflakeRow {
+    /// Uncompressed bytes the row stages as, the measure the stage caps a
+    /// file at: text as is, binary as hex
+    pub fn staged_bytes(&self) -> usize {
+        let values: usize = self
+            .values
+            .iter()
+            .map(|v| match v {
+                SnowflakeValue::Null => 0,
+                SnowflakeValue::Boolean(_) => 1,
+                // Shortest round-trip text of a double
+                SnowflakeValue::Float(_) => 24,
+                SnowflakeValue::Binary(b) => 2 * b.len(),
+                SnowflakeValue::Number(s)
+                | SnowflakeValue::Text(s)
+                | SnowflakeValue::Date(s)
+                | SnowflakeValue::Time(s)
+                | SnowflakeValue::TimestampNtz(s)
+                | SnowflakeValue::TimestampTz(s) => s.len(),
+            })
+            .sum();
+        values
+            + self.key.len()
+            + self.source_identity.len()
+            + self.event_id.len()
+            + STAGED_SYSTEM_BYTES
+    }
+
     /// Row of `values` (one per schema column), with its key and an event id
     /// stable across redelivery of the same source change
     pub fn from_values(

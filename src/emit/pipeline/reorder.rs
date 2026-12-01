@@ -807,11 +807,11 @@ impl ReorderSink {
         &mut self,
         shadow_data_dir: &std::path::Path,
     ) -> Result<(), SinkError> {
-        if let Some(runtime) = &self.dest.current().snowflake {
+        if let Some(runtime) = self.dest.current().snowflake.get() {
             self.pending_rows
                 .lock()
                 .await
-                .reconcile_snowflake(runtime)
+                .reconcile_snowflake(&runtime)
                 .await
                 .map_err(SinkError::Other)?;
         }

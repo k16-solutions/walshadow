@@ -240,12 +240,12 @@ pub async fn ship(
     scratch_dir: &Path,
 ) -> Result<Vec<PendingManifest>, String> {
     if let Some(emitter) = snowflake::snowflake_emitter(&dest)
-        && let Some(runtime) = &emitter.snowflake
+        && let Some(runtime) = emitter.snowflake.get()
     {
         return snowflake::ship_snowflake(
             pending,
             live,
-            runtime,
+            &runtime,
             stats,
             resolver,
             oracle,
@@ -781,7 +781,7 @@ pub async fn settle(
     sess: &mut StagingSession,
     stats: &EmitterStats,
 ) -> Result<(), String> {
-    if let Some(runtime) = sess.snowflake_runtime().cloned() {
+    if let Some(runtime) = sess.snowflake_runtime() {
         return snowflake::settle_snowflake(ledger, &runtime, stats).await;
     }
     settle_round(ledger, sess, stats)

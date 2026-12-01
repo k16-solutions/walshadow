@@ -380,7 +380,7 @@ impl DdlApplicator {
             } else {
                 Some(ChConn::connect(dest.clone()).await?)
             },
-            snowflake: dest.base().snowflake.clone(),
+            snowflake: dest.base().snowflake.get(),
             config: ddl_cfg,
             config_rx,
             mapping,

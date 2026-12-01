@@ -41,7 +41,7 @@ pub(super) async fn prepare_snowflake_greenfield(
     let Some((emitter, mapping, resolved, skip_initial)) = ch_target.as_mut() else {
         return Ok(None);
     };
-    let Some(runtime) = emitter.snowflake.clone() else {
+    let Some(runtime) = emitter.snowflake.get() else {
         return Ok(None);
     };
     let floor = marker

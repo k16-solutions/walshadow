@@ -169,8 +169,8 @@ pub async fn prepare_snowflake_with_kind(
 }
 
 impl StagingSession {
-    pub fn snowflake_runtime(&self) -> Option<&Arc<SnowflakeRuntime>> {
-        self.dest.base().snowflake.as_ref()
+    pub fn snowflake_runtime(&self) -> Option<Arc<SnowflakeRuntime>> {
+        self.dest.base().snowflake.get()
     }
 }
 

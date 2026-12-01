@@ -23,7 +23,7 @@ pub async fn prewarm_opt_ins<'a>(
     rows: impl Iterator<Item = (&'a RelName, &'a TableRow)>,
 ) {
     use futures::StreamExt;
-    let Some(runtime) = emitter_cfg.snowflake.clone() else {
+    let Some(runtime) = emitter_cfg.snowflake.get() else {
         return;
     };
     let started = std::time::Instant::now();

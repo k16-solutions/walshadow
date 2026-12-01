@@ -310,7 +310,7 @@ async fn session_body(
         "source identified",
     );
 
-    walshadow::tenant::ctl::validate(&merged)?;
+    walshadow::tenant::check::validate(&merged)?;
     let mut tenants_cfg = walshadow::tenant::TenantsConfig::from_table(&merged)
         .context("parse [tenants] / [tenant.*]")?;
     if let Some(tcfg) = &tenants_cfg {
@@ -1392,7 +1392,7 @@ async fn session_body(
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))
                     .and_then(|m| {
-                        walshadow::tenant::ctl::validate(&m)?;
+                        walshadow::tenant::check::validate(&m)?;
                         walshadow::tenant::TenantsConfig::from_table(&m).map(|t| (m, t))
                     }) {
                     Ok((next_merged, Some(next))) => {

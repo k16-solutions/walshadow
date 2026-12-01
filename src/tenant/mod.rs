@@ -24,6 +24,7 @@
 //! under `src/tenant/ext/` each extend the upstream module at the same path as
 //! its `tenant` child module; see FORK.md.
 
+pub mod check;
 pub mod ctl;
 pub mod router;
 

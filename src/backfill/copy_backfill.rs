@@ -1300,7 +1300,7 @@ impl CopyBackfiller {
         reqs: &[BackupRequest],
     ) -> Result<PassOutcome, PassError> {
         let emitter = self.dest.current();
-        if let Some(runtime) = emitter.snowflake.clone() {
+        if let Some(runtime) = emitter.snowflake.get() {
             // Snowflake failures keep the copy fallback they had before the
             // preflight/load split
             return self
@@ -1860,7 +1860,7 @@ impl CopyBackfiller {
         self.seed_toast(desc, s_lsn).await?;
         let client = self.open_copy_client(s_lsn).await?;
 
-        if let Some(runtime) = self.dest.current().snowflake.clone() {
+        if let Some(runtime) = self.dest.current().snowflake.get() {
             return self
                 .copy_once_snowflake(&client, desc, s_lsn, runtime)
                 .await;

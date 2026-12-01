@@ -306,7 +306,7 @@ pub struct EmitterConfig {
     pub bootstrap: BootstrapSettings,
     pub toast: ToastSettings,
     // k16 fork: Snowflake destination (see FORK.md)
-    pub snowflake: Option<Arc<crate::snowflake::runtime::SnowflakeRuntime>>,
+    pub snowflake: crate::snowflake::slot::RuntimeSlot,
     pub snowflake_snapshots: Arc<HashMap<RelName, String>>,
 }
 
@@ -1121,7 +1121,7 @@ impl EmitterConfig {
             backup: None,
             bootstrap: BootstrapSettings::default(),
             toast: ToastSettings::default(),
-            snowflake: None,
+            snowflake: Default::default(),
             snowflake_snapshots: Arc::new(HashMap::default()),
         }
     }

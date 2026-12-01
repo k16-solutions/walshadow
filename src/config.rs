@@ -920,7 +920,7 @@ impl ConfigResolver {
         crate::tenant::reject_database_sections(&merged)
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            crate::tenant::ctl::validate(&merged)
+            crate::tenant::check::validate(&merged)
                 .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         }
         if let Some(id) = self.tenant.get() {
@@ -938,7 +938,7 @@ impl ConfigResolver {
             .map_err(|e| EmitterError::Config(e.to_string()))?;
         // This resolver's own database, not whichever one `[source]` names
         let mut base = EmitterConfig::for_database(&merged, &self.dbname)?;
-        match (&inner.base.snowflake, selection.snowflake) {
+        match (inner.base.snowflake.get(), selection.snowflake) {
             (Some(runtime), Some(config)) => {
                 if base.source.dbname != inner.base.source.dbname {
                     return Err(EmitterError::Config("the source database is bound for the session; detach and re-attach the tenant to follow another".into()));
@@ -959,7 +959,7 @@ impl ConfigResolver {
                 base.row_budget = config.batch_rows;
                 base.byte_budget = config.batch_bytes;
                 base.flush_timeout = Duration::from_millis(config.flush_interval_ms);
-                base.snowflake = Some(runtime.clone());
+                base.snowflake = inner.base.snowflake.clone();
                 base.snowflake_snapshots = inner.base.snowflake_snapshots.clone();
             }
             (None, None) => {}

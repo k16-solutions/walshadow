@@ -9,7 +9,6 @@
 
 use super::*;
 
-use crate::backfill::tuple::approx_bytes;
 use crate::emit::pipeline::batcher::LoadRow;
 use crate::emit::pipeline::encode::PendingSegment;
 use crate::emit::pipeline::plan_spool::PendingHeap;
@@ -18,7 +17,7 @@ use crate::ops::oracle::Oracle;
 use crate::schema::{RelDescriptor, RelName};
 use crate::snowflake::changes::{backfill_change, record_changes, record_images};
 use crate::snowflake::runtime::SnowflakeRuntime;
-use crate::snowflake::types::{Change, Lineage, SnowflakeRow, TableSchema, change_rows};
+use crate::snowflake::types::{Change, Lineage, SnowflakeRow, TableSchema, change_rows_ending};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -32,7 +31,7 @@ pub(super) fn snowflake_tail(
     oracle: &Option<Arc<Oracle>>,
 ) -> Option<(mpsc::Sender<BatcherMsg>, AckHandle, TailParts)> {
     let emitter = dest.current();
-    let runtime = emitter.snowflake.clone()?;
+    let runtime = emitter.snowflake.get()?;
     Some(spawn_snowflake_tail(
         &emitter,
         runtime,
@@ -78,13 +77,11 @@ struct SnowflakeRouted {
     input: SnowflakeInput,
 }
 
-impl SnowflakeRouted {
-    fn bytes(&self) -> usize {
-        match &self.input {
-            SnowflakeInput::Record { heap, .. } => heap.input().approx_bytes(),
-            SnowflakeInput::Load(row) => approx_bytes(row.snowflake_parts().0),
-        }
-    }
+/// One routed input's warehouse rows and the ack rows it settles
+struct SnowflakeInputRows {
+    seq: u64,
+    weight: u64,
+    rows: Vec<SnowflakeRow>,
 }
 
 enum SnowflakeTableMsg {
@@ -337,14 +334,21 @@ async fn snowflake_table_worker(
             msg=rx.recv()=>match msg {
                 Some(SnowflakeTableMsg::Rows(rows,permit))=>{
                     let mut failed=false;
-                    for run in runs(rows) {
-                        if let Err(e)=snowflake_add(&runtime,snapshot.as_deref(),oracle.as_deref(),&mut batch,&mut lookup,run,permit.as_ref(),timeout).await {
-                            fatal.set(format!("snowflake table: {e}"));failed=true;break;
-                        }
-                        if batch.as_ref().is_some_and(|b| b.rows.len() >= row_budget || b.bytes >= byte_budget)
-                            && let Err(e)=snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await {
-                                fatal.set(format!("snowflake table delivery: {e}"));failed=true;break;
+                    'runs: for run in runs(rows) {
+                        let (schema,inputs)=match snowflake_encode(&runtime,snapshot.as_deref(),oracle.as_deref(),&mut lookup,run).await {
+                            Ok(encoded)=>encoded,
+                            Err(e)=>{fatal.set(format!("snowflake table: {e}"));failed=true;break},
+                        };
+                        // Cut between inputs, so a run never outgrows the budgets
+                        for input in inputs {
+                            if let Err(e)=snowflake_append(&mut batch,snapshot.as_deref(),&schema,input,permit.as_ref(),timeout) {
+                                fatal.set(format!("snowflake table: {e}"));failed=true;break 'runs;
                             }
+                            if batch.as_ref().is_some_and(|b| b.rows.len() >= row_budget || b.bytes >= byte_budget)
+                                && let Err(e)=snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await {
+                                    fatal.set(format!("snowflake table delivery: {e}"));failed=true;break 'runs;
+                                }
+                        }
                     }
                     if failed {break;}
                 }
@@ -391,18 +395,14 @@ fn runs(rows: Vec<SnowflakeRouted>) -> Vec<Vec<SnowflakeRouted>> {
     runs
 }
 
-/// Encode one run of a relation's inputs into the open batch
-#[allow(clippy::too_many_arguments)]
-async fn snowflake_add(
+/// Encode one run of a relation's inputs, each input's rows apart
+async fn snowflake_encode(
     runtime: &SnowflakeRuntime,
     snapshot: Option<&str>,
     oracle: Option<&Oracle>,
-    batch: &mut Option<SnowflakeBatch>,
     lookup: &mut Option<SnowflakeLookup>,
     run: Vec<SnowflakeRouted>,
-    chunk_permit: Option<&Arc<crate::budget::MemoryPermit>>,
-    timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(TableSchema, Vec<SnowflakeInputRows>), String> {
     let (rel, route) = (run[0].rel.clone(), run[0].route.clone());
     if !lookup
         .as_ref()
@@ -440,6 +440,8 @@ async fn snowflake_add(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut changes: Vec<Change<'_>> = Vec::with_capacity(run.len());
+    // Changes through each input
+    let mut through = Vec::with_capacity(run.len());
     for (r, images) in run.iter().zip(&images) {
         match (&r.input, images) {
             (SnowflakeInput::Record { heap, commit_lsn }, Some(images)) => {
@@ -456,14 +458,42 @@ async fn snowflake_add(
             }
             (SnowflakeInput::Record { .. }, None) => unreachable!("record images built above"),
         }
+        through.push(changes.len());
     }
     let lineage = Lineage {
         source_identity: &runtime.source_identity,
         relation_incarnation: incarnation,
         load_generation: generation,
     };
-    let encoded = change_rows(&schema, &rel, &changes, lineage, oracle).await?;
-    drop(changes);
+    let (rows, ends) = change_rows_ending(&schema, &rel, &changes, lineage, oracle).await?;
+    let mut rows = rows.into_iter();
+    let mut taken = 0;
+    let inputs = run
+        .iter()
+        .zip(through)
+        .map(|(r, through)| {
+            let end = through.checked_sub(1).map_or(taken, |c| ends[c]);
+            let rows = rows.by_ref().take(end - taken).collect();
+            taken = end;
+            SnowflakeInputRows {
+                seq: r.seq,
+                weight: r.weight,
+                rows,
+            }
+        })
+        .collect();
+    Ok((schema, inputs))
+}
+
+/// Add one input's rows to the open batch
+fn snowflake_append(
+    batch: &mut Option<SnowflakeBatch>,
+    snapshot: Option<&str>,
+    schema: &TableSchema,
+    input: SnowflakeInputRows,
+    chunk_permit: Option<&Arc<crate::budget::MemoryPermit>>,
+    timeout: Duration,
+) -> Result<(), String> {
     let held = batch.get_or_insert_with(|| SnowflakeBatch {
         snapshot: snapshot.map(str::to_owned),
         schema: schema.clone(),
@@ -473,16 +503,15 @@ async fn snowflake_add(
         bytes: 0,
         deadline: Instant::now() + timeout,
     });
-    if held.schema != schema {
+    if held.schema != *schema {
         return Err("Snowflake schema changed inside open batch".into());
     }
-    held.rows.extend(encoded);
-    for r in &run {
-        if r.weight > 0 {
-            *held.per_seq.entry(r.seq).or_insert(0) += r.weight;
-        }
-        held.bytes = held.bytes.saturating_add(r.bytes());
+    if input.weight > 0 {
+        *held.per_seq.entry(input.seq).or_insert(0) += input.weight;
     }
+    let bytes: usize = input.rows.iter().map(SnowflakeRow::staged_bytes).sum();
+    held.bytes = held.bytes.saturating_add(bytes);
+    held.rows.extend(input.rows);
     // A message's rows arrive together: hold its permit once per batch
     if let Some(p) = chunk_permit
         && !held.permits.last().is_some_and(|last| Arc::ptr_eq(last, p))
@@ -617,6 +646,66 @@ mod tests {
         assert_eq!(watermark.get(), 200);
         drop((ack, seqs));
         collector.await.unwrap();
+    }
+
+    #[test]
+    fn inputs_add_converted_bytes_and_their_ack_rows() {
+        let schema = TableSchema {
+            database: "PUBLIC".into(),
+            table: "T".into(),
+            columns: vec![],
+            key_indexes: vec![],
+            relation_oid: 1,
+        };
+        let row = |text: &str| SnowflakeRow {
+            values: vec![crate::snowflake::types::SnowflakeValue::Text(text.into())],
+            key: "k".into(),
+            source_identity: "s".into(),
+            relation_incarnation: 1,
+            load_generation: 0,
+            commit_lsn: 3,
+            record_lsn: 2,
+            row_ordinal: 0,
+            event_id: "e".into(),
+            deleted: false,
+        };
+        let input = |seq, weight, rows: Vec<SnowflakeRow>| SnowflakeInputRows { seq, weight, rows };
+        let mut batch = None;
+        let big = "x".repeat(1 << 16);
+        let append = |batch: &mut Option<SnowflakeBatch>, input| {
+            snowflake_append(batch, None, &schema, input, None, Duration::from_secs(1))
+        };
+        append(&mut batch, input(4, 2, vec![row(&big), row("")])).unwrap();
+        // An input the planner placed no rows for settles none
+        append(&mut batch, input(4, 0, vec![row("")])).unwrap();
+        append(&mut batch, input(5, 1, vec![row("")])).unwrap();
+        let held = batch.as_ref().unwrap();
+        assert_eq!(held.rows.len(), 4);
+        let mut settled: Vec<_> = held.per_seq.iter().map(|(s, n)| (*s, *n)).collect();
+        settled.sort();
+        assert_eq!(settled, [(4, 2), (5, 1)]);
+        assert_eq!(
+            held.bytes,
+            held.rows
+                .iter()
+                .map(SnowflakeRow::staged_bytes)
+                .sum::<usize>()
+        );
+        assert!(held.bytes > 1 << 16);
+
+        let other = TableSchema {
+            table: "U".into(),
+            ..schema.clone()
+        };
+        let err = snowflake_append(
+            &mut batch,
+            None,
+            &other,
+            input(6, 1, vec![]),
+            None,
+            Duration::from_secs(1),
+        );
+        assert!(err.unwrap_err().contains("schema changed"));
     }
 
     #[tokio::test]

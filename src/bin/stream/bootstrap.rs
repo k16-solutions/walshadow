@@ -1378,11 +1378,11 @@ pub(crate) async fn bootstrap_build_mapping(
     mapping.publish(merged_tables).await;
     let dest =
         walshadow::config::DestEmitter::new(Arc::new(emitter_cfg.clone()), Some(config_rx.clone()));
-    if let Some(runtime) = &emitter_cfg.snowflake {
+    if let Some(runtime) = emitter_cfg.snowflake.get() {
         return snowflake::snowflake_build_mapping(
             emitter_cfg,
             catalog,
-            runtime,
+            &runtime,
             dest,
             ddl_cfg,
             mapping,

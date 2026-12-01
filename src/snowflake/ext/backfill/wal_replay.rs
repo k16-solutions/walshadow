@@ -39,34 +39,38 @@ impl WalReplaySink {
         }
         let lsn = input.input.source_lsn;
         let db = input.descriptor.rfn.db_node;
-        let mut patches = Vec::new();
-        let mut permits = Vec::new();
+        let mut patches: Vec<[Vec<(usize, Datum)>; 2]>;
+        let mut permit = None;
         {
             let images = view_heap_record(input.input.record_bytes(), &input.descriptor)
                 .map_err(|e| SinkError::Other(format!("wal_replay: decode at {lsn:#X}: {e}")))?;
-            for h in &images {
-                if h.new.as_ref().is_some_and(|t| t.partial) {
-                    return Err(SinkError::Other(format!(
-                        "wal_replay: partial update at {lsn:#X}"
-                    )));
-                }
-                let sites = external_sites([h.new.as_ref(), h.old.as_ref()]);
-                let mut patch: [Vec<(usize, Datum)>; 2] = Default::default();
-                if !sites.is_empty() {
-                    // Make earlier commits available before resolving values
-                    self.flush_rows().await?;
-                    let (values, leaf) =
-                        detoast_sites(&sites, db, lsn, at.spool, at.ref_maps, &self.resolver)
-                            .await
-                            .map_err(SinkError::from)?;
-                    for (site, v) in sites.iter().zip(values) {
-                        patch[site.image].push((site.idx, v));
-                    }
-                    permits.extend(leaf);
-                }
-                patches.push(patch);
-                self.replay.rows_replayed += 1;
+            if images
+                .iter()
+                .any(|h| h.new.as_ref().is_some_and(|t| t.partial))
+            {
+                return Err(SinkError::Other(format!(
+                    "wal_replay: partial update at {lsn:#X}"
+                )));
             }
+            patches = images.iter().map(|_| Default::default()).collect();
+            // The record ships whole, so its images resolve under one leaf:
+            // a second leaf acquisition would wait on the first. Site image
+            // `2 * i` is image `i`'s new tuple, `2 * i + 1` its old
+            let sites =
+                external_sites(images.iter().flat_map(|h| [h.new.as_ref(), h.old.as_ref()]));
+            if !sites.is_empty() {
+                // Make earlier commits available before resolving values
+                self.flush_rows().await?;
+                let (values, leaf) =
+                    detoast_sites(&sites, db, lsn, at.spool, at.ref_maps, &self.resolver)
+                        .await
+                        .map_err(SinkError::from)?;
+                for (site, v) in sites.iter().zip(values) {
+                    patches[site.image / 2][site.image % 2].push((site.idx, v));
+                }
+                permit = leaf;
+            }
+            self.replay.rows_replayed += images.len() as u64;
         }
         let heap = PendingHeap::of_input(route.clone(), input, patches);
         let rows = heap.planned_rows().map_err(encode_err)?;
@@ -81,8 +85,8 @@ impl WalReplaySink {
             rows,
             records: PendingRows::of_heaps(at.ts, at.lsn, vec![heap]),
         });
-        let ship = !permits.is_empty();
-        for p in permits {
+        let ship = permit.is_some();
+        if let Some(p) = permit {
             crate::budget::absorb_into(&mut staged.permit, p);
         }
         // A held leaf permit ships at once, before another acquisition can

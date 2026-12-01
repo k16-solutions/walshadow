@@ -175,6 +175,72 @@ fn update_keeping_its_key_writes_one_row() {
 }
 
 #[test]
+fn row_ends_follow_each_change() {
+    let d = desc();
+    let s = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
+    let (a, b, c, value) = (
+        build::int8(7),
+        build::int8(8),
+        build::int8(9),
+        build::text("v"),
+    );
+    let update = |old, new| Change {
+        op: HeapOp::Update,
+        new: Some(vec![new, value.view()]),
+        old: Some(vec![old, DatumRef::Null]),
+        record_lsn: 2,
+        commit_lsn: 3,
+        ordinal: 0,
+    };
+    // A moved key writes two rows, a kept key one
+    let changes = [
+        insert(vec![a.view(), value.view()]),
+        update(a.view(), b.view()),
+        update(b.view(), b.view()),
+        insert(vec![c.view(), value.view()]),
+    ];
+    let (rows, ends) =
+        futures::executor::block_on(change_rows_ending(&s, &d, &changes, lineage(), None)).unwrap();
+    assert_eq!(ends, [1, 3, 4, 5]);
+    assert_eq!(rows.len(), 5);
+    assert!(rows[1].deleted);
+}
+
+#[test]
+fn staged_bytes_count_converted_values() {
+    let row = |values| SnowflakeRow {
+        values,
+        key: "k".into(),
+        source_identity: "s".into(),
+        relation_incarnation: 1,
+        load_generation: 0,
+        commit_lsn: 3,
+        record_lsn: 2,
+        row_ordinal: 0,
+        event_id: "e".into(),
+        deleted: false,
+    };
+    let base = row(vec![]).staged_bytes();
+    let values = vec![
+        SnowflakeValue::Null,
+        SnowflakeValue::Boolean(true),
+        SnowflakeValue::Float(0.5),
+        SnowflakeValue::Binary(vec![0; 10]),
+        SnowflakeValue::Number("123".into()),
+        SnowflakeValue::Text("four".into()),
+        SnowflakeValue::Date("2026-12-01".into()),
+        SnowflakeValue::Time("12:00:00".into()),
+        SnowflakeValue::TimestampNtz("x".into()),
+        SnowflakeValue::TimestampTz("yz".into()),
+    ];
+    // Binary stages as hex, at twice its bytes
+    assert_eq!(
+        row(values).staged_bytes() - base,
+        1 + 24 + 20 + 3 + 4 + 10 + 8 + 1 + 2
+    );
+}
+
+#[test]
 fn delete_tombstones_its_old_image() {
     let d = desc();
     let s = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();

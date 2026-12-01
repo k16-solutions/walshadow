@@ -1185,7 +1185,8 @@ impl ToastResolver {
     /// Disabled mode keeps no store, other modes use the destination's mirror
     pub fn from_config(dest: Arc<crate::config::DestEmitter>, stats: Arc<EmitterStats>) -> Self {
         let emitter = dest.current();
-        let store: Option<Arc<dyn ChunkStore>> = match (emitter.toast.mode, &emitter.snowflake) {
+        let store: Option<Arc<dyn ChunkStore>> = match (emitter.toast.mode, emitter.snowflake.get())
+        {
             (ToastMode::Disabled, _) => None,
             (_, Some(snowflake)) => Some(Arc::new(snowflake.state.toast_store())),
             (_, None) => Some(Arc::new(ClickHouseChunkStore::new(dest))),

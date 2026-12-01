@@ -15,7 +15,7 @@ code:
 | Feature | Directory | What it holds |
 |---------|-----------|---------------|
 | Snowflake destination | `src/snowflake/` | Delivery, staging, durable state, recovery, destination selection (`snowflake::config`); the Snowflake branches of the tail, planner, WAL replay, DDL, COPY loads, pending visibility, snapshot generations and greenfield bootstrap |
-| Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
+| Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`) and the config checks behind them (`tenant::check`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
 | Standby reads | `src/standby/` | Bulk loads read from a standby (`[source] replica_host`): the backup window's WAL leg and standby COPY reads |
 
 Two pieces in `src/tenant/` apply to every opt-in, not only to tenants:
@@ -123,6 +123,14 @@ with `use super::*;` and can hold:
   makes 13 test files conflict on the next sync.
 - **New struct fields on upstream types** are a hook too. Put them at the end of
   the struct. Where it reads cleanly, group several in one fork-owned struct.
+- **Keep `ci/module_cycles.awk` passing.** Upstream's lint rejects cycles
+  between `src/` files, and fork files count. A file depends on what it names
+  through a path, not on methods it calls. So a low-layer upstream type that
+  carries a fork object can't name the object's type:
+  `EmitterConfig.snowflake` holds the runtime as `snowflake::slot::RuntimeSlot`,
+  typed by an `impl` in `snowflake::runtime`. An upstream file that calls fork
+  code built on it calls methods: `ops::control` runs the tenant verbs as
+  `SharedCtx` methods that `tenant::ctl` defines.
 
 ## Integration tests
 

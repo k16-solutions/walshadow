@@ -529,7 +529,7 @@ pub(crate) async fn build_emitter_config(
         cfg.row_budget = snowflake.batch_rows;
         cfg.byte_budget = snowflake.batch_bytes;
         cfg.flush_timeout = std::time::Duration::from_millis(snowflake.flush_interval_ms);
-        cfg.snowflake = Some(
+        cfg.snowflake = walshadow::snowflake::slot::RuntimeSlot::of(
             walshadow::snowflake::runtime::SnowflakeRuntime::open(snowflake, sysid, dbname).await?,
         );
     }

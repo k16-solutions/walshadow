@@ -11,6 +11,7 @@ pub mod generation;
 pub mod http;
 pub mod prewarm;
 pub mod runtime;
+pub mod slot;
 pub mod sql;
 pub mod stage;
 pub mod state;
