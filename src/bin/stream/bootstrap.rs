@@ -854,6 +854,13 @@ pub(crate) async fn run_bootstrap(
                 timeline: outcome.start.timeline,
                 deferred_spools,
                 handback_spools,
+                // k16 fork: what this extraction loaded, for a resumed attempt
+                walked: Some(
+                    loaded_rels
+                        .iter()
+                        .map(|r| (r.namespace.to_string(), r.name.to_string()))
+                        .collect(),
+                ),
             }
             .write(&shadow_data_dir)
             .await
@@ -1219,6 +1226,13 @@ pub(crate) async fn run_bootstrap(
             .context(format!("bootstrap: chmod 0700 {dir}"))?;
     }
 
+    // k16 fork: a resumed attempt skipped the walk, so it records the loads
+    // its extraction made. The config may have changed since; tables it
+    // added load after bootstrap instead
+    let loaded_rels = match &resume {
+        Some(done) => done.loaded(loaded_rels),
+        None => loaded_rels,
+    };
     let ledger_mode = if plan.mode == BootstrapMode::ObjectStore {
         InitialLoadMode::ObjectStore
     } else {

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::ch_emitter::BootstrapMode;
+use crate::schema::RelName;
 use crate::visibility_pending::PendingRecorded;
 
 pub const MARKER_FILENAME: &str = "walshadow_bootstrap.incomplete";
@@ -43,6 +44,10 @@ pub struct ExtractedCheckpoint {
     pub deferred_spools: Vec<SpooledRecords>,
     #[serde(default)]
     pub handback_spools: Vec<SpooledRecords>,
+    /// k16 fork: tables the extraction walked, as (namespace, name). Absent
+    /// from checkpoints written before the field
+    #[serde(default)]
+    pub walked: Option<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -58,6 +63,16 @@ impl SpooledRecords {
 }
 
 impl ExtractedCheckpoint {
+    /// k16 fork: loads an attempt resuming this extraction records. It walked
+    /// no table its own config left out, so `configured` counts only for a
+    /// checkpoint that predates the record
+    pub fn loaded(&self, configured: Vec<RelName>) -> Vec<RelName> {
+        match &self.walked {
+            Some(walked) => walked.iter().map(|(ns, n)| RelName::new(ns, n)).collect(),
+            None => configured,
+        }
+    }
+
     pub fn read(dir: &Path) -> Result<Option<Self>> {
         let path = dir.join(EXTRACTED_FILENAME);
         let raw = match std::fs::read_to_string(&path) {
@@ -372,6 +387,7 @@ mod tests {
             timeline: 1,
             deferred_spools: Vec::new(),
             handback_spools: Vec::new(),
+            walked: None,
         }
         .write(dir)
         .await
@@ -611,7 +627,33 @@ mod tests {
             timeline: 1,
             deferred_spools: Vec::new(),
             handback_spools: spools,
+            walked: None,
         }
+    }
+
+    /// A resumed attempt records the loads its extraction made, not the ones
+    /// its own config would walk
+    #[tokio::test]
+    async fn resumed_extraction_records_the_tables_it_walked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let configured = vec![RelName::new("public", "a"), RelName::new("public", "b")];
+        let mut done = extracted(vec![SpooledRecords {
+            path: dir.join("handback.bin"),
+            records: 3,
+        }]);
+        done.walked = Some(vec![("public".into(), "a".into())]);
+        done.write(dir).await.unwrap();
+        let read = ExtractedCheckpoint::read(dir).unwrap().unwrap();
+        assert_eq!(read, done);
+        assert_eq!(
+            read.loaded(configured.clone()),
+            [RelName::new("public", "a")]
+        );
+        // A checkpoint from before the record keeps the configured set
+        let old = "backup_name = 'b'\nstart_lsn = 1\nend_lsn = 2\ntimeline = 1\n";
+        let old: ExtractedCheckpoint = toml::from_str(old).unwrap();
+        assert_eq!(old.loaded(configured.clone()), configured);
     }
 
     #[tokio::test]
