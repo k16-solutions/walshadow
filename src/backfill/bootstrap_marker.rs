@@ -40,6 +40,8 @@ pub struct ExtractedCheckpoint {
     pub start_lsn: u64,
     pub end_lsn: u64,
     pub timeline: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toastdb: Option<ToastdbExtracted>,
     #[serde(default)]
     pub deferred_spools: Vec<SpooledRecords>,
     #[serde(default)]
@@ -48,6 +50,13 @@ pub struct ExtractedCheckpoint {
     /// from checkpoints written before the field
     #[serde(default)]
     pub walked: Option<Vec<(String, String)>>,
+}
+
+/// Local TOAST store an extraction filled and the log length it synced
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToastdbExtracted {
+    pub store: u64,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -385,6 +394,7 @@ mod tests {
             start_lsn: 0x100,
             end_lsn: 0x200,
             timeline: 1,
+            toastdb: None,
             deferred_spools: Vec::new(),
             handback_spools: Vec::new(),
             walked: None,
@@ -625,6 +635,7 @@ mod tests {
             start_lsn: 0x100,
             end_lsn: 0x200,
             timeline: 1,
+            toastdb: None,
             deferred_spools: Vec::new(),
             handback_spools: spools,
             walked: None,

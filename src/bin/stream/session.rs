@@ -17,7 +17,7 @@ use walshadow::config::{CliOverrides, ConfigResolver};
 #[cfg(feature = "test-support")]
 use walshadow::crash_test;
 use walshadow::emit::stats::EmitterStats;
-use walshadow::emitter_config::{EmitterConfig, SourceConn};
+use walshadow::emitter_config::{EmitterConfig, SourceConn, ToastMode};
 use walshadow::manifest;
 use walshadow::metrics::{MetricsRegistry, RateEstimator};
 use walshadow::pg::socket_conninfo;
@@ -60,8 +60,8 @@ use crate::source_db::{ATTACH_MARKER, list_databases};
 use crate::source_recovery::{
     BARRIER_LOG_INTERVAL, PROMOTION_POLL, PauseState, PromotionGate, ReconnectBackoff, ResumePoint,
     SOURCE_SWAP_RETRY, SourceModeStats, SourcePath, SourceRecovery, commit_fork_resume,
-    connect_source_waiting, promotion_gate, resume_manifest, resume_source_feed, stream_branch,
-    stream_error_kind, swap_reason,
+    connect_source_waiting, persist_resume, promotion_gate, resume_manifest, resume_source_feed,
+    stream_branch, stream_error_kind, swap_reason,
 };
 use crate::tenant;
 
@@ -337,6 +337,17 @@ async fn session_body(
             "following several source databases",
         );
     }
+    // One toastdb handle spans bootstrap and streaming, so its index loads once
+    let toastdb = ch_config
+        .as_ref()
+        .map(|cfg| walshadow::toastdb::migration::open_session(&cfg.toast))
+        .transpose()
+        .context("open toastdb")?
+        .flatten();
+    // A migration fills the store without serving reads from it
+    let toastdb_serves = ch_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.toast.mode == ToastMode::Local);
     // Before anything dials CH naming that database in its handshake — the
     // bootstrap insert tail is first, and its failure there reads as a
     // bootstrap fault rather than a missing destination
@@ -623,6 +634,21 @@ async fn session_body(
         live_begin,
         args.ignore_cursor,
     )?;
+    let resume_source = manifest::SourceIdentity {
+        system_id: live_identity.system_id,
+        timeline: start_timeline,
+        timeline_begin: Pos::new(history.begin_of(start_timeline).unwrap_or(0)),
+    };
+    if let Some(db) = &toastdb {
+        if toastdb_serves {
+            db.check_resume(&resume_source, aligned)
+                .context("check whether toastdb can resume at the restart position")?;
+        } else {
+            db.recover_migration(&resume_source, aligned)
+                .await
+                .context("recover the toastdb migration at the restart position")?;
+        }
+    }
     if start_timeline != ident.timeline {
         tracing::info!(
             target: "walshadow",
@@ -773,11 +799,7 @@ async fn session_body(
                 ..manifest::FloorInputs::default()
             }
             .floor(),
-            source: manifest::SourceIdentity {
-                system_id: live_identity.system_id,
-                timeline: start_timeline,
-                timeline_begin: Pos::new(history.begin_of(start_timeline).unwrap_or(0)),
-            },
+            source: resume_source.clone(),
             wal: manifest::WalBranch {
                 stream_timeline: start_timeline,
             },
@@ -790,6 +812,12 @@ async fn session_body(
                 shadow_flush: Pos::new(end_lsn),
             },
         };
+        if let Some(db) = &toastdb
+            && toastdb_serves
+        {
+            db.check_resume(&initial.source, initial.floor)
+                .context("validate toastdb before writing initial resume manifest")?;
+        }
         manifest::write(&args.spill_dir, &initial)
             .await
             .context("write initial resume manifest after bootstrap")?;
@@ -946,6 +974,7 @@ async fn session_body(
                 ),
                 io: io.clone(),
                 metrics: metrics.clone(),
+                toastdb: toastdb.clone().map(|db| (db, resume_source.clone())),
             };
             let (mut t, sink) = tenant::open_tenant(boot, Some(&mut tasks)).await?;
             // SIGHUP and `ctl reload` republish every database's scope
@@ -1084,6 +1113,9 @@ async fn session_body(
     // Pruners' floor for the crossing commit; each tenant's descriptor-log
     // GC follows the floors the pump publishes to it
     let gc_floor = Monotone::<Floor>::default();
+    if let Some(db) = &toastdb {
+        tasks.spawn("toastdb release", db.clone().release_on(gc_floor.watch()));
+    }
     let mut chunk_buf = Vec::with_capacity(64 * 1024);
 
     // Metrics endpoint + control socket + SIGHUP are process-lifetime (bound in
@@ -1686,7 +1718,7 @@ async fn session_body(
             let pin = stream.filter_mut().horizon_pin_mut();
             horizon_saved = pin.map(|p| p.advance(cur.floor.get()));
             cur.horizon_xmin = horizon_saved;
-            let persisted = manifest::write(&args.spill_dir, &cur)
+            let persisted = persist_resume(&args.spill_dir, &cur, toastdb.as_ref())
                 .await
                 .context("write resume manifest")?;
             #[cfg(feature = "test-support")]
@@ -2059,7 +2091,12 @@ async fn session_body(
                     .chain(tenants.iter().filter_map(tenant::Tenant::gc_floor))
                     .collect();
                 let commit = async |resume: walshadow::transition::ForkResume| {
-                    commit_fork_resume(
+                    for t in &tenants {
+                        t.mirror_resolver.flush_mirror().await.with_context(|| {
+                            format!("tenant {}: flush TOAST mirror at timeline fork", t.id)
+                        })?;
+                    }
+                    let persisted = commit_fork_resume(
                         &args.spill_dir,
                         &live_identity,
                         resume,
@@ -2073,10 +2110,16 @@ async fn session_body(
                             shadow_flush: shadow_flush_lsn.get(),
                         },
                         horizon_saved,
-                        &resume_floor,
-                        &gc_floors,
+                        resume_floor.get(),
+                        toastdb.as_ref(),
                     )
-                    .await
+                    .await?;
+                    // Descendant floor starts new position space
+                    resume_floor.rebase(persisted);
+                    for gc_floor in &gc_floors {
+                        gc_floor.rebase(persisted);
+                    }
+                    Ok(())
                 };
                 match switchover
                     .cross(
@@ -2428,7 +2471,12 @@ async fn session_body(
     }
     let shadow_replay = shadow_replay_lsn.get();
     let durable = durable_lsn.get();
-    manifest::write(
+    if let Some(db) = &toastdb {
+        db.checkpoint()
+            .await
+            .context("checkpoint toastdb on shutdown")?;
+    }
+    persist_resume(
         &args.spill_dir,
         &resume_manifest(
             &history,
@@ -2446,6 +2494,7 @@ async fn session_body(
             },
             horizon_saved,
         ),
+        toastdb.as_ref(),
     )
     .await
     .context("write shutdown resume manifest")?;

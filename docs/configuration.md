@@ -217,7 +217,9 @@ Tune chunk-store buffering independently of inserter count, restart daemon to ap
 
 | `[toast]` setting | Default | Effect |
 |---|---:|---|
-| `mode` | `clickhouse` | Choose `clickhouse`, `shadow`, or `disabled` storage for external values |
+| `mode` | `clickhouse` | Choose `clickhouse`, `local`, `shadow`, or `disabled` storage for external values |
+| `new_mode` | unset | Under `shadow` or `clickhouse`, set `local` to fill the local store while the old mode serves reads |
+| `local_dir` | `<spill-dir>/toast` | Directory holding the `local` store |
 | `put_batch_rows` | 65,536 | Seal chunk INSERT after this many rows |
 | `put_batch_bytes` | 67,108,864 | Seal chunk INSERT after this many body bytes |
 | `connections` | `ch.inserter_pool_size` | Limit concurrent chunk-store connections |
@@ -243,6 +245,11 @@ The three buffering settings require positive integers.
 
 Read-ahead overlaps external-value reads and decoding with WAL processing.
 It allows one concurrent read per bridge worker and up to 4096 queued requests.
+In `shadow` mode, queued reads of one TOAST relation share a round trip, up to
+256 values or 64 MiB each, and up to 65,536 requests queue.
+A shared round trip carries only reads the shadow has already replayed past; a
+read ahead of replay goes alone.
+A row planned while its read is still queued fetches the value itself.
 Set `[toast] read_ahead = false` to disable it.
 
 Read-ahead shares `[memory] resident_payload_max` with foreground processing.
@@ -259,6 +266,32 @@ Fetch counters include reads started early.
 `mode = "clickhouse"` stores large values in ClickHouse. This is default and
 keeps value history outside shadow PostgreSQL
 
+`mode = "local"` keeps the same chunk history in an append-only log under
+`local_dir` walshadow owns. Reads are local lookups, chunks arrive from decoded
+WAL and bootstrap like the ClickHouse mirror, and versions a newer one replaced
+drop once the persisted floor passes it. Startup refuses a store whose
+coverage does not reach the resume position, so restore it together with
+`--spill-dir`. Losing the directory loses values, so recovery needs a fresh
+bootstrap. Buffering settings above apply, except
+`connections`
+
+#### Migrate from ClickHouse to local
+
+1. Set `new_mode = "local"` beside `mode = "clickhouse"` and restart. The
+   mirror keeps serving reads and taking chunks. Every commit from the
+   resumed floor on also writes its chunks to the local store, and walshadow
+   copies every mirror row into it
+2. Wait for log line `local TOAST store caught up`, which follows the copy
+3. Set `mode = "local"`, remove `new_mode` and restart. Boot refuses a store
+   that never caught up
+
+The local store holds what the mirror held, so a version a merge already
+collapsed stays lost. In `local` mode walshadow neither reads nor writes
+mirror tables `pg_toast_<database oid>_<toast oid>`, so drop them after
+step 3. Restarting in plain `clickhouse` mode before step 3 discards the
+local store, so a later migration starts over. A fresh bootstrap restarts it
+too
+
 `mode = "disabled"` keeps no value store and writes no chunks. A value can
 still be restored when its chunks appear in the same transaction's WAL.
 Otherwise, it becomes NULL, or the column type's default when target is not
@@ -266,8 +299,9 @@ Nullable, and increments `toast_values_filled_default`. Bootstrap skips TOAST
 relations, so existing external values load as NULL. Use this when ClickHouse
 does not need large values and their storage cost is not justified
 
-`mode = "shadow"` stores large values in shadow PostgreSQL instead of
-ClickHouse. Choose it only when limits below are acceptable
+`mode = "shadow"` is deprecated. Use `mode = "local"` to keep large values on
+local disk. Existing deployments can [migrate to local](#migrate-from-shadow-to-local)
+without a fresh bootstrap
 
 **Costs and constraints:**
 
@@ -287,10 +321,25 @@ ClickHouse. Choose it only when limits below are acceptable
   `SELECT age(xmin) FROM pg_replication_slots` against
   `autovacuum_freeze_max_age`. Setting it `false` releases xmin slot holds
 - Buffering settings above have no effect because this mode writes no chunks
-- Changing mode requires a fresh bootstrap
+- Changing mode requires a fresh bootstrap, except the migration to `local`
+  below
 
-See [limitations](limitations.md#shadow-value-mode) before enabling
-this mode
+#### Migrate from shadow to local
+
+1. Set `new_mode = "local"` beside `mode = "shadow"` and restart. Shadow keeps
+   serving reads. Every commit from the resumed floor on writes its chunks to
+   the local store, and walshadow copies each source TOAST heap shadow holds
+   into it, which needs the same source grants as a COPY load
+2. Wait for log line `local TOAST store caught up`. It follows once the
+   resolved floor passes the source position after the last copy
+3. Set `mode = "local"`, remove `new_mode` and restart. Boot refuses a store
+   that never caught up
+
+The switch is one-way: in `local` mode shadow stops replaying TOAST heaps.
+Restarting in plain `shadow` mode before step 3 discards the local store, so
+a later migration starts over. A fresh bootstrap restarts it too
+
+See [shadow value mode limitations](limitations.md#shadow-value-mode)
 
 ### Value size cap
 
@@ -561,8 +610,8 @@ longer hold the same rows. Chunk predicates need a TID range scan; leave
 
 COPY rows arrive detoasted, but later updates that leave a large value
 unchanged carry its TOAST pointer, which resolves only from the chunk mirror.
-In `clickhouse` value mode a COPY load therefore first copies the table's TOAST
-heap into the mirror at `_lsn = S`. For a selection applied live, streaming
+In `clickhouse` and `local` value modes a COPY load therefore first copies the
+table's TOAST heap into the mirror at `_lsn = S`. For a selection applied live, streaming
 waits at the selection point until that copy finishes, so size maintenance
 windows for large TOAST heaps. A load falling back from `base_backup` or
 `object_store` copies it once COPY starts, after streaming has moved on;

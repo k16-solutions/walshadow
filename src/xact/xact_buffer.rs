@@ -220,8 +220,8 @@ fn input_heaps(
 /// past it spool to disk (`toastbody-*`), refs stay resident
 pub const TOAST_BODY_SPOOL_MEM_MAX: usize = 16 << 20;
 
-/// Resident approximation per indexed chunk: one `ValueRef`/tail entry or
-/// one row ref, container overhead included
+/// Resident approximation per ref entry: one `ValueRef`, tail entry or row
+/// ref, container overhead included
 const CHUNK_REF_META: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -1835,16 +1835,17 @@ impl MergedDrain {
             self.row_gauge.add(CHUNK_REF_META);
             self.rows.push(ToastRowRef::with_body(&c, body.clone()));
         }
-        self.chunk_bytes += mem_len + CHUNK_REF_META;
-        self.chunk_gauge.add(mem_len + CHUNK_REF_META);
-        match self.chunks.entry((c.toast_relid, c.value_id)) {
-            Entry::Occupied(mut o) => {
-                o.get_mut().push(c.chunk_seq, body);
-            }
+        let added = match self.chunks.entry((c.toast_relid, c.value_id)) {
+            Entry::Occupied(mut o) => o.get_mut().push(c.chunk_seq, body),
             Entry::Vacant(v) => {
                 v.insert(ValueRef::new(c.chunk_seq, body));
+                true
             }
-        }
+        };
+        // A run extension grows no entry
+        let meta = if added { CHUNK_REF_META } else { 0 };
+        self.chunk_bytes += mem_len + meta;
+        self.chunk_gauge.add(mem_len + meta);
         Ok(())
     }
 
@@ -2251,28 +2252,6 @@ pub struct CommittedDrain {
     generations: Vec<Arc<ChunkGeneration>>,
 }
 
-/// k16 fork: admission for a sealed chunk generation. A drain holds every
-/// generation it sealed until it finishes, and `build_budget`'s drain floor
-/// reserves room only for the body-spool cap. Bodies stay under that cap
-/// cumulatively; ref metadata grows with the chunk count. Reserve admission
-/// up to the cap across the drain's generations and meter the rest as
-/// overshoot, so a TOAST-heavy transaction never waits for units it holds
-/// itself
-async fn admit_generation<E>(
-    sealed: &ChunkGeneration,
-    held: &[Arc<ChunkGeneration>],
-    body_mem_max: usize,
-    admit: impl AsyncFnOnce(usize) -> std::result::Result<Option<crate::budget::MemoryPermit>, E>,
-) -> std::result::Result<Option<crate::budget::MemoryPermit>, E> {
-    let resident = sealed.resident_bytes();
-    let held: usize = held.iter().map(|g| g.resident_bytes()).sum();
-    let mut permit = admit(resident.min(body_mem_max.saturating_sub(held))).await?;
-    if let Some(p) = permit.as_mut() {
-        p.settle(resident as u64);
-    }
-    Ok(permit)
-}
-
 /// Next slice of a merged drain, see [`CommittedDrain::next_batch_admitting`]
 async fn next_merged<E: From<XactBufferError>>(
     m: &mut MergedDrain,
@@ -2308,7 +2287,14 @@ async fn next_merged<E: From<XactBufferError>>(
     let sealed_empty = sealed.map.is_empty();
     let new_rows = m.take_rows();
     if !sealed_empty {
-        sealed._permit = admit_generation(&sealed, generations, m.body_mem_max, admit).await?;
+        let bytes = sealed.resident_bytes();
+        // Waiting could need units this drain's earlier generations hold
+        let held = generations.iter().find_map(|g| g._permit.as_ref());
+        sealed._permit = if let Some(held) = held {
+            Some(held.admit_beside(bytes))
+        } else {
+            admit(bytes).await?
+        };
         generations.push(Arc::new(sealed));
     }
     if heaps.is_empty() && ordered_events.is_empty() && sealed_empty && new_rows.is_empty() {
@@ -2317,7 +2303,13 @@ async fn next_merged<E: From<XactBufferError>>(
     Ok(Some(DrainedBatch {
         heaps,
         ordered_events,
-        chunks: generations.clone(),
+        // Final slice hands over the drain's generations, so execution never
+        // waits on units they hold
+        chunks: if is_final {
+            std::mem::take(generations)
+        } else {
+            generations.clone()
+        },
         new_rows,
         truncate_rows,
         is_final,
@@ -2353,7 +2345,8 @@ impl CommittedDrain {
         .await
     }
 
-    /// [`Self::next_batch`] with caller admitting a sealed chunk generation.
+    /// [`Self::next_batch`] with caller admitting sealed chunk generations
+    /// until one holds a permit; later ones admit beside it without waiting.
     /// Caller holding admission permits must release them before waiting,
     /// else a request its own permits block never returns
     pub async fn next_batch_admitting<E: From<XactBufferError>>(
@@ -2624,7 +2617,7 @@ pub(crate) enum MissPolicy {
 
 impl MissPolicy {
     pub(crate) fn bootstrap(resolver: &ToastResolver) -> Self {
-        if resolver.stores_chunks() {
+        if resolver.reads_own_chunks() {
             Self::BootstrapOwned
         } else {
             Self::BootstrapReadOnly
@@ -3686,6 +3679,7 @@ pub(crate) mod raw_fixtures {
                 type_align: b'i',
                 type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             }],
         })
     }
@@ -4317,6 +4311,7 @@ mod tests {
                     type_align: b'i',
                     type_storage: b'p',
                     missing_default: None,
+                    domain_elem: None,
                 },
                 RelAttr {
                     attnum: 2,
@@ -4331,6 +4326,7 @@ mod tests {
                     type_align: b'i',
                     type_storage: b'p',
                     missing_default: None,
+                    domain_elem: None,
                 },
                 RelAttr {
                     attnum: 3,
@@ -4345,6 +4341,7 @@ mod tests {
                     type_align: b'i',
                     type_storage: b'x',
                     missing_default: None,
+                    domain_elem: None,
                 },
             ],
         };
@@ -4420,6 +4417,7 @@ mod tests {
                 type_align: b'i',
                 type_storage: b'x',
                 missing_default: None,
+                domain_elem: None,
             }],
         }
     }
@@ -6623,19 +6621,6 @@ mod tests {
             .drain_committed(StashResolved::nothing_stashed(9), 0, 0x9000, &[], true)
             .await
             .unwrap();
-        let budget = crate::budget::MemoryBudget::new(1 << 20);
-        let mut asked = Vec::new();
-        let batch = drain
-            .next_batch_admitting(2, usize::MAX, async |bytes| {
-                asked.push(bytes);
-                Ok::<_, XactBufferError>(Some(budget.admit(bytes).await))
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(batch.chunks.len(), 1);
-        assert_eq!(asked, [2 * (512 + CHUNK_REF_META)]);
-        assert_eq!(budget.resident_bytes(), asked[0] as u64);
         let err = drain
             .next_batch_admitting(2, usize::MAX, async |_| {
                 Err(SinkError::Other("pool closed".into()))
@@ -6644,21 +6629,30 @@ mod tests {
             .err()
             .expect("admission error ignored");
         assert!(matches!(err, SinkError::Other(m) if m == "pool closed"));
+        let budget = crate::budget::MemoryBudget::new(1 << 20);
+        let mut asked = Vec::new();
+        let batch = drain
+            .next_batch_admitting(2, usize::MAX, async |bytes| {
+                asked.push(bytes);
+                Ok::<_, SinkError>(Some(budget.admit(bytes).await))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.chunks.len(), 1);
+        assert_eq!(asked, [2 * (512 + CHUNK_REF_META)]);
+        assert_eq!(budget.resident_bytes(), asked[0] as u64);
     }
 
-    /// k16 fork: sealed generations reserve admission only up to the body
-    /// cap the drain floor budgets for, and meter ref metadata past it as
-    /// overshoot. A drain whose generations outgrow admission finishes
-    /// instead of waiting for units it holds itself
+    /// Generations past the pool admit beside the drain's own permits
+    /// instead of waiting on them, and the final slice takes them so
+    /// execution never waits on units the drain holds
     #[tokio::test(flavor = "current_thread")]
-    async fn drain_generations_reserve_at_most_the_body_cap() {
+    async fn drain_never_waits_on_its_own_generations() {
         let tmp = tempdir().unwrap();
-        let mut c = cfg(tmp.path().to_path_buf());
-        c.toast_body_mem_max = 512;
-        let mut b = XactBuffer::new(c).unwrap();
-        let n = 8u32;
-        let body = [7u8; 64];
-        for i in 0..n {
+        let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
+        let body = [7u8; 512];
+        for i in 0..8u32 {
             let lsn = 100 + 2 * u64::from(i);
             b.on_toast_chunk(chunk(50 + i, 0, lsn, &body), 9)
                 .await
@@ -6669,33 +6663,56 @@ mod tests {
             .drain_committed(StashResolved::nothing_stashed(9), 0, 0x9000, &[], true)
             .await
             .unwrap();
-        // Room for the body cap's reservations, not for all eight generations
-        let budget = crate::budget::MemoryBudget::new(1024);
-        let mut asked = Vec::new();
-        let mut held = Vec::new();
-        loop {
-            let pull = drain.next_batch_admitting(1, usize::MAX, async |bytes| {
-                asked.push(bytes);
-                Ok::<_, XactBufferError>(Some(budget.admit(bytes).await))
-            });
-            let batch = tokio::time::timeout(std::time::Duration::from_secs(5), pull)
-                .await
-                .expect("drain waited for units its own generations hold")
-                .unwrap();
-            let Some(batch) = batch else { break };
+        let budget = crate::budget::MemoryBudget::new(4096);
+        let mut last = None;
+        while let Some(batch) = drain
+            .next_batch(2, usize::MAX, Some(&budget))
+            .await
+            .unwrap()
+        {
             let is_final = batch.is_final;
-            held.push(batch);
+            last = Some(batch);
             if is_final {
                 break;
             }
         }
-        let total = u64::from(n) * (64 + CHUNK_REF_META as u64);
-        assert_eq!(asked.len(), n as usize, "one generation per slice");
-        assert_eq!(asked.iter().sum::<usize>(), 512, "{asked:?}");
-        assert_eq!(budget.resident_bytes(), total, "overshoot still meters");
+        let last = last.unwrap();
+        assert_eq!(last.chunks.len(), 4);
+        assert_eq!(budget.resident_bytes(), 8 * (512 + CHUNK_REF_META) as u64);
+        assert!(budget.overshoots_total() > 0);
+        drop(last);
+        assert_eq!(budget.resident_bytes(), 0, "drain kept no generation");
         drain.finish().await.unwrap();
-        held.clear();
-        assert_eq!(budget.resident_bytes(), 0);
+    }
+
+    /// A spooled value's dense chunk run is one entry, charged once
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_charges_spooled_run_as_one_entry() {
+        let tmp = tempdir().unwrap();
+        let mut c = cfg(tmp.path().to_path_buf());
+        c.toast_body_mem_max = 0;
+        let mut b = XactBuffer::new(c).unwrap();
+        let body = [7u8; 512];
+        for seq in 0..4u32 {
+            b.on_toast_chunk(chunk(50, seq, 100 + u64::from(seq), &body), 9)
+                .await
+                .unwrap();
+        }
+        b.on_heap(heap_with_value(9, 110, 16)).await.unwrap();
+        let mut drain = b
+            .drain_committed(StashResolved::nothing_stashed(9), 0, 0x9000, &[], true)
+            .await
+            .unwrap();
+        let batch = drain
+            .next_batch(usize::MAX, usize::MAX, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let v = batch.chunks[0].get(&(16400, 50)).unwrap();
+        assert_eq!((v.run_chunks, v.tail.len()), (4, 0));
+        assert_eq!(b.drain_chunk_resident_bytes(), CHUNK_REF_META as u64);
+        drop(batch);
+        drain.finish().await.unwrap();
     }
 
     fn toastbody_files(dir: &std::path::Path) -> Vec<String> {

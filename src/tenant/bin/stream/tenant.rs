@@ -29,6 +29,7 @@ use walshadow::emit::pipeline::fatal::Fatal;
 use walshadow::emit::stats::EmitterStats;
 use walshadow::emitter_config::{EmitterConfig, SourceConn};
 use walshadow::filter::shadow_relations::ShadowHeld;
+use walshadow::manifest::SourceIdentity;
 use walshadow::pg::socket_conninfo;
 use walshadow::pipeline::ack::AckSnapshot;
 use walshadow::pipeline::{PipelineConfig, PipelineHandle, TailKind};
@@ -40,6 +41,7 @@ use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
 use walshadow::tenant::LEGACY_TENANT;
 use walshadow::timeline::TimelineHistory;
+use walshadow::toastdb::ToastDb;
 use walshadow::wal_stream::WalStream;
 use walshadow::xact_buffer::{BufferingDecoderSink, SubxactTracker, XactBuffer, XactBufferConfig};
 
@@ -114,6 +116,9 @@ pub(crate) struct TenantBoot<'a> {
     pub io: tokio_util::task::TaskTracker,
     /// Registry the boundary gate publishes stalls to while the pump is parked
     pub metrics: walshadow::metrics::MetricsRegistry,
+    /// Local TOAST store the session opened and the branch it resumed from,
+    /// single-database layout only
+    pub toastdb: Option<(ToastDb, SourceIdentity)>,
 }
 
 /// Session parts every tenant shares, cloned into each [`TenantBoot`]
@@ -191,6 +196,7 @@ impl SessionShared {
             pending: PendingDatabases::default(),
             io: self.io.clone(),
             metrics: self.metrics.clone(),
+            toastdb: None,
         }
     }
 
@@ -443,6 +449,7 @@ pub(crate) async fn open_tenant(
         pending,
         io,
         metrics,
+        toastdb,
     } = boot;
     let mut tasks = tasks;
     tokio::fs::create_dir_all(&dir)
@@ -543,7 +550,8 @@ pub(crate) async fn open_tenant(
                 .map(|conn| (conn.oid, conn.bridge.clone()))
                 .collect(),
         )
-        .with_xid_ceiling(xid_ceiling),
+        .with_xid_ceiling(xid_ceiling)
+        .with_replay_wake(shadow_state.lock().await.applied()),
     ));
 
     // Cursor records completed drains atomically; replay WAL to rebuild
@@ -682,6 +690,49 @@ pub(crate) async fn open_tenant(
         let pipeline_budget =
             walshadow::pipeline::build_budget(&emitter_cfg, emitter_cfg.decoder_pool_size)
                 .map_err(|e| anyhow::anyhow!("memory budget: {e}"))?;
+        if let Some((store, resume_source)) = toastdb
+            && emitter_cfg.toast.migrates_to_local()
+        {
+            use walshadow::backfill::toast_migration::{Migration, Seed, SeedDatabase};
+            let seed = if emitter_cfg.toast.mode.is_shadow() {
+                Seed::Shadow {
+                    databases: db_conns
+                        .iter()
+                        .map(|conn| {
+                            let mut source = source_conn.to_pg_config();
+                            source.database = conn.name.clone();
+                            SeedDatabase {
+                                oid: conn.oid,
+                                source,
+                            }
+                        })
+                        .collect(),
+                    held: shadow_toast_held
+                        .clone()
+                        .context("toast migration needs shadow replay eligibility")?,
+                }
+            } else {
+                // Same destination the pipeline's mirror store writes
+                let primary = db_conns[primary].emitter.clone();
+                let dest = walshadow::config::DestEmitter::new(
+                    Arc::new(primary.expect("destination present")),
+                    None,
+                );
+                Seed::Clickhouse(walshadow::toast::ClickHouseChunkStore::new(dest))
+            };
+            let migration = Migration {
+                store,
+                stats: stats.clone(),
+                seed,
+                floor: resume_floor.watch(),
+                source: resume_source,
+                from: aligned,
+            };
+            migration.begin().await.context("begin toast migration")?;
+            if let Some(tasks) = tasks.as_deref_mut() {
+                tasks.spawn("toast migration", migration.run_retrying());
+            }
+        }
         let mut dbs: Vec<Arc<SourceDb>> = Vec::with_capacity(db_conns.len());
         let mut ddl: HashMap<Oid, walshadow::pipeline::reorder::DbDdl> = HashMap::new();
         let activation = walshadow::config::Activation {

@@ -1712,7 +1712,7 @@ impl ChunkStore for DurableToastStore {
             "truncate lacks a generation/LSN boundary; refusing to erase history",
         ))
     }
-    async fn truncate_at(
+    async fn truncate_mirror_at(
         &self,
         _db_oid: u32,
         relid: u32,

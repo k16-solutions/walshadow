@@ -1,7 +1,7 @@
 //! Config checks for declared tenants, run at boot, on reload and before a
 //! control verb lands a change
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use toml::Table;
 
 use crate::tenant::TenantsConfig;
@@ -11,10 +11,10 @@ use crate::tenant::TenantsConfig;
 pub fn validate(root: &Table) -> Result<()> {
     crate::tenant::reject_database_sections(root)?;
     let Some(tenants) = TenantsConfig::from_table(root)? else {
-        return check_destination(root);
+        return check_destination(root, false);
     };
     for decl in &tenants.decls {
-        check_destination(&decl.effective_table(root))
+        check_destination(&decl.effective_table(root), true)
             .with_context(|| format!("tenant {}", decl.id))?;
     }
     ensure_distinct_destinations(root, &tenants)
@@ -22,13 +22,18 @@ pub fn validate(root: &Table) -> Result<()> {
 
 /// The destination section and table rules parse, and a Snowflake
 /// destination uses no ClickHouse-only routing
-fn check_destination(root: &Table) -> Result<()> {
+fn check_destination(root: &Table, tenant: bool) -> Result<()> {
     let dest =
         crate::snowflake::config::DestinationConfig::from_table(root).context("destination")?;
     let cfg = crate::emitter_config::EmitterConfig::from_table(root).map_err(|e| anyhow!("{e}"))?;
     if dest.snowflake.is_some() {
         crate::snowflake::config::check_snowflake_routing(&cfg)?;
     }
+    // The session owns a local store's floor, cover and release
+    ensure!(
+        !tenant || !cfg.toast.uses_local(),
+        "the [toast] local store is single-database only"
+    );
     Ok(())
 }
 
@@ -162,6 +167,31 @@ name = "{database}.INTERNAL.LOAD_STAGE"
             );
             assert!(validate(&root(&cfg)).is_err(), "{extra}");
         }
+    }
+
+    #[test]
+    fn the_local_toast_store_is_single_database_only() {
+        let single = "[source]\ndbname = 'app'\n[ch]\nhost = 'h'\n[toast]\nmode = 'local'\n";
+        validate(&root(single)).unwrap();
+        for toast in ["mode = 'local'", "mode = 'clickhouse'\nnew_mode = 'local'"] {
+            let cfg = format!(
+                "{CLUSTER}[tenant.a]\ndbname = 'a_db'\n[tenant.a.ch]\nhost = 'ch'\n\
+                 [tenant.a.toast]\n{toast}\n"
+            );
+            let err = format!("{:#}", validate(&root(&cfg)).unwrap_err());
+            assert!(err.contains("single-database only"), "{err}");
+        }
+        let snowflake = format!(
+            "{CLUSTER}{}",
+            snowflake_tenant(
+                "a",
+                "A_DB",
+                "WALSHADOW_INTERNAL",
+                "[tenant.a.toast]\nmode = 'local'\n"
+            )
+        );
+        let err = format!("{:#}", validate(&root(&snowflake)).unwrap_err());
+        assert!(err.contains("Snowflake keeps TOAST history"), "{err}");
     }
 
     #[test]

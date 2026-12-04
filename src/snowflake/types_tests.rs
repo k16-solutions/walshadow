@@ -18,6 +18,7 @@ fn attr(n: i16, name: &str, oid: u32, not_null: bool) -> RelAttr {
         type_align: b'i',
         type_storage: b'p',
         missing_default: None,
+        domain_elem: None,
     }
 }
 fn desc() -> RelDescriptor {

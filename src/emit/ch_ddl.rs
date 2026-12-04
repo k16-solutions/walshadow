@@ -2146,6 +2146,7 @@ mod tests {
             type_align: b'i',
             type_storage: b'p',
             missing_default: missing.map(|s| crate::schema::MissingDefault::Text(s.into())),
+            domain_elem: None,
         }
     }
 

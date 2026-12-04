@@ -531,7 +531,7 @@ async fn truncate_preserves_history_and_retirement_preserves_oid_reuse() {
         lsn: 10,
     };
     toast.put(std::slice::from_ref(&row)).await.unwrap();
-    toast.truncate_at(0, 3, 20).await.unwrap();
+    toast.truncate_mirror_at(0, 3, 20).await.unwrap();
     assert!(
         matches!(toast.fetch(0, 3,7,19,3).await.unwrap(), FetchedValue::Assembled(v) if v == b"old")
     );

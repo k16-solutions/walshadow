@@ -19,6 +19,7 @@ pub(crate) fn attr(attnum: i16, name: &str, type_oid: u32) -> RelAttr {
         type_align: b'd',
         type_storage: b'p',
         missing_default: None,
+        domain_elem: None,
     }
 }
 

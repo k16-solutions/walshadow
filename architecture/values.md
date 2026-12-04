@@ -66,11 +66,22 @@ PostgreSQL instance because managed shadow is not ready yet
 
 ## Alternative value modes
 
-Shadow mode reads external values from PostgreSQL's own TOAST heaps instead of
-writing chunks to a mirror. See
-[shadow TOAST architecture](shadow-toast.md),
-[large-value limitations](../docs/limitations.md#shadow-value-mode) and
-[shadow TOAST plan](../plans/shadow_toast.md)
+Local mode keeps mirror history in an append-only log on local disk instead
+of ClickHouse. Lookups and puts follow the same TID-keyed as-of rules. Since
+walshadow owns reclamation, it drops a TID's older version only once the
+persisted floor passes the newer one, so no read a restart can issue loses a
+version it needs. A shadow deployment migrates by writing chunks to the local
+store while shadow serves reads, copying each held TOAST heap from source,
+then switching once the floor passes the copies. A ClickHouse deployment
+migrates the same way, writing chunks to both stores while the mirror serves
+reads and copying every mirror row with its version. See
+[local store](../src/toastdb/mod.rs) and
+[migration](../src/backfill/toast_migration.rs)
+
+Deprecated shadow mode reads external values from PostgreSQL's own TOAST heaps.
+See [shadow TOAST architecture](shadow-toast.md),
+[large-value limitations](../docs/limitations.md#shadow-value-mode), and
+[migration to local mode](../docs/configuration.md#migrate-from-shadow-to-local)
 
 Disabled mode keeps no value store. A value can still be restored when its
 chunks appear in same transaction's WAL. Otherwise, it becomes NULL, or column

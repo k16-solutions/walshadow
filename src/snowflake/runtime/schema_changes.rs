@@ -982,6 +982,7 @@ mod tests {
             type_align: b'i',
             type_storage: b'p',
             missing_default: Some(MissingDefault::Text("7".into())),
+            domain_elem: None,
         });
         let projection = SchemaProjection::new(&old, &new, &desc, &SchemaDiff::default()).unwrap();
         let sql = projection.merge_sql("OLD", "NEW", 4);

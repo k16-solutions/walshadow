@@ -25,9 +25,10 @@ use crate::decode::heap_decoder::{VARLENA_EXTSIZE_BITS, decompress_varlena};
 use crate::emit::stats::EmitterStats;
 use crate::emitter_config::{EmitterConfig, InlineValueOverflow, ToastMode};
 use crate::mimalloc;
-use crate::toast::fetched::FetchedValue;
+use crate::toast::fetched::{FETCH_REQUEST_BYTES, FetchedValue};
 use crate::toast::read_ahead::{
-    PendingReads, ReadValue, VARHDRSZ, pointer_extsize, pointer_footprint, retained_bytes,
+    AHEAD_BATCH, PendingReads, ReadValue, VARHDRSZ, pointer_extsize, pointer_footprint,
+    retained_bytes,
 };
 use crate::xact::spill::{BodyRef, BodySpoolFile, ToastChunk, ToastDelete};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -70,6 +71,8 @@ pub enum ChunkStoreError {
     /// Backend is read-only
     #[error("toast store shadow is read-only, refused {0}")]
     ReadOnly(&'static str),
+    #[error("toast store local: {0}")]
+    Local(String),
 }
 
 #[derive(Debug, Error)]
@@ -267,8 +270,9 @@ impl ValueRef {
         v
     }
 
-    /// Extend run on dense contiguous file append, else tail (last-wins)
-    pub fn push(&mut self, seq: u32, body: Body) {
+    /// Extend run on dense contiguous file append, else tail (last-wins).
+    /// True when it adds a tail entry
+    pub fn push(&mut self, seq: u32, body: Body) -> bool {
         if let Body::File(r) = body
             && self.tail.is_empty()
             && seq == self.run_chunks
@@ -280,9 +284,9 @@ impl ValueRef {
                 self.run.len += r.len;
             }
             self.run_chunks += 1;
-            return;
+            return false;
         }
-        self.tail.insert(seq, body);
+        self.tail.insert(seq, body).is_none()
     }
 }
 
@@ -372,9 +376,17 @@ pub trait ChunkStore: Send + Sync {
     fn accepts_writes(&self) -> bool {
         false
     }
+    /// Whether fetches read the rows puts wrote, so a miss is a gap
+    fn reads_own_writes(&self) -> bool {
+        self.accepts_writes()
+    }
     /// Replay emits byte-identical rows at equal key and version
     async fn put(&self, _rows: &[ToastRow]) -> Result<(), ChunkStoreError> {
         Err(ChunkStoreError::ReadOnly("put"))
+    }
+    /// Persist completed puts before recording resumable backfill progress
+    async fn sync(&self) -> Result<(), ChunkStoreError> {
+        Ok(())
     }
     /// Assemble newest live row per sequence at `max_lsn` against each
     /// pointer's stored size (`va_extsize`) over one mirror's
@@ -390,6 +402,22 @@ pub trait ChunkStore: Send + Sync {
         values: &[(u32, usize)],
         max_lsn: u64,
     ) -> Result<Vec<FetchedValue>, ChunkStoreError>;
+    fn mixed_bounds(&self) -> bool {
+        false
+    }
+    async fn replayed_through(&self) -> Option<u64> {
+        None
+    }
+    async fn fetch_bounded(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        values: &[(u32, usize, u64)],
+    ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+        let bound = values.iter().map(|v| v.2).max().unwrap_or(0);
+        let ids: Vec<(u32, usize)> = values.iter().map(|v| (v.0, v.1)).collect();
+        self.fetch_many(db_oid, toast_relid, &ids, bound).await
+    }
     /// [`Self::fetch_many`] for one value
     async fn fetch(
         &self,
@@ -415,13 +443,12 @@ pub trait ChunkStore: Send + Sync {
     ) -> Result<(), ChunkStoreError> {
         Err(ChunkStoreError::ReadOnly("truncate_mirror"))
     }
-    /// Truncate stamped with the TRUNCATE record's LSN; stores that version
-    /// mirrors by position (Snowflake) override it
-    async fn truncate_at(
+    /// TRUNCATE at its WAL position. Versioned stores preserve older reads
+    async fn truncate_mirror_at(
         &self,
         db_oid: u32,
         toast_relid: u32,
-        _record_lsn: u64,
+        _lsn: u64,
     ) -> Result<(), ChunkStoreError> {
         self.truncate_mirror(db_oid, toast_relid).await
     }
@@ -458,6 +485,24 @@ pub struct MemChunkStore {
 impl MemChunkStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keep each TID's newest row, as a `ReplacingMergeTree` merge does;
+    /// equal versions keep the later insert
+    #[cfg(test)]
+    pub(crate) fn merge(&self) {
+        for rows in self.mirrors.lock().unwrap().values_mut() {
+            let mut newest: HashMap<(u32, u16), ToastRow> = HashMap::new();
+            for r in rows.drain(..) {
+                match newest.get(&(r.blkno, r.offnum)) {
+                    Some(kept) if kept.lsn > r.lsn => {}
+                    _ => {
+                        newest.insert((r.blkno, r.offnum), r);
+                    }
+                }
+            }
+            rows.extend(newest.into_values());
+        }
     }
 }
 
@@ -597,6 +642,15 @@ struct ChState {
 pub fn mirror_table_name(db_oid: u32, toast_relid: u32) -> String {
     format!("pg_toast_{db_oid}_{toast_relid}")
 }
+
+/// `(db_oid, toast_relid)` of a [`mirror_table_name`]
+pub fn parse_mirror_name(name: &str) -> Option<(u32, u32)> {
+    let (db, rel) = name.strip_prefix("pg_toast_")?.split_once('_')?;
+    Some((db.parse().ok()?, rel.parse().ok()?))
+}
+
+/// Mirror row version `(blkno, offnum, _lsn)` a scan resumes after
+pub type ScanKey = (u32, u16, u64);
 
 /// Store TOAST rows by TID in a separate ClickHouse mirror per source database relation
 ///
@@ -909,6 +963,114 @@ impl ClickHouseChunkStore {
             e => ChunkStoreError::Clickhouse(e.to_string()),
         })
     }
+
+    /// Mirrors in the destination database
+    pub async fn mirrors(&self) -> Result<Vec<(u32, u32)>, ChunkStoreError> {
+        let sql = "SELECT name FROM system.tables \
+                   WHERE database = currentDatabase() AND startsWith(name, 'pg_toast_')";
+        let mut state = self.slot().await;
+        self.query_locked(
+            &mut state,
+            sql,
+            &QueryOpts::new(),
+            |block, out: &mut Vec<_>| {
+                if block.n_rows() == 0 {
+                    return Ok(());
+                }
+                let (ends, data) = scan_strings(block, 0)?;
+                let mut start = 0;
+                for &end in ends {
+                    let name = std::str::from_utf8(&data[start..end as usize]).ok();
+                    out.extend(name.and_then(parse_mirror_name));
+                    start = end as usize;
+                }
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|e| ChunkStoreError::Clickhouse(e.to_string()))
+    }
+
+    /// Up to `limit` rows of one mirror past `after`, every version and
+    /// tombstone in `(blkno, offnum, _lsn)` order. Absent mirror reads empty
+    pub async fn scan(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        after: Option<ScanKey>,
+        limit: usize,
+    ) -> Result<Vec<ToastRow>, ChunkStoreError> {
+        let table = self.toast_table(db_oid, toast_relid);
+        // Leading `blkno` bound lets the primary key skip scanned granules
+        let past = after.map_or_else(String::new, |(b, o, l)| {
+            format!("WHERE `blkno` >= {b} AND (`blkno`, `offnum`, `_lsn`) > ({b}, {o}, {l})\n")
+        });
+        let sql = format!(
+            "SELECT `blkno`, `offnum`, `chunk_id`, `chunk_seq`, `chunk_data`, `_lsn`\n\
+             FROM {table}\n{past}ORDER BY `blkno`, `offnum`, `_lsn` LIMIT {limit}"
+        );
+        let mut state = self.slot().await;
+        let rows = self
+            .query_locked(&mut state, &sql, &QueryOpts::new(), |block, out| {
+                read_scan_block(block, db_oid, toast_relid, out)
+            })
+            .await;
+        match rows {
+            Err(e) if is_missing_mirror(&e) => Ok(Vec::new()),
+            rows => rows.map_err(|e| ChunkStoreError::Clickhouse(e.to_string())),
+        }
+    }
+}
+
+fn scan_shape(column: usize) -> EmitterError {
+    EmitterError::Type(format!("toast scan: column {column} has the wrong type"))
+}
+
+fn scan_strings(block: &Block, column: usize) -> Result<(&[u64], &[u8]), EmitterError> {
+    block
+        .column(column)
+        .and_then(|c| c.string())
+        .ok_or_else(|| scan_shape(column))
+}
+
+/// Columns in [`ClickHouseChunkStore::scan`] order
+fn read_scan_block(
+    block: &Block,
+    db_oid: u32,
+    toast_relid: u32,
+    out: &mut Vec<ToastRow>,
+) -> Result<(), EmitterError> {
+    if block.n_rows() == 0 {
+        return Ok(());
+    }
+    let fixed = |i: usize, width: usize| match block.column(i).and_then(|c| c.fixed()) {
+        Some((w, bytes)) if w == width => Ok(bytes),
+        _ => Err(scan_shape(i)),
+    };
+    let (blkno, offnum, chunk_id, chunk_seq, lsn) = (
+        fixed(0, 4)?,
+        fixed(1, 2)?,
+        fixed(2, 4)?,
+        fixed(3, 4)?,
+        fixed(5, 8)?,
+    );
+    let (ends, data) = scan_strings(block, 4)?;
+    let word = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..][..4].try_into().unwrap());
+    let mut start = 0;
+    for (i, &end) in ends.iter().enumerate() {
+        out.push(ToastRow {
+            db_oid,
+            toast_relid,
+            blkno: word(blkno, i),
+            offnum: u16::from_le_bytes(offnum[i * 2..][..2].try_into().unwrap()),
+            chunk_id: word(chunk_id, i),
+            chunk_seq: word(chunk_seq, i),
+            chunk_data: Bytes::copy_from_slice(&data[start..end as usize]),
+            lsn: u64::from_le_bytes(lsn[i * 8..][..8].try_into().unwrap()),
+        });
+        start = end as usize;
+    }
+    Ok(())
 }
 
 fn is_missing_mirror(error: &EmitterError) -> bool {
@@ -1067,6 +1229,10 @@ struct PendingMirror {
     bytes: usize,
     permits: Vec<crate::budget::MemoryPermit>,
     tids: HashSet<(u32, u32, u32, u16)>,
+    /// Pending TOAST values keyed by database, table and value ID
+    values: HashSet<(u32, u32, u32)>,
+    /// Tables with pending deletes. TOAST deletes give only a row location
+    tombstoned: HashSet<(u32, u32)>,
     /// First INSERT error, returned by every later flush
     failed: Option<String>,
 }
@@ -1076,6 +1242,16 @@ impl PendingMirror {
         batch.iter().any(|r| self.tids.contains(&tid_of(r)))
     }
 
+    /// PG reuses a TID only after pruning a deleted tuple, whose tombstone
+    /// came first. Rewrites keep value IDs (PG `toast_save_datum`), so a
+    /// value's newer copy outranks its chunks at TIDs a new birth reuses
+    fn affects(&self, db: u32, rel: u32, values: &[(u32, usize)]) -> bool {
+        self.tombstoned.contains(&(db, rel))
+            || values
+                .iter()
+                .any(|&(id, _)| self.values.contains(&(db, rel, id)))
+    }
+
     fn push(
         &mut self,
         batch: Vec<ToastRow>,
@@ -1083,6 +1259,13 @@ impl PendingMirror {
         permit: Option<crate::budget::MemoryPermit>,
     ) {
         self.tids.extend(batch.iter().map(tid_of));
+        for r in &batch {
+            if r.is_tombstone() {
+                self.tombstoned.insert((r.db_oid, r.toast_relid));
+            } else {
+                self.values.insert((r.db_oid, r.toast_relid, r.chunk_id));
+            }
+        }
         self.rows.extend(batch);
         self.bytes += bytes;
         self.permits.extend(permit);
@@ -1092,6 +1275,8 @@ impl PendingMirror {
         self.rows.clear();
         self.permits.clear();
         self.tids.clear();
+        self.values.clear();
+        self.tombstoned.clear();
         self.bytes = 0;
     }
 }
@@ -1144,6 +1329,111 @@ async fn put_rows_batched(
     put_rows(store, stats, &rows[start..]).await
 }
 
+struct AheadRequest {
+    token: u64,
+    value_id: u32,
+    size: usize,
+    lsn: u64,
+    started: Arc<std::sync::atomic::AtomicBool>,
+    tx: tokio::sync::oneshot::Sender<FetchedValue>,
+}
+
+struct AheadFetch {
+    budget: crate::budget::MemoryBudget,
+    queued: std::sync::Mutex<HashMap<(u32, u32), Vec<AheadRequest>>>,
+    slots: Arc<tokio::sync::Semaphore>,
+    tokens: AtomicU64,
+    replayed: AtomicU64,
+}
+
+struct Withdraw<'a> {
+    ahead: &'a AheadFetch,
+    key: (u32, u32),
+    token: u64,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        self.ahead.withdraw(self.key, self.token);
+    }
+}
+
+impl AheadFetch {
+    fn new(budget: crate::budget::MemoryBudget) -> Self {
+        Self {
+            budget,
+            queued: std::sync::Mutex::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::ops::bridge::MAX_BRIDGE_WORKERS,
+            )),
+            tokens: AtomicU64::new(0),
+            replayed: AtomicU64::new(0),
+        }
+    }
+
+    fn withdraw(&self, key: (u32, u32), token: u64) -> Option<AheadRequest> {
+        let mut queued = self.queued.lock().expect("ahead fetch");
+        let waiting = queued.get_mut(&key)?;
+        let at = waiting.iter().position(|r| r.token == token)?;
+        let req = waiting.swap_remove(at);
+        if waiting.is_empty() {
+            queued.remove(&key);
+        }
+        Some(req)
+    }
+
+    fn push(&self, key: (u32, u32), req: AheadRequest) {
+        self.queued
+            .lock()
+            .expect("ahead fetch")
+            .entry(key)
+            .or_default()
+            .push(req);
+    }
+
+    /// Replayed reads fitting one bridge request, with a reservation for
+    /// their fetched bytes that outlives any reader dropping out
+    fn take(
+        &self,
+        key: (u32, u32),
+        covered: u64,
+    ) -> Option<(Vec<AheadRequest>, crate::budget::MemoryPermit)> {
+        let mut queued = self.queued.lock().expect("ahead fetch");
+        let waiting = queued.remove(&key)?;
+        let mut ids = HashSet::new();
+        let mut bytes = 0usize;
+        let mut batch = Vec::new();
+        let mut rest = Vec::new();
+        for req in waiting {
+            if req.lsn <= covered
+                && batch.len() < AHEAD_BATCH
+                && (batch.is_empty() || bytes.saturating_add(req.size) <= FETCH_REQUEST_BYTES)
+                && ids.insert(req.value_id)
+            {
+                bytes = bytes.saturating_add(req.size);
+                batch.push(req);
+            } else {
+                rest.push(req);
+            }
+        }
+        let held = (!batch.is_empty())
+            .then(|| self.budget.try_speculate(bytes))
+            .flatten();
+        if held.is_none() {
+            batch.append(&mut rest);
+            std::mem::swap(&mut batch, &mut rest);
+        }
+        if !rest.is_empty() {
+            queued.insert(key, rest);
+        }
+        let held = held?;
+        for req in &batch {
+            req.started.store(true, Ordering::Release);
+        }
+        Some((batch, held))
+    }
+}
+
 /// TOAST resolution policy and optional store
 #[derive(Clone)]
 pub struct ToastResolver {
@@ -1161,6 +1451,7 @@ pub struct ToastResolver {
     budget: Option<crate::budget::MemoryBudget>,
     /// Pending reads consumed by commit-ordered planning
     ahead: Option<Arc<std::sync::Mutex<PendingReads>>>,
+    coalesce: Option<Arc<AheadFetch>>,
     pending: Arc<tokio::sync::Mutex<PendingMirror>>,
 }
 
@@ -1176,13 +1467,15 @@ impl ToastResolver {
             overflow: InlineValueOverflow::default(),
             budget: None,
             ahead: None,
+            coalesce: None,
             pending: Arc::default(),
         }
     }
 
     /// Build resolver without a bridge
     ///
-    /// Disabled mode keeps no store, other modes use the destination's mirror
+    /// Disabled mode keeps no store, other modes use the destination's mirror.
+    /// [`Self::for_mode`] builds `local` and `shadow` stores
     pub fn from_config(dest: Arc<crate::config::DestEmitter>, stats: Arc<EmitterStats>) -> Self {
         let emitter = dest.current();
         let store: Option<Arc<dyn ChunkStore>> = match (emitter.toast.mode, emitter.snowflake.get())
@@ -1215,6 +1508,7 @@ impl ToastResolver {
             overflow: emitter.inline_value_overflow,
             budget: None,
             ahead: None,
+            coalesce: None,
             pending: Arc::default(),
         }
     }
@@ -1231,6 +1525,7 @@ impl ToastResolver {
             overflow: InlineValueOverflow::default(),
             budget: None,
             ahead: None,
+            coalesce: None,
             pending: Arc::default(),
         }
     }
@@ -1252,19 +1547,27 @@ impl ToastResolver {
     /// Resident-payload pool, attached at pipeline spawn
     pub fn with_budget(mut self, budget: crate::budget::MemoryBudget) -> Self {
         self.ahead = None;
+        self.coalesce = None;
         self.budget = Some(budget);
         self
     }
 
     pub fn with_read_ahead(mut self) -> Self {
         self.ahead = None;
+        self.coalesce = None;
         if self.fill_on_miss() {
             return self;
         }
         let Some(budget) = self.budget.clone() else {
             return self;
         };
-        let pending = Arc::new(std::sync::Mutex::new(PendingReads::new(budget.clone())));
+        let reads = if self.store.as_ref().is_some_and(|s| s.mixed_bounds()) {
+            self.coalesce = Some(Arc::new(AheadFetch::new(budget.clone())));
+            PendingReads::batched(budget.clone())
+        } else {
+            PendingReads::new(budget.clone())
+        };
+        let pending = Arc::new(std::sync::Mutex::new(reads));
         budget.register_reclaimer(&pending);
         self.ahead = Some(pending);
         self
@@ -1287,11 +1590,11 @@ impl ToastResolver {
             ahead: None,
             ..self.clone()
         };
-        pending.reserve(db_oid, &p, lsn, |mut permit| async move {
+        pending.reserve(db_oid, &p, lsn, |mut permit, started| async move {
             this.stats
                 .toast_values_read_ahead
                 .fetch_add(1, Ordering::Relaxed);
-            let raw = this.read_raw(db_oid, p, lsn).await?;
+            let raw = this.read_raw(db_oid, p, lsn, started).await?;
             let fits = |held: usize| {
                 let need = retained_bytes(held, &p);
                 if need > permit.bytes() {
@@ -1308,21 +1611,125 @@ impl ToastResolver {
         });
     }
 
-    async fn read_raw(&self, db_oid: u32, p: ToastPointer, lsn: u64) -> Option<Vec<u8>> {
+    async fn read_raw(
+        &self,
+        db_oid: u32,
+        p: ToastPointer,
+        lsn: u64,
+        started: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Vec<u8>> {
         // Unflushed mirror rows read as a miss, foreground resolution refetches
-        let got = self
-            .fetch_stored(
+        let got = if let Some(ahead) = &self.coalesce {
+            self.read_coalesced(ahead, db_oid, &p, lsn, started).await
+        } else {
+            self.fetch_stored(
                 db_oid,
                 p.va_toastrelid,
                 &[(p.va_valueid, pointer_extsize(&p))],
                 lsn,
             )
             .await
-            .ok()??;
-        let Some(FetchedValue::Assembled(stored)) = got.into_iter().next() else {
+            .ok()??
+            .into_iter()
+            .next()
+        };
+        let Some(FetchedValue::Assembled(stored)) = got else {
             return None;
         };
         finish_value(&p, stored).ok()
+    }
+
+    async fn read_coalesced(
+        &self,
+        ahead: &Arc<AheadFetch>,
+        db_oid: u32,
+        p: &ToastPointer,
+        lsn: u64,
+        started: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<FetchedValue> {
+        let key = (db_oid, p.va_toastrelid);
+        let size = pointer_extsize(p);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let token = ahead.tokens.fetch_add(1, Ordering::Relaxed);
+        ahead.push(
+            key,
+            AheadRequest {
+                token,
+                value_id: p.va_valueid,
+                size,
+                lsn,
+                started: started.clone(),
+                tx,
+            },
+        );
+        let _withdraw = Withdraw { ahead, key, token };
+        let slot = loop {
+            let slot = tokio::select! {
+                biased;
+                got = &mut rx => {
+                    let Ok(got) = got else { break None };
+                    return Some(got);
+                }
+                slot = ahead.slots.clone().acquire_owned() => slot.ok()?,
+            };
+            let mut covered = ahead.replayed.load(Ordering::Acquire);
+            if lsn > covered {
+                // Another reader's batch may deliver this value mid-probe
+                covered = tokio::select! {
+                    biased;
+                    got = &mut rx => {
+                        let Ok(got) = got else { break Some(slot) };
+                        return Some(got);
+                    }
+                    at = self.replayed_through(db_oid) => at,
+                };
+                ahead.replayed.fetch_max(covered, Ordering::AcqRel);
+            }
+            let Some((mut batch, held)) = ahead.take(key, covered) else {
+                if ahead.withdraw(key, token).is_some() {
+                    break Some(slot);
+                }
+                drop(slot);
+                let Ok(got) = (&mut rx).await else { break None };
+                return Some(got);
+            };
+            let this = self.clone();
+            let shared = ahead.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                let _held = held;
+                let values: Vec<(u32, usize, u64)> =
+                    batch.iter().map(|r| (r.value_id, r.size, r.lsn)).collect();
+                let got = {
+                    let abandoned =
+                        futures::future::join_all(batch.iter_mut().map(|r| r.tx.closed()));
+                    tokio::select! {
+                        biased;
+                        _ = abandoned => return,
+                        got = this.fetch_stored_bounded(key.0, key.1, &values) => got,
+                    }
+                };
+                if let Ok(Some(got)) = got {
+                    for (req, value) in batch.into_iter().zip(got) {
+                        let _ = req.tx.send(value);
+                    }
+                } else {
+                    shared.replayed.store(0, Ordering::Release);
+                }
+            });
+        };
+        // Past replay, over budget or batch failed: read alone as before batching
+        let _slot = if let Some(slot) = slot {
+            slot
+        } else {
+            ahead.slots.clone().acquire_owned().await.ok()?
+        };
+        started.store(true, Ordering::Release);
+        self.fetch_stored(db_oid, key.1, &[(p.va_valueid, size)], lsn)
+            .await
+            .ok()??
+            .into_iter()
+            .next()
     }
 
     /// Speculative read of `p` started ahead of planning, its permit
@@ -1410,6 +1817,11 @@ impl ToastResolver {
         self.store.as_ref().is_some_and(|s| s.accepts_writes())
     }
 
+    /// Whether fetches read back chunks this resolver stores
+    pub fn reads_own_chunks(&self) -> bool {
+        self.store.as_ref().is_some_and(|s| s.reads_own_writes())
+    }
+
     pub fn put_limit_reached(&self, rows: usize, bytes: usize) -> bool {
         rows >= self.put_batch_rows || bytes >= self.put_batch_bytes
     }
@@ -1443,8 +1855,9 @@ impl ToastResolver {
         Ok(Some(v.into_iter().next().unwrap_or(FetchedValue::Missing)))
     }
 
-    /// Fetch `values` from the store, results aligned with it; `None` without
-    /// store. Value ids must be unique
+    /// Fetch values in request order. Each value ID must be unique.
+    /// Return `None` if there is no store. Write pending rows first if they
+    /// could change what the read returns
     pub async fn fetch_values(
         &self,
         db_oid: u32,
@@ -1452,7 +1865,12 @@ impl ToastResolver {
         values: &[(u32, usize)],
         max_lsn: u64,
     ) -> Result<Option<Vec<FetchedValue>>, ChunkStoreError> {
-        self.flush_mirror().await?;
+        if self.reads_own_chunks() {
+            let mut pending = self.pending.lock().await;
+            if pending.affects(db_oid, toast_relid, values) {
+                self.flush_locked(&mut pending).await?;
+            }
+        }
         self.fetch_stored(db_oid, toast_relid, values, max_lsn)
             .await
     }
@@ -1465,22 +1883,50 @@ impl ToastResolver {
         values: &[(u32, usize)],
         max_lsn: u64,
     ) -> Result<Option<Vec<FetchedValue>>, ChunkStoreError> {
+        let bounded: Vec<(u32, usize, u64)> = values
+            .iter()
+            .map(|&(id, size)| (id, size, max_lsn))
+            .collect();
+        self.fetch_stored_bounded(db_oid, toast_relid, &bounded)
+            .await
+    }
+
+    fn store_for(&self, db_oid: u32) -> Result<Option<&Arc<dyn ChunkStore>>, ChunkStoreError> {
         let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        Ok(Some(match &self.database_stores {
+            Some(stores) => stores.get(&db_oid).ok_or_else(|| {
+                ChunkStoreError::Shadow(format!("no TOAST store for database {db_oid}"))
+            })?,
+            None => store,
+        }))
+    }
+
+    async fn replayed_through(&self, db_oid: u32) -> u64 {
+        if let Ok(Some(store)) = self.store_for(db_oid)
+            && let Some(at) = store.replayed_through().await
+        {
+            at
+        } else {
+            0
+        }
+    }
+
+    async fn fetch_stored_bounded(
+        &self,
+        db_oid: u32,
+        toast_relid: u32,
+        values: &[(u32, usize, u64)],
+    ) -> Result<Option<Vec<FetchedValue>>, ChunkStoreError> {
+        let Some(store) = self.store_for(db_oid)? else {
             return Ok(None);
         };
         if values.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let store = match &self.database_stores {
-            Some(stores) => stores.get(&db_oid).ok_or_else(|| {
-                ChunkStoreError::Shadow(format!("no TOAST store for database {db_oid}"))
-            })?,
-            None => store,
-        };
         let started = std::time::Instant::now();
-        let got = store
-            .fetch_many(db_oid, toast_relid, values, max_lsn)
-            .await?;
+        let got = store.fetch_bounded(db_oid, toast_relid, values).await?;
         self.stats
             .toast_value_fetch_nanos
             .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1567,6 +2013,13 @@ impl ToastResolver {
         self.flush_locked(&mut pending).await
     }
 
+    pub(crate) async fn sync_store(&self) -> Result<(), ChunkStoreError> {
+        if let Some(store) = &self.store {
+            store.sync().await?;
+        }
+        Ok(())
+    }
+
     async fn flush_locked(&self, pending: &mut PendingMirror) -> Result<(), ChunkStoreError> {
         if let Some(e) = &pending.failed {
             return Err(ChunkStoreError::Clickhouse(e.clone()));
@@ -1604,13 +2057,18 @@ impl ToastResolver {
         &self,
         db_oid: u32,
         toast_relid: u32,
+        lsn: Option<u64>,
         metric: &AtomicU64,
     ) -> Result<(), ChunkStoreError> {
         let Some(store) = &self.store.as_ref().filter(|s| s.accepts_writes()) else {
             return Ok(());
         };
         self.flush_mirror().await?;
-        store.truncate_mirror(db_oid, toast_relid).await?;
+        if let Some(lsn) = lsn {
+            store.truncate_mirror_at(db_oid, toast_relid, lsn).await?;
+        } else {
+            store.truncate_mirror(db_oid, toast_relid).await?;
+        }
         metric.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1621,25 +2079,28 @@ impl ToastResolver {
         db_oid: u32,
         toast_relid: u32,
     ) -> Result<(), ChunkStoreError> {
-        self.clear_mirror(db_oid, toast_relid, &self.stats.toast_mirror_truncates)
-            .await
+        self.clear_mirror(
+            db_oid,
+            toast_relid,
+            None,
+            &self.stats.toast_mirror_truncates,
+        )
+        .await
     }
 
-    /// [`Self::truncate_mirror`] stamped with the TRUNCATE record's LSN
     pub async fn truncate_mirror_at(
         &self,
         db_oid: u32,
         toast_relid: u32,
-        record_lsn: u64,
+        lsn: u64,
     ) -> Result<(), ChunkStoreError> {
-        let Some(store) = &self.store.as_ref().filter(|s| s.accepts_writes()) else {
-            return Ok(());
-        };
-        store.truncate_at(db_oid, toast_relid, record_lsn).await?;
-        self.stats
-            .toast_mirror_truncates
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.clear_mirror(
+            db_oid,
+            toast_relid,
+            Some(lsn),
+            &self.stats.toast_mirror_truncates,
+        )
+        .await
     }
 
     /// Empty retired mirror without dropping it, no-op without store
@@ -1648,7 +2109,7 @@ impl ToastResolver {
         db_oid: u32,
         toast_relid: u32,
     ) -> Result<(), ChunkStoreError> {
-        self.clear_mirror(db_oid, toast_relid, &self.stats.toast_mirror_retires)
+        self.clear_mirror(db_oid, toast_relid, None, &self.stats.toast_mirror_retires)
             .await
     }
 
@@ -1662,6 +2123,7 @@ impl ToastResolver {
         let Some(store) = &self.store.as_ref().filter(|s| s.accepts_writes()) else {
             return Ok(());
         };
+        self.flush_mirror().await?;
         store.retire_at(db_oid, toast_relid, commit_lsn).await?;
         self.stats
             .toast_mirror_retires
@@ -1757,10 +2219,11 @@ impl ChunkPuts {
         Ok(())
     }
 
-    /// Every pushed row stored
+    /// Every pushed row durable
     pub async fn flush(&mut self) -> Result<(), ChunkStoreError> {
         self.submit().await?;
-        self.join().await
+        self.join().await?;
+        self.resolver.sync_store().await
     }
 
     async fn submit(&mut self) -> Result<(), ChunkStoreError> {
@@ -2375,12 +2838,13 @@ mod tests {
         let f = |offset, len| Body::File(BodyRef { offset, len });
         // Dense contiguous file appends stay one compact run
         let mut v = ValueRef::new(0, f(0, 4));
-        v.push(1, f(4, 4));
-        v.push(2, f(8, 2));
+        assert!(!v.push(1, f(4, 4)));
+        assert!(!v.push(2, f(8, 2)));
         assert_eq!((v.run.offset, v.run.len, v.run_chunks), (0, 10, 3));
         assert!(v.tail.is_empty());
         // Non-contiguous append (another value interleaved) → tail
-        v.push(3, f(20, 4));
+        assert!(v.push(3, f(20, 4)));
+        assert!(!v.push(3, f(20, 4)), "re-insert replaces its entry");
         assert_eq!(v.run_chunks, 3);
         assert_eq!(v.tail.get(&3), Some(&f(20, 4)));
         // Later dense chunk still lands in tail once degraded
@@ -2716,6 +3180,92 @@ mod tests {
         );
     }
 
+    /// During migration, reads can use a different store from writes
+    struct WriteOnly(MemChunkStore);
+
+    #[async_trait]
+    impl ChunkStore for WriteOnly {
+        fn accepts_writes(&self) -> bool {
+            true
+        }
+
+        fn reads_own_writes(&self) -> bool {
+            false
+        }
+
+        async fn put(&self, rows: &[ToastRow]) -> Result<(), ChunkStoreError> {
+            self.0.put(rows).await
+        }
+
+        async fn fetch_many(
+            &self,
+            db_oid: u32,
+            toast_relid: u32,
+            values: &[(u32, usize)],
+            max_lsn: u64,
+        ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+            self.0
+                .fetch_many(db_oid, toast_relid, values, max_lsn)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_flush_only_rows_they_could_see() {
+        let stats = Arc::new(EmitterStats::default());
+        let store = Arc::new(MemChunkStore::new());
+        let mirrors = [(0, 16500), (0, 16501), (1, 16500)].map(|(db_oid, toast_relid)| ToastRow {
+            db_oid,
+            toast_relid,
+            blkno: 0,
+            offnum: 1,
+            chunk_id: 99,
+            chunk_seq: 0,
+            chunk_data: Bytes::from_static(b"x"),
+            lsn: 1,
+        });
+        store.put(&mirrors).await.unwrap();
+        let r = ToastResolver::with_store(store, stats.clone());
+        let puts = || stats.toast_chunk_puts.load(Ordering::Relaxed);
+        r.put_row_refs(None, &mirror_ref(0, b"ab")).await.unwrap();
+        for (db, rel, id) in [(0, 16500, 8), (0, 16501, 7), (1, 16500, 7)] {
+            r.fetch_values(db, rel, &[(id, 2)], u64::MAX).await.unwrap();
+        }
+        assert_eq!(
+            puts(),
+            0,
+            "reads for a different value, table or database leave writes queued"
+        );
+
+        let death = ToastRowRef::tombstone(&ToastDelete {
+            db_oid: 0,
+            toast_relid: 16500,
+            blkno: 9,
+            offnum: 1,
+            source_lsn: 0x2000,
+        });
+        r.put_row_refs(None, &[death]).await.unwrap();
+        r.fetch_values(0, 16501, &[(8, 2)], u64::MAX).await.unwrap();
+        assert_eq!(puts(), 0);
+        r.fetch_values(0, 16500, &[(8, 2)], u64::MAX).await.unwrap();
+        assert_eq!(
+            puts(),
+            1,
+            "reading a TOAST table with a pending delete flushes writes"
+        );
+        r.put_row_refs(None, &mirror_ref(1, b"cd")).await.unwrap();
+        r.fetch_values(0, 16500, &[(8, 2)], u64::MAX).await.unwrap();
+        assert_eq!(puts(), 1, "the earlier flush cleared the pending delete");
+
+        let write_only = WriteOnly(MemChunkStore::new());
+        write_only.put(&mirrors).await.unwrap();
+        let r = ToastResolver::with_store(Arc::new(write_only), stats.clone());
+        assert!(r.stores_chunks() && !r.reads_own_chunks());
+        r.put_row_refs(None, &mirror_ref(0, b"ab")).await.unwrap();
+        r.fetch_values(0, 16500, &[(7, 2)], u64::MAX).await.unwrap();
+        assert_eq!(puts(), 1, "reads from a separate store leave writes queued");
+    }
+
     #[tokio::test]
     async fn speculative_reads_leave_mirror_rows_pending() {
         let store = Arc::new(MemChunkStore::new());
@@ -2876,6 +3426,17 @@ mod tests {
                 e < 0.15,
                 "fp {CHUNK_ID_INDEX_FP} admits {e:.3} of granules at {n} ids",
             );
+        }
+    }
+
+    #[test]
+    fn mirror_names_parse_back() {
+        assert_eq!(
+            parse_mirror_name(&mirror_table_name(5, 16401)),
+            Some((5, 16401))
+        );
+        for bad in ["t", "pg_toast_5", "pg_toast_x_1", "pg_toast_1_y"] {
+            assert_eq!(parse_mirror_name(bad), None, "{bad}");
         }
     }
 
@@ -3067,6 +3628,378 @@ mod tests {
             .expect("read ahead resumes after foreground reclaim");
             assert!(resolver.pending().unwrap().take(0, &next, 2).is_some());
         }
+    }
+
+    struct Coalescing {
+        body: Vec<u8>,
+        gate: tokio::sync::Semaphore,
+        replayed: AtomicU64,
+        refuse: bool,
+        batches: std::sync::Mutex<Vec<Vec<(u32, u64)>>>,
+    }
+
+    #[async_trait]
+    impl ChunkStore for Coalescing {
+        async fn fetch_many(
+            &self,
+            _: u32,
+            _: u32,
+            values: &[(u32, usize)],
+            _: u64,
+        ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+            self.gate.acquire().await.unwrap().forget();
+            if self.refuse && values.len() > 1 {
+                return Err(ChunkStoreError::Shadow("refused".into()));
+            }
+            Ok(values.iter().map(|_| assembled(&self.body)).collect())
+        }
+        fn mixed_bounds(&self) -> bool {
+            true
+        }
+        async fn replayed_through(&self) -> Option<u64> {
+            tokio::task::yield_now().await;
+            Some(self.replayed.load(Ordering::Relaxed))
+        }
+        async fn fetch_bounded(
+            &self,
+            db_oid: u32,
+            toast_relid: u32,
+            values: &[(u32, usize, u64)],
+        ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+            self.batches
+                .lock()
+                .unwrap()
+                .push(values.iter().map(|v| (v.0, v.2)).collect());
+            let ids: Vec<(u32, usize)> = values.iter().map(|v| (v.0, v.1)).collect();
+            self.fetch_many(db_oid, toast_relid, &ids, 0).await
+        }
+    }
+
+    fn coalescing(refuse: bool) -> (Arc<Coalescing>, ToastResolver, Vec<u8>) {
+        let mut body = 0x5000_0001u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&64u32.to_le_bytes());
+        body.extend_from_slice(&[1; 64]);
+        let store = Arc::new(Coalescing {
+            body: body.clone(),
+            gate: tokio::sync::Semaphore::new(0),
+            replayed: AtomicU64::new(120),
+            refuse,
+            batches: std::sync::Mutex::default(),
+        });
+        let r = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()))
+            .with_budget(crate::budget::MemoryBudget::with_leaf_reserve(
+                8 << 20,
+                32 << 10,
+            ))
+            .with_read_ahead();
+        (store, r, body)
+    }
+
+    fn coalesced_pointer(body: &[u8], id: u32) -> ToastPointer {
+        ToastPointer {
+            va_rawsize: body.len() as i32 + VARHDRSZ,
+            va_extinfo: body.len() as u32,
+            va_valueid: id,
+            va_toastrelid: 16500,
+        }
+    }
+
+    async fn settle_reads() {
+        for _ in 0..256 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[test]
+    fn batch_fits_one_request_and_a_reservation() {
+        let request = |value_id: u32, size| AheadRequest {
+            token: value_id.into(),
+            value_id,
+            size,
+            lsn: 100,
+            started: Arc::default(),
+            tx: tokio::sync::oneshot::channel().0,
+        };
+        let big = FETCH_REQUEST_BYTES / 2;
+        let roomy = AheadFetch::new(crate::budget::MemoryBudget::new(4 * FETCH_REQUEST_BYTES));
+        for id in 1..=3 {
+            roomy.push((0, 1), request(id, big));
+        }
+        let (batch, held) = roomy.take((0, 1), 100).unwrap();
+        let ids: Vec<u32> = batch.iter().map(|r| r.value_id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(held.bytes(), 2 * big as u64);
+        assert!(roomy.withdraw((0, 1), 3).is_some());
+        let tight = AheadFetch::new(crate::budget::MemoryBudget::new(big - 1));
+        tight.push((0, 1), request(1, big));
+        assert!(tight.take((0, 1), 100).is_none());
+        assert!(tight.withdraw((0, 1), 1).is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refused_batch_falls_back_to_reads_alone() {
+        let (store, r, body) = coalescing(true);
+        let pointer = |id: u32| coalesced_pointer(&body, id);
+        store.gate.add_permits(1024);
+        for id in 1..=4 {
+            r.read_ahead(0, pointer(id), 100 + id as u64);
+        }
+        settle_reads().await;
+        for id in 1..=4 {
+            let slot = r.pending().unwrap().take(0, &pointer(id), 100 + id as u64);
+            assert!(slot.unwrap().take().await.is_some());
+        }
+        let sizes: Vec<usize> = store.batches.lock().unwrap().iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![4, 1, 1, 1, 1]);
+        let cached = r
+            .coalesce
+            .as_ref()
+            .unwrap()
+            .replayed
+            .load(Ordering::Acquire);
+        assert_eq!(cached, 0);
+    }
+
+    /// Reads past replay hold every slot while a batched reader waits on one
+    async fn read_behind_busy_slots(refuse: bool) -> Vec<usize> {
+        let (store, r, body) = coalescing(refuse);
+        let pointer = |id: u32| coalesced_pointer(&body, id);
+        let total = crate::ops::bridge::MAX_BRIDGE_WORKERS as u32 + 1;
+        let lsn = |id: u32| if id + 1 >= total { 100 } else { 200 } + id as u64;
+        for id in 1..=total {
+            r.read_ahead(0, pointer(id), lsn(id));
+        }
+        settle_reads().await;
+        let free = r.coalesce.as_ref().unwrap().slots.available_permits();
+        assert_eq!(free, 0);
+        store.gate.add_permits(1024);
+        settle_reads().await;
+        for id in 1..=total {
+            let slot = r.pending().unwrap().take(0, &pointer(id), lsn(id));
+            assert!(slot.unwrap().take().await.is_some());
+        }
+        let batches = store.batches.lock().unwrap();
+        batches.iter().map(Vec::len).collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reader_waiting_for_a_slot_takes_its_batched_value() {
+        let sizes = read_behind_busy_slots(false).await;
+        assert_eq!(sizes.iter().filter(|&&n| n == 2).count(), 1);
+        assert_eq!(sizes.len(), crate::ops::bridge::MAX_BRIDGE_WORKERS);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reader_waiting_for_a_slot_reads_alone_once_its_batch_fails() {
+        let sizes = read_behind_busy_slots(true).await;
+        assert_eq!(sizes.iter().filter(|&&n| n == 2).count(), 1);
+        assert_eq!(sizes.len(), crate::ops::bridge::MAX_BRIDGE_WORKERS + 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shared_fetch_keeps_reservation_of_dropped_reader() {
+        let (store, r, body) = coalescing(false);
+        let pointer = |id: u32| coalesced_pointer(&body, id);
+        let budget = r.budget().unwrap().clone();
+        for id in 1..=2 {
+            r.read_ahead(0, pointer(id), 100 + id as u64);
+        }
+        settle_reads().await;
+        assert_eq!(
+            *store.batches.lock().unwrap(),
+            vec![vec![(1, 101), (2, 102)]]
+        );
+        let both = budget.resident_bytes();
+        drop(r.pending().unwrap().take(0, &pointer(2), 102));
+        settle_reads().await;
+        let one = budget.resident_bytes();
+        assert_eq!(2 * one - both, 2 * body.len() as u64);
+        store.gate.add_permits(1);
+        let slot = r.pending().unwrap().take(0, &pointer(1), 101);
+        let ReadValue { value, permit } = slot.unwrap().take().await.expect("value read");
+        assert_eq!(value, build::bytes(&body));
+        drop(permit);
+        assert_eq!(budget.resident_bytes(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn batch_stops_once_every_read_is_dropped() {
+        let (store, r, body) = coalescing(false);
+        for id in 1..=12u32 {
+            r.read_ahead(0, coalesced_pointer(&body, id), 100 + id as u64);
+        }
+        settle_reads().await;
+        assert!(!store.batches.lock().unwrap().is_empty());
+        r.pending().unwrap().clear();
+        settle_reads().await;
+        let free = r.coalesce.as_ref().unwrap().slots.available_permits();
+        assert_eq!(free, crate::ops::bridge::MAX_BRIDGE_WORKERS);
+        assert_eq!(r.budget().unwrap().resident_bytes(), 0);
+        assert_eq!(store.gate.available_permits(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn store_without_replay_position_reads_each_value_alone() {
+        struct Blind(std::sync::Mutex<Vec<usize>>);
+        #[async_trait]
+        impl ChunkStore for Blind {
+            async fn fetch_many(
+                &self,
+                _: u32,
+                _: u32,
+                values: &[(u32, usize)],
+                _: u64,
+            ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+                self.0.lock().unwrap().push(values.len());
+                Err(ChunkStoreError::Shadow("down".into()))
+            }
+            fn mixed_bounds(&self) -> bool {
+                true
+            }
+        }
+        let store = Arc::new(Blind(std::sync::Mutex::default()));
+        let r = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()))
+            .with_budget(crate::budget::MemoryBudget::with_leaf_reserve(
+                8 << 20,
+                32 << 10,
+            ))
+            .with_read_ahead();
+        let pointer = |id: u32| coalesced_pointer(&[0; 72], id);
+        for id in 1..=3 {
+            r.read_ahead(0, pointer(id), 100 + id as u64);
+        }
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*store.0.lock().unwrap(), vec![1, 1, 1]);
+        for id in 1..=3 {
+            let slot = r.pending().unwrap().take(0, &pointer(id), 100 + id as u64);
+            assert!(slot.unwrap().take().await.is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replayed_reads_share_round_trips_and_later_reads_go_alone() {
+        let (store, r, body) = coalescing(false);
+        let pointer = |id: u32| coalesced_pointer(&body, id);
+        let lsn = |id: u32| {
+            if id > 20 {
+                100 + id as u64
+            } else {
+                100 + id as u64 / 2
+            }
+        };
+        let total = 24u32;
+        for id in 1..=total {
+            r.read_ahead(0, pointer(id), lsn(id));
+        }
+        settle_reads().await;
+        store.gate.add_permits(1024);
+        settle_reads().await;
+        for id in 1..=total {
+            let slot = r.pending().unwrap().take(0, &pointer(id), lsn(id));
+            let ReadValue { value, .. } = slot.unwrap().take().await.expect("value read");
+            assert_eq!(value, build::bytes(&body));
+        }
+        let batches = store.batches.lock().unwrap();
+        let shared: Vec<&Vec<(u32, u64)>> = batches.iter().filter(|b| b.len() > 1).collect();
+        assert!(!shared.is_empty());
+        assert!(shared.iter().all(|b| b.len() <= AHEAD_BATCH));
+        assert!(shared.iter().copied().flatten().all(|&(_, at)| at <= 120));
+        let mut seen: Vec<(u32, u64)> = batches.iter().flatten().copied().collect();
+        seen.sort_unstable();
+        let want: Vec<(u32, u64)> = (1..=total).map(|id| (id, lsn(id))).collect();
+        assert_eq!(seen, want);
+    }
+
+    /// Reader stuck on a replay probe while another reader's batch takes its value
+    async fn batched_while_probing(refuse: bool) -> Vec<Vec<u32>> {
+        struct SlowProbe {
+            body: Vec<u8>,
+            refuse: bool,
+            probes: AtomicUsize,
+            probe_gate: tokio::sync::Semaphore,
+            batches: std::sync::Mutex<Vec<Vec<u32>>>,
+        }
+        #[async_trait]
+        impl ChunkStore for SlowProbe {
+            async fn fetch_many(
+                &self,
+                _: u32,
+                _: u32,
+                values: &[(u32, usize)],
+                _: u64,
+            ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+                Ok(values.iter().map(|_| assembled(&self.body)).collect())
+            }
+            fn mixed_bounds(&self) -> bool {
+                true
+            }
+            async fn replayed_through(&self) -> Option<u64> {
+                if self.probes.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.probe_gate.acquire().await.unwrap().forget();
+                }
+                Some(120)
+            }
+            async fn fetch_bounded(
+                &self,
+                db_oid: u32,
+                toast_relid: u32,
+                values: &[(u32, usize, u64)],
+            ) -> Result<Vec<FetchedValue>, ChunkStoreError> {
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push(values.iter().map(|v| v.0).collect());
+                if self.refuse && values.len() > 1 {
+                    return Err(ChunkStoreError::Shadow("refused".into()));
+                }
+                let ids: Vec<(u32, usize)> = values.iter().map(|v| (v.0, v.1)).collect();
+                self.fetch_many(db_oid, toast_relid, &ids, 0).await
+            }
+        }
+        let mut body = 0x5000_0001u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&64u32.to_le_bytes());
+        body.extend_from_slice(&[1; 64]);
+        let store = Arc::new(SlowProbe {
+            body: body.clone(),
+            refuse,
+            probes: AtomicUsize::new(0),
+            probe_gate: tokio::sync::Semaphore::new(0),
+            batches: std::sync::Mutex::default(),
+        });
+        let r = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()))
+            .with_budget(crate::budget::MemoryBudget::with_leaf_reserve(
+                8 << 20,
+                32 << 10,
+            ))
+            .with_read_ahead();
+        let pointer = |id: u32| coalesced_pointer(&body, id);
+        r.read_ahead(0, pointer(1), 101);
+        settle_reads().await;
+        r.read_ahead(0, pointer(2), 102);
+        settle_reads().await;
+        assert_eq!(store.batches.lock().unwrap()[0], vec![1, 2]);
+        let slot = r.pending().unwrap().take(0, &pointer(1), 101).unwrap();
+        let planned =
+            tokio::time::timeout(std::time::Duration::from_millis(200), slot.take()).await;
+        store.probe_gate.add_permits(1);
+        let value = planned.expect("planning waits on reader's replay probe");
+        assert_eq!(value.unwrap().value, build::bytes(&body));
+        store.batches.lock().unwrap().clone()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn batched_value_reaches_planning_while_its_reader_probes_replay() {
+        assert_eq!(batched_while_probing(false).await, vec![vec![1, 2]]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reader_probing_replay_reads_alone_once_its_batch_fails() {
+        assert_eq!(
+            batched_while_probing(true).await,
+            vec![vec![1, 2], vec![1], vec![2]]
+        );
     }
 
     /// Values read ahead hold their stored bytes, whatever their type renders to

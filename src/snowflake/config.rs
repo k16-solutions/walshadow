@@ -182,6 +182,11 @@ pub fn check_snowflake_routing(cfg: &crate::emitter_config::EmitterConfig) -> Re
         cfg.instances.is_empty(),
         "`[ch.instances]` needs a ClickHouse destination"
     );
+    ensure!(
+        !cfg.toast.uses_local(),
+        "`[toast]` local store needs a ClickHouse destination; Snowflake keeps TOAST \
+         history in its state directory"
+    );
     for (rel, _, rule) in &cfg.table_entries {
         ensure!(
             rule.target_instance.is_none(),
