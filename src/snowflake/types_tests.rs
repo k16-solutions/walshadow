@@ -463,6 +463,31 @@ fn fast_defaults_and_text_cells_read_locally() {
         cell(DatumRef::Text(b"hi"), &t, &column(TEXTOID)).unwrap(),
         Some(Cell::Value(SnowflakeValue::Text("hi".into())))
     );
+    // COPY's `::text` of an inet keeps a full-width mask; the stored-value
+    // reader, like `inet_out`, drops it
+    let inet = attr(1, "c", INETOID, false);
+    for (copied, text) in [
+        ("192.168.0.1/32", "192.168.0.1"),
+        ("10.1.2.3/24", "10.1.2.3/24"),
+        ("::1/128", "::1"),
+        ("2001:db8::/32", "2001:db8::/32"),
+    ] {
+        assert_eq!(
+            cell(DatumRef::Text(copied.as_bytes()), &inet, &column(INETOID)).unwrap(),
+            Some(Cell::Value(SnowflakeValue::Text(text.into())))
+        );
+    }
+    let stored = [crate::decode::codecs::PGSQL_AF_INET, 32, 192, 168, 0, 1];
+    assert_eq!(
+        cell(DatumRef::Varlena(&stored), &inet, &column(INETOID)).unwrap(),
+        Some(Cell::Value(SnowflakeValue::Text("192.168.0.1".into())))
+    );
+    // cidr prints its mask either way
+    let cidr = attr(1, "c", CIDROID, false);
+    assert_eq!(
+        cell(DatumRef::Text(b"10.0.0.1/32"), &cidr, &column(CIDROID)).unwrap(),
+        Some(Cell::Value(SnowflakeValue::Text("10.0.0.1/32".into())))
+    );
     // A timestamptz default spelled as text needs its typinput
     let mut ts = attr(1, "c", TIMESTAMPTZOID, false);
     ts.missing_default = Some(MissingDefault::Text("2026-09-22 00:00:00+00".into()));

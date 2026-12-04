@@ -4,9 +4,9 @@ use crate::decode::datum::DatumRef;
 use crate::decode::heap_decoder::{HeapOp, TextDatum, inflate, resolve, text_datum};
 use crate::ops::oracle::OracleCell;
 use crate::schema::{
-    self, BOOLOID, BPCHAROID, BYTEAOID, CHAROID, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID,
-    INT8OID, MONEYOID, NAMEOID, NUMERICOID, OIDOID, PG_LSNOID, RelAttr, RelDescriptor, TEXTOID,
-    TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID, replident_key_attnums,
+    self, BOOLOID, BPCHAROID, BYTEAOID, CHAROID, DATEOID, FLOAT4OID, FLOAT8OID, INETOID, INT2OID,
+    INT4OID, INT8OID, MONEYOID, NAMEOID, NUMERICOID, OIDOID, PG_LSNOID, RelAttr, RelDescriptor,
+    TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID, replident_key_attnums,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -301,6 +301,9 @@ fn text_cell(t: &[u8], attr: &RelAttr, c: &SnowflakeColumn) -> Result<Cell, Stri
             String::from_utf8_lossy(t)
         )),
         TextDatum::Opaque => match c.data_type {
+            SnowflakeType::Text if attr.type_oid == INETOID => {
+                Ok(Cell::Value(SnowflakeValue::Text(inet_out(utf8(t, c)?))))
+            }
             SnowflakeType::Text => Ok(Cell::Value(SnowflakeValue::Text(utf8(t, c)?))),
             SnowflakeType::Number { .. } if attr.type_oid == NUMERICOID => {
                 let body = crate::decode::codecs::numeric_from_text(&utf8(t, c)?)
@@ -315,6 +318,18 @@ fn text_cell(t: &[u8], attr: &RelAttr, c: &SnowflakeColumn) -> Result<Cell, Stri
             )),
         },
     }
+}
+
+/// `inet` text as `inet_out` writes it, and so as the stored-value reader
+/// does. COPY's `::text` calls `text(inet)`, which always appends the mask
+/// length; `inet_out` drops a full-width one (PG
+/// `src/backend/utils/adt/network.c`)
+fn inet_out(mut text: String) -> String {
+    let full = if text.contains(':') { "/128" } else { "/32" };
+    if text.ends_with(full) {
+        text.truncate(text.len() - full.len());
+    }
+    text
 }
 
 fn utf8(b: &[u8], c: &SnowflakeColumn) -> Result<String, String> {
