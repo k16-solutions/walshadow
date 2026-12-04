@@ -18,9 +18,7 @@ use std::time::Duration;
 use walrus::pg::replication::base_backup::BaseBackupOpts;
 use walrus::pg::replication::conn::PgConfig;
 use walrus::pg::replication::tls::{SslMode, TlsParams};
-use walshadow::backfill_bootstrap::{
-    BootstrapConfig, drain_backfill, seed_in_snapshot, spawn_greenfield_bootstrap,
-};
+use walshadow::backfill_bootstrap::{BootstrapConfig, run_greenfield_bootstrap, seed_in_snapshot};
 use walshadow::backup_source_direct::{DirectSource, WalLeg};
 use walshadow::shadow::{Shadow, ShadowConfig};
 
@@ -128,13 +126,9 @@ async fn direct_source_wal_leg_streams_backup_window_into_pg_wal() {
     });
     let shadow_data = tmp.path().join("shadow-data");
     let cfg = BootstrapConfig::new(shadow_data.clone());
-    let (rx, pump) = spawn_greenfield_bootstrap(cfg, Box::new(direct), catalog_map, false);
-    let mut observer = RecordingObserver::default();
-    let (drain_res, pump_res) = tokio::join!(drain_backfill(rx, &mut observer), pump);
-    drain_res.expect("drain task error");
-    let outcome = pump_res
-        .expect("pump task panicked")
-        .expect("pump task returned error");
+    let (outcome, _tuples) = run_greenfield_bootstrap(cfg, Box::new(direct), catalog_map, false)
+        .await
+        .expect("bootstrap");
     writer.await.unwrap();
     let (start, end) = (outcome.start.start_lsn, outcome.end.end_lsn);
     assert!(end >= start);
@@ -158,40 +152,5 @@ async fn direct_source_wal_leg_streams_backup_window_into_pg_wal() {
             "segment {name} differs from the source through end_lsn",
         );
         lsn += SEG;
-    }
-}
-
-#[derive(Default)]
-struct RecordingObserver {
-    tuples: Vec<walshadow::heap_decoder::CommittedTuple>,
-    xact_end_calls: u32,
-}
-
-impl walshadow::decoder_sink::TupleObserver for RecordingObserver {
-    fn on_tuple<'a>(
-        &'a mut self,
-        committed: &'a walshadow::heap_decoder::CommittedTuple,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<(), walshadow::decoder_sink::DecoderSinkError>>
-                + Send
-                + 'a,
-        >,
-    > {
-        self.tuples.push(committed.clone());
-        Box::pin(async { Ok(()) })
-    }
-    fn on_xact_end<'a>(
-        &'a mut self,
-        commit_lsn: u64,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<u64, walshadow::decoder_sink::DecoderSinkError>>
-                + Send
-                + 'a,
-        >,
-    > {
-        self.xact_end_calls += 1;
-        Box::pin(async move { Ok(commit_lsn) })
     }
 }

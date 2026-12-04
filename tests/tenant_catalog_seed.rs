@@ -116,8 +116,14 @@ async fn seed_all_databases_covers_rotated_catalogs_of_other_databases() {
         .seed_from_source(&primary)
         .await
         .expect("seed");
+    // pg_description lives in the database's default tablespace
+    let rotated_rfn = walrus::pg::walparser::RelFileNode {
+        spc_node: 1663,
+        db_node: tenant_b,
+        rel_node: rotated,
+    };
     assert!(
-        !only_followed.is_catalog(tenant_b, rotated),
+        !only_followed.is_catalog(rotated_rfn),
         "followed-database seed alone misses the other database's rotation",
     );
 
@@ -126,7 +132,7 @@ async fn seed_all_databases_covers_rotated_catalogs_of_other_databases() {
         .await
         .expect("seed all");
     assert!(
-        tracker.is_catalog(tenant_b, rotated),
+        tracker.is_catalog(rotated_rfn),
         "rotated pg_description {rotated} of tenant_b must be catalog",
     );
 }

@@ -61,6 +61,7 @@ use clap::Parser;
 use tokio::sync::Mutex;
 use walshadow::boundary_hold::AttachSlot;
 use walshadow::metrics::MetricsRegistry;
+use walshadow::mimalloc;
 
 use crate::args::{
     Args, InitArgs, cli_base, url_base, validate_scratch_dir, validate_transport_args,
@@ -162,6 +163,8 @@ async fn run(mut args: Args) -> Result<()> {
     args.url_base = url_base(&args)?;
     validate_transport_args(&args)?;
     validate_scratch_dir(&args)?;
+    let (soft, hard) = walshadow::fs::raise_nofile_limit().context("raise open file limit")?;
+    tracing::info!(target: "walshadow", was = soft, now = hard, "open file limit");
     let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
         .context("install SIGHUP")?;
     let shutdown = spawn_shutdown_signals()?;

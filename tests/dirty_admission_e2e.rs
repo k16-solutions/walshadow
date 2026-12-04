@@ -37,7 +37,7 @@ async fn build_drill_with(
     schema_sql: &str,
     namespace: &str,
     app_name: &str,
-    tune: impl FnOnce(&mut walshadow::ch_emitter::EmitterConfig),
+    tune: impl FnOnce(&mut walshadow::emitter_config::EmitterConfig),
 ) -> Drill {
     let tmp = tempfile::tempdir().unwrap();
     let (
@@ -507,9 +507,8 @@ async fn benign_in_place_alter_then_dml_delivers() {
 /// the records stashed inside its interval. Neither decoding under the
 /// post-commit descriptor nor discarding is sound, so the stream stops.
 ///
-/// Pending capture off (`pending_max_boundaries_per_xact = 0` degrades every
-/// transaction at its first command boundary), so the fence spans the whole
-/// dirty interval, the conservative fallback.
+/// Every command read fails, so the ambiguity interval spans from the first
+/// catalog change to commit.
 /// `pending_capture_e2e::pending_timeline_decodes_the_post_ddl_row` is the
 /// same shape with the timeline on, where the fence shrinks to the run before
 /// the first boundary and the row lands
@@ -518,15 +517,15 @@ async fn physical_in_place_alter_fences_deferred_rows() {
     if !fx::tools::requirements_available() {
         return;
     }
-    let mut drill = build_drill_with(
+    let mut drill = build_drill(
         fx::Ports::alloc(),
         "CREATE SCHEMA daf;\n\
          CREATE TABLE daf.t (id bigint PRIMARY KEY, v varchar(10));\n",
         "daf",
         "walshadow-dirty-fence",
-        |cfg| cfg.pending_capture.max_boundaries_per_xact = 0,
     )
     .await;
+    drill.pipeline.sinks.capture.fail_command_read_after(0);
 
     let driver = spawn_txn(
         &drill.source,
@@ -548,6 +547,122 @@ async fn physical_in_place_alter_fences_deferred_rows() {
     assert!(
         err.contains("inside ambiguity"),
         "expected the fence to name its interval, got {err}",
+    );
+}
+
+/// PostgreSQL allows `ADD COLUMN ... NOT NULL` without a default after
+/// deleting every row. Fail command reads so replay uses the final schema
+/// for the earlier insert and delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn not_null_append_on_empty_table_delivers() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let mut drill = build_drill(
+        fx::Ports::alloc(),
+        "CREATE SCHEMA dan;\n\
+         CREATE TABLE dan.t (id bigint PRIMARY KEY, v text);\n",
+        "dan",
+        "walshadow-dirty-notnull",
+    )
+    .await;
+    drill.pipeline.sinks.capture.fail_command_read_after(0);
+    let (_, capture_stats) = drill
+        .pipeline
+        .sinks
+        .capture
+        .stats_handles()
+        .next()
+        .expect("one capture");
+
+    let driver = spawn_txn(
+        &drill.source,
+        "BEGIN;\n\
+         ALTER TABLE dan.t SET (fillfactor = 90);\n\
+         INSERT INTO dan.t (id, v) VALUES (1, 'dead');\n\
+         DELETE FROM dan.t WHERE id = 1;\n\
+         ALTER TABLE dan.t ADD COLUMN w int NOT NULL;\n\
+         INSERT INTO dan.t (id, v, w) VALUES (2, 'live', 7);\n\
+         COMMIT;\n\
+         SELECT pg_switch_wal();\n",
+    );
+    pump_and_drain(&mut drill).await;
+    let _ = driver.join();
+    drill.pipeline.shutdown().await.expect("pipeline drains");
+    let _ = drill.shadow.stop();
+    let _ = drill.source.stop();
+
+    fx::wait_query(
+        &drill.ch,
+        "SELECT arrayStringConcat(groupArray(c), ',') FROM (\
+            SELECT concat(toString(id), '=', argMax(v, _lsn), '/', toString(argMax(w, _lsn))) AS c \
+            FROM walshadow_test.t \
+            GROUP BY id HAVING argMax(_is_deleted, _lsn) = 0 ORDER BY id)",
+        "2=live/7",
+        "only the row inserted after ADD COLUMN is visible",
+    )
+    .await;
+    assert_eq!(
+        capture_stats.ambiguities_published.load(Ordering::Relaxed),
+        0,
+        "adding NOT NULL to an empty table should report no schema ambiguity",
+    );
+}
+
+/// A type change delays when replay can use the final schema. ClickHouse
+/// still needs the new column before replay sends rows that use it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn physical_in_place_alter_keeps_added_column_values() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let mut drill = build_drill(
+        fx::Ports::alloc(),
+        "CREATE SCHEMA dap;\n\
+         CREATE TABLE dap.t (id int PRIMARY KEY, v varchar(10));\n\
+         INSERT INTO dap.t VALUES (1, 'a');\n",
+        "dap",
+        "walshadow-dirty-physical-add",
+    )
+    .await;
+    let (_, capture_stats) = drill
+        .pipeline
+        .sinks
+        .capture
+        .stats_handles()
+        .next()
+        .expect("one capture");
+
+    let driver = spawn_txn(
+        &drill.source,
+        "BEGIN;\n\
+         ALTER TABLE dap.t ALTER COLUMN v TYPE text;\n\
+         ALTER TABLE dap.t ADD COLUMN w int;\n\
+         INSERT INTO dap.t VALUES (2, 'b', 5);\n\
+         UPDATE dap.t SET w = 9 WHERE id = 1;\n\
+         COMMIT;\n\
+         SELECT pg_switch_wal();\n",
+    );
+    pump_and_drain(&mut drill).await;
+    let _ = driver.join();
+    drill.pipeline.shutdown().await.expect("pipeline drains");
+    let _ = drill.shadow.stop();
+    let _ = drill.source.stop();
+
+    fx::wait_query(
+        &drill.ch,
+        "SELECT arrayStringConcat(groupArray(c), ',') FROM (\
+            SELECT concat(toString(id), '=', argMax(v, _lsn), '/', toString(argMax(w, _lsn))) AS c \
+            FROM walshadow_test.t \
+            GROUP BY id HAVING argMax(_is_deleted, _lsn) = 0 ORDER BY id)",
+        "1=a/9,2=b/5",
+        "insert and update both keep their values for the new column",
+    )
+    .await;
+    assert_eq!(
+        capture_stats.ambiguities_published.load(Ordering::Relaxed),
+        1,
+        "only the interval before the first captured schema should be ambiguous",
     );
 }
 

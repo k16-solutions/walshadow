@@ -4,6 +4,8 @@
 
 use super::*;
 
+use walrus::pg::replication::conn::PgConfig;
+
 impl SourceConn {
     /// Standby endpoint for bulk reads, `None` when `[source]` names none
     pub fn replica_pg_config(&self) -> Option<PgConfig> {

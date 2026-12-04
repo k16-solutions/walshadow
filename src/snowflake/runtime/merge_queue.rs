@@ -1,11 +1,16 @@
 //! Bounded selection of fully ingested live batches for one state-table MERGE.
 
-use super::{SnapshotTarget, TableSchema};
-use crate::snowflake::state::DurableBatch;
+use crate::snowflake::{state::DurableBatch, types::TableSchema};
 use anyhow::{Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct SnapshotTarget {
+    pub(super) operation_id: String,
+    pub(super) generation_id: u64,
+}
 
 pub(super) const MAX_MERGE_BYTES: usize = 64 << 20;
 
@@ -113,7 +118,7 @@ mod tests {
         let payload = Payload {
             schema: schema(),
             rows: vec![],
-            snapshot: snapshot.then(|| super::super::SnapshotTarget {
+            snapshot: snapshot.then(|| SnapshotTarget {
                 operation_id: "snapshot".into(),
                 generation_id: 1,
             }),

@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 
 use crate::catalog::shadow_catalog::ShadowCatalog;
 use crate::emit::ch_ddl::DdlApplicator;
-use crate::emit::ch_emitter::EmitterConfig;
+use crate::emitter_config::EmitterConfig;
 use crate::runtime_config::TableRow;
 use crate::schema::RelName;
 
@@ -23,7 +23,7 @@ pub async fn prewarm_opt_ins<'a>(
     rows: impl Iterator<Item = (&'a RelName, &'a TableRow)>,
 ) {
     use futures::StreamExt;
-    let Some(runtime) = emitter_cfg.snowflake.clone() else {
+    let Some(runtime) = emitter_cfg.snowflake.get() else {
         return;
     };
     let started = std::time::Instant::now();

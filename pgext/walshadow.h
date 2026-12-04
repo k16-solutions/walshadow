@@ -8,9 +8,9 @@
 
 /* Bumped when a request or response layout changes, or when an op's reading
  * of an unchanged layout changes */
-#define WS_PROTO_VERSION 7
+#define WS_PROTO_VERSION 9
 /* Bumped when any catalog projection changes shape */
-#define WS_PROJECTION_VERSION 2
+#define WS_PROJECTION_VERSION 3
 
 /* request opcodes */
 #define WS_OP_HELLO 0x01
@@ -27,7 +27,7 @@
 /* chunks found, but sequence or total size does not match pointer */
 #define WS_FETCH_MISMATCH 0x02
 
-/* Maximum values sharing one FETCH_TOAST replay bound */
+/* Maximum value ranges sharing one FETCH_TOAST replay bound */
 #define WS_MAX_FETCH_VALUES 1024
 
 /* response status byte */
@@ -39,6 +39,7 @@
 #define WS_CELL_DISK_RAW 0x01
 #define WS_CELL_TEXT 0x02
 #define WS_CELL_LITERAL 0x03
+#define WS_CELL_BINARY 0x04
 
 /* Match daemon MAX_REQUEST_BYTES, exceed maximum inline TOAST value */
 #define WS_MAX_REQUEST_BYTES (256 * 1024 * 1024)

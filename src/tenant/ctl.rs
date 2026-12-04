@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use toml::{Table, Value};
 
 use crate::control::{SharedCtx, ok, ok_toml};
@@ -37,7 +37,31 @@ pub fn registry_mirror_path(config: &Path) -> PathBuf {
 }
 
 async fn merged(ctx: &SharedCtx) -> Result<Table> {
-    Ok(crate::ch_emitter::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
+    Ok(crate::emitter_config::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
+}
+
+/// The verbs as methods: `ops::control` dispatches to them without naming
+/// this file, which builds on its context and replies
+impl SharedCtx {
+    pub async fn tenants(&self) -> Result<String> {
+        list(self).await
+    }
+
+    pub async fn tenant_show(&self, body: &Table) -> Result<String> {
+        show(self, body).await
+    }
+
+    pub async fn tenant_put(&self, body: &Table) -> Result<String> {
+        put(self, body).await
+    }
+
+    pub async fn tenant_remove(&self, body: &Table) -> Result<String> {
+        remove(self, body).await
+    }
+
+    pub async fn tenant_state(&self, body: &Table) -> Result<String> {
+        set_state(self, body).await
+    }
 }
 
 fn tenants_of(root: &Table) -> Result<TenantsConfig> {
@@ -45,83 +69,7 @@ fn tenants_of(root: &Table) -> Result<TenantsConfig> {
         .context("no tenants configured: add a [tenants] section to the config to manage tenants")
 }
 
-/// Every tenant parses and every tenant's effective config parses: what
-/// the daemon checks at boot, so an accepted change stays restart-safe
-pub fn validate(root: &Table) -> Result<()> {
-    crate::tenant::reject_database_sections(root)?;
-    let Some(tenants) = TenantsConfig::from_table(root)? else {
-        return check_destination(root);
-    };
-    for decl in &tenants.decls {
-        check_destination(&decl.effective_table(root))
-            .with_context(|| format!("tenant {}", decl.id))?;
-    }
-    ensure_distinct_destinations(root, &tenants)
-}
-
-/// The destination section and table rules parse, and a Snowflake
-/// destination uses no ClickHouse-only routing
-fn check_destination(root: &Table) -> Result<()> {
-    let dest =
-        crate::snowflake::config::DestinationConfig::from_table(root).context("destination")?;
-    let cfg = crate::ch_emitter::EmitterConfig::from_table(root).map_err(|e| anyhow!("{e}"))?;
-    if dest.snowflake.is_some() {
-        crate::snowflake::config::check_snowflake_routing(&cfg)?;
-    }
-    Ok(())
-}
-
-/// Tenants own disjoint destinations: two tenants writing one Snowflake
-/// database (whatever their internal schemas), one ClickHouse database or
-/// one state directory would collide on tables, channels, receipts and
-/// state locks
-fn ensure_distinct_destinations(root: &Table, tenants: &TenantsConfig) -> Result<()> {
-    let mut seen_snowflake = std::collections::BTreeMap::new();
-    let mut seen_state = std::collections::BTreeMap::new();
-    let mut seen_ch = std::collections::BTreeMap::new();
-    for decl in &tenants.decls {
-        let eff = decl.effective_table(root);
-        let dest = crate::snowflake::config::DestinationConfig::from_table(&eff)?;
-        if let Some(sf) = dest.snowflake {
-            let key = (
-                sf.account_url.to_ascii_lowercase(),
-                sf.database.to_ascii_uppercase(),
-            );
-            if let Some(other) = seen_snowflake.insert(key, decl.id.clone()) {
-                bail!(
-                    "tenants {other} and {} share Snowflake database {}; give each tenant \
-                     its own database",
-                    decl.id,
-                    sf.database,
-                );
-            }
-            if let Some(other) = seen_state.insert(sf.state.directory.clone(), decl.id.clone()) {
-                bail!(
-                    "tenants {other} and {} share Snowflake state directory {}",
-                    decl.id,
-                    sf.state.directory.display()
-                );
-            }
-        } else if eff.contains_key("ch") {
-            let cfg = crate::ch_emitter::EmitterConfig::from_table(&eff)
-                .map_err(|e| anyhow!("tenant {}: {e}", decl.id))?;
-            for (endpoint, database) in crate::tenant::clickhouse_scopes(&cfg) {
-                let key = (endpoint.clone(), database.clone());
-                if let Some(other) = seen_ch.insert(key, decl.id.clone()) {
-                    bail!(
-                        "tenants {other} and {} both reach ClickHouse database {database} on \
-                         {endpoint}; give each tenant its own databases, including \
-                         `[ch] database`, namespace and table overrides, instances and tees",
-                        decl.id,
-                    );
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub async fn list(ctx: &SharedCtx) -> Result<String> {
+async fn list(ctx: &SharedCtx) -> Result<String> {
     let root = merged(ctx).await?;
     let tenants = tenants_of(&root)?;
     let live = ctx.metrics.snapshot().await.tenants;
@@ -161,7 +109,7 @@ pub async fn list(ctx: &SharedCtx) -> Result<String> {
     Ok(ok_toml(&out))
 }
 
-pub async fn show(ctx: &SharedCtx, body: &Table) -> Result<String> {
+async fn show(ctx: &SharedCtx, body: &Table) -> Result<String> {
     let id = id_of(body)?;
     let root = merged(ctx).await?;
     let tenants = tenants_of(&root)?;
@@ -171,7 +119,7 @@ pub async fn show(ctx: &SharedCtx, body: &Table) -> Result<String> {
     Ok(ok_toml(&crate::control::masked(decl.to_fragment())))
 }
 
-pub async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
+async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
     let (id, tenant_body) = single_tenant(body)?;
     let decl = TenantDecl::parse(&id, &tenant_body)?;
     let root = merged(ctx).await?;
@@ -200,8 +148,8 @@ pub async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
             };
             // Validate the would-be merged config before the row lands
             let mut preview = root.clone();
-            crate::ch_emitter::merge_tables(&mut preview, decl.to_fragment());
-            validate(&preview)?;
+            crate::emitter_config::merge_tables(&mut preview, decl.to_fragment());
+            crate::tenant::check::validate(&preview)?;
             let client = crate::control::pg_connect(&root, None).await?;
             client.batch_execute(&registry_ddl(&schema)).await?;
             let s = crate::pg::quote_ident(&schema);
@@ -224,7 +172,7 @@ pub async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
     Ok(ok())
 }
 
-pub async fn remove(ctx: &SharedCtx, body: &Table) -> Result<String> {
+async fn remove(ctx: &SharedCtx, body: &Table) -> Result<String> {
     let id = id_of(body)?;
     let root = merged(ctx).await?;
     let tenants = tenants_of(&root)?;
@@ -252,7 +200,7 @@ pub async fn remove(ctx: &SharedCtx, body: &Table) -> Result<String> {
     Ok(ok())
 }
 
-pub async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<String> {
+async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<String> {
     let id = id_of(body)?;
     let state = body
         .get("state")
@@ -310,7 +258,7 @@ async fn write_validated(ctx: &SharedCtx, path: &Path, fragment: Option<Table>) 
             let _ = tokio::fs::remove_file(path).await;
         }
     }
-    let check = async { validate(&merged(ctx).await?) }.await;
+    let check = async { crate::tenant::check::validate(&merged(ctx).await?) }.await;
     if let Err(e) = check {
         match prev {
             Some(bytes) => tokio::fs::write(path, bytes).await?,
@@ -343,7 +291,7 @@ pub async fn mirror_registry(config: &Path, root: &Table, schema: &str) -> Resul
     let decls = decls_from_rows(&rows)?;
     let mut mirror = Table::new();
     for decl in &decls {
-        crate::ch_emitter::merge_tables(&mut mirror, decl.to_fragment());
+        crate::emitter_config::merge_tables(&mut mirror, decl.to_fragment());
     }
     let text = format!(
         "# Mirror of {schema}.tenant, rewritten by walshadow; edit the table, not this file\n{}",
@@ -386,140 +334,4 @@ fn single_tenant(body: &Table) -> Result<(String, Table)> {
         .as_table()
         .with_context(|| format!("[tenant.{id}] must be a table"))?;
     Ok((id.clone(), t.clone()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn root(text: &str) -> Table {
-        toml::from_str(text).unwrap()
-    }
-
-    fn snowflake_tenant(id: &str, database: &str, internal_schema: &str, extra: &str) -> String {
-        format!(
-            r#"
-[tenant.{id}]
-dbname = "{id}_db"
-[tenant.{id}.destination]
-kind = "snowflake"
-[tenant.{id}.snowflake]
-account_url = "https://acme-test.snowflakecomputing.com"
-user = "REPLICATOR"
-role = "REPLICATION"
-warehouse = "INGEST"
-database = "{database}"
-internal_schema = "{internal_schema}"
-[tenant.{id}.snowflake.auth]
-method = "oauth"
-token_file = "/run/secrets/snowflake"
-[tenant.{id}.snowflake.state]
-directory = "/var/lib/walshadow/snowflake/{id}"
-max_bytes = 10737418240
-[tenant.{id}.snowflake.stage]
-bucket = "replication"
-prefix = "{id}/"
-region = "us-east-1"
-name = "{database}.INTERNAL.LOAD_STAGE"
-{extra}
-"#
-        )
-    }
-
-    const CLUSTER: &str = "[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\n";
-
-    #[test]
-    fn database_sections_are_refused_in_either_layout() {
-        let single = "[source]\ndbname = 'app'\n[ch]\nhost = 'h'\n\
-                      [database.billing.table.public.ledger]\nreplicate = true\n";
-        let err = validate(&root(single)).unwrap_err().to_string();
-        assert!(err.contains("[tenant.<id>]"), "{err}");
-        assert!(validate(&root(&format!("{CLUSTER}[database.b.table.public.t]\n"))).is_err());
-    }
-
-    #[test]
-    fn snowflake_tenants_own_whole_databases() {
-        let distinct = format!(
-            "{CLUSTER}{}{}",
-            snowflake_tenant("a", "A_DB", "WALSHADOW_INTERNAL", ""),
-            snowflake_tenant("b", "B_DB", "WALSHADOW_INTERNAL", "")
-        );
-        validate(&root(&distinct)).unwrap();
-        // A separate internal schema leaves public views colliding
-        let shared = format!(
-            "{CLUSTER}{}{}",
-            snowflake_tenant("a", "SHARED", "A_INTERNAL", ""),
-            snowflake_tenant("b", "SHARED", "B_INTERNAL", "")
-        );
-        let err = validate(&root(&shared)).unwrap_err().to_string();
-        assert!(err.contains("share Snowflake database SHARED"), "{err}");
-    }
-
-    #[test]
-    fn snowflake_tenants_refuse_clickhouse_only_routing() {
-        for extra in [
-            "[tenant.a.table.public.orders]\nreplicate = true\n\
-             tee = [{ table = 'orders_audit' }]\n",
-            "[tenant.a.table.public.events_2026]\nroute = 'self'\n",
-        ] {
-            let cfg = format!(
-                "{CLUSTER}{}",
-                snowflake_tenant("a", "A_DB", "WALSHADOW_INTERNAL", extra)
-            );
-            assert!(validate(&root(&cfg)).is_err(), "{extra}");
-        }
-    }
-
-    #[test]
-    fn clickhouse_tenants_reaching_one_database_are_refused() {
-        let ch = |id: &str, body: &str| {
-            format!("[tenant.{id}]\ndbname = '{id}_db'\n[tenant.{id}.ch]\nhost = 'ch'\n{body}")
-        };
-        validate(&root(&format!(
-            "{CLUSTER}{}{}",
-            ch("a", "database = 'a'\n"),
-            ch("b", "database = 'b'\n")
-        )))
-        .unwrap();
-        // Different hosts may reuse a database name
-        validate(&root(&format!(
-            "{CLUSTER}{}[tenant.b]\ndbname = 'b_db'\n[tenant.b.ch]\nhost = 'other'\ndatabase = 'a'\n",
-            ch("a", "database = 'a'\n"),
-        )))
-        .unwrap();
-        let layered_route = format!(
-            "{CLUSTER}{}[tenant.b]\ndbname = 'b_db'\n[tenant.b.ch]\nhost = 'other'\ndatabase = 'b'\n\
-             [tenant.b.ch.instances.mirror]\nhost = 'ch'\ndatabase = 'mirror'\n\
-             [tenant.b.table.public.\"*\"]\nmatch = 'glob'\ntarget_database = 'a'\n\
-             [tenant.b.table.public.orders]\nreplicate = true\ntarget_instance = 'mirror'\n\
-             tee = [{{ table = 'audit' }}]\n",
-            ch("a", "database = 'a'\n"),
-        );
-        let err = validate(&root(&layered_route)).unwrap_err().to_string();
-        assert!(err.contains("both reach ClickHouse database a"), "{err}");
-        for converging in [
-            // Both left at the default database
-            String::new(),
-            "database = 'b'\n[tenant.b.namespace.public]\ntarget_database = 'a'\n".into(),
-            "database = 'b'\n[tenant.b.table.public.orders]\nreplicate = true\n\
-             target_database = 'a'\n"
-                .into(),
-            "database = 'b'\n[tenant.b.table.public.orders]\nreplicate = true\n\
-             tee = [{ database = 'a', table = 'orders_audit' }]\n"
-                .into(),
-            "database = 'b'\n[tenant.b.ch.instances.mirror]\nhost = 'ch'\ndatabase = 'a'\n".into(),
-        ] {
-            let a = if converging.is_empty() {
-                ch("a", "")
-            } else {
-                ch("a", "database = 'a'\n")
-            };
-            let cfg = format!("{CLUSTER}{a}{}", ch("b", &converging));
-            let err = validate(&root(&cfg)).unwrap_err().to_string();
-            assert!(
-                err.contains("both reach ClickHouse database"),
-                "{converging}: {err}"
-            );
-        }
-    }
 }

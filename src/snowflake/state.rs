@@ -15,7 +15,8 @@ use async_trait::async_trait;
 use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::toast::{ChunkAssembler, ChunkStore, ChunkStoreError, FetchedValue, ToastRow};
+use crate::toast::fetched::FetchedValue;
+use crate::toast::{ChunkAssembler, ChunkStore, ChunkStoreError, ToastRow};
 
 const STATE_FORMAT_VERSION: u64 = 1;
 
@@ -1711,7 +1712,7 @@ impl ChunkStore for DurableToastStore {
             "truncate lacks a generation/LSN boundary; refusing to erase history",
         ))
     }
-    async fn truncate_at(
+    async fn truncate_mirror_at(
         &self,
         _db_oid: u32,
         relid: u32,

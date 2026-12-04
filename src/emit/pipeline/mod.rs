@@ -13,23 +13,25 @@
 pub mod ack;
 pub mod batcher;
 pub mod bootstrap;
-pub mod decode;
+pub mod encode;
+pub mod fatal;
 pub mod inserter;
 pub mod plan_spool;
 pub mod planner;
 pub mod reorder;
 pub mod resolver;
 pub mod row_ledger;
+pub(crate) mod sealed;
 pub mod tail;
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 
 use crate::ch::EmitterError;
-use crate::emit::ch_ddl::DdlApplicator;
-use crate::emit::ch_emitter::{EmitterConfig, EmitterStats};
+use crate::emit::pipeline::fatal::Fatal;
+use crate::emit::stats::EmitterStats;
+use crate::emitter_config::EmitterConfig;
 use crate::ops::oracle::Oracle;
 use crate::ops::trace::TxnSpanRegistry;
 use crate::pos::{EmitterAck, Floor, Monotone};
@@ -37,57 +39,6 @@ use crate::source_db::SourceDbs;
 use crate::xact::xact_buffer::{SubxactTracker, XactBuffer};
 use foldhash::HashMap;
 use tokio_postgres::types::Oid;
-
-/// One-shot fatal-error signal shared across pipeline stages. Pump polls
-/// [`Fatal::message`] to exit with the root cause; the DDL barrier `select`s
-/// on [`Fatal::wait`] so a CH outage mid-barrier surfaces instead of hanging.
-#[derive(Clone)]
-pub struct Fatal(Arc<watch::Sender<Option<String>>>);
-
-impl Default for Fatal {
-    fn default() -> Self {
-        Self(Arc::new(watch::channel(None).0))
-    }
-}
-
-impl Fatal {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Record the first message (root cause) and wake every waiter; later
-    /// calls keep the first.
-    pub fn set(&self, msg: String) {
-        self.0.send_if_modified(|slot| {
-            if slot.is_some() {
-                return false;
-            }
-            tracing::error!(target: "walshadow::pipeline", error = %msg, "pipeline fatal");
-            *slot = Some(msg);
-            true
-        });
-    }
-
-    pub fn is_set(&self) -> bool {
-        self.0.borrow().is_some()
-    }
-
-    pub fn message(&self) -> Option<String> {
-        self.0.borrow().clone()
-    }
-
-    /// Root cause, once set (now or later). Holding the sender keeps the
-    /// channel open, so this never resolves unset.
-    pub async fn wait(&self) -> String {
-        let mut rx = self.0.subscribe();
-        let set = rx.wait_for(Option::is_some).await;
-        set.ok().and_then(|m| m.clone()).unwrap_or_default()
-    }
-}
-
-/// Partial-batch flush deadline when operator left `flush_timeout` at 0;
-/// without it a cold table's rows pin the watermark indefinitely.
-const DEFAULT_PIPELINE_FLUSH: Duration = Duration::from_millis(100);
 
 /// Tail selection: `ClickHouse` ships sealed blocks over N connections;
 /// `Null` acks at swallow — metrics-only runs, zero CH connections.
@@ -111,7 +62,7 @@ pub struct PipelineConfig {
     /// One per database that applies CH DDL. A database with no entry has
     /// its schema events and truncates observed only (pairs with
     /// [`TailKind::Null`])
-    pub ddl: HashMap<Oid, DbDdl>,
+    pub ddl: HashMap<Oid, reorder::DbDdl>,
     pub tail: TailKind,
     pub buffer: Arc<Mutex<XactBuffer>>,
     pub subxact_tracker: Arc<Mutex<SubxactTracker>>,
@@ -135,15 +86,6 @@ pub struct PipelineConfig {
     /// concurrently with the pipeline and must draw from the same pool.
     /// `None` builds one at spawn
     pub budget: Option<crate::budget::MemoryBudget>,
-}
-
-/// CH-side wiring of one database applying DDL
-pub struct DbDdl {
-    pub applicator: DdlApplicator,
-    /// COPY or backup-sourced backfill of `initial_load` opt-ins
-    pub backfiller: Arc<dyn crate::backfill::opt_in::Backfiller>,
-    /// Live config the opt-in diff and route freeze read
-    pub resolver: Arc<crate::config::ConfigResolver>,
 }
 
 /// Spawned-stage join handles + shared signals. The daemon drives the
@@ -225,14 +167,14 @@ impl PipelineConfig {
         .with_budget(budget.clone());
 
         if emitter.toast.mode.is_shadow() && !matches!(tail, TailKind::Null) {
-            let ceiling = oracle
-                .as_ref()
-                .expect("shadow oracle checked")
-                .xid_ceiling();
+            let shadow_oracle = oracle.as_ref().expect("shadow oracle checked");
+            let ceiling = shadow_oracle.xid_ceiling();
+            let applied = shadow_oracle.replay_wake();
             resolver = resolver.with_database_stores(dbs.all().iter().map(|db| {
                 let read = crate::toast::shadow_store::ShadowRead {
                     bridge: crate::toast::shadow_store::bound(db.bridge.clone()),
                     ceiling: ceiling.clone(),
+                    applied: applied.clone(),
                 };
                 (
                     db.oid,
@@ -366,19 +308,11 @@ pub fn leaf_reserve_for(
 mod tests {
     use super::*;
 
-    #[test]
-    fn fatal_keeps_first_message() {
-        let fatal = Fatal::new();
-        fatal.set("root".into());
-        fatal.set("echo".into());
-        assert_eq!(fatal.message().as_deref(), Some("root"));
-    }
-
     /// Default byte values with a wide decode pool must fail startup, not
     /// zero out the admission compartment
     #[test]
     fn leaf_reserve_rejects_zero_admission_headroom() {
-        let defaults = crate::emit::ch_emitter::EmitterConfig::default();
+        let defaults = crate::emitter_config::EmitterConfig::default();
         let (pool, value) = (defaults.resident_payload_max, defaults.value_reserve);
         assert_eq!(leaf_reserve_for(pool, value, 1), Ok(value));
         assert_eq!(leaf_reserve_for(pool, value, 4), Ok(4 * value));
@@ -391,7 +325,7 @@ mod tests {
     /// Do not size pool from maximum value size
     #[test]
     fn hard_value_cap_does_not_size_the_pool() {
-        let cfg = crate::emit::ch_emitter::EmitterConfig {
+        let cfg = crate::emitter_config::EmitterConfig {
             resident_payload_max: 512 << 20,
             inline_value_max: 1 << 30,
             ..Default::default()
@@ -403,7 +337,7 @@ mod tests {
     /// else a mid-drain admit could wait on units the drain itself holds
     #[test]
     fn build_budget_rejects_admission_below_drain_floor() {
-        let mut cfg = crate::emit::ch_emitter::EmitterConfig::default();
+        let mut cfg = crate::emitter_config::EmitterConfig::default();
         assert!(build_budget(&cfg, 4).is_ok());
         cfg.resident_payload_max = 64 << 20;
         cfg.value_reserve = 1 << 20;

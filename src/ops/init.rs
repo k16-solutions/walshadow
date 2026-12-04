@@ -16,8 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use toml::{Table, Value};
 
-use crate::ch_emitter::EmitterConfig;
-use crate::config::SourceConn;
+use crate::emitter_config::{EmitterConfig, SourceConn};
 use crate::introspect::{self, SourceTable};
 use crate::preflight::{self, MIN_SERVER_VERSION_NUM, PreflightError, SourceInputs};
 use crate::schema::RelName;
@@ -469,12 +468,12 @@ mod tests {
         vec![
             SourceTable {
                 rel: RelName::new("public", "users"),
-                replica_identity: 'd',
+                replica_identity: b'd',
                 has_pk: true,
             },
             SourceTable {
                 rel: RelName::new("public", "audit"),
-                replica_identity: 'd',
+                replica_identity: b'd',
                 has_pk: false,
             },
         ]

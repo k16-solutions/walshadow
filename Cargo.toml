@@ -3,10 +3,11 @@ members = ["bench"]
 
 [package]
 name = "walshadow"
-version = "0.1.9"
+version = "0.2.1"
 edition = "2024"
 description = "Schema-only Postgres + WAL replay catalog mirror for CDC to ClickHouse"
 license = "AGPL-3.0-only"
+links = "mimalloc"
 repository = "https://github.com/ClickHouse/walshadow"
 documentation = "https://github.com/ClickHouse/walshadow/tree/main/docs"
 
@@ -52,7 +53,7 @@ unused_async = "warn"
 
 [dependencies]
 wal-rus = { version = "0.4.2", default-features = false, features = ["s3", "gcs", "backup"] }
-clickhouse-c-rs = { version = "0.3.0", default-features = false, features = ["tokio", "tls"] }
+clickhouse-c-rs = { version = "0.4", default-features = false, features = ["tokio", "tls"] }
 # hash keys are internal (relfilenodes, oids, xids, names), never network
 # input, so SipHash's HashDoS margin buys nothing at 2-4x per probe
 foldhash = "0.2"
@@ -93,7 +94,6 @@ opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
-mimalloc = "0.1.52"
 prometheus-client = "0.26"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs", "use_pem"] }
@@ -106,6 +106,9 @@ arrow-schema = "60"
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 aws-config = "1"
 aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
+
+[build-dependencies]
+cc = "1.2"
 
 # `harness = false` throughout: these take shape flags rather than libtest
 # filters. Bootstrap pump + drain needs no PG and no CH; oracle batch needs
@@ -128,6 +131,18 @@ harness = false
 
 [[bench]]
 name = "jsonb"
+harness = false
+
+[[bench]]
+name = "shadow_toast_horizon"
+harness = false
+
+[[bench]]
+name = "array_encode"
+harness = false
+
+[[bench]]
+name = "toastdb"
 harness = false
 
 [dev-dependencies]

@@ -14,8 +14,8 @@ code:
 
 | Feature | Directory | What it holds |
 |---------|-----------|---------------|
-| Snowflake destination | `src/snowflake/` | Delivery, staging, durable state, recovery, destination selection (`snowflake::config`); the Snowflake branches of the tail, DDL, COPY loads, pending visibility, snapshot generations and greenfield bootstrap |
-| Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
+| Snowflake destination | `src/snowflake/` | Delivery, staging, durable state, recovery, destination selection (`snowflake::config`); the Snowflake branches of the tail, planner, WAL replay, DDL, COPY loads, pending visibility, snapshot generations and greenfield bootstrap |
+| Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`) and the config checks behind them (`tenant::check`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
 | Standby reads | `src/standby/` | Bulk loads read from a standby (`[source] replica_host`): the backup window's WAL leg and standby COPY reads |
 
 Two pieces in `src/tenant/` apply to every opt-in, not only to tenants:
@@ -110,9 +110,10 @@ with `use super::*;` and can hold:
   `ci.yml`), and untested fork code spends that budget.
 - **Don't add positional parameters to upstream functions.** A new `bool`
   argument means editing every upstream call site and test, now and after every
-  sync. For example, `neutral_values` in `emit::pipeline::bootstrap::drain`
-  touches 18 test calls. Add a new fork function instead, or carry the setting
-  in a struct the function already takes.
+  sync. For example, the fork's `neutral_values` argument to
+  `emit::pipeline::bootstrap::drain` touched 18 test calls until the
+  2026-11-30 sync dropped it. Add a new fork function instead, or carry the
+  setting in a struct the function already takes.
 - **Don't change upstream signatures.** Making `MappingHandle::publish` and
   `mutate` `async` added `.await` to upstream code and tests that upstream keeps
   editing.
@@ -122,6 +123,14 @@ with `use super::*;` and can hold:
   makes 13 test files conflict on the next sync.
 - **New struct fields on upstream types** are a hook too. Put them at the end of
   the struct. Where it reads cleanly, group several in one fork-owned struct.
+- **Keep `ci/module_cycles.awk` passing.** Upstream's lint rejects cycles
+  between `src/` files, and fork files count. A file depends on what it names
+  through a path, not on methods it calls. So a low-layer upstream type that
+  carries a fork object can't name the object's type:
+  `EmitterConfig.snowflake` holds the runtime as `snowflake::slot::RuntimeSlot`,
+  typed by an `impl` in `snowflake::runtime`. An upstream file that calls fork
+  code built on it calls methods: `ops::control` runs the tenant verbs as
+  `SharedCtx` methods that `tenant::ctl` defines.
 
 ## Integration tests
 
@@ -148,6 +157,35 @@ Moving code doesn't fix these. Each needs a design change:
   building tenants on upstream's setup functions instead of copies of them, or
   by upstreaming the tenant layer.
 - **Snowflake branches inside upstream logic** (`reorder.rs`, `opt_in.rs`,
-  `copy_backfill.rs`, `emit/pipeline/decode.rs`): a few lines each, but they
-  sit inside code upstream rewrites often.
-- **`emit/pipeline/bootstrap.rs`**: the `neutral_values` argument, see above.
+  `copy_backfill.rs`, `wal_replay.rs`): a few lines each, but they sit inside
+  code upstream rewrites often.
+- **Snowflake's hooks on the insert pipeline** (`BatcherMsg::Pending`,
+  `PendingRows`' `commit_lsn`, `Outbox`'s `snowflake` flag,
+  `Planner::keep_resident` and `PlanWriter`'s `resident_only`,
+  `RowPolicy::keeps_deletes`): see [How Snowflake reads rows](#how-snowflake-reads-rows).
+  Upstream reshapes planning and encoding often; check these first when a
+  sync touches `plan_spool.rs`, `planner.rs`, `encode.rs` or `batcher.rs`.
+
+## How Snowflake reads rows
+
+Upstream carries rows as PostgreSQL bytes (`decode::datum::DatumRef`) until
+the ClickHouse encoder writes them into column chunks. Snowflake reads the
+same bytes before any ClickHouse encoding, so its values never depend on the
+ClickHouse type mapping:
+
+| Rows | Path to the Snowflake tail |
+|------|----------------------------|
+| Live WAL | The planner keeps a Snowflake plan's records resident, up to the memory budget's admission share, and fails past it (`Planner::keep_resident`; a spilled plan would hold column chunks). `reorder`'s outbox ships deferred segments as `BatcherMsg::Pending` instead of an encode job, stamped with their commit LSN |
+| Backup-window WAL replay | `wal_replay`'s `snowflake` child stages whole records with their resolved TOAST values, also as `BatcherMsg::Pending` |
+| Bootstrap, backup page walk | Upstream's `BatcherMsg::Load` slabs |
+| COPY initial loads | `copy_backfill`'s `snowflake` child converts its own COPY stream |
+| Pending visibility | `visibility_pending`'s `snowflake` child captures rows to RocksDB |
+
+`src/snowflake/changes.rs` turns either input into tuple images, and
+`src/snowflake/types.rs` reads each `DatumRef` into a `SnowflakeValue`. Types
+without a local reader, plus `money` and `pg_lsn`, render through the shadow's
+typoutput (`Oracle::render_text_cells`, the pgext's `render_text` op).
+Snowflake routes keep every DELETE (`RowPolicy::keeps_deletes`), even where a
+table's rules drop the delete marker. Ack counts follow the planner's: one row per image, a moved key's delete marker
+included, so a Snowflake key change still writes its tombstone and new row
+against the seq's planned total.

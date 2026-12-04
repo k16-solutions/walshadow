@@ -11,7 +11,9 @@ cannot produce a consistent destination
 Backup files feed two paths: catalog and recovery files build shadow, while
 selected user pages become candidate destination rows. A visibility gate uses
 tuple hints, backup transaction logs, and backup-window WAL outcomes to decide
-which rows belong in initial state
+which rows belong in initial state. User tablespaces land inside shadow's data
+dir as in-place `pg_tblspc/<oid>` directories, since their source locations do
+not exist here. Streamed `CREATE TABLESPACE` lands the same way
 
 Concurrent WAL replay covers changes during backup. Walked rows carry an older
 coverage version so later committed changes win at destination. Bounded channels
@@ -24,7 +26,11 @@ that need PostgreSQL's type conversion
 Rows with external values wait until page walk and window replay finish writing
 chunk mirrors. Window page images restore missing chunks from every tuple on
 each image, including tuples outside that WAL record's operation, except slot an
-insert fills, which mirrors at insert LSN. Committed window inserts hide walked
+insert fills, which mirrors at insert LSN. Other image tuples date from their
+slot's birth: its last replayed insert, else backup start, capped by page LSN.
+Walked and inserted rows for a slot then share or precede that version, so a
+merge collapsing them cannot lift a chunk above its referrers' bounds.
+Committed window inserts hide walked
 copies of their slots below insert LSN, so a copy taken after value-ID reuse
 cannot splice into reads of older value. Read mirrors at heap page LSN or backup
 start, whichever is later: late page copies can reference chunks recovered only

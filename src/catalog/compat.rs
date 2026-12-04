@@ -30,13 +30,6 @@ pub enum Incompat {
 }
 
 impl Incompat {
-    /// Failing check's name, for logs and ambiguity diagnostics
-    pub fn why(&self) -> &'static str {
-        match self {
-            Self::Benign(why) | Self::Physical(why) => why,
-        }
-    }
-
     pub fn is_physical(&self) -> bool {
         matches!(self, Self::Physical(_))
     }
@@ -75,16 +68,9 @@ pub fn compatible_reader(old: &RelDescriptor, new: &RelDescriptor) -> Result<(),
             benign = benign.or(Some(why));
         }
     }
-    // Appended columns: old tuples read the stored missing value, or NULL.
-    // NOT NULL without a missing value implies the rewrite path, which this
-    // predicate must not bless for in-place history
-    for n in &new.attributes[old.attributes.len()..] {
-        if !n.dropped && n.not_null && n.missing_default.is_none() {
-            return Err(Incompat::Physical(
-                "appended not-null column without missing value",
-            ));
-        }
-    }
+    // Old row versions read new columns as NULL unless a default is stored.
+    // PostgreSQL checks live rows when validating NOT NULL
+    // (`verify_new_notnull` in `src/backend/commands/tablecmds.c`).
     benign.map_or(Ok(()), |why| Err(Incompat::Benign(why)))
 }
 
@@ -149,9 +135,10 @@ mod tests {
             type_name: "t".into(),
             type_byval: type_len > 0,
             type_len,
-            type_align: 'i',
-            type_storage: if type_len > 0 { 'p' } else { 'x' },
+            type_align: b'i',
+            type_storage: if type_len > 0 { b'p' } else { b'x' },
             missing_default: None,
+            domain_elem: None,
         }
     }
 
@@ -178,8 +165,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", "t"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes,
@@ -210,11 +197,10 @@ mod tests {
         with_missing.missing_default = Some("7".into());
         let new = rel(vec![attr(1, 23, 4), with_missing]);
         assert_eq!(compatible_reader(&old, &new), Ok(()));
-        // NOT NULL append without missing value = rewrite territory
-        let mut bad = attr(2, 20, 8);
-        bad.not_null = true;
-        let new = rel(vec![attr(1, 23, 4), bad]);
-        assert!(compatible_reader(&old, &new).is_err());
+        let mut verified = attr(2, 20, 8);
+        verified.not_null = true;
+        let new = rel(vec![attr(1, 23, 4), verified]);
+        assert_eq!(compatible_reader(&old, &new), Ok(()));
         // Added-then-dropped inside the interval appends a dropped slot
         let new = rel(vec![attr(1, 23, 4), dropped_slot(2, 8)]);
         assert_eq!(compatible_reader(&old, &new), Ok(()));
@@ -263,7 +249,7 @@ mod tests {
             Err(Incompat::Benign("typmod change"))
         );
         let mut storage = rel(vec![attr(1, 1043, -1)]);
-        storage.attributes[0].type_storage = 'e';
+        storage.attributes[0].type_storage = b'e';
         assert_eq!(
             compatible_reader(&old, &storage),
             Err(Incompat::Benign("storage change"))
@@ -303,10 +289,10 @@ mod tests {
     fn relation_level_changes() {
         let old = rel(vec![attr(1, 23, 4)]);
         let mut kind = rel(vec![attr(1, 23, 4)]);
-        kind.kind = 'm';
+        kind.kind = b'm';
         assert!(compatible_reader(&old, &kind).is_err());
         let mut persistence = rel(vec![attr(1, 23, 4)]);
-        persistence.persistence = 'u';
+        persistence.persistence = b'u';
         assert!(compatible_reader(&old, &persistence).is_err());
         // Toast creation: old rows predate any external pointer
         let mut toast_added = rel(vec![attr(1, 23, 4)]);

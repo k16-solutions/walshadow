@@ -531,7 +531,7 @@ async fn truncate_preserves_history_and_retirement_preserves_oid_reuse() {
         lsn: 10,
     };
     toast.put(std::slice::from_ref(&row)).await.unwrap();
-    toast.truncate_at(0, 3, 20).await.unwrap();
+    toast.truncate_mirror_at(0, 3, 20).await.unwrap();
     assert!(
         matches!(toast.fetch(0, 3,7,19,3).await.unwrap(), FetchedValue::Assembled(v) if v == b"old")
     );
@@ -696,15 +696,15 @@ async fn toast_gc_keeps_only_what_reads_above_the_floor_can_see() {
     // Reads at or above the floor are unchanged
     assert!(matches!(
         toast.fetch(0, 3, 8, 250, 3).await.unwrap(),
-        crate::toast::FetchedValue::Assembled(ref v) if v == b"mid"
+        crate::toast::fetched::FetchedValue::Assembled(ref v) if v == b"mid"
     ));
     assert!(matches!(
         toast.fetch(0, 3, 9, 300, 3).await.unwrap(),
-        crate::toast::FetchedValue::Assembled(ref v) if v == b"new"
+        crate::toast::fetched::FetchedValue::Assembled(ref v) if v == b"new"
     ));
     assert!(!matches!(
         toast.fetch(0, 3, 5, 250, 4).await.unwrap(),
-        crate::toast::FetchedValue::Assembled(_)
+        crate::toast::fetched::FetchedValue::Assembled(_)
     ));
     assert_eq!(toast.gc_below(250).unwrap(), 0, "idempotent");
     drop((state, toast));

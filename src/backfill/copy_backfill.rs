@@ -34,13 +34,14 @@
 //! ## Field decode
 //!
 //! Binary COPY carries each field in `typsend` wire form (big-endian), not
-//! the on-disk datum form the WAL heap decoder reads. Fixed-width types and
-//! byte/text strings decode natively into the same [`ColumnValue`] variants
-//! the WAL path produces; `numeric` and `jsonb` select as `::text`
-//! (`numeric_out` and `jsonb_out` are the forms the WAL path renders too);
-//! every out-of-matrix type also selects
-//! as `::text` and ships as [`ColumnValue::PgPendingText`], so the oracle
-//! converts it through `typinput` exactly as it does a WAL-path default
+//! the on-disk datum form the WAL heap decoder reads. Each row converts to
+//! on-disk form as it arrives: fixed-width fields byte-swap, `name` pads to
+//! `NAMEDATALEN`, `numeric_send` rebuilds the stored `numeric` body, and
+//! byte/text strings pass unchanged. Types only the oracle converts keep
+//! their `typsend` bytes, which the oracle reads through `typreceive`.
+//! `jsonb`, other types the local matrix renders, and types lacking binary
+//! I/O select as `::text` and stay `typoutput` text, which the oracle
+//! converts through `typinput` exactly as it does a WAL-path default
 //! (architecture/values.md).
 //!
 //! ## Resume ledger
@@ -77,30 +78,26 @@ use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 
 use crate::backfill::backfill_staging::{self, StagingPlan, StagingRel, StagingSession};
-use crate::backfill::backfill_types::{BackupRequest, PassContext, PassError, PassOutcome};
+use crate::backfill::backfill_types::BackupRequest;
 use crate::backfill::backup_checkpoint::BackupCheckpoint;
-use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, BackfillTuple, CatalogMap};
+use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap};
 use crate::backfill::opt_in::Backfiller;
+use crate::backfill::pass::{PassContext, PassError, PassOutcome};
+use crate::backfill::tuple::{BackfillTuple, TupleData};
+use crate::backfill::tuple::{CopyRow, WireKind, wire_kind};
 use crate::backfill::visibility_pending::{self, SharedPendingLedger};
 use crate::catalog::shadow_catalog::ShadowCatalog;
 use crate::config::{DestEmitter, ResolvedConfig};
-use crate::decode::codecs::NumericKind;
-use crate::decode::heap_decoder::ColumnValue;
-use crate::emit::ch_emitter::{EmitterStats, ToastMode};
+use crate::emit::pipeline::bootstrap;
+use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::tail::OwnedTail;
-use crate::emit::pipeline::{Fatal, bootstrap};
 use crate::emit::route::{Routing, freeze_routes, routing};
-use crate::mapping::{MappingHandle, TableTarget};
+use crate::emit::stats::EmitterStats;
+use crate::mapping::{InitialLoadMode, MappingHandle, TableTarget};
 use crate::ops::oracle::Oracle;
 use crate::pg::{await_replay, quote_ident, snapshot_wal_lsn};
 use crate::pos::{Pos, Snapshot};
-use crate::runtime_config::InitialLoadMode;
-use crate::schema::{
-    BOOLOID, BPCHAROID, BYTEAOID, CHAROID, CIDOID, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID,
-    INT8OID, JSONBOID, JSONOID, MONEYOID, NAMEOID, NUMERICOID, OID8OID, OIDOID, PG_LSNOID,
-    RelDescriptor, RelName, TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID,
-    XID8OID, XIDOID,
-};
+use crate::schema::{RelAttr, RelDescriptor, RelName};
 use crate::source::source_feed::open_sql_client;
 use crate::toast::{ToastResolver, ToastRow};
 
@@ -214,13 +211,21 @@ impl LedgerRec {
 }
 
 /// Ledger durably records the swap for `rel`, so EXCHANGE may run
-pub struct SwapPermit<'a> {
+struct SwapPermit<'a> {
     rel: &'a StagingRel,
 }
 
-impl<'a> SwapPermit<'a> {
-    pub fn rel(&self) -> &'a StagingRel {
-        self.rel
+impl StagingSession {
+    /// Atomic publish; requires an Atomic/Replicated database engine
+    async fn exchange(&mut self, permit: SwapPermit<'_>) -> anyhow::Result<()> {
+        let rel = permit.rel;
+        self.select(rel.target.instance.as_deref())?;
+        self.exec_once(&format!(
+            "EXCHANGE TABLES {} AND {}",
+            rel.real_sql(),
+            rel.staging_sql()
+        ))
+        .await
     }
 }
 
@@ -466,100 +471,115 @@ pub async fn record_bootstrap_loads(
 // Per-column decode plan
 // ---------------------------------------------------------------------------
 
-/// How one selected column decodes from the wire. Native kinds read `typsend`
-/// output; `NumericText`/`CastText` columns were cast to `text` in the SELECT.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WireKind {
-    Bool,
-    Char,
-    Int2,
-    Int4,
-    Int8,
-    Oid,
-    Oid8,
-    Float4,
-    Float8,
-    Date,
-    Time,
-    Timestamp,
-    TimestampTz,
-    Uuid,
-    Bytea,
-    Text,
-    Name,
-    Json,
-    NumericText,
-    CastText,
-}
-
 struct ColPlan {
     attnum: i16,
-    kind: WireKind,
-    type_oid: u32,
 }
 
 struct CopyPlan {
     select: String,
     cols: Vec<ColPlan>,
-    natts: usize,
+    /// Indexed by attnum - 1
+    kinds: Vec<WireKind>,
 }
 
-fn wire_kind(type_oid: u32) -> Option<WireKind> {
-    Some(match type_oid {
-        BOOLOID => WireKind::Bool,
-        CHAROID => WireKind::Char,
-        INT2OID => WireKind::Int2,
-        INT4OID => WireKind::Int4,
-        INT8OID | MONEYOID => WireKind::Int8,
-        OIDOID | XIDOID | CIDOID => WireKind::Oid,
-        OID8OID | XID8OID | PG_LSNOID => WireKind::Oid8,
-        FLOAT4OID => WireKind::Float4,
-        FLOAT8OID => WireKind::Float8,
-        DATEOID => WireKind::Date,
-        TIMEOID => WireKind::Time,
-        TIMESTAMPOID => WireKind::Timestamp,
-        TIMESTAMPTZOID => WireKind::TimestampTz,
-        UUIDOID => WireKind::Uuid,
-        BYTEAOID => WireKind::Bytea,
-        TEXTOID | VARCHAROID | BPCHAROID => WireKind::Text,
-        NAMEOID => WireKind::Name,
-        JSONOID => WireKind::Json,
-        _ => return None,
-    })
+/// Types no local reader converts, so their values always reach the oracle
+fn oracle_only(att: &RelAttr) -> bool {
+    wire_kind(att.type_oid).is_none()
+        && !crate::decode::heap_decoder::local_matrix_covers(att.type_oid, att.type_len)
 }
 
-fn column_plan(desc: &RelDescriptor) -> CopyPlan {
+/// Find seed types whose binary I/O works. `array_send`, `record_send`,
+/// `range_send` and `domain_recv` call component types' functions per value,
+/// so array elements, domain bases, composite fields and range subtypes all
+/// need `typsend` and `typreceive` too, eg aclitem[] fails where aclitem lacks them
+const BINARY_IO_TYPES: &str = "\
+WITH RECURSIVE ty(seed, oid) AS (
+    SELECT s, s FROM unnest($1::oid[]) s
+  UNION
+    SELECT ty.seed, d.oid FROM ty
+    JOIN pg_catalog.pg_type t ON t.oid = ty.oid
+    CROSS JOIN LATERAL (
+        SELECT t.typelem
+        UNION ALL SELECT t.typbasetype
+        UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a
+            WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL SELECT r.rngsubtype FROM pg_catalog.pg_range r WHERE r.rngtypid = t.oid
+        UNION ALL SELECT r.rngtypid FROM pg_catalog.pg_range r WHERE r.rngmultitypid = t.oid
+    ) d(oid)
+    WHERE d.oid <> 0
+)
+SELECT ty.seed FROM ty JOIN pg_catalog.pg_type t ON t.oid = ty.oid
+GROUP BY ty.seed
+HAVING bool_and(t.typsend::oid <> 0 AND t.typreceive::oid <> 0)";
+
+/// Oracle-only types of `desc` with binary I/O. Shadow replays source's
+/// catalog, so one source catalog read covers `typsend` and the oracle's
+/// `typreceive`
+async fn binary_io_types(
+    client: &tokio_postgres::Client,
+    desc: &RelDescriptor,
+) -> anyhow::Result<HashSet<u32>> {
+    let oids: Vec<u32> = desc
+        .attributes
+        .iter()
+        .filter(|a| !a.dropped && oracle_only(a))
+        .map(|a| a.type_oid)
+        .collect();
+    if oids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows = client
+        .query(BINARY_IO_TYPES, &[&oids])
+        .await
+        .context("backfill: binary I/O types")?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
+/// Wire form each attribute selects as, attnum - 1 indexed. Oracle-only
+/// types in `binary` keep `typsend` bytes, the rest cast to `text`. jsonb's
+/// send form is its text behind a version byte, so cast it too
+pub(crate) fn wire_kinds(desc: &RelDescriptor, binary: &HashSet<u32>) -> Vec<WireKind> {
+    let natts = desc
+        .attributes
+        .iter()
+        .map(|a| a.attnum.max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let mut kinds = vec![WireKind::Cast; natts];
+    for a in desc.attributes.iter().filter(|a| a.attnum >= 1) {
+        kinds[a.attnum as usize - 1] = match wire_kind(a.type_oid) {
+            Some(kind) => kind,
+            None if oracle_only(a) && binary.contains(&a.type_oid) => WireKind::Send,
+            None => WireKind::Cast,
+        };
+    }
+    kinds
+}
+
+fn column_plan(desc: &RelDescriptor, binary: &HashSet<u32>) -> CopyPlan {
+    let kinds = wire_kinds(desc, binary);
     let mut select = String::new();
     let mut cols = Vec::with_capacity(desc.attributes.len());
-    let mut natts = 0usize;
     for a in &desc.attributes {
-        natts = natts.max(a.attnum.max(0) as usize);
         if a.dropped {
             continue;
         }
         let ident = quote_ident(&a.name);
-        let (expr, kind) = match wire_kind(a.type_oid) {
-            Some(k) => (ident, k),
-            // jsonb's send form prefixes a version byte; its text is the
-            // document the WAL path renders, so take that instead
-            None if a.type_oid == JSONBOID => (format!("{ident}::text"), WireKind::Json),
-            None if a.type_oid == NUMERICOID => (format!("{ident}::text"), WireKind::NumericText),
-            None => (format!("{ident}::text"), WireKind::CastText),
+        let expr = if kinds[(a.attnum - 1).max(0) as usize] == WireKind::Cast {
+            format!("{ident}::text")
+        } else {
+            ident
         };
         if !select.is_empty() {
             select.push_str(", ");
         }
         select.push_str(&expr);
-        cols.push(ColPlan {
-            attnum: a.attnum,
-            kind,
-            type_oid: a.type_oid,
-        });
+        cols.push(ColPlan { attnum: a.attnum });
     }
     CopyPlan {
         select,
         cols,
-        natts,
+        kinds,
     }
 }
 
@@ -603,7 +623,7 @@ pub async fn copy_rows_into(
     stats: &EmitterStats,
     range: BlockRange,
 ) -> anyhow::Result<u64> {
-    let plan = column_plan(desc);
+    let plan = column_plan(desc, &binary_io_types(client, desc).await?);
     let sql = format!(
         "COPY (SELECT {} FROM ONLY {}.{}{}) TO STDOUT (FORMAT binary)",
         plan.select,
@@ -620,23 +640,14 @@ pub async fn copy_rows_into(
     let mut slab_bytes = 0usize;
     while let Some(row) = stream.next().await {
         let row = row.context("backfill: COPY stream")?;
-        let mut payload_bytes = 0u64;
-        let mut columns: Vec<Option<ColumnValue>> = vec![None; plan.natts];
+        let mut fields: Vec<Option<&[u8]>> = vec![None; plan.kinds.len()];
         for (i, cp) in plan.cols.iter().enumerate() {
-            let raw: Option<&[u8]> = row.try_get(i).context("backfill: COPY field")?;
-            payload_bytes += raw.map_or(0, |bytes| bytes.len() as u64);
-            let v = raw
-                .map(|raw| decode_field(cp.kind, cp.type_oid, raw))
-                .transpose()
-                .map_err(anyhow::Error::msg)?
-                .unwrap_or(ColumnValue::Null);
-            columns[(cp.attnum - 1).max(0) as usize] = Some(v);
+            fields[(cp.attnum - 1).max(0) as usize] =
+                row.try_get(i).context("backfill: COPY field")?;
         }
-        slab_bytes += columns
-            .iter()
-            .flatten()
-            .map(ColumnValue::approx_bytes)
-            .sum::<usize>();
+        let payload_bytes = fields.iter().flatten().map(|f| f.len() as u64).sum::<u64>();
+        let data = CopyRow::from_send(&plan.kinds, &fields).map_err(anyhow::Error::msg)?;
+        slab_bytes += data.bytes().len();
         slab.push(BackfillTuple {
             rfn: desc.rfn,
             xid: 0,
@@ -647,7 +658,8 @@ pub async fn copy_rows_into(
             // COPY rows have no on-page TID
             blkno: 0,
             offnum: 0,
-            columns,
+            data: TupleData::Copy(data),
+            pending: None,
         });
         rows += 1;
         stats.backfill_copy_rows.fetch_add(1, Ordering::Relaxed);
@@ -694,12 +706,41 @@ pub async fn copy_toast_into(
     else {
         return Ok(0);
     };
-    let toast_relid: u32 = row.get(0);
-    let (nsp, rel): (String, String) = (row.get(1), row.get(2));
+    let heap = ToastHeap {
+        db_oid: desc.rfn.db_node,
+        toast_relid: row.get(0),
+        nsp: row.get(1),
+        rel: row.get(2),
+    };
+    copy_toast_heap(client, resolver, &heap, &desc.rel_name, lsn).await
+}
+
+/// TOAST heap named in source catalog
+pub struct ToastHeap {
+    pub db_oid: u32,
+    pub toast_relid: u32,
+    pub nsp: String,
+    pub rel: String,
+}
+
+/// [`copy_toast_into`] for a resolved heap, `owner` names it in errors
+pub async fn copy_toast_heap(
+    client: &tokio_postgres::Client,
+    resolver: &ToastResolver,
+    heap: &ToastHeap,
+    owner: &(dyn std::fmt::Display + Sync),
+    lsn: u64,
+) -> anyhow::Result<u64> {
+    let ToastHeap {
+        db_oid,
+        toast_relid,
+        nsp,
+        rel,
+    } = heap;
     let sql = format!(
         "COPY (SELECT ctid, chunk_id, chunk_seq, chunk_data FROM {}.{}) TO STDOUT (FORMAT binary)",
-        quote_ident(&nsp),
-        quote_ident(&rel),
+        quote_ident(nsp),
+        quote_ident(rel),
     );
     let copy = match client.copy_out(&sql).await {
         Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) => {
@@ -707,7 +748,7 @@ pub async fn copy_toast_into(
                 "backfill: source role cannot read {nsp}.{rel} of {}: seeding the chunk mirror \
                  needs USAGE on schema pg_toast and SELECT on its TOAST heaps; grant \
                  pg_read_all_data to the source role: {e}",
-                desc.rel_name,
+                owner,
             )
         }
         copy => copy.context("backfill: TOAST COPY out")?,
@@ -725,8 +766,8 @@ pub async fn copy_toast_into(
         };
         let tid = fixed::<6>(field(0)?, "ctid").map_err(anyhow::Error::msg)?;
         puts.push(ToastRow {
-            db_oid: desc.rfn.db_node,
-            toast_relid,
+            db_oid: *db_oid,
+            toast_relid: *toast_relid,
             blkno: u32::from_be_bytes(tid[..4].try_into().expect("4 bytes")),
             offnum: u16::from_be_bytes(tid[4..].try_into().expect("2 bytes")),
             chunk_id: u32::from_be_bytes(fixed(field(1)?, "chunk_id").map_err(anyhow::Error::msg)?),
@@ -746,56 +787,6 @@ pub async fn copy_toast_into(
 fn fixed<const N: usize>(raw: &[u8], what: &str) -> Result<[u8; N], String> {
     raw.try_into()
         .map_err(|_| format!("{what}: expected {N} bytes, got {}", raw.len()))
-}
-
-fn text_or_bytea(raw: &[u8], wrap: fn(String) -> ColumnValue) -> ColumnValue {
-    simdutf8::basic::from_utf8(raw)
-        .map_or_else(|_| ColumnValue::Bytea(raw.to_vec()), |s| wrap(s.into()))
-}
-
-/// Decode non-NULL wire field into heap-decoder value shape
-fn decode_field(kind: WireKind, type_oid: u32, raw: &[u8]) -> Result<ColumnValue, String> {
-    Ok(match kind {
-        WireKind::Bool => ColumnValue::Bool(fixed::<1>(raw, "bool")?[0] != 0),
-        WireKind::Char => ColumnValue::Char(fixed::<1>(raw, "char")?[0] as i8),
-        WireKind::Int2 => ColumnValue::Int2(i16::from_be_bytes(fixed(raw, "int2")?)),
-        WireKind::Int4 => ColumnValue::Int4(i32::from_be_bytes(fixed(raw, "int4")?)),
-        WireKind::Int8 => ColumnValue::Int8(i64::from_be_bytes(fixed(raw, "int8")?)),
-        WireKind::Oid => ColumnValue::Oid(u32::from_be_bytes(fixed(raw, "oid")?)),
-        WireKind::Oid8 => ColumnValue::Oid8(u64::from_be_bytes(fixed(raw, "oid8")?)),
-        WireKind::Float4 => ColumnValue::Float4(f32::from_be_bytes(fixed(raw, "float4")?)),
-        WireKind::Float8 => ColumnValue::Float8(f64::from_be_bytes(fixed(raw, "float8")?)),
-        WireKind::Date => ColumnValue::Date(i32::from_be_bytes(fixed(raw, "date")?)),
-        WireKind::Time => ColumnValue::Time(i64::from_be_bytes(fixed(raw, "time")?)),
-        WireKind::Timestamp => ColumnValue::Timestamp(i64::from_be_bytes(fixed(raw, "timestamp")?)),
-        WireKind::TimestampTz => {
-            ColumnValue::TimestampTz(i64::from_be_bytes(fixed(raw, "timestamptz")?))
-        }
-        WireKind::Uuid => ColumnValue::Uuid(fixed(raw, "uuid")?),
-        WireKind::Bytea => ColumnValue::Bytea(raw.to_vec()),
-        WireKind::Text => text_or_bytea(raw, ColumnValue::Text),
-        // Preserve source type for typinput
-        WireKind::CastText => match simdutf8::basic::from_utf8(raw) {
-            Ok(s) => ColumnValue::PgPendingText {
-                type_oid,
-                text: s.to_owned(),
-            },
-            Err(_) => ColumnValue::Bytea(raw.to_vec()),
-        },
-        WireKind::Name => text_or_bytea(raw, ColumnValue::Name),
-        WireKind::Json => text_or_bytea(raw, ColumnValue::Json),
-        // numeric_out text form; specials carry their flag
-        WireKind::NumericText => {
-            let s = simdutf8::basic::from_utf8(raw)
-                .map_err(|_| "numeric::text not utf8".to_string())?;
-            ColumnValue::Numeric(match s {
-                "NaN" => NumericKind::NaN,
-                "Infinity" => NumericKind::PInf,
-                "-Infinity" => NumericKind::NInf,
-                _ => NumericKind::Finite(s.into()),
-            })
-        }
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -999,14 +990,14 @@ impl CopyBackfiller {
         if mode == InitialLoadMode::None {
             return;
         }
-        if desc.kind == 'p' {
+        if desc.kind == b'p' {
             // No rows of its own: load each partition routed to it
             let rules = self.table_rules();
             let partitions: Vec<_> = self
                 .log
                 .active_present_at(opt_in_lsn)
                 .into_iter()
-                .filter(|d| d.kind != 'p')
+                .filter(|d| d.kind != b'p')
                 .filter(|d| {
                     matches!(routing(d, rules.as_deref()), Routing::Ancestor(r) if r.oid == desc.oid)
                 })
@@ -1337,7 +1328,7 @@ impl CopyBackfiller {
         reqs: &[BackupRequest],
     ) -> Result<PassOutcome, PassError> {
         let emitter = self.dest.current();
-        if let Some(runtime) = emitter.snowflake.clone() {
+        if let Some(runtime) = emitter.snowflake.get() {
             // Snowflake failures keep the copy fallback they had before the
             // preflight/load split
             return self
@@ -1897,7 +1888,7 @@ impl CopyBackfiller {
         self.seed_toast(desc, s_lsn).await?;
         let client = self.open_copy_client(s_lsn).await?;
 
-        if let Some(runtime) = self.dest.current().snowflake.clone() {
+        if let Some(runtime) = self.dest.current().snowflake.get() {
             return self
                 .copy_once_snowflake(&client, desc, s_lsn, runtime)
                 .await;
@@ -2032,7 +2023,6 @@ impl CopyBackfiller {
             ToastResolver::disabled(),
             bootstrap::Deferral::Rejected,
             HashSet::new(),
-            false,
             None,
         ));
 
@@ -2085,11 +2075,11 @@ impl CopyBackfiller {
     }
 
     /// Copy the TOAST heap into the chunk mirror once per load, in
-    /// `clickhouse` value mode only: shadow mode reads values from shadow,
-    /// disabled mode keeps none
+    /// `clickhouse` and `local` value modes only: shadow mode reads values
+    /// from shadow, disabled mode keeps none
     async fn seed_toast(&self, desc: &RelDescriptor, s_lsn: Pos<Snapshot>) -> anyhow::Result<()> {
         let emitter = self.dest.current();
-        if emitter.toast.mode != ToastMode::Clickhouse || desc.toast_oid == 0 {
+        if !emitter.toast.mode.mirrors_chunks() || desc.toast_oid == 0 {
             return Ok(());
         }
         let seeded = {
@@ -2103,7 +2093,8 @@ impl CopyBackfiller {
         if seeded {
             return Ok(());
         }
-        let resolver = ToastResolver::from_config(self.dest.clone(), self.stats.clone());
+        let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
+            .map_err(anyhow::Error::msg)?;
         let client = self.open_copy_client(s_lsn).await?;
         let chunks = copy_toast_into(&client, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(
@@ -2218,6 +2209,9 @@ struct CopyOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backfill::tuple::copy_slot;
+    use crate::decode::datum::DatumRef;
+    use crate::schema::{INT8OID, JSONBOID, NUMERICOID, TEXTOID};
 
     use crate::schema::{RelAttr, RelName, ReplIdent};
     use walrus::pg::walparser::RelFileNode;
@@ -2233,9 +2227,10 @@ mod tests {
             type_name: String::new(),
             type_byval: true,
             type_len: 8,
-            type_align: 'd',
-            type_storage: 'p',
+            type_align: b'd',
+            type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }
     }
 
@@ -2250,229 +2245,118 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("app", "orders"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: attrs,
         }
     }
 
-    #[test]
-    fn plan_casts_out_of_matrix_and_skips_dropped() {
-        let d = desc(vec![
+    fn varlena(attnum: i16, name: &str, type_oid: u32) -> RelAttr {
+        RelAttr {
+            type_len: -1,
+            type_byval: false,
+            type_align: b'i',
+            type_storage: b'x',
+            ..attr(attnum, name, type_oid, false)
+        }
+    }
+
+    /// numeric[], aclitem, and a user enum: none has a local reader
+    const NUMERICARRAYOID: u32 = 1231;
+    const ACLITEMOID: u32 = 1033;
+    const ENUM_OID: u32 = 16_500;
+
+    fn mixed_desc() -> RelDescriptor {
+        desc(vec![
             attr(1, "id", INT8OID, false),
             attr(2, "gone", TEXTOID, true),
-            attr(3, "price", NUMERICOID, false),
-            attr(4, "tags", 1009, false), // text[] — out of matrix
-            attr(5, "doc", JSONBOID, false),
-        ]);
-        let plan = column_plan(&d);
+            varlena(3, "price", NUMERICOID),
+            varlena(4, "tags", NUMERICARRAYOID),
+            varlena(5, "doc", JSONBOID),
+            RelAttr {
+                type_len: 12,
+                ..attr(6, "acl", ACLITEMOID, false)
+            },
+            RelAttr {
+                type_len: 4,
+                ..attr(7, "mood", ENUM_OID, false)
+            },
+        ])
+    }
+
+    #[test]
+    fn plan_casts_out_of_matrix_and_skips_dropped() {
+        let plan = column_plan(&mixed_desc(), &HashSet::new());
         assert_eq!(
             plan.select,
-            "\"id\", \"price\"::text, \"tags\"::text, \"doc\"::text"
+            "\"id\", \"price\", \"tags\"::text, \"doc\"::text, \"acl\"::text, \"mood\"::text"
         );
-        assert_eq!(plan.natts, 5);
-        assert_eq!(plan.cols.len(), 4, "dropped column not selected");
-        assert_eq!(plan.cols[0].kind, WireKind::Int8);
-        assert_eq!(plan.cols[1].kind, WireKind::NumericText);
-        assert_eq!(plan.cols[2].kind, WireKind::CastText);
+        assert_eq!(plan.kinds.len(), 7);
+        assert_eq!(plan.cols.len(), 6, "dropped column not selected");
         assert_eq!(plan.cols[2].attnum, 4);
+        assert_eq!(plan.kinds[0], WireKind::Int8);
+        assert_eq!(plan.kinds[2], WireKind::Numeric);
+        assert_eq!(plan.kinds[3], WireKind::Cast);
         // jsonb_out text, the document shape the WAL path yields
-        assert_eq!(plan.cols[3].kind, WireKind::Json);
+        assert_eq!(plan.kinds[4], WireKind::Cast);
     }
 
+    /// Oracle-only types with binary I/O select bare; local-matrix types and
+    /// types lacking `typsend`/`typreceive` keep their text cast
     #[test]
-    fn decode_matches_wal_variants() {
+    fn plan_keeps_send_form_of_binary_io_types() {
+        // jsonb has binary I/O but a local reader, aclitem lacks it
+        let binary = HashSet::from_iter([NUMERICARRAYOID, ENUM_OID, JSONBOID]);
+        let plan = column_plan(&mixed_desc(), &binary);
         assert_eq!(
-            decode_field(WireKind::Int8, 0, &7i64.to_be_bytes()).unwrap(),
-            ColumnValue::Int8(7),
+            plan.select,
+            "\"id\", \"price\", \"tags\", \"doc\"::text, \"acl\"::text, \"mood\""
         );
         assert_eq!(
-            decode_field(WireKind::Bool, 0, &[1]).unwrap(),
-            ColumnValue::Bool(true),
+            plan.kinds[3..],
+            [
+                WireKind::Send,
+                WireKind::Cast,
+                WireKind::Cast,
+                WireKind::Send
+            ]
         );
-        assert_eq!(
-            decode_field(WireKind::Date, 0, &8000i32.to_be_bytes()).unwrap(),
-            ColumnValue::Date(8000),
-        );
-        assert_eq!(
-            decode_field(WireKind::Text, 0, b"abc").unwrap(),
-            ColumnValue::Text("abc".into()),
-        );
-        assert_eq!(
-            decode_field(WireKind::Name, 0, b"orders").unwrap(),
-            ColumnValue::Name("orders".into()),
-        );
-        assert_eq!(
-            decode_field(WireKind::Json, 0, b"{\"a\": 1}").unwrap(),
-            ColumnValue::Json("{\"a\": 1}".into()),
-        );
-        assert_eq!(
-            decode_field(WireKind::NumericText, 0, b"12.50").unwrap(),
-            ColumnValue::Numeric(NumericKind::Finite("12.50".into())),
-        );
-        assert_eq!(
-            decode_field(WireKind::NumericText, 0, b"NaN").unwrap(),
-            ColumnValue::Numeric(NumericKind::NaN),
-        );
-        assert_eq!(
-            decode_field(WireKind::NumericText, 0, b"Infinity").unwrap(),
-            ColumnValue::Numeric(NumericKind::PInf),
-        );
-        assert_eq!(
-            decode_field(WireKind::NumericText, 0, b"-Infinity").unwrap(),
-            ColumnValue::Numeric(NumericKind::NInf),
-        );
-        assert_eq!(
-            decode_field(WireKind::CastText, 1007, b"{1,2}").unwrap(),
-            ColumnValue::PgPendingText {
-                type_oid: 1007,
-                text: "{1,2}".into(),
-            },
-        );
-        // Wrong width is an error, not a silent misread
-        assert!(decode_field(WireKind::Int4, 0, &[0, 1]).is_err());
-        // Invalid UTF-8 degrades to Bytea like the heap decoder
-        assert_eq!(
-            decode_field(WireKind::Text, 0, &[0xFF, 0xFE]).unwrap(),
-            ColumnValue::Bytea(vec![0xFF, 0xFE]),
-        );
-        assert_eq!(
-            decode_field(WireKind::CastText, 1007, &[0xFF]).unwrap(),
-            ColumnValue::Bytea(vec![0xFF]),
-        );
-        assert!(decode_field(WireKind::NumericText, 0, &[0xFF]).is_err());
     }
 
-    /// PostgreSQL binary COPY uses each type's `typsend` format
+    /// Send fields keep their bytes and mark, NULLs stay NULL, and the row
+    /// reads back the same from its spooled bytes
     #[test]
-    fn every_native_kind_decodes_its_send_bytes() {
-        let uuid = *b"0123456789abcdef";
-        for (oid, kind, raw, want) in [
-            (BOOLOID, WireKind::Bool, vec![0], ColumnValue::Bool(false)),
-            (
-                CHAROID,
-                WireKind::Char,
-                vec![b'x'],
-                ColumnValue::Char(b'x' as i8),
-            ),
-            (
-                INT2OID,
-                WireKind::Int2,
-                (-2i16).to_be_bytes().to_vec(),
-                ColumnValue::Int2(-2),
-            ),
-            (
-                INT4OID,
-                WireKind::Int4,
-                5i32.to_be_bytes().to_vec(),
-                ColumnValue::Int4(5),
-            ),
-            (
-                MONEYOID,
-                WireKind::Int8,
-                1234i64.to_be_bytes().to_vec(),
-                ColumnValue::Int8(1234),
-            ),
-            (
-                XIDOID,
-                WireKind::Oid,
-                77u32.to_be_bytes().to_vec(),
-                ColumnValue::Oid(77),
-            ),
-            (
-                PG_LSNOID,
-                WireKind::Oid8,
-                (1u64 << 40).to_be_bytes().to_vec(),
-                ColumnValue::Oid8(1 << 40),
-            ),
-            (
-                FLOAT4OID,
-                WireKind::Float4,
-                1.5f32.to_be_bytes().to_vec(),
-                ColumnValue::Float4(1.5),
-            ),
-            (
-                FLOAT8OID,
-                WireKind::Float8,
-                (-0.25f64).to_be_bytes().to_vec(),
-                ColumnValue::Float8(-0.25),
-            ),
-            (
-                DATEOID,
-                WireKind::Date,
-                (-1i32).to_be_bytes().to_vec(),
-                ColumnValue::Date(-1),
-            ),
-            (
-                TIMEOID,
-                WireKind::Time,
-                3_600_000_000i64.to_be_bytes().to_vec(),
-                ColumnValue::Time(3_600_000_000),
-            ),
-            (
-                TIMESTAMPOID,
-                WireKind::Timestamp,
-                9i64.to_be_bytes().to_vec(),
-                ColumnValue::Timestamp(9),
-            ),
-            (
-                TIMESTAMPTZOID,
-                WireKind::TimestampTz,
-                10i64.to_be_bytes().to_vec(),
-                ColumnValue::TimestampTz(10),
-            ),
-            (
-                UUIDOID,
-                WireKind::Uuid,
-                uuid.to_vec(),
-                ColumnValue::Uuid(uuid),
-            ),
-            (
-                BYTEAOID,
-                WireKind::Bytea,
-                vec![0, 0xFF],
-                ColumnValue::Bytea(vec![0, 0xFF]),
-            ),
-            (
-                BPCHAROID,
-                WireKind::Text,
-                b"ab ".to_vec(),
-                ColumnValue::Text("ab ".into()),
-            ),
-            (
-                NAMEOID,
-                WireKind::Name,
-                b"rel".to_vec(),
-                ColumnValue::Name("rel".into()),
-            ),
-            (
-                JSONOID,
-                WireKind::Json,
-                b"[]".to_vec(),
-                ColumnValue::Json("[]".into()),
-            ),
-        ] {
-            assert_eq!(wire_kind(oid), Some(kind), "oid {oid}");
-            assert_eq!(decode_field(kind, oid, &raw).unwrap(), want, "oid {oid}");
-            let variable = matches!(
-                kind,
-                WireKind::Bytea | WireKind::Text | WireKind::Name | WireKind::Json
-            );
-            assert_eq!(
-                decode_field(kind, oid, &[0; 17]).is_ok(),
-                variable,
-                "oid {oid}: only fixed-width kinds reject a wrong width"
-            );
-        }
-        for oid in [OIDOID, CIDOID] {
-            assert_eq!(wire_kind(oid), Some(WireKind::Oid));
-        }
-        for oid in [OID8OID, XID8OID] {
-            assert_eq!(wire_kind(oid), Some(WireKind::Oid8));
-        }
-        assert_eq!(wire_kind(NUMERICOID), None);
+    fn send_fields_round_trip_as_send_datums() {
+        let d = mixed_desc();
+        let plan = column_plan(&d, &HashSet::from_iter([NUMERICARRAYOID, ENUM_OID]));
+        let tags = b"\x00\x00\x00\x01array-send";
+        let fields: [Option<&[u8]>; 7] = [
+            Some(&7i64.to_be_bytes()),
+            None,
+            None,
+            Some(tags),
+            Some(br#"{"a": 1}"#),
+            Some(b"=r/postgres"),
+            None,
+        ];
+        let row = CopyRow::from_send(&plan.kinds, &fields).unwrap();
+        let row = CopyRow::from_bytes(row.bytes().into()).expect("spooled bytes parse");
+        let slots: Vec<_> = (0..7).map(|i| copy_slot(&row, &d, i)).collect();
+        assert_eq!(
+            slots,
+            [
+                DatumRef::Fixed(&7i64.to_le_bytes()),
+                DatumRef::Null,
+                DatumRef::Null,
+                DatumRef::Send(tags),
+                DatumRef::Text(br#"{"a": 1}"#),
+                DatumRef::Text(b"=r/postgres"),
+                DatumRef::Null,
+            ]
+        );
+        assert_eq!(row.field(3), Some(&tags[..]), "mark stays off the bytes");
     }
 
     #[tokio::test]
@@ -2856,6 +2740,14 @@ mod tests {
         let text = std::fs::read_to_string(tmp.path().join(LEDGER_FILENAME)).unwrap();
         assert!(text.contains("system_id = 7"), "{text}");
         assert!(Ledger::load(tmp.path(), 8).await.is_err());
+    }
+
+    #[test]
+    fn fixed_names_a_short_field() {
+        assert_eq!(
+            fixed::<6>(&[0; 4], "ctid"),
+            Err("ctid: expected 6 bytes, got 4".into())
+        );
     }
 }
 
