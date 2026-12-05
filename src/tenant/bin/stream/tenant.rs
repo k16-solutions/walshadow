@@ -1389,7 +1389,7 @@ impl Supervisor {
             );
         }
         if let Some(r) = &t.config_resolver {
-            reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
+            reloader.set_tenant_resolver(&t.id, Some(r.clone()));
         }
         reloader.settle_rebind(&t.id, state.binding.clone());
         tracing::info!(
@@ -1453,7 +1453,7 @@ impl Supervisor {
         state.incarnation = Some(uuid::Uuid::new_v4().simple().to_string());
         state.store(&dir).await?;
         if let Some(r) = &t.config_resolver {
-            reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
+            reloader.set_tenant_resolver(&t.id, Some(r.clone()));
         }
         reloader.settle_rebind(&t.id, state.binding.clone());
         self.priming.insert(
@@ -1759,7 +1759,7 @@ pub(crate) async fn detach(
 ) -> bool {
     let Some(at) = tenants.iter().position(|t| t.id == id) else {
         router.detach(id);
-        reloader.set_tenant_resolver(id, None).await;
+        reloader.set_tenant_resolver(id, None);
         supervisor.forget(id);
         return true;
     };
@@ -1798,7 +1798,7 @@ pub(crate) async fn detach(
         return false;
     }
     let routed = router.detach(id);
-    reloader.set_tenant_resolver(id, None).await;
+    reloader.set_tenant_resolver(id, None);
     let t = tenants.remove(at);
     for db in &t.db_oids {
         stream.filter_mut().remove_target_db(*db);
@@ -1845,7 +1845,7 @@ pub(crate) async fn discard_superseded(
         tenant = %id,
         "discarding a runtime opened for a binding a later revision replaced; it attaches afresh",
     );
-    reloader.set_tenant_resolver(&id, None).await;
+    reloader.set_tenant_resolver(&id, None);
     reloader.reservations().tearing_down(&id);
     supervisor.forget(&id);
     supervisor.spawn_teardown(

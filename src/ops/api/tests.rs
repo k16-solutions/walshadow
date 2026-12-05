@@ -1562,8 +1562,7 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
     api.state
         .ctx
         .reloader
-        .set_tenant_resolver("a", Some(resolver))
-        .await;
+        .set_tenant_resolver("a", Some(resolver));
     let (s, _, out) = api
         .call("POST", "/v1/reload", Some(&api.admin), &[], None)
         .await;
@@ -1852,8 +1851,7 @@ async fn rollback_conflict_and_storage_failure_audit_their_actual_outcomes() {
     api.state
         .ctx
         .reloader
-        .set_tenant_resolver("a", Some(resolver.clone()))
-        .await;
+        .set_tenant_resolver("a", Some(resolver.clone()));
     let path = crate::tenant::ctl::tenant_fragment_path(&api.state.ctx.ch_config, "a");
     let original = api.frag("a");
     resolver.refuse_reloads(Some(Arc::new(|| {})));

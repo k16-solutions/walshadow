@@ -447,7 +447,7 @@ async fn tables_list<'a>(ctx: &SharedCtx, req: &Request<'a>) -> Result<String> {
         .context("list tables")?;
     let mut selected: foldhash::HashSet<(String, String)> =
         selected_tables(&root, db).into_iter().collect();
-    if let Some(live) = ctx.reloader.live_configs().await.get(db) {
+    if let Some(live) = ctx.reloader.live_configs().get(db) {
         selected.extend(
             live.tables
                 .keys()
@@ -709,7 +709,7 @@ pub async fn status_table(ctx: &SharedCtx) -> Result<Table> {
         .cloned()
         .and_then(|v| v.try_into().ok())
         .unwrap_or_default();
-    let live = ctx.reloader.live_configs().await;
+    let live = ctx.reloader.live_configs();
     // One entry per database, each holding that database's selected tables
     let per_db: Vec<Value> = databases(&root)
         .iter()

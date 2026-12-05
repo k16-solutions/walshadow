@@ -228,7 +228,7 @@ impl Reloader {
     /// Register or drop a tenant's resolver. Dropping, as a detach does,
     /// also ends any pending re-bind: the next attachment starts afresh.
     /// Registering leaves it to [`settle_rebind`](Self::settle_rebind)
-    pub async fn set_tenant_resolver(&self, id: &str, r: Option<Arc<ConfigResolver>>) {
+    pub fn set_tenant_resolver(&self, id: &str, r: Option<Arc<ConfigResolver>>) {
         let mut tenants = leaf(&self.tenants);
         match r {
             Some(r) => {
@@ -312,7 +312,7 @@ impl Reloader {
         Ok(published.unfollowed)
     }
 
-    pub async fn live_configs(&self) -> BTreeMap<String, Arc<crate::config::ResolvedConfig>> {
+    pub fn live_configs(&self) -> BTreeMap<String, Arc<crate::config::ResolvedConfig>> {
         leaf(&self.resolvers)
             .iter()
             .map(|r| (r.dbname().to_owned(), r.subscribe().borrow().clone()))
@@ -546,7 +546,7 @@ mod tests {
             reloader.is_rebinding("a"),
             "marked: built for another binding"
         );
-        reloader.set_tenant_resolver("a", None).await;
+        reloader.set_tenant_resolver("a", None);
         assert!(reloader.rebinding().is_empty());
         // A tenant gone from the config is the reconcile's to detach
         std::fs::write(

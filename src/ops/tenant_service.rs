@@ -1017,7 +1017,7 @@ mod tests {
     }
 
     impl Fixture {
-        async fn new(fragments: &[(&str, String)]) -> Self {
+        fn new(fragments: &[(&str, String)]) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let config = dir.path().join("ch-config.toml");
             std::fs::write(&config, BASE).unwrap();
@@ -1088,8 +1088,7 @@ mod tests {
             self.svc
                 .ctx
                 .reloader
-                .set_tenant_resolver(id, Some(r.clone()))
-                .await;
+                .set_tenant_resolver(id, Some(r.clone()));
             r
         }
 
@@ -1113,7 +1112,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_replace_delete_with_etags() {
-        let f = Fixture::new(&[]).await;
+        let f = Fixture::new(&[]);
         let mut create = Mutation::new("req-1");
         create.precondition = Precondition::Absent;
         let out = f.put("b", &ch_body("b", "b", ""), &create).await.unwrap();
@@ -1155,7 +1154,7 @@ mod tests {
     #[tokio::test]
     async fn etags_change_with_secrets_but_reveal_nothing() {
         let key = EtagKey::new([1; 32]);
-        let f = Fixture::new(&[]).await;
+        let f = Fixture::new(&[]);
         let one = f.decl(&ch_body("a", "a", "password = 'one'\n"), "a");
         let two = f.decl(&ch_body("a", "a", "password = 'two'\n"), "a");
         assert_ne!(key.etag(&one), key.etag(&two));
@@ -1188,7 +1187,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_route_to_a_fresh_attach_needs_acknowledgement() {
-        let f = Fixture::new(&[("a", ch_tenant("a", "a", "state = 'detached'\n", ""))]).await;
+        let f = Fixture::new(&[("a", ch_tenant("a", "a", "state = 'detached'\n", ""))]);
         let active = ch_body("a", "a", "");
         // PUT or PATCH alike: detached to active resyncs
         let err = f.put("a", &active, &Mutation::new("r1")).await.unwrap_err();
@@ -1214,7 +1213,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_newly_recognised_rebind_needs_acknowledgement_even_from_ctl() {
-        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]).await;
+        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]);
         f.attach("a").await;
         let moved = ch_body("a", "b", "");
         let mut socket = Mutation::new("r1");
@@ -1235,7 +1234,7 @@ mod tests {
     /// against B and never resumes A's state against it
     #[tokio::test]
     async fn rebind_fence_survives_crash_during_second_rebind() {
-        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]).await;
+        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]);
         f.attach("a").await;
         let dir = f.tenant_dir("a");
         let first = f
@@ -1290,7 +1289,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_changes_persist_nothing() {
-        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]).await;
+        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]);
         let before = f.frag("a");
         for (extra, needle) in [
             ("decoder_batch_size = 10\n", "session-wide"),
@@ -1305,7 +1304,7 @@ mod tests {
             assert_eq!(f.frag("a"), before);
         }
         // Invalid as a whole: two tenants on one database
-        let f = Fixture::new(&[("a", ch_body("a", "a", "")), ("b", ch_body("b", "b", ""))]).await;
+        let f = Fixture::new(&[("a", ch_body("a", "a", "")), ("b", ch_body("b", "b", ""))]);
         let err = f
             .put("b", &ch_body("b", "a", ""), &acked(Mutation::new("x")))
             .await
@@ -1324,7 +1323,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_live_change_rolls_back_before_publishing() {
-        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]).await;
+        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]);
         f.attach("a").await;
         let r = f.register("a").await;
         let before = f.frag("a");
@@ -1349,7 +1348,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_never_overwrites_a_change_made_meanwhile() {
-        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]).await;
+        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]);
         f.attach("a").await;
         let r = f.register("a").await;
         let path = tenant_fragment_path(&f.svc.ctx.ch_config, "a");
@@ -1372,7 +1371,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tenant_outside_the_registry_is_not_ours_to_edit() {
-        let f = Fixture::new(&[]).await;
+        let f = Fixture::new(&[]);
         let config = f.svc.ctx.ch_config.clone();
         std::fs::write(&config, format!("{BASE}{}", ch_body("ops", "ops", ""))).unwrap();
         let err = f
@@ -1418,7 +1417,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
     async fn a_snowflake_rebind_takes_a_fresh_state_directory() {
         let state = tempfile::tempdir().unwrap();
         let old_dir = state.path().join("old");
-        let f = Fixture::new(&[("a", snowflake_body("a", "A_DB", &old_dir))]).await;
+        let f = Fixture::new(&[("a", snowflake_body("a", "A_DB", &old_dir))]);
         f.attach("a").await;
         // Same state directory: the reopened store would refuse its identity
         let err = f
@@ -1491,7 +1490,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
     /// A fixture whose registry is `walshadow.tenant` on a local PostgreSQL,
     /// with its socket directory and port. `None` without `initdb`, which
     /// only CI's `WALSHADOW_REQUIRE_TOOLS` turns into a failure
-    async fn sql_fixture() -> Option<(Fixture, LocalPg, PathBuf, u16)> {
+    fn sql_fixture() -> Option<(Fixture, LocalPg, PathBuf, u16)> {
         use crate::shadow::{Shadow, ShadowConfig};
         let initdb = std::process::Command::new("initdb")
             .arg("--version")
@@ -1504,7 +1503,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
             );
             return None;
         }
-        let f = Fixture::new(&[]).await;
+        let f = Fixture::new(&[]);
         let pgdir = f.dir.path().join("pg");
         let socket = f.dir.path().join("sock");
         std::fs::create_dir_all(&socket).unwrap();
@@ -1550,7 +1549,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
     /// the lock would still be held without the explicit rollback
     #[tokio::test]
     async fn a_refused_registry_swap_releases_its_row_lock_before_returning() {
-        let Some((f, _pg, socket, port)) = sql_fixture().await else {
+        let Some((f, _pg, socket, port)) = sql_fixture() else {
             return;
         };
         f.put("a", &ch_body("a", "a", ""), &Mutation::new("sql-create"))
@@ -1577,7 +1576,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
 
     #[tokio::test]
     async fn sql_registry_cas_and_rollback_preserve_external_edits() {
-        let Some((f, _pg, socket, port)) = sql_fixture().await else {
+        let Some((f, _pg, socket, port)) = sql_fixture() else {
             return;
         };
         let created = f
@@ -1681,7 +1680,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
     /// accepted re-bind later without the fence that protects it
     #[tokio::test]
     async fn a_failed_registry_mirror_puts_the_committed_row_back() {
-        let Some((f, _pg, ..)) = sql_fixture().await else {
+        let Some((f, _pg, ..)) = sql_fixture() else {
             return;
         };
         f.put("a", &ch_body("a", "a", ""), &Mutation::new("sql-create"))
@@ -1726,7 +1725,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
 
     #[tokio::test]
     async fn storage_failures_leave_config_and_fence_unchanged() {
-        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]).await;
+        let f = Fixture::new(&[("a", ch_body("a", "a", ""))]);
         let original = f.frag("a");
         let err = f
             .svc
@@ -1774,7 +1773,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
     #[tokio::test]
     async fn state_directories_are_compared_through_their_symlinks() {
         let state_a = tempfile::tempdir().unwrap();
-        let f = Fixture::new(&[("a", snowflake_body("a", "A_DB", state_a.path()))]).await;
+        let f = Fixture::new(&[("a", snowflake_body("a", "A_DB", state_a.path()))]);
         let spill = f.svc.ctx.spill_dir.clone().unwrap();
         f.svc.ctx.reloader.set_spill_dir(spill.clone());
         let links = tempfile::tempdir().unwrap();
@@ -1865,7 +1864,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
 
     #[tokio::test]
     async fn fresh_snowflake_state_cannot_overlap_a_tearing_down_tenant() {
-        let f = Fixture::new(&[("a", snowflake_body("a", "A_DB", Path::new("/old")))]).await;
+        let f = Fixture::new(&[("a", snowflake_body("a", "A_DB", Path::new("/old")))]);
         let fresh = f.dir.path().join("fresh");
         f.svc
             .ctx
@@ -1901,7 +1900,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
             rebind_reasons(&Change::FreshAttach),
             "the tenant becomes active"
         );
-        let f = Fixture::new(&[]).await;
+        let f = Fixture::new(&[]);
         let mut decl = f.decl(&ch_body("a", "a", ""), "a");
         decl.desired = Desired::Detached;
         let (dbname, spec, state) = row_of(&decl);
