@@ -163,6 +163,7 @@ impl SnowflakeHttp {
     /// and schema stay: durable request ids and receipts are scoped to them.
     /// Cached credentials belong to the settings they were minted under, so
     /// the next request mints new ones
+    /// R31 leaf locks: no await or acquisition of a resolver or mapping lock
     pub fn update_config(&self, next: HttpConfig) -> Result<()> {
         let current = self.cfg();
         ensure!(

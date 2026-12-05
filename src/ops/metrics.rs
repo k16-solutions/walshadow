@@ -168,6 +168,16 @@ snapshot! {
     custom {
         /// One entry per configured tenant, rendered `tenant=` labelled
         tenants: Vec<TenantMetrics>,
+        /// Revision stream the session follows, see `ops::reload`
+        config_epoch: String,
+        /// Last revision the session reconciled: tenants attached, detached
+        /// or re-bound, and every resolver brought up to it
+        reconciled_generation: u64,
+        /// `starting`, `streaming`, `restarting` or `stopped`
+        session_state: &'static str,
+        /// Tenants whose teardown still runs, and those it left stuck
+        tearing_down: Vec<String>,
+        stuck_teardowns: Vec<String>,
         /// `route` is `"to_shadow"` / `"to_decoder"`
         records_by_rm_route: BTreeMap<(String, &'static str), u64>,
         /// Raw-stash records `[dirty, marker]` x op, rendered `kind=`/`op=`
@@ -656,6 +666,8 @@ db_snapshot! {
 #[derive(Debug, Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
+    /// When the session last published, for staleness
+    published: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl MetricsRegistry {
@@ -666,10 +678,27 @@ impl MetricsRegistry {
     /// Single writer (status-line loop), so the write lock is uncontended.
     pub async fn set(&self, snap: MetricsSnapshot) {
         *self.inner.write().await = snap;
+        self.touch();
     }
 
     pub async fn update(&self, edit: impl FnOnce(&mut MetricsSnapshot)) {
         edit(&mut *self.inner.write().await);
+        self.touch();
+    }
+
+    fn touch(&self) {
+        *self
+            .published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// Time since the session last published, `None` before it ever did
+    pub fn age(&self) -> Option<Duration> {
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|at| at.elapsed())
     }
 
     pub async fn snapshot(&self) -> MetricsSnapshot {
@@ -916,6 +945,10 @@ impl<K> EncodeGaugeValue for Pos<K> {
     }
 }
 
+/// Audit records the daemon could not write after a mutation ran
+pub static API_AUDIT_WRITE_FAILURES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Snapshot owned for the length of a scrape, so encoding runs without the
 /// registry lock
 #[derive(Debug)]
@@ -1018,6 +1051,7 @@ pub fn render(snap: MetricsSnapshot) -> String {
     registry.register_collector(Box::new(SnapshotCollector(snap)));
     registry.register_collector(Box::new(crate::ops::stages::StageCollector));
     registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
+    registry.register_collector(Box::new(crate::ops::api::metrics::ApiCollector));
     let mut out = String::with_capacity(16 << 10);
     text::encode(&mut out, &registry).expect("String write cannot fail");
     out
@@ -1723,4 +1757,4 @@ mod tests {
 // k16 fork: per-tenant series (see FORK.md)
 #[path = "../tenant/ext/ops/metrics.rs"]
 mod tenant;
-pub use tenant::TenantMetrics;
+pub use tenant::{JobView, TenantMetrics};

@@ -414,6 +414,47 @@ mod tests {
     }
 
     #[test]
+    fn tenant_update_carries_the_resync_acknowledgement() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = dir.path().join("spec.toml");
+        std::fs::write(&spec, "[ch]\nhost = 'ch'\n").unwrap();
+        let spec = spec.to_str().unwrap();
+        let plain = cmd(&["tenant", "update", "a", "--dbname", "a_db", "--spec", spec]);
+        assert_eq!(plain.verb, "tenant-put");
+        assert!(!plain.body.contains_key("acknowledge_resync"));
+        let acked = cmd(&[
+            "tenant",
+            "update",
+            "a",
+            "--dbname",
+            "a_db",
+            "--spec",
+            spec,
+            "--acknowledge-resync",
+        ]);
+        assert_eq!(
+            acked
+                .body
+                .get("acknowledge_resync")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        assert!(acked.body["tenant"]["a"]["ch"].is_table());
+        let add = cmd(&[
+            "tenant",
+            "add",
+            "a",
+            "--dbname",
+            "a_db",
+            "--acknowledge-resync",
+        ]);
+        assert_eq!(
+            add.body.get("acknowledge_resync").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn pause_and_resume_flip_one_flag() {
         assert_eq!(
             toml::to_string(&cmd(&["pause"]).body).unwrap(),
