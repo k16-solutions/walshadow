@@ -1129,12 +1129,11 @@ pub fn classify_change(
     }
     let mut fresh_state_dir = None;
     if fingerprint {
-        let dir = crate::snowflake::config::DestinationConfig::from_table(
-            &new.effective_table(new_root),
-        )
-        .ok()
-        .and_then(|d| d.snowflake)
-        .map(|sf| sf.state.directory);
+        let dir =
+            crate::snowflake::config::DestinationConfig::from_table(&new.effective_table(new_root))
+                .ok()
+                .and_then(|d| d.snowflake)
+                .map(|sf| sf.state.directory);
         match (state_dir, dir) {
             (true, Some(dir)) => {
                 rebind.push(

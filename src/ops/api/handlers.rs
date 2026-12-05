@@ -857,8 +857,7 @@ async fn create(
         .and_then(Value::as_str)
         .ok_or_else(|| fail(&ctx, 400, "invalid_body", "the body needs an id"))?
         .to_string();
-    crate::tenant::validate_id(&id)
-        .map_err(|e| fail(&ctx, 400, "invalid_id", format!("{e:#}")))?;
+    crate::tenant::validate_id(&id).map_err(|e| fail(&ctx, 400, "invalid_id", format!("{e:#}")))?;
     let decl = decl_from_json(&ctx, &id, &body)?;
     let ask = Ask {
         id,

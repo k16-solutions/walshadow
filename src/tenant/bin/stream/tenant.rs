@@ -2230,9 +2230,7 @@ pub(crate) fn spawn_registry_poller(
                 let root = walshadow::ch_emitter::load_effective(&config, cli_base.clone())
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                if !walshadow::tenant::ctl::mirror_registry(&tx, &config, &root, &schema)
-                    .await?
-                {
+                if !walshadow::tenant::ctl::mirror_registry(&tx, &config, &root, &schema).await? {
                     return anyhow::Ok(false);
                 }
                 let published = tx
@@ -2316,6 +2314,34 @@ async fn prewarm_start_tables(t: &Tenant, tables: &[walshadow::tenant::StartTabl
         elapsed_secs = started.elapsed().as_secs_f64(),
         "start tables prewarmed",
     );
+}
+
+const SNOWFLAKE_MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Reclaim Snowflake state below each persisted resume floor, at most once
+/// per [`SNOWFLAKE_MAINTENANCE_INTERVAL`]. Failures only delay reclamation
+fn spawn_snowflake_maintenance(
+    runtime: Arc<walshadow::snowflake::runtime::SnowflakeRuntime>,
+    floor: Gate<Floor>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut cut = floor.current();
+        loop {
+            tokio::time::sleep(SNOWFLAKE_MAINTENANCE_INTERVAL).await;
+            let Ok(next) = floor.advance(cut).await else {
+                return;
+            };
+            cut = next;
+            if let Err(e) = runtime.maintain(cut.get()).await {
+                tracing::warn!(
+                    target: "walshadow::snowflake",
+                    floor = %cut,
+                    error = %format!("{e:#}"),
+                    "Snowflake state maintenance failed; retrying next interval",
+                );
+            }
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2550,32 +2576,4 @@ mod tests {
         let unlogged = walshadow::control::Reloader::default();
         audit_external(&unlogged, &rev, &old, &next);
     }
-}
-
-const SNOWFLAKE_MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Reclaim Snowflake state below each persisted resume floor, at most once
-/// per [`SNOWFLAKE_MAINTENANCE_INTERVAL`]. Failures only delay reclamation
-fn spawn_snowflake_maintenance(
-    runtime: Arc<walshadow::snowflake::runtime::SnowflakeRuntime>,
-    floor: Gate<Floor>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut cut = floor.current();
-        loop {
-            tokio::time::sleep(SNOWFLAKE_MAINTENANCE_INTERVAL).await;
-            let Ok(next) = floor.advance(cut).await else {
-                return;
-            };
-            cut = next;
-            if let Err(e) = runtime.maintain(cut.get()).await {
-                tracing::warn!(
-                    target: "walshadow::snowflake",
-                    floor = %cut,
-                    error = %format!("{e:#}"),
-                    "Snowflake state maintenance failed; retrying next interval",
-                );
-            }
-        }
-    })
 }
