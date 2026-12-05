@@ -1189,11 +1189,13 @@ impl SnowflakeRuntime {
     ) -> Result<Vec<DurableBatch>> {
         let state = self.state.clone();
         let channel = channel.to_owned();
-        tokio::task::spawn_blocking(move || {
-            state.verified_candidates(&channel, min_sequence, merge_queue::MAX_MERGE_BYTES)
-        })
-        .await
-        .context("Snowflake merge candidate task")?
+        self.writers
+            .spawn_blocking(move || {
+                state.verified_candidates(&channel, min_sequence, merge_queue::MAX_MERGE_BYTES)
+            })
+            .context("Snowflake merge candidates")?
+            .await
+            .context("Snowflake merge candidate task")?
     }
 
     /// Read every receipt of a committed group back in one statement before
