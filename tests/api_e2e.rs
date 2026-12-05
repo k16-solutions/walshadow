@@ -73,9 +73,15 @@ fn fragment(t: &Tenant) -> String {
     )
 }
 
+/// Read at runtime: nextest points this at the binary extracted from its
+/// archive, while env!() would bake in the build job's path
+fn stream_bin() -> String {
+    std::env::var("CARGO_BIN_EXE_walshadow-stream").unwrap()
+}
+
 /// `walshadow-stream api-docs <args>`
 fn api_docs(args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_walshadow-stream"))
+    let out = Command::new(stream_bin())
         .arg("api-docs")
         .args(args)
         .output()
@@ -118,7 +124,7 @@ fn api_docs_prints_what_the_daemon_serves() {
     }
     let json: Value = serde_json::from_str(&api_docs(&[])).unwrap();
     assert_eq!(json["openapi"], "3.1.0", "JSON is the default");
-    let out = Command::new(env!("CARGO_BIN_EXE_walshadow-stream"))
+    let out = Command::new(stream_bin())
         .args(["api-docs", "--format", "yaml"])
         .output()
         .unwrap();
@@ -216,7 +222,7 @@ impl Harness {
                 fragment(t),
             )?;
         }
-        let bin = env!("CARGO_BIN_EXE_walshadow-stream").to_string();
+        let bin = stream_bin();
         let (admin, admin_stanza) = mint(&bin, "ops", "admin")?;
         let (read, read_stanza) = mint(&bin, "dash", "read")?;
         let keys = tmp.path().join("api-keys.toml");
