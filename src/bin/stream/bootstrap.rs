@@ -7,13 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use ahash::HashSet;
 use anyhow::{Context, Result};
+use foldhash::HashSet;
 use std::fs;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::base_backup::BaseBackupOpts;
-use walrus::pg::replication::conn::PgConfig;
-use walrus::pg::replication::tls::SslMode;
+use walrus::pg::replication::conn::{PgConfig, SystemIdentity};
 use walrus::time::Timestamp;
 use walshadow::backfill::visibility_gate::{
     DeferredLane, GateStats, GreenfieldSink, PendingGate, resolve_greenfield, stream_phase,
@@ -61,6 +60,14 @@ impl BootstrapPlan {
     }
 }
 
+/// Quiesce every lane tail, then prefer the fatal a tail recorded over `e`
+async fn unwind(tails: Vec<OwnedTail>, fatal: &Fatal, e: anyhow::Error) -> anyhow::Error {
+    for tail in tails {
+        tail.quiesce().await;
+    }
+    fatal.message().map(anyhow::Error::msg).unwrap_or(e)
+}
+
 pub(crate) fn resolve_bootstrap(args: &Args, ch: Option<&EmitterConfig>) -> Result<BootstrapPlan> {
     let toml = ch.map(|c| &c.bootstrap);
     let mode = cli_over_toml(args.bootstrap_mode, toml.and_then(|b| b.mode))
@@ -101,9 +108,32 @@ pub(crate) fn resolve_bootstrap(args: &Args, ch: Option<&EmitterConfig>) -> Resu
     })
 }
 
+/// Window leg reconnects to the source the backup opened on, same branch
+fn same_source(opened: &SystemIdentity, now: &SystemIdentity) -> Result<()> {
+    let opened = (opened.system_id, opened.timeline);
+    let now = (now.system_id, now.timeline);
+    anyhow::ensure!(
+        now == opened,
+        "source identity moved during bootstrap: (system, timeline) {opened:?} when the \
+         backup opened, {now:?} now",
+    );
+    Ok(())
+}
+
 /// Check for initialized cluster via `PG_VERSION`
 pub(crate) fn shadow_data_dir_initialized(dir: &std::path::Path) -> bool {
     dir.join("PG_VERSION").exists()
+}
+
+/// Preserve existing cluster data when no bootstrap attempt owns it
+fn refuse_unowned_cluster(previous: Option<&BootstrapMarker>, dir: &Path) -> Result<()> {
+    anyhow::ensure!(
+        previous.is_some() || !shadow_data_dir_initialized(dir),
+        "bootstrap: {} already holds a cluster (PG_VERSION present) but no bootstrap attempt \
+         marker; provide an empty data dir to bootstrap",
+        dir.display(),
+    );
+    Ok(())
 }
 
 /// Run BASE_BACKUP into new shadow data dir and return backup `end_lsn`
@@ -111,8 +141,8 @@ pub(crate) fn shadow_data_dir_initialized(dir: &std::path::Path) -> bool {
 /// shadow in [`crate::run`]
 /// Config, credential, and CH-endpoint failures are resolved before the data
 /// dir is created, so they leave nothing behind. Once extraction starts, the
-/// marker survives a failure; `previous` carries it back on the retry
-/// [`BootstrapMode::ObjectStore`] gets, and is `None` for a first attempt
+/// marker survives a failure; [`BootstrapAttempt::ObjectStore`] carries it
+/// back on the retry, and is `None` for a first attempt
 ///
 /// `ch_config` `Some`: bootstrap rows route through the shared insert tail
 /// (synthetic INSERT `_lsn = start_lsn`, `_commit_ts = 0`, `_is_deleted = 0`).
@@ -126,7 +156,7 @@ pub(crate) async fn run_bootstrap(
     feed: &mut SourceFeed,
     args: &Args,
     plan: &BootstrapPlan,
-    previous: Option<BootstrapMarker>,
+    attempt: BootstrapAttempt,
     ch_config: Option<EmitterConfig>,
     observers: BootstrapObservers<'_>,
 ) -> Result<(BootstrapHandoff, BootstrapMetrics)> {
@@ -139,14 +169,7 @@ pub(crate) async fn run_bootstrap(
     let bridge_workers = bridge_pool_size(ch_config.as_ref());
     let shadow_data_dir = args.bootstrap_shadow_data_dir.clone();
 
-    // Preserve existing cluster data when no bootstrap attempt owns it
-    if previous.is_none() && shadow_data_dir_initialized(&shadow_data_dir) {
-        anyhow::bail!(
-            "bootstrap: {} already holds a cluster (PG_VERSION present) but no bootstrap attempt \
-             marker; provide an empty data dir to bootstrap",
-            shadow_data_dir.display(),
-        );
-    }
+    refuse_unowned_cluster(attempt.previous(), &shadow_data_dir)?;
 
     // Seed catalog map inside a REPEATABLE READ snapshot. DDL between the
     // seed COMMIT and BASE_BACKUP's checkpoint window is operator-quiesced
@@ -179,8 +202,8 @@ pub(crate) async fn run_bootstrap(
     let mut pinned_backup: Option<String> = None;
     let snowflake_target = ch_config.as_ref().is_some_and(|c| c.snowflake.is_some());
     let mut object_store_start_lsn = None;
-    let (source, mut wal_hydrate): (Box<dyn BackupSource>, Option<WalHydrate>) = match plan.mode {
-        BootstrapMode::Direct => {
+    let (source, wal_hydrate): (Box<dyn BackupSource>, Option<WalHydrate>) = match &attempt {
+        BootstrapAttempt::Direct => {
             let hydrate = if args.bootstrap_wal_from_archive {
                 let settings = ch_config.as_ref().and_then(|c| c.backup.clone()).context(
                     "bootstrap: --bootstrap-wal-from-archive requires a [backup] \
@@ -237,7 +260,7 @@ pub(crate) async fn run_bootstrap(
             }
             (Box::new(direct), hydrate)
         }
-        BootstrapMode::ObjectStore => {
+        BootstrapAttempt::ObjectStore(previous) => {
             let settings = ch_config
                     .as_ref()
                     .and_then(|c| c.backup.clone())
@@ -272,7 +295,6 @@ pub(crate) async fn run_bootstrap(
             }
             (Box::new(src), Some((settings, storage)))
         }
-        BootstrapMode::Off => unreachable!("dispatch happened in run()"),
     };
 
     // Tail drain gets a second CatalogMap clone for rfn → descriptor
@@ -327,8 +349,29 @@ pub(crate) async fn run_bootstrap(
             // but don't page-walk its existing rows.
             let skip_initial: HashSet<_> = drain_catalog
                 .descriptors()
-                .filter(|d| bootstrap_skips_initial(&emitter_cfg, &resolved, d))
-                .map(|d| d.rel_name.clone())
+                .filter_map(|d| {
+                    // A partition loads as its root's `initial_load` says
+                    let rn = &routing(d, Some(&resolved.rules))
+                        .owner(d)
+                        .unwrap_or(d)
+                        .rel_name;
+                    let table_mode = emitter_cfg
+                        .table_opt_ins
+                        .get(rn)
+                        .and_then(|r| r.initial_load.as_deref())
+                        .or_else(|| emitter_cfg.table_initial_loads.get(rn).map(|m| m.as_str()));
+                    let none = match table_mode {
+                        Some(s) => s.parse::<InitialLoadMode>() == Ok(InitialLoadMode::None),
+                        None => {
+                            resolved
+                                .namespaces
+                                .get(rn.namespace.as_ref())
+                                .and_then(|n| n.initial_load)
+                                == Some(InitialLoadMode::None)
+                        }
+                    };
+                    none.then(|| d.rel_name.clone())
+                })
                 .collect();
             Some((emitter_cfg, mapping, resolved, skip_initial))
         }
@@ -337,15 +380,20 @@ pub(crate) async fn run_bootstrap(
 
     // Decline unmapped relations at `begin` so their pages never decode.
     // Metrics-only (no CH) has no mapping to filter against, so it walks all
-    let (tap_filenodes, needs_oracle, mut routes) = match &ch_target {
+    let (tap_filenodes, needs_oracle, mut routes, loaded_rels) = match &ch_target {
         Some((emitter_cfg, mapping, resolved, skip_initial)) => {
-            let routed = mapping.snapshot().await;
+            let routed = mapping.snapshot();
             let is_routed = |d: &RelDescriptor| {
                 routing(d, Some(&resolved.rules))
                     .owner(d)
                     .is_some_and(|o| routed.contains_key(&o.rel_name))
             };
             let walked = |d: &RelDescriptor| is_routed(d) && !skip_initial.contains(&d.rel_name);
+            let loaded: Vec<_> = drain_catalog
+                .descriptors()
+                .filter(|d| walked(d))
+                .map(|d| d.rel_name.clone())
+                .collect();
             (
                 walshadow::backfill_bootstrap::tap_filenode_set(&drain_catalog, is_routed, walked)
                     .map(Arc::new),
@@ -362,12 +410,13 @@ pub(crate) async fn run_bootstrap(
                     )
                 },
                 routed,
+                loaded,
             )
         }
-        None => (None, false, Default::default()),
+        None => (None, false, Default::default(), Vec::new()),
     };
 
-    let shadow_toast_rels: ahash::HashSet<(u32, u32)> = if shadow_toast {
+    let shadow_toast_rels: foldhash::HashSet<(u32, u32)> = if shadow_toast {
         walshadow::toast::shadow_landing::toast_relations(
             sql_client,
             drain_catalog.descriptors().map(Arc::as_ref),
@@ -375,31 +424,17 @@ pub(crate) async fn run_bootstrap(
         )
         .await?
     } else {
-        ahash::HashSet::default()
+        foldhash::HashSet::default()
     };
 
-    // Off the backup window: provisioning is an initdb + pg_dump + apply +
-    // restart, and doing it after `BASE_BACKUP` opens parks a live backup
-    // through all of it — in object-store mode against walrus's 60 s request
-    // cap
+    // Set up oracle before opening BASE_BACKUP to avoid holding backup open
+    // during initdb, startup and catalog copy. Walrus caps object-store requests at 60 s
     let bootstrap_oracle = if needs_oracle {
-        let source_conninfo = format!(
-            "host={} port={} user={} dbname={} sslmode={}",
-            src_cfg.host,
-            src_cfg.port,
-            src_cfg.user,
-            src_cfg.database,
-            if src_cfg.sslmode == SslMode::Disable {
-                "disable"
-            } else {
-                "prefer"
-            },
-        );
         Some(
             walshadow::backfill::bootstrap_oracle::BootstrapOracle::provision(
                 args.spill_dir.join("bootstrap_oracle"),
-                source_conninfo,
-                src_cfg.password.clone(),
+                sql_client,
+                &walshadow::backfill::bootstrap_oracle::mapped_types(&drain_catalog, &routes),
                 args.bridge_lib_dir.clone(),
                 bridge_workers,
                 Duration::from_secs(args.shadow_connect_timeout),
@@ -415,9 +450,13 @@ pub(crate) async fn run_bootstrap(
     };
     let oracle = bootstrap_oracle.as_ref().map(|o| o.oracle());
 
-    let mut marker = bootstrap_marker::begin_attempt(&shadow_data_dir, previous, pinned_backup)
-        .await
-        .context("prepare shadow data dir for bootstrap")?;
+    let mut marker = bootstrap_marker::begin_attempt(
+        &shadow_data_dir,
+        attempt.previous().cloned(),
+        pinned_backup,
+    )
+    .await
+    .context("prepare shadow data dir for bootstrap")?;
     let mut resume =
         bootstrap_marker::resumable_extraction(&shadow_data_dir, marker.backup_name.as_deref())?;
 
@@ -428,52 +467,18 @@ pub(crate) async fn run_bootstrap(
         .context("bootstrap: sample source write head for the window leg")?;
     let source_major = (feed.server_version_num() / 10000) as u32;
 
-    let mut snowflake_plan = None;
-    let mut snowflake_runtime = None;
-    let mut snowflake_floor = 0u64;
-    let mut snowflake_emitter = None;
-    let mut snowflake_mapping = None;
-    if let Some((emitter, mapping, resolved, skip_initial)) = ch_target.as_mut()
-        && let Some(runtime) = emitter.snowflake.clone()
-    {
-        let floor = marker
-            .pin_snapshot_lsn(
-                &shadow_data_dir,
-                object_store_start_lsn
-                    .map(|b: u64| b.min(source_ident.xlogpos))
-                    .unwrap_or(source_ident.xlogpos),
-            )
-            .await
-            .context("pin Snowflake greenfield WAL floor")?;
-        snowflake_floor = floor;
-        if resume.take().is_some() {
-            bootstrap_marker::restart_extraction(&shadow_data_dir)
-                .await
-                .context("restart Snowflake greenfield extraction")?;
-        }
-        let plan = walshadow::backfill_bootstrap::prepare_greenfield_snapshots(
-            &runtime,
-            emitter,
-            mapping,
-            &drain_catalog,
-            skip_initial,
-            resolved,
-            floor,
-        )
-        .await
-        .context("prepare Snowflake greenfield generations")?;
-        for rel in &plan.rels {
-            if rel.phase == walshadow::destination::snowflake::state::GenerationPhase::Replayed {
-                skip_initial.insert(rel.desc.rel_name.clone());
-            }
-        }
-        routes = plan.mapping.snapshot().await;
-        emitter.snowflake_snapshots = Arc::new(plan.operations.clone());
-        snowflake_plan = Some(plan);
-        snowflake_runtime = Some(runtime);
-        snowflake_emitter = Some(Arc::new(emitter.clone()));
-        snowflake_mapping = Some(mapping.clone());
-    }
+    let snowflake_greenfield = snowflake::prepare_snowflake_greenfield(
+        &mut ch_target,
+        &mut marker,
+        &mut resume,
+        &mut routes,
+        &shadow_data_dir,
+        object_store_start_lsn
+            .map(|b: u64| b.min(source_ident.xlogpos))
+            .unwrap_or(source_ident.xlogpos),
+        &drain_catalog,
+    )
+    .await?;
 
     let mut cfg = BootstrapConfig::new(shadow_data_dir.clone()).with_catalog_filenodes(
         catalog_filenodes
@@ -638,7 +643,7 @@ pub(crate) async fn run_bootstrap(
                 patch: window_patch.clone(),
                 catalog: drain_catalog.clone(),
                 pg_major: source_major,
-                system_id: source_ident.sysid.clone(),
+                system_id: source_ident.system_id.to_string(),
                 timeline: source_ident.timeline,
                 wind_down: Duration::from_secs(args.bootstrap_wind_down_secs),
             }
@@ -694,6 +699,7 @@ pub(crate) async fn run_bootstrap(
                 tokio::fs::remove_file(&spool_path).await.ok();
             }
             let catalog = drain_catalog.clone();
+            let gate_counters = bootstrap_stats.clone();
             gate_handles.push(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
                 async move {
                     let mut spool = match inherit {
@@ -716,6 +722,7 @@ pub(crate) async fn run_bootstrap(
                         &catalog,
                         &mut spool,
                         &mut gate_stats,
+                        &gate_counters,
                         None,
                     )
                     .await
@@ -724,22 +731,14 @@ pub(crate) async fn run_bootstrap(
             )));
         }
         let gate = async move {
-            let mut rx = rx;
-            let mut at = 0usize;
-            while let Some(slab) = rx.recv().await {
-                let lane = at % gate_txs.len();
-                at += 1;
-                if gate_txs[lane].send(slab).await.is_err() {
-                    break;
-                }
-            }
+            dispatch(rx, &gate_txs).await;
             drop(gate_txs);
             let mut stats = GateStats::default();
             let mut spools = Vec::with_capacity(gate_handles.len());
             for h in gate_handles {
                 let (s, spool) = h
                     .await
-                    .map_err(|e| format!("bootstrap gate join: {e}"))?
+                    .expect("bootstrap gate task panicked")
                     .map_err(|e| format!("bootstrap gate: {e}"))?;
                 stats.emitted += s.emitted;
                 stats.gated += s.gated;
@@ -810,12 +809,7 @@ pub(crate) async fn run_bootstrap(
         })();
         let (gate_stats, mut gate_spool, mut drain_outcome, outcome, mut window) = match prepared {
             Ok(prepared) => prepared,
-            Err(e) => {
-                for tail in tails {
-                    tail.quiesce().await;
-                }
-                return Err(fatal.message().map(anyhow::Error::msg).unwrap_or(e));
-            }
+            Err(e) => return Err(unwind(tails, &fatal, e).await),
         };
 
         // Only an object-store attempt can re-read the identical backup, so
@@ -841,17 +835,16 @@ pub(crate) async fn run_bootstrap(
             }
             let mut handback_spools = Vec::with_capacity(drain_outcome.len());
             for drained in &mut drain_outcome {
+                // Drain hands back only a spool holding records
                 if let Some(spool) = drained.deferred.as_mut() {
                     spool
                         .checkpoint()
                         .await
                         .context("bootstrap: persist deferred referrer spool")?;
-                    if spool.records() > 0 {
-                        handback_spools.push(bootstrap_marker::SpooledRecords {
-                            path: spool.path().to_path_buf(),
-                            records: spool.records(),
-                        });
-                    }
+                    handback_spools.push(bootstrap_marker::SpooledRecords {
+                        path: spool.path().to_path_buf(),
+                        records: spool.records(),
+                    });
                 }
             }
             bootstrap_marker::ExtractedCheckpoint {
@@ -861,13 +854,20 @@ pub(crate) async fn run_bootstrap(
                 timeline: outcome.start.timeline,
                 deferred_spools,
                 handback_spools,
+                // k16 fork: what this extraction loaded, for a resumed attempt
+                walked: Some(
+                    loaded_rels
+                        .iter()
+                        .map(|r| (r.namespace.to_string(), r.name.to_string()))
+                        .collect(),
+                ),
             }
             .write(&shadow_data_dir)
             .await
             .context("bootstrap: record extraction checkpoint")?;
         }
 
-        if let Some((settings, storage)) = wal_hydrate.take() {
+        if let Some((settings, storage)) = wal_hydrate {
             fetch_wal_into_pg_wal(
                 &settings,
                 storage,
@@ -934,11 +934,10 @@ pub(crate) async fn run_bootstrap(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
+                let dir = shadow_data_dir.display();
                 tokio::fs::set_permissions(&shadow_data_dir, fs::Permissions::from_mode(0o700))
                     .await
-                    .with_context(|| {
-                        format!("bootstrap: chmod 0700 {}", shadow_data_dir.display())
-                    })?;
+                    .context(format!("bootstrap: chmod 0700 {dir}"))?;
             }
             // Guard before start, so a failed bootstrap stops what it started
             let started = running_shadow.insert(OwnedShadow::new(
@@ -960,7 +959,6 @@ pub(crate) async fn run_bootstrap(
                 .measure(start_owned_shadow(
                     &started.shadow,
                     Some(outcome.end.end_lsn),
-                    Duration::from_secs(args.bootstrap_shadow_replay_timeout),
                     false,
                 ))
                 .await
@@ -1002,16 +1000,13 @@ pub(crate) async fn run_bootstrap(
             match replayed {
                 Ok(w) => window = Some(w),
                 Err(e) => {
-                    for tail in tails {
-                        tail.quiesce().await;
-                    }
                     let e = match &window_leg_error {
                         Some(live) => {
                             e.context(format!("after the live window leg failed: {live:#}"))
                         }
                         None => e.context("bootstrap: backup-window WAL leg"),
                     };
-                    return Err(fatal.message().map(anyhow::Error::msg).unwrap_or(e));
+                    return Err(unwind(tails, &fatal, e).await);
                 }
             }
         }
@@ -1019,6 +1014,12 @@ pub(crate) async fn run_bootstrap(
         // Referrers the lanes handed back. One lane reaching its end proves
         // nothing about a sibling's chunk puts, so resolution waits for all
         // of them, then replays each spool on the tail that drained it
+        let coverage = window.as_mut().map(|w| {
+            Arc::new(walshadow::emit::pipeline::bootstrap::WindowCoverage {
+                page_bound: resolver.stores_chunks(),
+                replaced: std::mem::take(&mut w.replaced),
+            })
+        });
         let mut handback = Vec::with_capacity(lanes);
         let mut handback_at = Vec::with_capacity(lanes);
         for (i, outcome) in drain_outcome.iter_mut().enumerate() {
@@ -1035,22 +1036,14 @@ pub(crate) async fn run_bootstrap(
         }
         let mut deferred_rows = 0;
         if !handback.is_empty() {
-            match sink.resolve_deferred(handback).await {
+            match sink.resolve_deferred(handback, coverage.clone()).await {
                 Ok(resolved) => {
                     for (i, lane) in handback_at.into_iter().zip(resolved) {
                         drain_outcome[i].next_seq = lane.next_seq;
                         deferred_rows += lane.rows_routed;
                     }
                 }
-                Err(e) => {
-                    for tail in tails {
-                        tail.quiesce().await;
-                    }
-                    return Err(fatal
-                        .message()
-                        .map(anyhow::Error::msg)
-                        .unwrap_or_else(|| anyhow::anyhow!(e)));
-                }
+                Err(e) => return Err(unwind(tails, &fatal, anyhow::anyhow!(e)).await),
             }
         }
         // Seqs are per-lane, so each tail is proven through its own count
@@ -1076,6 +1069,7 @@ pub(crate) async fn run_bootstrap(
             sink,
             oracle: oracle.clone(),
             stream_stats: gate_stats,
+            coverage,
         });
         (rows_routed, outcome, window, landing_tracker)
     } else {
@@ -1091,28 +1085,17 @@ pub(crate) async fn run_bootstrap(
 
     // Replace live-leg COPY connection and recheck source identity
     if live_leg_ran || window_leg_error.is_some() {
+        let (host, port) = (&src_cfg.host, src_cfg.port);
+        let reconnect = format!("bootstrap: reconnect source {host}:{port} after the window leg");
         *feed = SourceFeed::connect(src_cfg)
             .await
-            .with_context(|| {
-                format!(
-                    "bootstrap: reconnect source {}:{} after the window leg",
-                    src_cfg.host, src_cfg.port
-                )
-            })?
+            .context(reconnect)?
             .with_status_interval(Duration::from_secs(args.status_interval));
         let now = feed
             .identify_system()
             .await
             .context("bootstrap: IDENTIFY_SYSTEM after the window leg")?;
-        anyhow::ensure!(
-            now.sysid == source_ident.sysid && now.timeline == source_ident.timeline,
-            "source identity moved during bootstrap: system {} timeline {} when the backup \
-             opened, system {} timeline {} now",
-            source_ident.sysid,
-            source_ident.timeline,
-            now.sysid,
-            now.timeline,
-        );
+        same_source(&source_ident, &now)?;
     }
 
     tracing::info!(
@@ -1142,21 +1125,8 @@ pub(crate) async fn run_bootstrap(
     );
     ticker.abort();
 
-    if let Some((settings, storage)) = wal_hydrate {
-        fetch_wal_into_pg_wal(
-            &settings,
-            storage,
-            &shadow_data_dir,
-            outcome.start.start_lsn,
-            outcome.end.end_lsn,
-            outcome.start.timeline,
-        )
-        .await
-        .context("bootstrap: hydrate shadow pg_wal from object store")?;
-    }
-
-    let open_floor = window.and_then(|w| w.open_floor);
-    if let Some(w) = window {
+    let open_floor = window.as_ref().and_then(|w| w.open_floor);
+    if let Some(w) = &window {
         tracing::info!(
             target: "walshadow::bootstrap",
             from_lsn = format_pg_lsn(w.from_lsn).to_string(),
@@ -1201,17 +1171,11 @@ pub(crate) async fn run_bootstrap(
                 .context("bootstrap: visibility gate")?;
         // Persist the ledger before clearing the marker so pending rows
         // already in ClickHouse can be published after restart
-        let mut ledger = PendingLedger::load(
-            &args.spill_dir,
-            source_ident
-                .sysid
-                .parse()
-                .context("IDENTIFY_SYSTEM sysid")?,
-        )
-        .await
-        .context("bootstrap: load pending visibility ledger")?;
+        let mut ledger = PendingLedger::load(&args.spill_dir, source_ident.system_id)
+            .await
+            .context("bootstrap: load pending visibility ledger")?;
         // Snowflake keeps pending tables in its runtime state, not this ledger
-        let recorded = if let Some(runtime) = &snowflake_runtime {
+        let recorded = if let Some(runtime) = snowflake_greenfield.as_ref().map(|g| &g.runtime) {
             ledger
                 .reconcile_snowflake(runtime)
                 .await
@@ -1239,50 +1203,14 @@ pub(crate) async fn run_bootstrap(
         PendingRecorded::nothing_pending()
     };
 
-    if let (Some(runtime), Some(plan), Some(emitter), Some(mapping)) = (
-        &snowflake_runtime,
-        &snowflake_plan,
-        snowflake_emitter,
-        snowflake_mapping,
-    ) {
-        let system_id: u64 = source_ident
-            .sysid
-            .parse()
-            .context("IDENTIFY_SYSTEM sysid")?;
-        walshadow::backfill_bootstrap::publish_greenfield_snapshots(runtime, plan, &mapping)
-            .await
-            .context("publish Snowflake greenfield generations")?;
-        // Published generations are the tables' initial load; without a done
-        // ledger entry boot's `initial_load` opt-in seed would copy them again
-        let recorded = walshadow::copy_backfill::record_bootstrap_loaded(
-            &args.spill_dir,
-            system_id,
-            plan.rels.iter().map(|rel| rel.desc.rel_name.clone()),
-            snowflake_floor,
+    if let Some(greenfield) = &snowflake_greenfield {
+        snowflake::publish_snowflake_greenfield(
+            args,
+            source_ident.system_id,
+            greenfield,
+            &bootstrap_stats,
         )
-        .await
-        .context("record Snowflake greenfield loads in backfill ledger")?;
-        tracing::info!(target: "walshadow::bootstrap", recorded,
-            "greenfield loads recorded as completed initial loads");
-        let mut ledger =
-            walshadow::visibility_pending::PendingLedger::load(&args.spill_dir, system_id)
-                .await
-                .context("load Snowflake greenfield pending ledger")?;
-        ledger
-            .reconcile_snowflake(runtime)
-            .await
-            .map_err(anyhow::Error::msg)
-            .context("reconcile Snowflake greenfield pending rows")?;
-        if !ledger.is_empty() {
-            let mut session = walshadow::backfill_staging::StagingSession::connect(
-                walshadow::config::DestEmitter::new(emitter, None),
-            )
-            .await
-            .context("open Snowflake pending settlement")?;
-            walshadow::visibility_pending::settle(&mut ledger, &mut session, &bootstrap_stats)
-                .await
-                .map_err(anyhow::Error::msg)?;
-        }
+        .await?;
     }
 
     // PG refuses to start on a data dir whose mode isn't 0700 or 0750.
@@ -1292,21 +1220,52 @@ pub(crate) async fn run_bootstrap(
     {
         use std::os::unix::fs::PermissionsExt;
         let perms = fs::Permissions::from_mode(0o700);
+        let dir = shadow_data_dir.display();
         tokio::fs::set_permissions(&shadow_data_dir, perms)
             .await
-            .with_context(|| format!("bootstrap: chmod 0700 {}", shadow_data_dir.display()))?;
+            .context(format!("bootstrap: chmod 0700 {dir}"))?;
     }
 
-    BootstrapMarker::complete(&shadow_data_dir, recorded).await?;
+    // k16 fork: a resumed attempt skipped the walk, so it records the loads
+    // its extraction made. The config may have changed since; tables it
+    // added load after bootstrap instead
+    let loaded_rels = match &resume {
+        Some(done) => done.loaded(loaded_rels),
+        None => loaded_rels,
+    };
+    let ledger_mode = if plan.mode == BootstrapMode::ObjectStore {
+        InitialLoadMode::ObjectStore
+    } else {
+        InitialLoadMode::BaseBackup
+    };
+    let recorded_loads = walshadow::copy_backfill::record_bootstrap_loads(
+        &args.spill_dir,
+        source_ident.system_id,
+        ledger_mode,
+        outcome.end.end_lsn,
+        loaded_rels,
+    )
+    .await
+    .context("bootstrap: record loaded tables in the backfill ledger")?;
+    tracing::info!(
+        target: "walshadow::bootstrap",
+        tables = recorded_loads,
+        end_lsn = format_pg_lsn(outcome.end.end_lsn).to_string(),
+        "bootstrap loads recorded in the backfill ledger",
+    );
+
+    let handoff = bootstrap_marker::Handoff {
+        end_lsn: outcome.end.end_lsn,
+        timeline: outcome.start.timeline,
+        open_floor,
+    };
+    BootstrapMarker::hand_off(&shadow_data_dir, handoff, recorded).await?;
+    #[cfg(feature = "test-support")]
+    walshadow::crash_test::hit_now(walshadow::crash_test::Point::BootstrapHandoff);
 
     timing.finish();
     Ok((
-        BootstrapHandoff {
-            end_lsn: outcome.end.end_lsn,
-            timeline: outcome.start.timeline,
-            open_floor,
-            shadow: running_shadow,
-        },
+        BootstrapHandoff::new(handoff, running_shadow),
         BootstrapMetrics {
             progress,
             oracle: oracle_stats,
@@ -1345,44 +1304,18 @@ pub(crate) struct BootstrapHandoff {
 }
 
 impl BootstrapHandoff {
+    pub(crate) fn new(handoff: bootstrap_marker::Handoff, shadow: Option<OwnedShadow>) -> Self {
+        Self {
+            end_lsn: handoff.end_lsn,
+            timeline: handoff.timeline,
+            open_floor: handoff.open_floor,
+            shadow,
+        }
+    }
+
     /// Source or archive must retain crossing transaction records
     pub(crate) fn resume_lsn(&self) -> u64 {
         self.open_floor.unwrap_or(self.end_lsn).min(self.end_lsn)
-    }
-}
-
-/// `initial_load = "none"` (table override, else namespace) opts a relation
-/// out of the greenfield snapshot: create it and stream CDC, but don't
-/// page-walk its existing rows
-fn bootstrap_skips_initial(
-    emitter: &EmitterConfig,
-    resolved: &walshadow::config::ResolvedConfig,
-    desc: &RelDescriptor,
-) -> bool {
-    // A partition loads as its root's `initial_load` says
-    let relation = &routing(desc, Some(&resolved.rules))
-        .owner(desc)
-        .unwrap_or(desc)
-        .rel_name;
-    let table_mode = emitter
-        .table_opt_ins
-        .get(relation)
-        .and_then(|row| row.initial_load.as_deref())
-        .or_else(|| {
-            emitter
-                .table_initial_loads
-                .get(relation)
-                .map(String::as_str)
-        });
-    match table_mode {
-        Some(mode) => mode.parse::<InitialLoadMode>() == Ok(InitialLoadMode::None),
-        None => {
-            resolved
-                .namespaces
-                .get(relation.namespace.as_ref())
-                .and_then(|ns| ns.initial_load)
-                == Some(InitialLoadMode::None)
-        }
     }
 }
 
@@ -1428,41 +1361,17 @@ pub(crate) async fn bootstrap_build_mapping(
     let dest =
         walshadow::config::DestEmitter::new(Arc::new(emitter_cfg.clone()), Some(config_rx.clone()));
     if let Some(runtime) = &emitter_cfg.snowflake {
-        use futures::{StreamExt, TryStreamExt};
-        // Relations have independent storage and durable journals. Bound remote
-        // setup without serializing thousands of SQL round trips on one lane.
-        futures::stream::iter(catalog.descriptors())
-            .map(|desc| {
-                let dest = dest.clone();
-                let ddl_cfg = ddl_cfg.clone();
-                let config_rx = config_rx.clone();
-                let mapping = mapping.clone();
-                let resolved = resolved.clone();
-                async move {
-                    let mut applicator = walshadow::ch_ddl::DdlApplicator::new(
-                        dest,
-                        ddl_cfg,
-                        mapping.clone(),
-                        config_rx,
-                    )
-                    .await?;
-                    if !bootstrap_skips_initial(emitter_cfg, &resolved, desc)
-                        && mapping.with(|m| m.contains_key(&desc.rel_name)).await
-                    {
-                        runtime.defer_publication(desc)?;
-                    }
-                    applicator.add(desc).await.with_context(|| {
-                        format!("bootstrap: ensure Snowflake table {}", desc.rel_name)
-                    })
-                }
-            })
-            .buffer_unordered(runtime.config.metadata_concurrency)
-            .try_collect::<Vec<_>>()
-            .await?;
-        tracing::info!(target: "walshadow::bootstrap",
-            tables = mapping.with(|m| m.len()).await,
-            "Snowflake bootstrap table setup complete");
-        return Ok((mapping, resolved));
+        return snowflake::snowflake_build_mapping(
+            emitter_cfg,
+            catalog,
+            runtime,
+            dest,
+            ddl_cfg,
+            mapping,
+            config_rx,
+            resolved,
+        )
+        .await;
     }
     let mut applicator =
         walshadow::ch_ddl::DdlApplicator::new(dest, ddl_cfg, mapping.clone(), config_rx)
@@ -1475,28 +1384,43 @@ pub(crate) async fn bootstrap_build_mapping(
         applicator
             .add(desc)
             .await
-            .with_context(|| format!("bootstrap: ensure CH table {}", desc.rel_name))?;
+            .context(format!("bootstrap: ensure CH table {}", desc.rel_name))?;
     }
     Ok((mapping, resolved))
+}
+
+/// Source of one bootstrap attempt. Only object store re-reads the same
+/// backup, so only it retries, carrying the failed attempt's marker
+#[derive(Clone)]
+pub(crate) enum BootstrapAttempt {
+    Direct,
+    ObjectStore(Option<BootstrapMarker>),
+}
+
+impl BootstrapAttempt {
+    fn previous(&self) -> Option<&BootstrapMarker> {
+        if let Self::ObjectStore(previous) = self {
+            previous.as_ref()
+        } else {
+            None
+        }
+    }
 }
 
 /// Choose one-time bootstrap or resume from `--bootstrap-shadow-data-dir`
 /// and data dir state
 /// Mode only chooses bootstrap source
 pub(crate) enum ShadowStart {
-    Bootstrap(PathBuf),
-    Rebootstrap(PathBuf, BootstrapMarker),
+    Bootstrap(PathBuf, BootstrapAttempt),
+    /// Load finished, streaming never persisted its resume state
+    Handoff(PathBuf, bootstrap_marker::Handoff),
     Resume(PathBuf),
 }
 
 impl ShadowStart {
-    pub(crate) fn bootstraps(&self) -> bool {
-        matches!(self, Self::Bootstrap(_) | Self::Rebootstrap(..))
-    }
-
     pub(crate) fn data_dir(&self) -> &Path {
         match self {
-            Self::Bootstrap(d) | Self::Rebootstrap(d, _) | Self::Resume(d) => d,
+            Self::Bootstrap(d, _) | Self::Handoff(d, _) | Self::Resume(d) => d,
         }
     }
 }
@@ -1515,8 +1439,20 @@ pub(crate) fn resolve_shadow_start(args: &Args, mode: BootstrapMode) -> Result<S
             other.display(),
         );
     }
+    if let Some(handoff) = bootstrap_marker::handed_off(dir)? {
+        tracing::info!(
+            target: "walshadow::bootstrap",
+            data_dir = %dir.display(),
+            end_lsn = %format_pg_lsn(handoff.end_lsn),
+            "resuming streaming after bootstrap",
+        );
+        return Ok(ShadowStart::Handoff(dir.clone(), handoff));
+    }
     if let Some(marker) = bootstrap_marker::pending_attempt(dir, mode)? {
-        return Ok(ShadowStart::Rebootstrap(dir.clone(), marker));
+        return Ok(ShadowStart::Bootstrap(
+            dir.clone(),
+            BootstrapAttempt::ObjectStore(Some(marker)),
+        ));
     }
     if dir.join("PG_VERSION").exists() {
         if !matches!(mode, BootstrapMode::Off) {
@@ -1528,13 +1464,17 @@ pub(crate) fn resolve_shadow_start(args: &Args, mode: BootstrapMode) -> Result<S
         }
         return Ok(ShadowStart::Resume(dir.clone()));
     }
-    anyhow::ensure!(
-        !matches!(mode, BootstrapMode::Off),
-        "shadow data dir {} does not contain an initialized cluster; bootstrap mode off cannot \
-         bootstrap it, pass direct or object_store via --bootstrap-mode or [bootstrap] mode",
-        dir.display(),
-    );
-    Ok(ShadowStart::Bootstrap(dir.clone()))
+    let attempt = match mode {
+        BootstrapMode::Direct => BootstrapAttempt::Direct,
+        BootstrapMode::ObjectStore => BootstrapAttempt::ObjectStore(None),
+        BootstrapMode::Off => anyhow::bail!(
+            "shadow data dir {} does not contain an initialized cluster; bootstrap mode off \
+             cannot bootstrap it, pass direct or object_store via --bootstrap-mode or \
+             [bootstrap] mode",
+            dir.display(),
+        ),
+    };
+    Ok(ShadowStart::Bootstrap(dir.clone(), attempt))
 }
 
 /// True if `a` and `b` are the same path, or one is an ancestor of the other
@@ -1542,6 +1482,26 @@ pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
     match (std::path::absolute(a), std::path::absolute(b)) {
         (Ok(a), Ok(b)) => a == b || a.starts_with(&b) || b.starts_with(&a),
         _ => true,
+    }
+}
+
+/// Send each slab to first lane with room, probing from round-robin cursor
+///
+/// Lane choice is free: gate lanes run without a walk barrier, and deferred
+/// spools reopen by recorded count, so no tuple is bound to a lane index
+async fn dispatch<T>(
+    mut rx: tokio::sync::mpsc::Receiver<T>,
+    lanes: &[tokio::sync::mpsc::Sender<T>],
+) {
+    let mut at = 0;
+    while let Some(slab) = rx.recv().await {
+        let probe = (0..lanes.len()).map(|k| Box::pin(lanes[(at + k) % lanes.len()].reserve()));
+        // Closed lane: stop, lane join surfaces its error
+        let (Ok(permit), k, _) = futures::future::select_all(probe).await else {
+            return;
+        };
+        permit.send(slab);
+        at = (at + k + 1) % lanes.len();
     }
 }
 
@@ -1579,6 +1539,50 @@ mod tests {
     }
 
     #[test]
+    fn window_leg_reconnect_must_find_same_source() {
+        let ident = |system_id, timeline| SystemIdentity {
+            system_id,
+            timeline,
+            xlogpos: 0,
+        };
+        same_source(&ident(7, 1), &ident(7, 1)).unwrap();
+        assert_eq!(
+            same_source(&ident(7, 1), &ident(7, 2))
+                .unwrap_err()
+                .to_string(),
+            "source identity moved during bootstrap: (system, timeline) (7, 1) when the \
+             backup opened, (7, 2) now"
+        );
+    }
+
+    #[test]
+    fn bootstrap_refuses_cluster_no_attempt_owns() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(refuse_unowned_cluster(None, tmp.path()).is_ok());
+        std::fs::write(tmp.path().join("PG_VERSION"), "17").unwrap();
+        let err = refuse_unowned_cluster(None, tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("already holds a cluster"), "{err}");
+    }
+
+    #[test]
+    fn shadow_data_dir_refuses_overlap_with_daemon_dirs() {
+        let err = shadow_start(&args_from(&[
+            "--bootstrap-shadow-data-dir",
+            "/tmp/out/shadow",
+        ]))
+        .err()
+        .unwrap();
+        assert!(
+            err.to_string().contains("overlaps --out-dir /tmp/out"),
+            "{err}"
+        );
+        assert!(
+            paths_overlap(Path::new(""), Path::new("/tmp")),
+            "unresolvable path overlaps"
+        );
+    }
+
+    #[test]
     fn bootstrap_lanes_layers_override_over_the_derived_default() {
         let derived = bootstrap_lanes(8, None);
         assert!((1..=8).contains(&derived), "derived {derived}");
@@ -1607,6 +1611,53 @@ mod tests {
                 "pool {pool} over {lanes} lanes must sum to the pool, got {split:?}",
             );
         }
+    }
+
+    async fn dispatch_all(slabs: &[u32], lanes: &[tokio::sync::mpsc::Sender<u32>]) {
+        let (tx, rx) = tokio::sync::mpsc::channel(slabs.len());
+        for &s in slabs {
+            tx.send(s).await.unwrap();
+        }
+        drop(tx);
+        dispatch(rx, lanes).await;
+    }
+
+    #[tokio::test]
+    async fn dispatch_skips_full_lane() {
+        let (l0, mut r0) = tokio::sync::mpsc::channel(1);
+        let (l1, mut r1) = tokio::sync::mpsc::channel(1);
+        let lanes = [l0, l1];
+        let lane1 = async {
+            let mut got = Vec::new();
+            while got.len() < 3 {
+                got.push(r1.recv().await.unwrap());
+            }
+            got
+        };
+        let (got, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(lane1, dispatch_all(&[1, 2, 3, 4], &lanes))
+        })
+        .await
+        .expect("dispatch blocked on full lane");
+        assert_eq!(got, [2, 3, 4]);
+        assert_eq!(r0.try_recv(), Ok(1));
+    }
+
+    #[tokio::test]
+    async fn dispatch_round_robins_when_idle() {
+        let (txs, mut rxs): (Vec<_>, Vec<_>) =
+            (0..3).map(|_| tokio::sync::mpsc::channel(2)).unzip();
+        dispatch_all(&[1, 2, 3, 4, 5, 6], &txs).await;
+        for (rx, want) in rxs.iter_mut().zip([[1, 4], [2, 5], [3, 6]]) {
+            assert_eq!([rx.try_recv(), rx.try_recv()], want.map(Ok));
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_stops_on_closed_lane() {
+        let (txs, rxs): (Vec<_>, Vec<_>) = (0..2).map(|_| tokio::sync::mpsc::channel(1)).unzip();
+        drop(rxs);
+        dispatch_all(&[1], &txs).await;
     }
 
     #[test]
@@ -1688,7 +1739,7 @@ mod tests {
         // Direct bootstraps empty dir, off rejects it
         assert!(matches!(
             shadow_start(&direct(dir_str)).unwrap(),
-            ShadowStart::Bootstrap(_)
+            ShadowStart::Bootstrap(_, BootstrapAttempt::Direct)
         ));
         assert!(shadow_start(&off(dir_str)).is_err());
 
@@ -1722,7 +1773,7 @@ mod tests {
                 "127.0.0.1:5999",
             ]))
             .unwrap(),
-            ShadowStart::Rebootstrap(..)
+            ShadowStart::Bootstrap(_, BootstrapAttempt::ObjectStore(Some(_)))
         ));
         assert!(dir.join("PG_VERSION").exists());
     }
@@ -1778,3 +1829,7 @@ mod tests {
         );
     }
 }
+
+// k16 fork: Snowflake greenfield bootstrap and initial-load skips (see FORK.md)
+#[path = "../../snowflake/ext/bin/stream/bootstrap.rs"]
+mod snowflake;

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio_postgres::types::Oid;
 use walrus::pg::walparser::RelFileNode;
 
-use ahash::HashMap;
+use foldhash::HashMap;
 
 /// `FirstNormalObjectId`, PG src/include/access/transam.h
 pub const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
@@ -19,10 +19,16 @@ pub const INT2OID: u32 = 21;
 pub const INT4OID: u32 = 23;
 pub const TEXTOID: u32 = 25;
 pub const OIDOID: u32 = 26;
+pub const TIDOID: u32 = 27;
+pub const XIDOID: u32 = 28;
+pub const CIDOID: u32 = 29;
 pub const JSONOID: u32 = 114;
 pub const CIDROID: u32 = 650;
 pub const FLOAT4OID: u32 = 700;
 pub const FLOAT8OID: u32 = 701;
+pub const MACADDR8OID: u32 = 774;
+pub const MONEYOID: u32 = 790;
+pub const MACADDROID: u32 = 829;
 pub const INETOID: u32 = 869;
 pub const TEXTARRAYOID: u32 = 1009;
 pub const BPCHAROID: u32 = 1042;
@@ -35,7 +41,11 @@ pub const INTERVALOID: u32 = 1186;
 pub const TIMETZOID: u32 = 1266;
 pub const NUMERICOID: u32 = 1700;
 pub const UUIDOID: u32 = 2950;
+pub const PG_LSNOID: u32 = 3220;
 pub const JSONBOID: u32 = 3802;
+pub const XID8OID: u32 = 5069;
+/// PG 19+
+pub const OID8OID: u32 = 6437;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RelName {
@@ -153,15 +163,15 @@ impl ReplIdent {
             'd' => Ok(ReplIdent::Default { pk_attnums }),
             'n' => Ok(ReplIdent::Nothing),
             'f' => Ok(ReplIdent::Full { pk_attnums }),
-            'i' => {
-                let (index_oid, key_attnums) = using_index.ok_or_else(|| {
-                    "relreplident='i' but no pg_index row with indisreplident=true".to_owned()
-                })?;
-                Ok(ReplIdent::UsingIndex {
-                    index_oid,
-                    key_attnums,
-                })
-            }
+            // PG treats a dropped identity index as NOTHING, relreplident stays 'i'
+            'i' => Ok(
+                using_index.map_or(ReplIdent::Nothing, |(index_oid, key_attnums)| {
+                    ReplIdent::UsingIndex {
+                        index_oid,
+                        key_attnums,
+                    }
+                }),
+            ),
             other => Err(format!(
                 "unknown relreplident {other:?} (expected one of d/n/f/i)"
             )),
@@ -337,6 +347,19 @@ pub(crate) fn int4_rel(oid: Oid, name: &str, kind: char, columns: &[(i16, &str)]
 mod tests {
     use super::*;
     use tokio_postgres::types::Oid;
+
+    #[test]
+    fn replident_missing_index_is_nothing_and_unknown_code_errors() {
+        assert_eq!(
+            ReplIdent::from_parts('i', None, None).unwrap(),
+            ReplIdent::Nothing
+        );
+        assert!(
+            ReplIdent::from_parts('x', None, None)
+                .unwrap_err()
+                .contains("'x'")
+        );
+    }
 
     fn mk_attr(attnum: i16, name: &str, oid: Oid, not_null: bool) -> RelAttr {
         RelAttr {

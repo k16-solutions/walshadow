@@ -4,18 +4,16 @@
 //! ## Why
 //!
 //! Pump awaits `on_wire_chunk` (shadow-wire bytes) then `on_record`
-//! (decoder/xact buffer/emitter) per record. Decoder's
-//! `ShadowCatalog::wait_for_replay` targets bytes the wire already
-//! pushed but clears only once shadow *applies* them: send queue →
-//! walreceiver flush → startup replay → poll. Under DDL-mixed workload
-//! the gate exceeds one record latency; awaited inline it parks the
-//! pump for that whole round-trip and couples wire pacing to decode,
-//! turning any delivery path that needs fresh pump bytes into a
-//! deadlock.
+//! (decoder/xact buffer/emitter) per record. Awaited inline, decode,
+//! xact spill and drain backpressure would pace wire delivery, and so
+//! shadow replay.
 //!
 //! Break the lockstep: `on_record` owns the record `'static`, pushes
 //! onto an mpsc channel, returns. Worker drains through the inner sink
 //! at its own pace while pump keeps streaming bytes so shadow applies.
+//! Catalog-boundary waits stay on the pump:
+//! [`BoundaryHoldSink`](crate::source::boundary_hold::BoundaryHoldSink)
+//! flushes this queue, then parks the pump to withhold successor bytes.
 //!
 //! Worker errors surface back to the pump on the next `on_record` via
 //! a shared error slot, so the daemon exits with the root cause rather
@@ -44,7 +42,7 @@ pub const DEFAULT_QUEUEING_BATCH_SIZE: usize = 512;
 /// at `max_records / batch_size`, so past it the pump's `send` blocks — real
 /// backpressure to the source instead of unbounded RAM growth. Deadlock-safe:
 /// shadow is fed by an independent walsender task (+keepalive), so a parked
-/// pump can't starve `wait_for_replay`.
+/// pump can't starve shadow replay.
 pub const DEFAULT_QUEUEING_RECORD_SINK_CAPACITY: usize = 131_072;
 
 /// Worker `on_idle` cadence. Lets CH emitter's hold-INSERT-open
@@ -165,7 +163,7 @@ impl QueueingRecordSink {
                     in_flight_w.fetch_sub(n, Ordering::Relaxed);
                     rx.close();
                     while let Some(rest) = rx.recv().await {
-                        in_flight_w.fetch_sub(rest.len, Ordering::Relaxed);
+                        in_flight_w.fetch_sub(rest.len + rest.skipped, Ordering::Relaxed);
                     }
                 };
             let mut last_yield = Instant::now();
@@ -184,7 +182,7 @@ impl QueueingRecordSink {
                                 Ok(decoded) => decoded,
                                 Err(e) => {
                                     let e = SinkError::Other(format!("predecode job: {e}"));
-                                    park_err_and_drain(e, n, &mut rx).await;
+                                    park_err_and_drain(e, n + skipped, &mut rx).await;
                                     break 'outer;
                                 }
                             },
@@ -223,11 +221,11 @@ impl QueueingRecordSink {
                         .instrument(queuingthread)
                         .await;
                         if let Err(e) = outcome {
-                            park_err_and_drain(e, n, &mut rx).await;
+                            park_err_and_drain(e, n + skipped, &mut rx).await;
                             break 'outer;
                         }
                         processed_w.fetch_add(n + skipped, Ordering::Relaxed);
-                        in_flight_w.fetch_sub(n, Ordering::Relaxed);
+                        in_flight_w.fetch_sub(n + skipped, Ordering::Relaxed);
                         if last_yield.elapsed() >= YIELD_INTERVAL {
                             tokio::task::yield_now().await;
                             last_yield = Instant::now();
@@ -280,9 +278,10 @@ impl QueueingRecordSink {
         self
     }
 
-    /// Pump-queue depth: in-channel + pump-side buffer, for metrics.
+    /// Queued and buffered records, including skipped records whose positions
+    /// still await worker acknowledgement
     pub fn in_flight(&self) -> u64 {
-        self.in_flight.load(Ordering::Relaxed) + self.buf.len() as u64
+        self.in_flight.load(Ordering::Relaxed) + self.buf.len() as u64 + self.skipped
     }
 
     /// Records the worker has dispatched (see the `processed` field).
@@ -330,11 +329,11 @@ impl QueueingRecordSink {
             }
         }
         let n = batch.len() as u64;
-        self.in_flight.fetch_add(n, Ordering::Relaxed);
+        self.in_flight.fetch_add(n + skipped, Ordering::Relaxed);
         let tx = self
             .tx
             .as_ref()
-            .ok_or_else(|| SinkError::Other("queueing record sink already closed".into()))?;
+            .expect("close drops the sender only after its final flush");
         let records = match &self.predecode {
             Some(predecode) if !batch.is_empty() => {
                 let predecode = predecode.clone();
@@ -346,7 +345,7 @@ impl QueueingRecordSink {
             _ => Records::Ready(batch),
         };
         // Blocking the pump here is deadlock-safe: shadow is fed by an independent
-        // walsender task (+keepalive), so a parked pump can't starve wait_for_replay.
+        // walsender task (+keepalive), so a parked pump can't starve shadow replay.
         let started = Instant::now();
         let sent = tx
             .send(Batch {
@@ -361,7 +360,7 @@ impl QueueingRecordSink {
             .send_wait_nanos
             .saturating_add(started.elapsed().as_nanos() as u64);
         if sent.is_err() {
-            self.in_flight.fetch_sub(n, Ordering::Relaxed);
+            self.in_flight.fetch_sub(n + skipped, Ordering::Relaxed);
             return Err(self.worker_stopped());
         }
         Ok(())
@@ -377,7 +376,7 @@ impl QueueingRecordSink {
         let worker = self.worker.take().expect("only close and drop take worker");
         worker
             .await
-            .map_err(|e| SinkError::Other(format!("queueing sink worker: {e}")))?;
+            .map_err(SinkError::ctx("queueing sink worker"))?;
         self.take_pending_error().map_or(Ok(()), Err)
     }
 
@@ -486,6 +485,11 @@ impl QueueingRecordSink {
 }
 
 impl RecordSink for QueueingRecordSink {
+    /// A record the inner sink skips only moves position
+    fn header_only(&self, record: &Record<'_>) -> bool {
+        !(self.wants)(record)
+    }
+
     /// Backpressure parks on the worker, never on shadow replay
     fn may_park(&self, _record: &Record<'_>) -> bool {
         false
@@ -619,6 +623,7 @@ mod tests {
         let in_flight = q.in_flight.clone();
         for lsn in [10, 20, 30, 40] {
             q.on_record(&synth(lsn)).await.expect("send");
+            assert_eq!(q.in_flight(), lsn / 10);
         }
         q.close().await.expect("close");
 

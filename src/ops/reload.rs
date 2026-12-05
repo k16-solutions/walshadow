@@ -118,7 +118,7 @@ pub struct Reloader {
     tx: watch::Sender<Arc<ConfigRevision>>,
     /// Exclusive resources of attached and tearing-down tenants, shared by
     /// the session and the control plane across session restarts
-    reservations: Arc<crate::tenants::Reservations>,
+    reservations: Arc<crate::tenant::Reservations>,
     /// Where every control-plane mutation is recorded, once the daemon set
     /// it up
     audit: std::sync::OnceLock<Arc<crate::ops::audit::AuditLog>>,
@@ -176,7 +176,7 @@ impl Reloader {
         self.audit.get()
     }
 
-    pub fn reservations(&self) -> &Arc<crate::tenants::Reservations> {
+    pub fn reservations(&self) -> &Arc<crate::tenant::Reservations> {
         &self.reservations
     }
 
@@ -247,7 +247,7 @@ impl Reloader {
     /// published one is marked re-binding instead
     pub fn settle_rebind(&self, id: &str, built: Option<String>) {
         let rev = self.current();
-        let wanted = crate::tenants::TenantsConfig::from_table(&rev.merged)
+        let wanted = crate::tenant::TenantsConfig::from_table(&rev.merged)
             .ok()
             .flatten()
             .and_then(|c| c.get(id).and_then(|d| d.binding_digest(&rev.merged).ok()));
@@ -312,6 +312,13 @@ impl Reloader {
         Ok(published.unfollowed)
     }
 
+    pub async fn live_configs(&self) -> BTreeMap<String, Arc<crate::config::ResolvedConfig>> {
+        leaf(&self.resolvers)
+            .iter()
+            .map(|r| (r.dbname().to_owned(), r.subscribe().borrow().clone()))
+            .collect()
+    }
+
     fn config_source(&self) -> Option<(PathBuf, Table)> {
         if let Some(source) = leaf(&self.source).clone() {
             return Some(source);
@@ -348,11 +355,11 @@ impl ReloadTx<'_> {
                 .map_err(|e| PublishError::Invalid(anyhow!("{e}")))?,
             None => Table::new(),
         };
-        crate::tenants::reject_database_sections(&merged).map_err(PublishError::Invalid)?;
+        crate::tenant::reject_database_sections(&merged).map_err(PublishError::Invalid)?;
         let tenants_cfg = if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            crate::ops::tenant_ctl::validate_with(&merged, reloader.spill_dir())
+            crate::tenant::ctl::validate_with(&merged, reloader.spill_dir())
                 .map_err(PublishError::Invalid)?;
-            crate::tenants::TenantsConfig::from_table(&merged).map_err(PublishError::Invalid)?
+            crate::tenant::TenantsConfig::from_table(&merged).map_err(PublishError::Invalid)?
         } else {
             None
         };
@@ -364,7 +371,7 @@ impl ReloadTx<'_> {
         let mut rebinding = opts.force_rebind.clone();
         if let (Some(next), Ok(Some(old))) = (
             &tenants_cfg,
-            crate::tenants::TenantsConfig::from_table(&prev.merged),
+            crate::tenant::TenantsConfig::from_table(&prev.merged),
         ) {
             for decl in &next.decls {
                 if let Some(was) = old.get(&decl.id)
@@ -480,7 +487,7 @@ mod tests {
 
     fn binding(doc: &str) -> String {
         let root: Table = doc.parse().unwrap();
-        crate::tenants::TenantsConfig::from_table(&root)
+        crate::tenant::TenantsConfig::from_table(&root)
             .unwrap()
             .unwrap()
             .get("a")

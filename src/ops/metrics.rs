@@ -12,7 +12,6 @@
 //! cadence, HTTP server reads a snapshot per request. Endpoint is read-only by
 //! design (no `/quit`, no admin verbs); operator actions stay on the CLI.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io;
@@ -54,6 +53,15 @@ macro_rules! encode_metric {
     ($enc:expr, gauge, $name:expr, $help:expr, $value:expr) => {
         gauge($enc, $name, $help, $value)?
     };
+    // LSN 0 is InvalidXLogRecPtr: the position is not known yet, eg the
+    // default snapshot served from process start until the session's first
+    // status write. A 0 sample between real LSNs reads as a ~80 TB jump to
+    // deriv() and lag queries, so the sample is left out instead
+    ($enc:expr, lsn, $name:expr, $help:expr, $value:expr) => {
+        if $value.get() != 0 {
+            gauge($enc, $name, $help, $value)?
+        }
+    };
     ($enc:expr, counter, $name:expr, $help:expr, $value:expr, $key:literal, $labels:expr) => {
         counter_series($enc, $name, $help, $key, $labels.into_iter().zip($value))?
     };
@@ -65,32 +73,26 @@ macro_rules! encode_metric {
 /// [`encode_metric`] for a family every database carries: the `database=`
 /// label comes first, a declared label array second
 macro_rules! encode_db_metric {
-    ($enc:expr, $dbs:expr, $names:expr, counter, $name:expr, $help:expr, $field:ident) => {
+    ($enc:expr, $dbs:expr, counter, $name:expr, $help:expr, $field:ident) => {
         counter_series(
             $enc,
             $name,
             $help,
             "database",
-            $names
-                .iter()
-                .zip($dbs)
-                .map(|(db, s)| (db.as_ref(), s.$field)),
+            $dbs.iter().map(|db| (db.database.as_str(), db.$field)),
         )?
     };
-    ($enc:expr, $dbs:expr, $names:expr, gauge, $name:expr, $help:expr, $field:ident) => {
+    ($enc:expr, $dbs:expr, gauge, $name:expr, $help:expr, $field:ident) => {
         gauge_series(
             $enc,
             $name,
             $help,
             "database",
-            $names
-                .iter()
-                .zip($dbs)
-                .map(|(db, s)| (db.as_ref(), s.$field)),
+            $dbs.iter().map(|db| (db.database.as_str(), db.$field)),
         )?
     };
     (
-        $enc:expr, $dbs:expr, $names:expr, counter, $name:expr, $help:expr, $field:ident,
+        $enc:expr, $dbs:expr, counter, $name:expr, $help:expr, $field:ident,
         $key:literal, $labels:expr
     ) => {
         counter_grid(
@@ -98,14 +100,12 @@ macro_rules! encode_db_metric {
             $name,
             $help,
             $key,
-            $names
-                .iter()
-                .zip($dbs)
-                .map(|(db, s)| (db.as_ref(), $labels.into_iter().zip(s.$field))),
+            $dbs.iter()
+                .map(|db| (db.database.as_str(), $labels.into_iter().zip(db.$field))),
         )?
     };
     (
-        $enc:expr, $dbs:expr, $names:expr, gauge, $name:expr, $help:expr, $field:ident,
+        $enc:expr, $dbs:expr, gauge, $name:expr, $help:expr, $field:ident,
         $key:literal, $labels:expr
     ) => {
         gauge_grid(
@@ -113,10 +113,8 @@ macro_rules! encode_db_metric {
             $name,
             $help,
             $key,
-            $names
-                .iter()
-                .zip($dbs)
-                .map(|(db, s)| (db.as_ref(), $labels.into_iter().zip(s.$field))),
+            $dbs.iter()
+                .map(|db| (db.database.as_str(), $labels.into_iter().zip(db.$field))),
         )?
     };
 }
@@ -228,18 +226,18 @@ snapshot! {
         promotion_target_receive_lsn: u64,
     }
 
-    gauge source_received_lsn: Pos<SourceReceived> =
+    lsn source_received_lsn: Pos<SourceReceived> =
         "Source PG's most recent server_wal_end seen on the replication socket.",
     /// Last segment-boundary LSN dispatched downstream; becomes durable once
     /// segment fsync lands
-    gauge filter_lsn: Pos<FilterDispatched> =
+    lsn filter_lsn: Pos<FilterDispatched> =
         "LSN of the last filtered WAL byte the daemon has dispatched.",
-    gauge shadow_replay_lsn: Pos<ShadowReplay> =
+    lsn shadow_replay_lsn: Pos<ShadowReplay> =
         "Shadow PG's pg_last_wal_replay_lsn(), polled at status cadence.",
-    gauge decoder_commit_lsn: Pos<Drain> = "Highest commit LSN drained out of the xact buffer.",
+    lsn decoder_commit_lsn: Pos<Drain> = "Highest commit LSN drained out of the xact buffer.",
     /// Live insert watermark, unlike manifest's resume-safe `emitter_ack`
-    gauge emitter_ack_lsn: Pos<EmitterAck> = "Contiguous-done watermark from the insert pipeline.",
-    gauge floor_lsn: Pos<Floor> = "Durable resume floor: restart resumes here and pruners cut to it.",
+    lsn emitter_ack_lsn: Pos<EmitterAck> = "Contiguous-done watermark from the insert pipeline.",
+    lsn floor_lsn: Pos<Floor> = "Durable resume floor: restart resumes here and pruners cut to it.",
     gauge xact_active: u64 = "Active transactions buffered in memory or on spill.",
     gauge xact_bytes_in_memory: u64 = "Bytes held in memory across all buffered xacts.",
     gauge spill_xacts_active: u64 = "Xacts with at least one entry currently in their spill file.",
@@ -306,10 +304,12 @@ snapshot! {
     counter decoder_records_by_op: [u64; 5]
         ["op" = ["insert", "update", "hot_update", "delete", "truncate"]] =
         "Decoded heap row changes by operation.",
+    counter decoder_buffer_lock_acquires_total: u64 =
+        "Acquisitions of the shared xact-buffer mutex from the per-record decode path, contended or not.",
     counter decoder_buffer_lock_waits_total: u64 =
-        "Acquisitions of the shared xact-buffer mutex from the per-record decode path.",
+        "Acquisitions of the shared xact-buffer mutex that found it held and had to block (a subset of acquires).",
     counter decoder_buffer_lock_wait_seconds_total: f64 =
-        "Cumulative time the per-record decode path blocked on the xact-buffer mutex. rate() is workers' worth of time lost to it; divided by the waits counter it is per-acquire latency.",
+        "Cumulative time the per-record decode path blocked on the xact-buffer mutex. rate() is workers' worth of time lost to it; divided by the waits counter it is per-wait latency.",
     counter decoder_partial_total: u64 = "Decoded tuples with prefix/suffix-from-old elided columns.",
     counter decoder_toast_chunks_total: u64 =
         "TOAST chunks routed into the xact buffer's chunk slot.",
@@ -337,6 +337,10 @@ snapshot! {
         "Store fetch round trips. Against toast_values_fetched_total this is values per query, the deferred-resolution batching factor.",
     counter toast_value_fetch_seconds: f64 =
         "Cumulative wall-clock inside chunk-store fetches. Divided by toast_value_fetch_batches_total this is per-query latency.",
+    counter toast_values_read_ahead_total: u64 =
+        "Values read from the store ahead of planning, off the serial path. The fetch counters include these reads.",
+    counter toast_value_wait_seconds: f64 =
+        "Cumulative wall-clock planning spent waiting on values read ahead of it, apart from the store time those reads count in toast_value_fetch_seconds.",
     counter toast_image_rows_mirrored_total: u64 =
         "Chunk rows mirrored from restored page images during a backup window; non-zero means the backup copied TOAST pages mid-write.",
     counter toast_values_filled_superseded_total: u64 =
@@ -347,6 +351,20 @@ snapshot! {
         "Shadow values replaced with a fill after detecting value-ID reuse.",
     counter toast_values_filled_oversize_total: u64 =
         "Values over inline_value_max replaced with NULL or a column default.",
+    counter toast_fetch_miss_total: u64 =
+        "TOAST resolution failures caused by missing chunks or size mismatches.",
+    counter bootstrap_replay_covered_rows_total: u64 =
+        "Backup rows dropped during deferred TOAST resolution because values were unreadable and window replay emitted a tombstone or newer version for each tuple's slot.",
+    counter bootstrap_gate_emitted_total: u64 =
+        "Heap tuples forwarded by bootstrap visibility gate using hint bits.",
+    counter bootstrap_gate_gated_total: u64 =
+        "Heap tuples dropped by bootstrap visibility gate using hint bits.",
+    counter bootstrap_gate_deferred_total: u64 =
+        "Heap tuples with undecided hint-bit visibility, spooled for transaction-status checks.",
+    counter bootstrap_gate_chunks_gated_total: u64 =
+        "TOAST chunk tuples excluded from mirror writes because hint bits proved them dead.",
+    counter bootstrap_gate_multixact_emitted_total: u64 =
+        "Heap tuples forwarded by hint-bit visibility checks with multixact xmax.",
     counter toast_mirror_truncates_total: u64 =
         "Mirror wipes from owner TRUNCATE, applied at the reorder barrier.",
     counter toast_mirror_retires_total: u64 =
@@ -394,7 +412,8 @@ snapshot! {
         "Failed ClickHouse operations retried, one per failing operation rather than per attempt.",
     counter emitter_reconnects_total: u64 =
         "ClickHouse client dials after the first, from retries and live endpoint or compression changes.",
-    gauge pump_queue_depth: u64 = "Records buffered between the WAL pump and the queueing worker.",
+    gauge pump_queue_depth: u64 =
+        "Records buffered between WAL pump and queueing worker, including records processed only for their positions.",
     counter queue_records_out_total: u64 =
         "Records the queueing/reorder worker has dequeued and dispatched. rate() is the worker's throughput; with pump_queue_depth it tells deep-and-draining from deep-and-stalled.",
     counter queue_jobs_out_total: u64 =
@@ -477,6 +496,8 @@ snapshot! {
     /// chain reads differently from one that merely survived
     gauge shadow_replay_timeline: u32 = "Timeline the shadow is replaying.",
     /// `source_received_lsn - min_apply_lsn` across active shadow walreceivers.
+    /// Holds its last value while no apply LSN is known (before the first
+    /// walreceiver status after a daemon start).
     /// Caller saturates to 0 when shadow is ahead; passes `source_received_lsn`
     /// when none connected (disconnect = max lag)
     gauge shadow_apply_lag_bytes: u64 =
@@ -493,7 +514,9 @@ snapshot! {
     counter catalog_boundary_holds_total: u64 =
         "Publication holds released at catalog-mutating commit boundaries.",
     counter catalog_boundary_hold_failures_total: u64 =
-        "Catalog-boundary holds woken with an error (worker death, walreceiver loss, timeout).",
+        "Catalog-boundary holds interrupted by decoder worker failure.",
+    gauge catalog_boundary_stalled_lsn: u64 =
+        "Target replay LSN of a stalled catalog boundary, or zero when none is stalled.",
     counter catalog_boundary_hold_seconds_total: f64 =
         "Cumulative seconds the pump parked in released catalog-boundary holds.",
 }
@@ -535,12 +558,9 @@ macro_rules! db_snapshot {
         }
 
         fn encode_db_fields(dbs: &[DbSeries], enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
-            let names: Vec<Cow<'_, str>> =
-                dbs.iter().map(|db| escape_label(&db.database)).collect();
             $(encode_db_metric!(
                 enc,
                 dbs,
-                names,
                 $kind,
                 concat!("walshadow_", stringify!($field)),
                 $help,
@@ -612,8 +632,6 @@ db_snapshot! {
         "Pending slots folded into a commit's descriptor-log batch.",
     counter pending_entries_dropped_abort_total: u64 =
         "Pending slots dropped with an aborted transaction tree.",
-    counter pending_ambiguities_suppressed_total: u64 =
-        "Ambiguity intervals the pending timeline covered end to end.",
     counter pending_degraded_by_reason: [u64; 5]
         ["reason" = DegradeReason::ALL.map(|reason| reason.label())] =
         "Transactions degraded to commit-time capture, by reason.",
@@ -920,24 +938,6 @@ where
     Ok(())
 }
 
-/// The encoder writes label values through, and a database name is whatever
-/// `CREATE DATABASE` took, so escape what OpenMetrics reserves inside quotes
-fn escape_label(value: &str) -> Cow<'_, str> {
-    if !value.contains(['\\', '"', '\n']) {
-        return Cow::Borrowed(value);
-    }
-    let mut out = String::with_capacity(value.len() + 8);
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(c),
-        }
-    }
-    Cow::Owned(out)
-}
-
 /// LSN gauges carry their raw `u64`
 impl<K> EncodeGaugeValue for Pos<K> {
     fn encode(&self, encoder: &mut GaugeValueEncoder) -> fmt::Result {
@@ -948,113 +948,6 @@ impl<K> EncodeGaugeValue for Pos<K> {
 /// Audit records the daemon could not write after a mutation ran
 pub static API_AUDIT_WRITE_FAILURES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-
-/// One job the API reports: an initial load, a priming wait, a teardown
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
-pub struct JobView {
-    pub kind: &'static str,
-    pub namespace: String,
-    pub name: String,
-    pub mode: &'static str,
-    /// `queued`, `running`, `pending`, `swapping` or `done`
-    pub state: &'static str,
-    pub s_lsn: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub copy_next_block: Option<u32>,
-}
-
-/// One tenant's view: where it stands and how far it trails the pump
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct TenantMetrics {
-    pub id: String,
-    pub dbname: String,
-    /// `priming`, `active` or `detached`
-    pub phase: &'static str,
-    pub ack_lsn: u64,
-    pub resume_safe_lsn: u64,
-    /// Bytes between the pump's routing position and the tenant's resume floor
-    pub lag_bytes: u64,
-    pub queue_depth: u64,
-    pub xacts_active: u64,
-    pub rows_emitted: u64,
-    pub backfill_copy_rows: u64,
-    /// Initial loads still recorded for the tenant
-    pub backfills_pending: u64,
-    /// Initial loads, for `GET /v1/jobs`; not rendered
-    pub jobs: Vec<JobView>,
-}
-
-fn encode_tenants(tenants: &[TenantMetrics], enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
-    if tenants.is_empty() {
-        return Ok(());
-    }
-    let mut info = declare(
-        enc,
-        "walshadow_tenant_info",
-        "Configured tenant: followed database and lifecycle phase.",
-        MetricType::Gauge,
-    )?;
-    for t in tenants {
-        info.encode_family(&[
-            ("tenant", t.id.as_str()),
-            ("dbname", t.dbname.as_str()),
-            ("phase", t.phase),
-        ])?
-        .encode_gauge(&1u64)?;
-    }
-    type Pick = fn(&TenantMetrics) -> u64;
-    let gauges: [(&str, &str, Pick); 6] = [
-        (
-            "walshadow_tenant_ack_lsn",
-            "Tenant's contiguous destination acknowledgment.",
-            |t| t.ack_lsn,
-        ),
-        (
-            "walshadow_tenant_resume_safe_lsn",
-            "Lowest position a restart replays for this tenant; the slot holds WAL back to the least of these.",
-            |t| t.resume_safe_lsn,
-        ),
-        (
-            "walshadow_tenant_lag_bytes",
-            "Bytes between the pump's routing position and the tenant's resume floor.",
-            |t| t.lag_bytes,
-        ),
-        (
-            "walshadow_tenant_queue_depth",
-            "Records queued for the tenant's decoder.",
-            |t| t.queue_depth,
-        ),
-        (
-            "walshadow_tenant_xacts_active",
-            "Transactions the tenant is buffering.",
-            |t| t.xacts_active,
-        ),
-        (
-            "walshadow_tenant_backfill_copy_rows",
-            "Rows the tenant's COPY initial loads shipped.",
-            |t| t.backfill_copy_rows,
-        ),
-    ];
-    for (name, help, pick) in gauges {
-        let mut family = declare(enc, name, help, MetricType::Gauge)?;
-        for t in tenants {
-            family
-                .encode_family(&[("tenant", t.id.as_str())])?
-                .encode_gauge(&pick(t))?;
-        }
-    }
-    let mut rows = declare(
-        enc,
-        "walshadow_tenant_rows_emitted_total",
-        "Rows the tenant's pipeline delivered to its destination.",
-        MetricType::Counter,
-    )?;
-    for t in tenants {
-        rows.encode_family(&[("tenant", t.id.as_str())])?
-            .encode_counter::<NoLabelSet, _, u64>(&t.rows_emitted, None)?;
-    }
-    Ok(())
-}
 
 /// Snapshot owned for the length of a scrape, so encoding runs without the
 /// registry lock
@@ -1070,7 +963,7 @@ impl Collector for SnapshotCollector {
 /// `snapshot!`-declared families, then the `custom` ones
 fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
     encode_fields(snap, enc)?;
-    encode_tenants(&snap.tenants, enc)?;
+    tenant::encode_tenants(&snap.tenants, enc)?;
 
     counter_pairs(
         enc,
@@ -1112,8 +1005,6 @@ fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> f
         u64::from(!snap.crossing_blocked_on.is_empty()),
     )?;
 
-    // rmgr names come out of the fixed resource-manager table, so label values
-    // need no escaping the encoder does not do
     let mut records = declare(
         enc,
         "walshadow_filter_records_total",
@@ -1179,7 +1070,12 @@ pub async fn serve(
             source: e,
         })?;
     let local = listener.local_addr()?;
-    let handle = tokio::spawn(async move {
+    Ok((local, accept_loop(listener, registry)))
+}
+
+/// Serve every accepted client until `accept` errors
+fn accept_loop(listener: TcpListener, registry: MetricsRegistry) -> JoinHandle<()> {
+    tokio::spawn(async move {
         loop {
             let (mut socket, _peer) = match listener.accept().await {
                 Ok(p) => p,
@@ -1204,8 +1100,7 @@ pub async fn serve(
                 let _ = socket.shutdown().await;
             });
         }
-    });
-    Ok((local, handle))
+    })
 }
 
 async fn handle_client(
@@ -1255,13 +1150,23 @@ mod tests {
             }
         }
 
+        // Encoder buffers small writes; a label past its buffer reaches the
+        // writer inside its own family
+        let huge = "x".repeat(1 << 16);
         let mut snap = MetricsSnapshot {
             crossing_blocked_on: "slot_missing",
             source_endpoint_swap_blocked_on: "slot_missing",
             promotion_blocked_on: "not_paused",
             unmapped_rows_by_table: vec![("app".into(), "public.noise".into(), 5)],
-            rows_inserted_by_table: vec![("app".into(), "public.orders".into(), 9)],
-            cells_inserted_by_type: vec![("String".into(), "local", 9)],
+            rows_inserted_by_table: vec![("app".into(), huge.clone(), 9)],
+            cells_inserted_by_type: vec![(huge.clone(), "local", 9)],
+            skipped_records_by_rel: vec![SkippedRel {
+                database: "app".into(),
+                rel_node: huge,
+                op: "update",
+                reason: "not_covered",
+                records: 3,
+            }],
             by_database: vec![DbSeries {
                 database: "app".into(),
                 ..DbSeries::default()
@@ -1271,48 +1176,86 @@ mod tests {
         snap.records_by_rm_route
             .insert(("Heap".into(), "to_decoder"), 3);
 
-        let full = render(snap.clone()).len();
-        for writes in 0..64 {
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(SnapshotCollector(snap)));
+        registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
+        registry.register_collector(Box::new(crate::ops::stages::StageCollector));
+        let mut whole = FailAfter {
+            writes: usize::MAX,
+            out: String::new(),
+        };
+        text::encode(&mut whole, &registry).unwrap();
+        let total = usize::MAX - whole.writes;
+        for writes in 0..total {
             let mut w = FailAfter {
                 writes,
                 out: String::new(),
             };
-            let mut registry = Registry::default();
-            registry.register_collector(Box::new(SnapshotCollector(snap.clone())));
-            registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
             let failed = text::encode(&mut w, &registry).is_err();
             assert!(failed, "prefix length {writes} must surface the failure");
-            assert!(w.out.len() < full, "a failed encode cannot be complete");
+            assert!(
+                w.out.len() < whole.out.len(),
+                "a failed encode cannot be complete"
+            );
         }
     }
 
+    /// Stage and log families fit in one encoder buffer, so a leading pad of
+    /// swept length lands the first flush, refused, in each of them
     #[test]
-    fn render_labels_every_tenant_series() {
-        let out = render(MetricsSnapshot {
-            tenants: vec![
-                TenantMetrics {
-                    id: "acme".into(),
-                    dbname: "acme_db".into(),
-                    phase: "active",
-                    lag_bytes: 7,
-                    rows_emitted: 3,
-                    ..Default::default()
-                },
-                TenantMetrics {
-                    id: "globex".into(),
-                    dbname: "globex_db".into(),
-                    phase: "detached",
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
+    fn stage_and_log_families_propagate_a_refused_flush() {
+        #[derive(Debug)]
+        struct Pad(String);
+        impl Collector for Pad {
+            fn encode(&self, mut enc: DescriptorEncoder) -> fmt::Result {
+                gauge(&mut enc, "walshadow_pad", &self.0, 0u64)
+            }
+        }
+        /// Refuses every write, keeping the refused chunk's length
+        struct Refuse(usize);
+        impl fmt::Write for Refuse {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0 = s.len();
+                Err(fmt::Error)
+            }
+        }
+        let name_at = |text: &str| text.split(' ').next().unwrap().to_owned();
+        let mut families = std::collections::BTreeSet::new();
+        let mut refused_in = std::collections::BTreeSet::new();
+        for pad in (0..4096).step_by(8) {
+            let mut registry = Registry::default();
+            registry.register_collector(Box::new(Pad("p".repeat(pad))));
+            registry.register_collector(Box::new(crate::ops::stages::StageCollector));
+            registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
+            let mut whole = String::new();
+            text::encode(&mut whole, &registry).unwrap();
+            let mut refuse = Refuse(0);
+            text::encode(&mut refuse, &registry).unwrap_err();
+            let (head, _) = whole[..refuse.0].rsplit_once("# HELP ").unwrap();
+            refused_in.insert(name_at(&whole[head.len() + "# HELP ".len()..]));
+            families.extend(whole.split("# HELP ").skip(1).map(name_at));
+        }
+        refused_in.remove("walshadow_pad");
+        families.remove("walshadow_pad");
+        assert_eq!(refused_in, families);
+    }
+
+    #[test]
+    fn render_omits_unknown_lsn_gauges() {
+        let body = render(MetricsSnapshot {
+            emitter_ack_lsn: 0x47FD_FB00_0000.into(),
+            ..MetricsSnapshot::default()
         });
-        assert!(out.contains(
-            "walshadow_tenant_info{tenant=\"acme\",dbname=\"acme_db\",phase=\"active\"} 1"
-        ));
-        assert!(out.contains("walshadow_tenant_lag_bytes{tenant=\"acme\"} 7"));
-        assert!(out.contains("walshadow_tenant_rows_emitted_total{tenant=\"acme\"} 3"));
-        assert!(out.contains("phase=\"detached\""));
+        assert!(body.contains("walshadow_emitter_ack_lsn 79156163379200"));
+        for name in [
+            "walshadow_source_received_lsn",
+            "walshadow_filter_lsn",
+            "walshadow_shadow_replay_lsn",
+            "walshadow_decoder_commit_lsn",
+            "walshadow_floor_lsn",
+        ] {
+            assert!(!body.contains(name), "{name} rendered at LSN 0: {body}");
+        }
     }
 
     #[test]
@@ -1453,7 +1396,7 @@ mod tests {
     #[test]
     fn render_declares_each_family_once() {
         let body = render(MetricsSnapshot::default());
-        let mut seen: ahash::HashMap<&str, usize> = ahash::HashMap::default();
+        let mut seen: foldhash::HashMap<&str, usize> = foldhash::HashMap::default();
         for line in body.lines() {
             if let Some(rest) = line.strip_prefix("# TYPE ")
                 && let Some(name) = rest.split_whitespace().next()
@@ -1564,22 +1507,30 @@ mod tests {
         assert!(body.contains("walshadow_pump_queue_depth 0"), "{body}");
     }
 
-    /// A database name is a PG identifier, so a quote in it must not end the
-    /// label and truncate the scrape
     #[test]
     fn render_escapes_a_database_label() {
         let body = render(MetricsSnapshot {
             by_database: vec![DbSeries {
-                database: "we\"ird\\name".into(),
+                database: "we\"ird\\name\n".into(),
+                bridge_up: 1,
+                bridge_requests_by_op: [3, 0, 0, 0, 0, 0],
                 desc_log_entries: 4,
+                config_backfills_pending_by_mode: [2, 0, 0],
                 ..DbSeries::default()
             }],
             ..MetricsSnapshot::default()
         });
-        assert!(
-            body.contains(r#"walshadow_desc_log_entries{database="we\"ird\\name"} 4"#),
-            "{body}"
-        );
+        for want in [
+            r#"walshadow_bridge_up{database="we\"ird\\name\n"} 1"#,
+            r#"walshadow_desc_log_entries{database="we\"ird\\name\n"} 4"#,
+            &format!(
+                r#"walshadow_bridge_requests_total{{database="we\"ird\\name\n",op="{}"}} 3"#,
+                OP_LABELS[0]
+            ),
+            r#"walshadow_config_backfills_pending{database="we\"ird\\name\n",mode="copy"} 2"#,
+        ] {
+            assert!(body.contains(want), "missing {want}\n{body}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1769,5 +1720,41 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.0 200 OK\r\n"), "{resp}");
         assert!(resp.contains("Content-Type: application/openmetrics-text"));
         assert!(resp.contains("walshadow_filter_lsn 57005"), "{resp}");
+        let taken = serve(addr, MetricsRegistry::new()).await.unwrap_err();
+        assert!(matches!(taken, MetricsError::Bind { .. }), "{taken}");
+    }
+
+    /// Reset client errors only its own connection, dead listener ends server
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accept_loop_outlives_reset_client_and_exits_on_dead_listener() {
+        use std::os::fd::AsFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fd = listener.as_fd().try_clone_to_owned().unwrap();
+        let handle = accept_loop(listener, MetricsRegistry::new());
+
+        let reset = tokio::net::TcpStream::connect(addr).await.unwrap();
+        reset.set_zero_linger().unwrap();
+        drop(reset);
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        assert!(buf.starts_with(b"HTTP/1.0 200 OK\r\n"));
+
+        // Shutting down a listening socket fails its pending accept with EINVAL
+        std::net::TcpStream::from(fd)
+            .shutdown(std::net::Shutdown::Read)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
+
+// k16 fork: per-tenant series (see FORK.md)
+#[path = "../tenant/ext/ops/metrics.rs"]
+mod tenant;
+pub use tenant::{JobView, TenantMetrics};

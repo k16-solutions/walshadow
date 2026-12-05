@@ -18,7 +18,7 @@ use super::routes::{Class, ROUTES};
 use super::*;
 use crate::control::Reloader;
 use crate::metrics::{MetricsRegistry, MetricsSnapshot};
-use crate::tenants::{Phase, TenantState, tenant_dir};
+use crate::tenant::{Phase, TenantState, tenant_dir};
 
 #[path = "docs_tests.rs"]
 mod docs;
@@ -73,7 +73,7 @@ impl Api {
         std::fs::write(&config, BASE).unwrap();
         std::fs::create_dir_all(dir.path().join("ch-config.d")).unwrap();
         std::fs::write(
-            crate::ops::tenant_ctl::tenant_fragment_path(&config, "a"),
+            crate::tenant::ctl::tenant_fragment_path(&config, "a"),
             tenant_a(),
         )
         .unwrap();
@@ -218,7 +218,7 @@ impl Api {
     }
 
     fn frag(&self, id: &str) -> String {
-        std::fs::read_to_string(crate::ops::tenant_ctl::tenant_fragment_path(
+        std::fs::read_to_string(crate::tenant::ctl::tenant_fragment_path(
             &self.state.ctx.ch_config,
             id,
         ))
@@ -1230,7 +1230,7 @@ async fn pending_rebind_is_refused_by_api_and_socket_after_detach() {
         .await;
     assert_eq!(s, StatusCode::ACCEPTED, "{out}");
     let dir = tenant_dir(&api.dir.path().join("spill"), "a");
-    let fence = crate::tenants::RebindFence::load(&dir)
+    let fence = crate::tenant::RebindFence::load(&dir)
         .await
         .unwrap()
         .unwrap();
@@ -1272,7 +1272,7 @@ async fn pending_rebind_is_refused_by_api_and_socket_after_detach() {
         )
         .parse()
         .unwrap();
-        let err = crate::ops::tenant_ctl::put(
+        let err = crate::tenant::ctl::put(
             &api.state.ctx,
             &body,
             &crate::ops::audit::Actor::unix(Some(42)),
@@ -1281,7 +1281,7 @@ async fn pending_rebind_is_refused_by_api_and_socket_after_detach() {
         .unwrap_err();
         assert!(err.to_string().contains("rebind_pending"), "{err}");
         assert_eq!(
-            crate::tenants::RebindFence::load(&dir).await.unwrap(),
+            crate::tenant::RebindFence::load(&dir).await.unwrap(),
             Some(fence.clone())
         );
         assert_eq!(api.frag("a"), before);
@@ -1333,7 +1333,7 @@ async fn expired_delete_and_invalid_restore_leave_the_tenant_unchanged() {
     let root = crate::ch_emitter::load_effective(&api.state.ctx.ch_config, toml::Table::new())
         .await
         .unwrap();
-    let decl = crate::tenants::TenantsConfig::from_table(&root)
+    let decl = crate::tenant::TenantsConfig::from_table(&root)
         .unwrap()
         .unwrap()
         .get("a")
@@ -1402,7 +1402,7 @@ async fn expired_delete_and_invalid_restore_leave_the_tenant_unchanged() {
 async fn single_layout_and_missing_audit_have_explicit_responses() {
     let mut api = Api::new(false, generous()).await;
     std::fs::write(&api.state.ctx.ch_config, "[source]\ndbname = 'postgres'\n").unwrap();
-    std::fs::remove_file(crate::ops::tenant_ctl::tenant_fragment_path(
+    std::fs::remove_file(crate::tenant::ctl::tenant_fragment_path(
         &api.state.ctx.ch_config,
         "a",
     ))
@@ -1490,12 +1490,12 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
     let api = Api::new(false, generous()).await;
     let actor = crate::ops::audit::Actor::unix(Some(42));
     let unknown: toml::Table = "id = 'unknown'".parse().unwrap();
-    let err = crate::ops::tenant_ctl::remove(&api.state.ctx, &unknown, &actor)
+    let err = crate::tenant::ctl::remove(&api.state.ctx, &unknown, &actor)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("not_found"));
     let bad: toml::Table = "id = 'a'\nstate = 'bad'".parse().unwrap();
-    let err = crate::ops::tenant_ctl::set_state(&api.state.ctx, &bad, &actor)
+    let err = crate::tenant::ctl::set_state(&api.state.ctx, &bad, &actor)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("state must be active or detached"));
@@ -1508,7 +1508,7 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
     ] {
         let before = api.audit().len();
         assert!(
-            crate::ops::tenant_ctl::put(&api.state.ctx, &invalid, &actor)
+            crate::tenant::ctl::put(&api.state.ctx, &invalid, &actor)
                 .await
                 .is_err()
         );
@@ -1516,7 +1516,7 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
     }
     let before = api.audit().len();
     assert!(
-        crate::ops::tenant_ctl::remove(&api.state.ctx, &toml::Table::new(), &actor)
+        crate::tenant::ctl::remove(&api.state.ctx, &toml::Table::new(), &actor)
             .await
             .is_err()
     );
@@ -1524,7 +1524,7 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
 
     let active: toml::Table = "id = 'a'\nstate = 'active'".parse().unwrap();
     assert_eq!(
-        crate::ops::tenant_ctl::set_state(&api.state.ctx, &active, &actor)
+        crate::tenant::ctl::set_state(&api.state.ctx, &active, &actor)
             .await
             .unwrap(),
         "OK\n"
@@ -1537,11 +1537,11 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
         .await
         .unwrap_err();
     assert_eq!(err.code, "invalid_config");
-    assert!(!api.state.ctx.fragment.exists());
+    assert!(!api.state.ctx.fragment.path().exists());
     let merged = crate::ch_emitter::load_effective(&api.state.ctx.ch_config, toml::Table::new())
         .await
         .unwrap();
-    let decl = crate::tenants::TenantsConfig::from_table(&merged)
+    let decl = crate::tenant::TenantsConfig::from_table(&merged)
         .unwrap()
         .unwrap()
         .get("a")
@@ -1592,7 +1592,7 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
         (StatusCode::SERVICE_UNAVAILABLE, json!("audit_unavailable"))
     );
     assert!(
-        !api.state.ctx.fragment.exists(),
+        !api.state.ctx.fragment.path().exists(),
         "audit refusal precedes persist"
     );
 }
@@ -1627,7 +1627,7 @@ name = 'DB.INTERNAL.LOAD_STAGE'
         api.dir.path().join("sf").display()
     );
     std::fs::write(
-        crate::ops::tenant_ctl::tenant_fragment_path(&api.state.ctx.ch_config, "a"),
+        crate::tenant::ctl::tenant_fragment_path(&api.state.ctx.ch_config, "a"),
         body,
     )
     .unwrap();
@@ -1833,7 +1833,7 @@ async fn rollback_conflict_and_storage_failure_audit_their_actual_outcomes() {
     let root = crate::ch_emitter::load_effective(&api.state.ctx.ch_config, toml::Table::new())
         .await
         .unwrap();
-    let decl = crate::tenants::TenantsConfig::from_table(&root)
+    let decl = crate::tenant::TenantsConfig::from_table(&root)
         .unwrap()
         .unwrap()
         .get("a")
@@ -1854,7 +1854,7 @@ async fn rollback_conflict_and_storage_failure_audit_their_actual_outcomes() {
         .reloader
         .set_tenant_resolver("a", Some(resolver.clone()))
         .await;
-    let path = crate::ops::tenant_ctl::tenant_fragment_path(&api.state.ctx.ch_config, "a");
+    let path = crate::tenant::ctl::tenant_fragment_path(&api.state.ctx.ch_config, "a");
     let original = api.frag("a");
     resolver.refuse_reloads(Some(Arc::new(|| {})));
     for (want, outcome) in [
@@ -2053,7 +2053,7 @@ async fn dropped_config_requests_finish_their_operation_records() {
         assert_eq!(results[0].draft.outcome, "applied");
     }
 
-    std::fs::create_dir(api.state.ctx.fragment.with_extension("toml.tmp")).unwrap();
+    std::fs::create_dir(api.state.ctx.fragment.path().with_extension("toml.tmp")).unwrap();
     let (status, headers, _) = api
         .call("POST", "/v1/stream/pause", Some(&api.admin), &[], None)
         .await;
@@ -2103,7 +2103,7 @@ async fn an_unrecordable_detach_changes_nothing() {
         "{out}"
     );
     let body: toml::Table = "id = 'a'\nstate = 'detached'\n".parse().unwrap();
-    let err = crate::ops::tenant_ctl::set_state(
+    let err = crate::tenant::ctl::set_state(
         &api.state.ctx,
         &body,
         &crate::ops::audit::Actor::unix(Some(42)),
@@ -2201,7 +2201,7 @@ async fn an_unrecordable_detach_changes_nothing() {
 async fn the_socket_removes_an_existing_tenant() {
     let api = Api::new(false, generous()).await;
     let body: toml::Table = "id = 'a'\n".parse().unwrap();
-    crate::ops::tenant_ctl::remove(
+    crate::tenant::ctl::remove(
         &api.state.ctx,
         &body,
         &crate::ops::audit::Actor::unix(Some(42)),

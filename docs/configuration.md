@@ -236,6 +236,7 @@ Tune chunk-store buffering independently of inserter count, restart daemon to ap
 | `put_batch_rows` | 65,536 | Seal chunk INSERT after this many rows |
 | `put_batch_bytes` | 67,108,864 | Seal chunk INSERT after this many body bytes |
 | `connections` | `ch.inserter_pool_size` | Limit concurrent chunk-store connections |
+| `read_ahead` | `true` | Fetch and decode external values ahead of planning |
 
 Both seals apply to bootstrap and WAL chunk writes. Each bootstrap drain holds
 its own batch, so more lanes can multiply buffered chunk bodies. A byte seal
@@ -253,6 +254,19 @@ put_batch_bytes = 4194304
 
 The three buffering settings require positive integers.
 `[bootstrap] lanes` and `[ch] inserter_pool_size` controls are independent
+
+Read-ahead overlaps external-value reads and decoding with WAL processing.
+It allows one concurrent read per bridge worker and up to 4096 queued requests.
+Set `[toast] read_ahead = false` to disable it.
+
+Read-ahead shares `[memory] resident_payload_max` with foreground processing.
+It preserves foreground value-reserve space and yields memory when foreground
+work needs it. Requests that cannot fit, have not started when needed, or fail
+to resolve a value fall back to foreground resolution.
+
+Use `toast_values_read_ahead_total` to count reads started early and
+`toast_value_wait_seconds` to measure planning's wait for their results.
+Fetch counters include reads started early.
 
 ### Value mode
 
@@ -411,14 +425,21 @@ Object-store table backfills honor `[bootstrap] object_store_parallelism`,
 defaulting to 8 when absent. This controls concurrent parts, not ClickHouse
 inserter count.
 
-`[bootstrap] copy_fallback` defaults to `true`. Failed `base_backup` and
-`object_store` table loads retry through source COPY, one table at a time per
-failed pass. Set `copy_fallback = false` to leave failures pending until restart.
-Fallback preserves original load LSN and persists COPY mode before reading source;
-restarts resume recorded mode even if fallback is subsequently disabled. COPY
-adds source database read load. Completed or publishing staging tables never
-fall back. This option does not apply to greenfield bootstrap or publication
-failures. Failed COPY remains pending until restart.
+A backup pass that fails before reading any backup data, such as a backup it
+cannot resolve, a delta backup, a lineage mismatch or an archive gap, keeps its
+tables pending and retries the pass: first after 30 seconds, then at doubling
+intervals up to 10 minutes, logging an error each time. The source database is
+not read.
+
+`[bootstrap] copy_fallback` defaults to `true`. A `base_backup` or
+`object_store` pass that fails after it started reading backup data retries its
+tables through source COPY, one table at a time. Set `copy_fallback = false` to
+leave such failures pending until restart. Fallback preserves original load LSN
+and persists COPY mode before reading source; restarts resume recorded mode even
+if fallback is subsequently disabled. COPY adds source database read load.
+Completed or publishing staging tables never fall back. This option does not
+apply to greenfield bootstrap or publication failures. Failed COPY remains
+pending until restart.
 
 `walshadow_archive_fetch_seconds_total` sums fetch durations across concurrent
 requests, including decrypt and decompression. `walshadow_archive_replay_seconds_total`
@@ -509,3 +530,5 @@ Spill-dir state files `backfills.toml`, `toast_retires.toml` and
 files another source wrote. A file without the field loads
 once and is rewritten with it. An unreadable `backfills.toml` stops boot:
 removing it re-runs every load and can orphan `__wsstg` staging tables.
+Greenfield bootstrap records every table it loaded as done there, so the first
+live boot streams those tables instead of loading them again.

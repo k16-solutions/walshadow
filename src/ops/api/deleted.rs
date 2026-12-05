@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use tokio::time::Instant;
 
-use crate::tenants::TenantDecl;
+use crate::tenant::TenantDecl;
 
 pub const TOKEN_TTL: Duration = Duration::from_secs(300);
 
@@ -161,7 +161,7 @@ impl Deletes {
             while revisions.changed().await.is_ok() {
                 let next = revisions.borrow_and_update().clone();
                 let decls = |rev: &crate::control::ConfigRevision| {
-                    crate::tenants::TenantsConfig::from_table(&rev.merged)
+                    crate::tenant::TenantsConfig::from_table(&rev.merged)
                         .ok()
                         .flatten()
                         .map(|t| t.decls)

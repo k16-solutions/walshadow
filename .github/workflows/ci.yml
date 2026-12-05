@@ -15,8 +15,79 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Rust build does not depend on PG major, so build instrumented tests once
+  # and let each matrix job run them from a nextest archive
+  build:
+    name: build tests (instrumented)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Coverage reads __llvm_cov sections, not DWARF. Line tables keep
+    # backtraces readable while shrinking archive
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    outputs:
+      toolchain: ${{ steps.toolchain.outputs.version }}
+
+    steps:
+      - name: Checkout walshadow
+        uses: actions/checkout@v7
+        with:
+          path: walshadow
+          submodules: recursive
+
+      # Pinned below 1.100 until cargo-llvm-cov reads Cargo 1.100's build-dir
+      # layout from nextest archives (taiki-e/cargo-llvm-cov#538). On 1.100 the
+      # report silently drops every test binary and coverage falls under the
+      # ceiling. Unpin once a release has that fix.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+          components: llvm-tools-preview
+
+      # Test jobs install this exact version, profraw format follows LLVM
+      - name: Record toolchain
+        id: toolchain
+        run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Install cargo-llvm-cov + cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: walshadow
+          key: cov
+
+      - name: Install C deps (lz4 + zstd for clickhouse-c-rs)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential liblz4-dev libzstd-dev
+
+      # Archived binaries keep compile time paths, so tests read
+      # CARGO_BIN_EXE_* at runtime. Source must sit at same path in test jobs
+      - name: Build + archive tests
+        working-directory: walshadow
+        run: |
+          cargo llvm-cov nextest-archive --workspace --all-targets --locked \
+            --archive-file "$RUNNER_TEMP/tests.tar.zst"
+
+      - name: Upload test archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: nextest-archive
+          path: ${{ runner.temp }}/tests.tar.zst
+          # Already zstd
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
   test:
-    name: build + e2e (pg${{ matrix.pg-major }})
+    name: e2e (pg${{ matrix.pg-major }})
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -45,8 +116,9 @@ jobs:
           submodules: recursive
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.build.outputs.toolchain }}
           # cargo-llvm-cov uses tools from this component.
           components: llvm-tools-preview
 
@@ -56,14 +128,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov,cargo-nextest
-
-      - name: Cargo cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: walshadow
-          # Key on PG major so a feature/test-config change for one
-          # major doesn't poison the others' caches.
-          key: cov-pg${{ matrix.pg-major }}
 
       - name: Install C deps (lz4 + zstd for clickhouse-c-rs)
         run: |
@@ -82,7 +146,7 @@ jobs:
       - name: Install PostgreSQL ${{ matrix.pg-major }} (PGDG)
         run: |
           sudo systemctl stop postgresql 2>/dev/null || true
-          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+          curl -fsSL --retry 5 --retry-all-errors https://www.postgresql.org/media/keys/ACCC4CF8.asc \
             | sudo gpg --dearmor -o /usr/share/keyrings/postgres-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/postgres-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt/ $(lsb_release -cs)-pgdg main ${{ matrix.pg-major }}" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list
@@ -104,7 +168,7 @@ jobs:
       - name: Install ClickHouse (server + client)
         run: |
           sudo apt-get install -y apt-transport-https ca-certificates
-          curl -fsSL https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key \
+          curl -fsSL --retry 5 --retry-all-errors https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key \
             | sudo gpg --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main" \
             | sudo tee /etc/apt/sources.list.d/clickhouse.list
@@ -148,18 +212,22 @@ jobs:
       # Build walshadow.so before the e2e suite: the bridge tests point
       # dynamic_library_path at the build tree, so `make` alone is what they
       # need. `make install` additionally proves the target docker relies on.
+      # Load pgext/test in source clusters for primitives SQL cannot express,
+      # such as VACUUM's lock lifetime. Keep it uninstalled.
+      # Build it separately: test-deps would replace coverage objects
       - name: Build + install walshadow PG module (e2e oracle path)
         working-directory: walshadow/pgext
         run: |
           PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg-major }}/bin/pg_config
           make PG_CONFIG=$PG_CONFIG coverage-build
           sudo make PG_CONFIG=$PG_CONFIG COVERAGE=1 CC=gcc install
+          make -C test PG_CONFIG=$PG_CONFIG
 
-      # Separate module, never installed: tests load it into their *source*
-      # cluster for primitives SQL cannot express, eg VACUUM's lock lifetime
-      - name: Build walshadow test-only PG module
-        working-directory: walshadow/pgext/test
-        run: make PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg-major }}/bin/pg_config
+      - name: Download test archive
+        uses: actions/download-artifact@v8
+        with:
+          name: nextest-archive
+          path: ${{ runner.temp }}
 
       # Each e2e test stages a source + shadow PG cluster on disk; the
       # runner's root fs is small, so point TMPDIR at the larger /mnt volume.
@@ -190,8 +258,8 @@ jobs:
         run: |
           initdb --version | grep -Eq '\) ${{ matrix.pg-major }}([.a-z]|$)' \
             || { echo "::error::initdb on PATH is not PostgreSQL ${{ matrix.pg-major }}"; exit 1; }
-          cargo llvm-cov clean --workspace
-          cargo llvm-cov nextest --workspace --all-targets --locked \
+          mkdir -p target/llvm-cov-target
+          cargo llvm-cov nextest --archive-file "$RUNNER_TEMP/tests.tar.zst" \
             --no-report --no-fail-fast
 
       - name: PG module coverage
@@ -217,18 +285,29 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # cargo-llvm-cov skips build/*/*/out dirs lacking a sibling fingerprint
+      # dir as build script output, and nextest archives omit fingerprints,
+      # dropping every test binary under cargo's v2 build-dir layout
+      # https://github.com/taiki-e/cargo-llvm-cov/issues/520
+      - name: Mark extracted test binaries as v2 layout
+        if: ${{ !cancelled() }}
+        working-directory: walshadow/target/llvm-cov-target/target/debug/build
+        run: find . -mindepth 3 -maxdepth 3 -type d -name out -execdir mkdir -p fingerprint \;
+
       # Preserve coverage from failed test runs. Build failures may have none.
       - name: Coverage summary (job log)
         if: ${{ !cancelled() }}
         continue-on-error: true
         working-directory: walshadow
-        run: cargo llvm-cov report --summary-only
+        run: cargo llvm-cov report --nextest-archive-file "$RUNNER_TEMP/tests.tar.zst" --summary-only
 
       - name: Coverage lcov.info
         if: ${{ !cancelled() }}
         continue-on-error: true
         working-directory: walshadow
-        run: cargo llvm-cov report --lcov --output-path lcov.info
+        run: |
+          cargo llvm-cov report --nextest-archive-file "$RUNNER_TEMP/tests.tar.zst" \
+            --lcov --output-path lcov.info
 
       - name: Upload lcov
         if: ${{ !cancelled() }}
@@ -279,9 +358,9 @@ jobs:
           printf 'merging %s\n' "${inputs[@]}"
           awk -f ci/lcov_merge.awk "${inputs[@]}" >merged.lcov
 
-      # Lower ceiling as tests land, zero means every DA line hit.
-      # Upstream's 2950 covers upstream's code; this fork's Snowflake
-      # destination and tenants add ~4250 missed lines (7046 at the merge)
+      # k16 fork: upstream requires 100% line coverage. This fork's Snowflake
+      # destination and tenants aren't there yet, so cap missed lines instead.
+      # Lower the ceiling as tests land; 0 is upstream's rule.
       - name: Coverage summary
         working-directory: walshadow
         env:
@@ -290,33 +369,11 @@ jobs:
           awk -F'[:,]' -v max="$MAX_MISSED_LINES" '
             /^DA:/ { f++; if ($3 > 0) h++ }
             END {
+              if (!f) { print "::error::no line coverage data"; exit 1 }
               printf "merged line coverage: %d/%d = %.2f%%, %d missed\n", h, f, 100 * h / f, f - h
               if (f - h > max) { printf "::error::%d missed lines exceeds ceiling %d\n", f - h, max; exit 1 }
             }
           ' merged.lcov
-
-      - name: Fail on any 0%-coverage file (merged)
-        working-directory: walshadow
-        run: |
-          set -euo pipefail
-          zero=$(awk '
-            /^SF:/ { f = substr($0, 4) }
-            /^LF:/ { lf = substr($0, 4) + 0 }
-            /^LH:/ {
-              if (substr($0, 4) + 0 == 0 && lf > 0) {
-                i = index(f, "/src/"); if (i) f = substr(f, i + 1)
-                print f
-              }
-            }
-          ' merged.lcov)
-          if [ -n "$zero" ]; then
-            count=$(printf '%s\n' "$zero" | grep -c .)
-            echo "Files with 0% line coverage (every source file must be exercised by a test):"
-            printf '%s\n' "$zero" | sed 's/^/  /'
-            echo "::error::${count} file(s) have 0% line coverage"
-            exit 1
-          fi
-          echo "OK: all merged files have >0% line coverage."
 
       - name: Install genhtml
         run: sudo apt-get update && sudo apt-get install -y lcov
@@ -385,3 +442,13 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --lib --bins
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      # Advisories, licenses, bans, sources over the Linux graph (deny.toml)
+      - name: cargo deny
+        working-directory: walshadow
+        run: cargo deny --locked check

@@ -164,13 +164,15 @@ async fn resolve_oracle(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::decode::heap_decoder::{
         ColumnValue, CommittedTuple, DecodedHeap, DecodedTuple, HeapOp,
     };
     use crate::emit::ch_emitter::Wire;
-    use crate::emit::pipeline::batcher::{BatcherConfig, BatcherMsg, RoutedRow};
+    use crate::emit::pipeline::batcher::{
+        BatcherConfig, BatcherMsg, RoutedRow, RowChunk, RowTable,
+    };
     use crate::emit::route::RouteSnapshot;
     use crate::mapping::{ColumnMapping, TableMapping, TableTarget};
     use crate::schema::{RelAttr, RelDescriptor, RelName, ReplIdent};
@@ -180,9 +182,9 @@ mod tests {
 
     /// An oracle-routed column the local matrix does not cover, rendered by
     /// the daemon: the shape a PostGIS 2-D point takes
-    const GEOM_OID: u32 = 999_999;
+    pub(crate) const GEOM_OID: u32 = 999_999;
 
-    fn wkt_row(seq: u64, text: Option<&str>) -> RoutedRow {
+    fn wkt_table() -> RowTable {
         let rel = Arc::new(RelDescriptor {
             rfn: RelFileNode {
                 spc_node: 1663,
@@ -226,10 +228,13 @@ mod tests {
             Arc::default(),
             Default::default(),
         );
+        RowTable { rel, route }
+    }
+
+    pub(crate) fn wkt_row(seq: u64, text: Option<&str>) -> RoutedRow {
         RoutedRow {
             seq,
-            rel,
-            route,
+            table: 0,
             committed: CommittedTuple {
                 decoded: DecodedHeap {
                     rfn: RelFileNode {
@@ -256,7 +261,7 @@ mod tests {
     /// One batch of the rows, sealed through the real batcher: `InsertBatch`
     /// is only reachable that way, and its cell tags are what the encoder
     /// chose rather than what a test asserted
-    async fn seal(rows: Vec<RoutedRow>) -> InsertBatch {
+    pub(crate) async fn seal(rows: Vec<RoutedRow>) -> InsertBatch {
         let (msg_tx, msg_rx) = mpsc::channel(64);
         let (batches_tx, batches_rx) = async_channel::bounded(64);
         let fatal = Fatal::new();
@@ -274,9 +279,15 @@ mod tests {
             Arc::new(EmitterStats::default()),
             None,
         );
-        for r in rows {
-            msg_tx.send(BatcherMsg::Row(r)).await.expect("send row");
-        }
+        let chunk = RowChunk {
+            tables: vec![wkt_table()],
+            rows,
+            permit: None,
+        };
+        msg_tx
+            .send(BatcherMsg::Rows(chunk))
+            .await
+            .expect("send rows");
         let (reply_tx, reply_rx) = oneshot::channel();
         msg_tx
             .send(BatcherMsg::FlushAll(reply_tx))
@@ -356,5 +367,92 @@ mod tests {
             resolve_oracle(&None, Allocator::global(&mimalloc::MiMalloc), &batch).await,
             Err(OracleError::Absent(_)),
         ));
+    }
+
+    async fn run_one(batch: InsertBatch, output_open: bool) -> Fatal {
+        run_with(
+            batch,
+            output_open,
+            None,
+            RetryConfig::default(),
+            Arc::default(),
+        )
+        .await
+    }
+
+    async fn run_with(
+        batch: InsertBatch,
+        output_open: bool,
+        oracle: Option<Arc<Oracle>>,
+        retry: RetryConfig,
+        stats: Arc<EmitterStats>,
+    ) -> Fatal {
+        let fatal = Fatal::new();
+        let opts = ResolverOptions {
+            oracle,
+            retry,
+            stats,
+            fatal: fatal.clone(),
+            config_rx: None,
+        };
+        let (in_tx, in_rx) = async_channel::bounded(1);
+        let (out_tx, out_rx) = async_channel::bounded(1);
+        if !output_open {
+            drop(out_rx);
+        }
+        in_tx.send(batch).await.unwrap();
+        run(in_rx, out_tx, opts).await;
+        fatal
+    }
+
+    /// Resolver exits on a missing oracle (fatal) or a closed output (quiet)
+    #[tokio::test]
+    async fn resolver_exits_on_oracle_failure_or_closed_output() {
+        let mut raw = wkt_row(0, None);
+        raw.committed.decoded.new.as_mut().unwrap().columns[0] = Some(ColumnValue::Unsupported {
+            type_oid: GEOM_OID,
+            raw: vec![1],
+        });
+        let fatal = run_one(seal(vec![raw]).await, true).await;
+        let msg = fatal.message().expect("missing oracle trips fatal");
+        assert!(msg.starts_with("oracle resolve: "), "{msg}");
+        let fatal = run_one(seal(vec![wkt_row(0, Some("POINT(1 2)"))]).await, false).await;
+        assert!(fatal.message().is_none());
+    }
+
+    /// Dead bridge socket is a transport failure, so the resolver retries it
+    #[tokio::test]
+    async fn transport_failure_counts_a_retry() {
+        use crate::ops::bridge::{self, Bridge};
+        let (_tmp, path) = bridge::tests::spawn_worker(vec![
+            Some(bridge::tests::hello_body(
+                bridge::PROTO_VERSION,
+                bridge::PROJECTION_VERSION,
+            )),
+            None,
+        ]);
+        let oracle = Arc::new(Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap())));
+        let mut raw = wkt_row(0, None);
+        raw.committed.decoded.new.as_mut().unwrap().columns[0] = Some(ColumnValue::Unsupported {
+            type_oid: GEOM_OID,
+            raw: vec![1],
+        });
+        let retry = RetryConfig {
+            max_attempts: 1,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        };
+        let stats = Arc::new(EmitterStats::default());
+        let fatal = run_with(
+            seal(vec![raw]).await,
+            true,
+            Some(oracle),
+            retry,
+            stats.clone(),
+        )
+        .await;
+        let msg = fatal.message().expect("dead bridge trips fatal");
+        assert!(msg.starts_with("oracle resolve: "), "{msg}");
+        assert_eq!(stats.retries_attempted.load(Ordering::Relaxed), 1);
     }
 }

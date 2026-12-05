@@ -39,7 +39,8 @@ use walrus::pg::walparser::{
 };
 
 use crate::filter::Filter;
-use crate::filter::rewrite::{RewriteError, noop_replace};
+use crate::filter::header_walk;
+use crate::filter::rewrite::noop_replace;
 use crate::pos::{Floor, Pos};
 #[cfg(test)]
 use crate::record::{
@@ -59,6 +60,10 @@ use crate::source::streaming_walker::{CompletedRecord, StreamingWalker, WalkErro
 /// walsender's `MAX_SEND_SIZE` so replay ships at streaming cadence
 const STAGED_MAX_BYTES: usize = 128 * 1024;
 const STAGED_MAX_RECORDS: usize = 4096;
+
+/// Decoder routing needs a block or relation-naming main data, and the walker
+/// hands over whole records, so a NOOP always fits
+const NOOP_FITS: &str = "decoder-routed record too small for NOOP";
 
 #[derive(Debug, Error)]
 pub enum WalStreamError {
@@ -80,12 +85,6 @@ pub enum WalStreamError {
         #[source]
         source: crate::decode::wal_xact::XactPayloadError,
     },
-    #[error("rewrite record at offset {offset}: {source}")]
-    Rewrite {
-        offset: usize,
-        #[source]
-        source: RewriteError,
-    },
     #[error("misaligned push: expected lsn {expected:#X}, got {got:#X}")]
     Misaligned { expected: u64, got: u64 },
     #[error("timeline {next_tli} does not follow {current_tli}")]
@@ -96,6 +95,8 @@ pub enum WalStreamError {
     ForkBehindDispatched { switch_lsn: u64, dispatched: u64 },
     #[error("base lsn {0:#X} not segment-aligned")]
     UnalignedBase(u64),
+    #[error("segment size {0} is not a power of two")]
+    SegSize(u64),
     #[error("sink: {0}")]
     Sink(#[from] SinkError),
     #[error("shadow replay eligibility: {0:#}")]
@@ -199,6 +200,9 @@ impl WalStream {
         seg_size: u64,
         start_lsn: Pos<Floor>,
     ) -> Result<Self, WalStreamError> {
+        if !seg_size.is_power_of_two() {
+            return Err(WalStreamError::SegSize(seg_size));
+        }
         let start_lsn = start_lsn.get();
         if !start_lsn.is_multiple_of(seg_size) {
             return Err(WalStreamError::UnalignedBase(start_lsn));
@@ -324,9 +328,9 @@ impl WalStream {
     }
 
     /// Drain every now-completable record. Fires `bytes_sink` (shadow
-    /// wire) before `record_sink` so the catalog gate
-    /// `wait_for_replay(record.lsn)` clears against shadow's wire-driven
-    /// apply LSN, not against `restore_command` segment landing.
+    /// wire) before `record_sink` so the catalog gate clears against
+    /// shadow's wire-driven apply LSN, not against `restore_command`
+    /// segment landing.
     ///
     /// Records stage until one may park on shadow replay
     /// ([`RecordSink::may_park`]), staging crosses a bound, or the walker
@@ -350,51 +354,37 @@ impl WalStream {
             let page_magic = completed.page_magic;
             let byte_ranges = completed.byte_ranges.clone();
             let last_range = byte_ranges.last().copied().unwrap_or((0, 0));
-            let record_end = last_range.0 + last_range.1;
-
-            // Inner scope confines walker-buffer borrows to the filter
-            // call. Materialise to `'static` so the `ToDecoder` in-place
-            // NOOP below can take `&mut self.walker` without conflict,
-            // and so the decoder reads the original bytes after the
-            // shadow stream is clobbered.
-            let verdict;
-            let parsed_for_sink: XLogRecord<'static>;
-            {
-                let parsed = parse_record_from_bytes(
-                    completed.logical_bytes(self.walker.buffer()),
-                    completed.page_magic,
-                )
-                .map_err(|source| WalStreamError::Parse {
-                    offset: start_offset,
-                    source,
-                })?;
-                verdict = self
-                    .filter
-                    .decide_record(&parsed, self.current_lsn + start_offset as u64, page_magic)
-                    .map_err(|source| WalStreamError::Payload {
-                        offset: start_offset,
-                        source,
-                    })?;
-                // `rewrite_record` below mutates walker.buf that `parsed`
-                // views; dispatch needs the original parse, not post-rewrite.
-                parsed_for_sink = parsed.into_owned();
-            }
-            self.filter
-                .flush_shadow_rels()
-                .await
-                .map_err(WalStreamError::ShadowRelations)?;
-            let route = verdict.route;
-            if route == Route::ToDecoder {
-                // `parsed_for_sink` owns the original bytes the decoder
-                // reads, so clobbering the buffer with the NOOP is safe.
+            let source_lsn = self.current_lsn + start_offset as u64;
+            let record = if let Some(parsed) = self.filter.route_from_header(
+                completed.logical_bytes(self.walker.buffer()),
+                page_magic,
+                source_lsn,
+            ) {
+                Record {
+                    next_lsn: self.end_rec_ptr(&last_range, &parsed),
+                    defer_catalog_decode: self.filter.decide_from_header(&parsed, source_lsn),
+                    parsed,
+                    source_lsn,
+                    page_magic,
+                    route: Route::ToDecoder,
+                    boundary_info: None,
+                    aborted_tree: None,
+                    // Page images, sequences and index records: never a
+                    // commit or abort, so no `xl_xact_dbinfo`
+                    xact_db: None,
+                }
+            } else {
+                self.decide(&completed, source_lsn, &last_range, record_sink)
+                    .await?
+            };
+            if record.route == Route::ToDecoder {
+                // `record` owns the original bytes the decoder reads, so
+                // clobbering the buffer with the NOOP is safe.
                 match completed.stitched_bytes {
                     // Cross-page: stitch → NOOP → scatter back across
                     // `byte_ranges`.
                     Some(mut bytes) => {
-                        noop_replace(&mut bytes).map_err(|source| WalStreamError::Rewrite {
-                            offset: start_offset,
-                            source,
-                        })?;
+                        noop_replace(&mut bytes).expect(NOOP_FITS);
                         self.walker.rewrite_record(&byte_ranges, &bytes);
                     }
                     // Single-page: contiguous, NOOP in place.
@@ -402,28 +392,11 @@ impl WalStream {
                         let (off, len) = byte_ranges[0];
                         self.walker
                             .rewrite_record_in_place(off, len, noop_replace)
-                            .map_err(|source| WalStreamError::Rewrite {
-                                offset: start_offset,
-                                source,
-                            })?;
+                            .expect(NOOP_FITS);
                     }
                 }
             }
-
-            self.staged_end = self.staged_end.max(record_end);
-            let source_lsn = self.current_lsn + start_offset as u64;
-            let next_lsn = self.end_rec_ptr(&last_range, &parsed_for_sink);
-            let record = Record {
-                parsed: parsed_for_sink,
-                source_lsn,
-                next_lsn,
-                page_magic,
-                route,
-                boundary_info: verdict.boundary,
-                aborted_tree: verdict.aborted_tree,
-                defer_catalog_decode: verdict.defer_catalog_decode,
-                xact_db: verdict.xact_db,
-            };
+            self.staged_end = self.staged_end.max(last_range.0 + last_range.1);
             let parks = record_sink.may_park(&record);
             self.staged.push(record);
             if parks
@@ -433,6 +406,55 @@ impl WalStream {
                 self.dispatch_staged(record_sink).await?;
             }
         }
+    }
+
+    /// Full parse and routing verdict of `completed`
+    async fn decide(
+        &mut self,
+        completed: &CompletedRecord,
+        source_lsn: u64,
+        last_range: &(usize, usize),
+        record_sink: &mut (dyn RecordSink + Send),
+    ) -> Result<Record<'static>, WalStreamError> {
+        let offset = completed.start_offset;
+        let page_magic = completed.page_magic;
+        // Materialise to `'static` so the in-place NOOP can take
+        // `&mut self.walker`, and the decoder reads the original bytes
+        // after the shadow stream is clobbered. Skip the copy when
+        // dispatch reads only the header
+        let record = {
+            let parsed =
+                parse_record_from_bytes(completed.logical_bytes(self.walker.buffer()), page_magic)
+                    .map_err(|source| WalStreamError::Parse { offset, source })?;
+            let verdict = self
+                .filter
+                .decide_record(&parsed, source_lsn, page_magic)
+                .map_err(|source| WalStreamError::Payload { offset, source })?;
+            let header = Record {
+                parsed: header_walk::header_part(&parsed),
+                next_lsn: self.end_rec_ptr(last_range, &parsed),
+                source_lsn,
+                page_magic,
+                route: verdict.route,
+                boundary_info: verdict.boundary,
+                aborted_tree: verdict.aborted_tree,
+                defer_catalog_decode: verdict.defer_catalog_decode,
+                xact_db: verdict.xact_db,
+            };
+            if record_sink.header_only(&header) {
+                header
+            } else {
+                Record {
+                    parsed: parsed.into_owned(),
+                    ..header
+                }
+            }
+        };
+        self.filter
+            .flush_shadow_rels()
+            .await
+            .map_err(WalStreamError::ShadowRelations)?;
+        Ok(record)
     }
 
     /// Ship staged records' bytes, then hand the records to `record_sink`
@@ -637,13 +659,7 @@ impl WalStream {
     }
 
     fn segment_for_lsn(&self, lsn: u64) -> SegmentName {
-        let seg_no = lsn / self.seg_size;
-        let xlog_segs_per_xlog_id = 0x1_0000_0000u64 / self.seg_size;
-        SegmentName {
-            timeline: self.timeline,
-            log_id: (seg_no / xlog_segs_per_xlog_id) as u32,
-            seg_no: (seg_no % xlog_segs_per_xlog_id) as u32,
-        }
+        SegmentName::from_lsn(self.timeline, lsn, self.seg_size)
     }
 }
 
@@ -668,6 +684,14 @@ mod tests {
     fn new_rejects_unaligned_base() {
         let r = WalStream::new(1, WAL_SEG_SIZE, Pos::new(0x1234));
         assert!(matches!(r, Err(WalStreamError::UnalignedBase(_))));
+    }
+
+    #[test]
+    fn new_rejects_non_power_of_two_seg_size() {
+        for seg_size in [0, 3 * 8192] {
+            let r = WalStream::new(1, seg_size, Pos::ZERO);
+            assert!(matches!(r, Err(WalStreamError::SegSize(s)) if s == seg_size));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -856,9 +880,15 @@ mod tests {
             sink.on_record(r).await.unwrap();
         }
         assert_eq!(sink.total, 4);
-        assert_eq!(sink.by_rm_route[&(RmId::Heap as u8, Route::ToShadow)], 2,);
-        assert_eq!(sink.by_rm_route[&(RmId::Heap as u8, Route::ToDecoder)], 1,);
-        assert_eq!(sink.by_rm_route[&(RmId::Xact as u8, Route::ToShadow)], 1,);
+        let counts: Vec<_> = sink.by_rm_route().collect();
+        assert_eq!(
+            counts,
+            [
+                (RmId::Xact as u8, Route::ToShadow, 1),
+                (RmId::Heap as u8, Route::ToShadow, 2),
+                (RmId::Heap as u8, Route::ToDecoder, 1),
+            ]
+        );
         let summary = sink.summary();
         assert!(summary.starts_with("total=4"), "got {summary:?}");
         assert!(summary.contains("heap/to_shadow=2"), "got {summary:?}");
@@ -1557,7 +1587,7 @@ mod tests {
         let gate = CatalogBoundaryGate::new(
             state.clone(),
             BoundaryGateConfig {
-                hold_timeout: Duration::from_secs(10),
+                warn_after: Duration::from_secs(10),
                 poll_interval: Duration::from_millis(1),
             },
         );
@@ -1796,6 +1826,96 @@ mod tests {
                 assert!(n <= STAGED_MAX_RECORDS, "{n} records staged");
                 assert!(len < STAGED_MAX_BYTES + record_len, "{len} bytes staged");
             }
+        }
+    }
+
+    /// One-page segment, long header at `addr`, then `body`
+    fn one_page_segment(addr: u64, remaining: u32, body: &[u8]) -> Vec<u8> {
+        use walrus::pg::walparser::{WAL_PAGE_SIZE, XLP_LONG_HEADER, XLP_PAGE_MAGIC_PG15};
+        let mut page = XLP_PAGE_MAGIC_PG15.to_le_bytes().to_vec();
+        page.extend_from_slice(&XLP_LONG_HEADER.to_le_bytes());
+        page.extend_from_slice(&1u32.to_le_bytes());
+        page.extend_from_slice(&addr.to_le_bytes());
+        page.extend_from_slice(&remaining.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.extend_from_slice(&12345u64.to_le_bytes());
+        page.extend_from_slice(&(WAL_PAGE_SIZE as u32).to_le_bytes());
+        page.extend_from_slice(&(WAL_PAGE_SIZE as u32).to_le_bytes());
+        page.extend_from_slice(body);
+        page.resize(WAL_PAGE_SIZE as usize, 0);
+        page
+    }
+
+    /// `XLogRecord` header for `rmid`/`info`, then `body`
+    fn record(rmid: RmId, info: u8, body: &[u8]) -> Vec<u8> {
+        let mut r = ((24 + body.len()) as u32).to_le_bytes().to_vec();
+        r.extend_from_slice(&[0; 12]);
+        r.extend_from_slice(&[info, rmid as u8, 0, 0, 0, 0, 0, 0]);
+        r.extend_from_slice(body);
+        r
+    }
+
+    /// A fork inside a record straddling the segment boundary drops it, which
+    /// releases the segment it held back
+    #[tokio::test(flavor = "current_thread")]
+    async fn fork_inside_a_straddling_record_seals_the_segment_it_held() {
+        const SEG: u64 = 8192;
+        let mut straddle = 9000u32.to_le_bytes().to_vec();
+        straddle.resize(9000, 0xAA);
+        let mut bytes = one_page_segment(0, 0, &straddle[..SEG as usize - 40]);
+        let held = 9000 - (SEG as u32 - 40);
+        bytes
+            .extend_from_slice(&one_page_segment(SEG, held, &straddle[SEG as usize - 40..])[..140]);
+        let mut rec = CollectingRecordSink::default();
+        let fresh = async |rec: &mut CollectingRecordSink| {
+            let mut ws = WalStream::new(1, SEG, Pos::ZERO).unwrap();
+            let mut seg = CollectingSegmentSink::default();
+            ws.push(0, &bytes, rec, &mut seg).await.unwrap();
+            assert!(seg.segments.is_empty(), "straddle holds the segment");
+            ws
+        };
+        let mut ws = fresh(&mut rec).await;
+        let mut seg = CollectingSegmentSink::default();
+        assert_eq!(
+            ws.transition_timeline(2, SEG + 40, &mut seg).await.unwrap(),
+            SEG
+        );
+        assert_eq!(seg.segments.len(), 1);
+        assert_eq!(seg.segments[0].0.format(), "000000010000000000000000");
+        assert_eq!(ws.timeline(), 2);
+
+        let mut ws = fresh(&mut rec).await;
+        let err = ws
+            .transition_timeline(2, SEG + 40, &mut ErrSegmentSink)
+            .await;
+        assert!(matches!(err, Err(WalStreamError::Sink(_))));
+        let again = ws.transition_timeline(2, SEG + 40, &mut seg).await;
+        assert!(matches!(again, Err(WalStreamError::Poisoned)));
+        assert!(rec.records.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unparseable_records_poison_with_their_offset() {
+        const SEG: u64 = 8192;
+        let mut commit_body = vec![255, 12];
+        commit_body.extend_from_slice(&[0; 8]);
+        commit_body.extend_from_slice(&1u32.to_le_bytes());
+        let cases = [
+            record(RmId::Heap, 0, &[0x7F, 0]),
+            record(RmId::Xact, 0x80, &commit_body),
+        ];
+        for (body, parse) in cases.into_iter().zip([true, false]) {
+            let mut ws = WalStream::new(1, SEG, Pos::ZERO).unwrap();
+            let (mut rec, mut seg) = (
+                CollectingRecordSink::default(),
+                CollectingSegmentSink::default(),
+            );
+            let err = ws
+                .push(0, &one_page_segment(0, 0, &body), &mut rec, &mut seg)
+                .await;
+            let parse_failed = matches!(err, Err(WalStreamError::Parse { offset: 40, .. }));
+            let payload_failed = matches!(err, Err(WalStreamError::Payload { offset: 40, .. }));
+            assert_eq!((parse_failed, payload_failed), (parse, !parse), "{err:?}");
         }
     }
 }

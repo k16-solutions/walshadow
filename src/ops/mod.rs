@@ -16,7 +16,6 @@ pub mod redact;
 pub mod reload;
 pub mod retention;
 pub mod stages;
-pub mod tenant_ctl;
 pub mod tenant_service;
 pub mod trace;
 pub mod writers;

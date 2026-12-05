@@ -1,6 +1,6 @@
-//! Durable queue of deferred toast-mirror retirements. Lives at
-//! `{spill_dir}/toast_retires.toml` beside `manifest.toml` (survives
-//! `clear_spill_dir`, which wipes only `scratch/`).
+//! Durable queue of deferred toast-mirror retirements, stored at
+//! `{spill_dir}/toast_retires.toml` beside `manifest.toml`.
+//! Scratch cleanup leaves this queue intact.
 //!
 //! A toast rel's `Dropped` only queues its retire; the wipe defers until
 //! the persisted resolved floor passes the dropping commit. The floor
@@ -236,6 +236,24 @@ mod tests {
         assert!(
             err.to_string().contains("belongs to source system"),
             "{err}"
+        );
+    }
+
+    /// Unreadable ledger surfaces; removing an absent entry is a no-op
+    #[tokio::test(flavor = "current_thread")]
+    async fn unreadable_ledger_errors_and_absent_remove_noops() {
+        let tmp = tempdir().unwrap();
+        std::fs::create_dir(ledger_path(tmp.path())).unwrap();
+        let err = RetireLedger::load(tmp.path(), SYSID, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RetireLedgerError::Io(_)), "{err:?}");
+        std::fs::remove_dir(ledger_path(tmp.path())).unwrap();
+        let mut ledger = RetireLedger::load(tmp.path(), SYSID, None).await.unwrap();
+        ledger.remove(entry(1, 0x10)).await.unwrap();
+        assert!(
+            !ledger_path(tmp.path()).exists(),
+            "no-op remove writes nothing"
         );
     }
 

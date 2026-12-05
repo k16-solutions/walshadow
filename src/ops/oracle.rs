@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use clickhouse_c::{Allocator, Block, BlockOpts, BlockReader, Column, Kind, SliceIo, TypeRef};
 
 use crate::ch::types;
-use crate::decode::heap_decoder::{ColumnValue, CommittedTuple, DecodedTuple};
+use crate::decode::heap_decoder::ColumnValue;
 use crate::ops::bridge::{Bridge, BridgeError, MAX_REQUEST_BYTES, request_frame};
-use crate::schema::{RelAttr, RelDescriptor};
+use crate::schema::RelAttr;
 use tokio_postgres::types::Oid;
 
 /// Cell tags, matching `WS_CELL_*` in `pgext/walshadow.h`
@@ -333,69 +333,6 @@ impl Oracle {
         })
     }
 
-    /// Render only unresolved source values through the shadow's typoutput.
-    /// The existing ClickHouse Native path remains independent.
-    pub async fn render_text_columns(
-        &self,
-        tuple: &mut CommittedTuple,
-        desc: &RelDescriptor,
-    ) -> Result<usize, OracleError> {
-        let mut cells = Vec::new();
-        collect_pending(&tuple.decoded.new, false, desc, &mut cells)?;
-        collect_pending(&tuple.decoded.old, true, desc, &mut cells)?;
-        if cells.is_empty() {
-            return Ok(0);
-        }
-        let size = 4usize
-            + cells
-                .iter()
-                .map(|(_, _, oid, typmod, cell)| {
-                    let _ = (oid, typmod);
-                    4 + 4 + cell.wire_bytes()
-                })
-                .sum::<usize>();
-        if size + 5 > MAX_REQUEST_BYTES {
-            return Err(OracleError::Bridge(BridgeError::RequestTooLarge {
-                len: size + 5,
-                cap: MAX_REQUEST_BYTES,
-            }));
-        }
-        let mut frame = request_frame(size);
-        frame.extend_from_slice(&(cells.len() as u32).to_be_bytes());
-        for (_, _, oid, typmod, cell) in &cells {
-            frame.extend_from_slice(&oid.to_be_bytes());
-            frame.extend_from_slice(&typmod.to_be_bytes());
-            match cell {
-                OracleCell::DiskRaw(bytes) => {
-                    frame.push(CELL_DISK_RAW);
-                    put_lenstr(&mut frame, bytes);
-                }
-                OracleCell::TextInput(bytes) => {
-                    frame.push(CELL_TEXT);
-                    put_lenstr(&mut frame, bytes);
-                }
-                _ => {
-                    return Err(OracleError::Response(
-                        "render_text received non-source cell".into(),
-                    ));
-                }
-            }
-        }
-        let response = self.bridge(desc.rfn.db_node)?.render_text(frame).await?;
-        let rendered = decode_text_response(&response, cells.len())?;
-        let count = rendered.len();
-        for ((old, idx, _, _, _), text) in cells.into_iter().zip(rendered) {
-            let image = if old {
-                tuple.decoded.old.as_mut()
-            } else {
-                tuple.decoded.new.as_mut()
-            }
-            .ok_or_else(|| OracleError::Response("tuple image vanished".into()))?;
-            image.columns[idx] = Some(ColumnValue::Text(text));
-        }
-        Ok(count)
-    }
-
     /// Render one datum as PG text for SQL literals
     pub async fn text_value(
         &self,
@@ -419,81 +356,9 @@ impl Oracle {
         let (_, data) = block
             .column(0)
             .and_then(|c| c.string())
-            .ok_or_else(|| OracleError::Response("text value came back untyped".into()))?;
+            .expect("decode_block pinned column 0 to String");
         Ok(String::from_utf8_lossy(data).into_owned())
     }
-}
-
-fn collect_pending(
-    image: &Option<DecodedTuple>,
-    old: bool,
-    desc: &RelDescriptor,
-    out: &mut Vec<(bool, usize, u32, i32, OracleCell)>,
-) -> Result<(), OracleError> {
-    let Some(image) = image else {
-        return Ok(());
-    };
-    for attr in &desc.attributes {
-        if attr.dropped {
-            continue;
-        }
-        let idx = usize::try_from(attr.attnum - 1)
-            .map_err(|_| OracleError::Response(format!("bad attnum {}", attr.attnum)))?;
-        let Some(Some(value)) = image.columns.get(idx) else {
-            continue;
-        };
-        let (oid, cell) = match value {
-            ColumnValue::PgPending { type_oid, raw } => {
-                (*type_oid, OracleCell::DiskRaw(raw.clone()))
-            }
-            ColumnValue::PgPendingText { type_oid, text } => {
-                (*type_oid, OracleCell::TextInput(text.as_bytes().to_vec()))
-            }
-            _ => continue,
-        };
-        if oid != attr.type_oid {
-            return Err(OracleError::Response(format!(
-                "column {} value OID {} differs from descriptor OID {}",
-                attr.name, oid, attr.type_oid
-            )));
-        }
-        out.push((old, idx, oid, attr.typmod, cell));
-    }
-    Ok(())
-}
-fn decode_text_response(frame: &[u8], expected: usize) -> Result<Vec<String>, OracleError> {
-    let bad = |s: &str| OracleError::Response(s.into());
-    if frame.len() < 5 || frame[0] != 0 {
-        return Err(bad("render_text response missing success header"));
-    }
-    let n = u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize;
-    if n != expected {
-        return Err(OracleError::Response(format!(
-            "render_text returned {n} cells, expected {expected}"
-        )));
-    }
-    let mut pos = 5;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        if frame.len() - pos < 4 {
-            return Err(bad("short render_text length"));
-        }
-        let len = u32::from_be_bytes(frame[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        if len > frame.len() - pos {
-            return Err(bad("short render_text value"));
-        }
-        out.push(
-            std::str::from_utf8(&frame[pos..pos + len])
-                .map_err(|_| bad("render_text returned non-UTF-8"))?
-                .to_owned(),
-        );
-        pos += len;
-    }
-    if pos != frame.len() {
-        return Err(bad("trailing render_text bytes"));
-    }
-    Ok(out)
 }
 
 /// Fixed wire cost before column cells
@@ -690,21 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn neutral_text_response_rejects_bad_frames() {
-        let mut ok = vec![0];
-        ok.extend_from_slice(&1u32.to_be_bytes());
-        ok.extend_from_slice(&3u32.to_be_bytes());
-        ok.extend_from_slice(b"abc");
-        assert_eq!(decode_text_response(&ok, 1).unwrap(), vec!["abc"]);
-        assert!(decode_text_response(&ok, 2).is_err());
-        let mut bad = ok.clone();
-        bad.push(0);
-        assert!(decode_text_response(&bad, 1).is_err());
-        ok[9] = 0xff;
-        assert!(decode_text_response(&ok, 1).is_err());
-    }
-
-    #[test]
     fn request_frames_metadata_then_row_major_cells() {
         let mut a = OracleColumnBuf::new(
             1007,
@@ -843,6 +693,181 @@ mod tests {
         }
     }
 
+    fn uvarint(out: &mut Vec<u8>, mut v: usize) {
+        while v >= 0x80 {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    /// Build an uncompressed Native block with String columns
+    fn native(columns: &[(&str, &str)], rows: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        uvarint(&mut out, columns.len());
+        uvarint(&mut out, rows.len());
+        for (name, ty) in columns {
+            for s in [name, ty] {
+                uvarint(&mut out, s.len());
+                out.extend_from_slice(s.as_bytes());
+            }
+            for row in rows {
+                uvarint(&mut out, row.len());
+                out.extend_from_slice(row.as_bytes());
+            }
+        }
+        out
+    }
+
+    fn decode_err(native: &[u8], columns: &[OracleRequestColumn<'_>], n_rows: usize) -> String {
+        let alloc = Allocator::global(&mimalloc::MiMalloc);
+        let err = decode_block(native, columns, n_rows, alloc).err();
+        err.expect("decode accepted a mismatched response")
+            .to_string()
+    }
+
+    #[test]
+    fn decode_block_checks_response_shape() {
+        let buf = OracleColumnBuf::string(25, -1);
+        let want = [col(3, "v", "String", &buf)];
+        let one = native(&[("v", "String")], &["x"]);
+        let block = decode_block(&one, &want, 1, Allocator::global(&mimalloc::MiMalloc)).unwrap();
+        let block = OracleBlock {
+            block,
+            ordinals: vec![3],
+        };
+        assert_eq!(
+            format!("{block:?}"),
+            "OracleBlock { rows: 1, ordinals: [3] }"
+        );
+        assert_eq!(block.column(3).and_then(|c| c.string()).unwrap().1, b"x");
+        assert!(block.column(0).is_none());
+
+        let long = "x".repeat(200);
+        let wide = native(&[("v", "String")], &[&long]);
+        let block = decode_block(&wide, &want, 1, Allocator::global(&mimalloc::MiMalloc)).unwrap();
+        let (_, data) = block.column(0).and_then(|c| c.string()).unwrap();
+        assert_eq!(data, long.as_bytes(), "multi-byte varint length");
+
+        let cases: [(Vec<u8>, usize, &str); 7] = [
+            (Vec::new(), 1, "empty Native response"),
+            (vec![1, 1, 1], 1, "block read"),
+            ([one.clone(), one.clone()].concat(), 1, "more than one"),
+            ([one.clone(), vec![1, 1, 1]].concat(), 1, "trailing read"),
+            (one.clone(), 2, "block is 1x1, requested 1x2"),
+            (native(&[("w", "String")], &["x"]), 1, "column 0 is"),
+            (
+                native(&[("v", "Nullable(String)")], &[]),
+                0,
+                "requested \"String\"",
+            ),
+        ];
+        for (bytes, n_rows, want_err) in cases {
+            let err = decode_err(&bytes, &want, n_rows);
+            assert!(err.contains(want_err), "{want_err}: {err}");
+        }
+
+        // Array offsets running backwards parse, then fail validation
+        let mut backwards = native(&[("v", "Array(String)")], &[]);
+        backwards[1] = 2;
+        backwards.extend([1u64, 0].map(u64::to_le_bytes).concat());
+        let err = decode_err(&backwards, &want, 2);
+        assert!(err.contains("block validate: "), "{err}");
+    }
+
+    /// Reader struct allocates, its read buffer does not
+    #[test]
+    fn decode_block_surfaces_reader_allocation_failure() {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct FirstOnly(AtomicBool);
+        // SAFETY: forwards to System or refuses with null
+        unsafe impl GlobalAlloc for FirstOnly {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let refused = self.0.swap(true, Ordering::Relaxed);
+                // SAFETY: caller upholds GlobalAlloc contract
+                if refused {
+                    std::ptr::null_mut()
+                } else {
+                    unsafe { System.alloc(layout) }
+                }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                // SAFETY: ptr came from System.alloc with this layout
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+        static FIRST_ONLY: FirstOnly = FirstOnly(AtomicBool::new(false));
+        let buf = OracleColumnBuf::string(25, -1);
+        let want = [col(3, "v", "String", &buf)];
+        let one = native(&[("v", "String")], &["x"]);
+        let err = decode_block(&one, &want, 1, Allocator::global(&FIRST_ONLY)).err();
+        let err = err.unwrap().to_string();
+        assert!(err.contains("reader: "), "{err}");
+    }
+
+    #[test]
+    fn ext_columns_render_only_geo_points() {
+        let attr = |attnum: i16, type_name: &str, dropped: bool| RelAttr {
+            attnum,
+            name: format!("c{attnum}"),
+            type_oid: 0,
+            typmod: -1,
+            not_null: false,
+            dropped,
+            type_name: type_name.into(),
+            type_byval: false,
+            type_len: -1,
+            type_align: 'd',
+            type_storage: 'm',
+            missing_default: None,
+        };
+        let mut point = vec![0u8, 0, 0, 0, 1, 0, 0, 0];
+        point.extend_from_slice(&1.5_f64.to_le_bytes());
+        point.extend_from_slice(&(-2.0_f64).to_le_bytes());
+        let pending = |raw: &[u8]| {
+            Some(ColumnValue::PgPending {
+                type_oid: 0,
+                raw: raw.to_vec(),
+            })
+        };
+        let attrs = [
+            attr(1, "geometry", false),
+            attr(2, "geography", false),
+            attr(3, "bytea", false),
+            attr(4, "geometry", true),
+        ];
+        let mut columns = vec![
+            pending(&point),
+            pending(&point[..8]),
+            pending(&point),
+            pending(&point),
+            None,
+        ];
+        render_ext_columns(&attrs, &mut columns);
+        assert!(matches!(&columns[0], Some(ColumnValue::Text(t)) if t == "POINT(1.5 -2)"));
+        for (i, c) in columns.iter().enumerate().take(4).skip(1) {
+            assert!(matches!(c, Some(ColumnValue::PgPending { .. })), "{i}");
+        }
+        assert!(columns[4].is_none());
+    }
+
+    /// Answer that fails to decode counts as an oracle error
+    #[tokio::test(flavor = "current_thread")]
+    async fn undecodable_native_answer_counts_an_error() {
+        use crate::ops::bridge::tests::{hello_body, spawn_worker};
+        use crate::ops::bridge::{PROJECTION_VERSION, PROTO_VERSION};
+        let (_tmp, path) = spawn_worker(vec![
+            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+            Some(vec![0]),
+        ]);
+        let oracle = Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap()));
+        let cell = OracleCell::DiskRaw(7i32.to_le_bytes().to_vec());
+        let err = oracle.text_value(0, 23, -1, cell).await.unwrap_err();
+        assert!(err.to_string().contains("empty Native response"), "{err}");
+        assert_eq!(oracle.stats.errors.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn stats_summary_skips_zero_buckets() {
         let s = OracleStats::default();
@@ -856,3 +881,7 @@ mod tests {
         assert!(!out.contains("conv_err"));
     }
 }
+
+// k16 fork: neutral (Snowflake) text rendering (see FORK.md)
+#[path = "../snowflake/ext/ops/oracle.rs"]
+mod snowflake;

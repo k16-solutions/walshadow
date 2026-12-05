@@ -27,7 +27,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use walshadow::shadow::{BridgeConf, Shadow, ShadowConfig};
 
 /// Build tree holding `walshadow.so`, fed to PG as `dynamic_library_path`.
@@ -264,6 +264,10 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
     append_source_conf(&source);
     source.start().expect("start source");
     let _src_stop = StopOnDrop { sh: &source };
+    source
+        .psql_one("ALTER SYSTEM SET wal_sender_timeout = '3s'")
+        .expect("set source sender timeout");
+    source.psql_one("SELECT pg_reload_conf()").expect("reload");
 
     source
         .apply_schema_dump(
@@ -292,7 +296,7 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
     //    replay checks; `--metrics-bind` doubles as a readiness probe.
     let spill_dir = tmp.path().join("spill");
     fs::create_dir_all(&spill_dir).unwrap();
-    let bin = env!("CARGO_BIN_EXE_walshadow-stream");
+    let bin = std::env::var("CARGO_BIN_EXE_walshadow-stream").unwrap();
     let stderr_path = tmp.path().join("daemon.stderr.log");
     let stderr_file = fs::File::create(&stderr_path).expect("open daemon stderr log");
     let metrics_addr: SocketAddr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
@@ -323,6 +327,8 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
             "--max-segments",
             "1",
             "--status-interval",
+            "1",
+            "--catalog-hold-timeout",
             "1",
             "--metrics-bind",
             &metrics_addr.to_string(),
@@ -373,8 +379,8 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
                 "expected {name} in /metrics body: {body}",
             );
         }
-        let ack_at_boot = metric_u64(&body, "walshadow_emitter_ack_lsn")
-            .context("emitter_ack gauge in first scrape")?;
+        // Absent until the session's first status write publishes a position
+        let ack_at_boot = metric_u64(&body, "walshadow_emitter_ack_lsn").unwrap_or(0);
 
         // 6. Drive workload. The daemon filters user-heap WAL records
         //    (rmgr=HEAP, class=User → replaced with XLOG_NOOP) — only
@@ -384,6 +390,20 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
         //    destination is the CH emitter, exercised by pipeline_e2e).
         //    Autocommit per `-c` keeps each commit in the same segment
         //    as its records.
+        let sender_sql = "SELECT coalesce((SELECT pid::text FROM pg_stat_replication \
+                          WHERE application_name = 'walshadow' AND state = 'streaming' LIMIT 1), '')";
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let sender_pid = loop {
+            let pid = source.psql_one(sender_sql)?;
+            if !pid.is_empty() {
+                break pid;
+            }
+            if Instant::now() >= deadline {
+                bail!("source walsender never started streaming");
+            }
+            sleep(Duration::from_millis(100));
+        };
+        shadow.psql_one("SELECT pg_wal_replay_pause()")?;
         let driver_sock = source.config().socket_dir.clone();
         psql_exec(
             &driver_sock,
@@ -393,6 +413,22 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
             ],
         )?;
 
+        let stalled_lsn = "walshadow_catalog_boundary_stalled_lsn";
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while metric_u64(&http_get(metrics_addr, "/metrics")?, stalled_lsn).unwrap_or(0) == 0 {
+            if Instant::now() >= deadline {
+                bail!("catalog boundary never reported a stall");
+            }
+            sleep(Duration::from_millis(100));
+        }
+        // Hold past the source's sender timeout to verify heartbeats keep COPY open.
+        sleep(Duration::from_secs(4));
+        ensure!(
+            source.psql_one(sender_sql)? == sender_pid,
+            "source walsender restarted during catalog boundary hold"
+        );
+        shadow.psql_one("SELECT pg_wal_replay_resume()")?;
+
         // 6b. Null-tail watermark: the metrics-only pipeline's contiguous
         //     ack must advance past the workload's commits — routed-nothing
         //     seqs complete at placement, so a stalled gauge means the
@@ -400,11 +436,10 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             let body = http_get(metrics_addr, "/metrics").context("ack poll scrape")?;
-            let ack = metric_u64(&body, "walshadow_emitter_ack_lsn")
-                .context("emitter_ack gauge in poll scrape")?;
-            let replay = metric_u64(&body, "walshadow_shadow_replay_lsn")
-                .context("shadow_replay gauge in poll scrape")?;
-            if ack > ack_at_boot && replay > 0 {
+            // LSN gauges stay absent while their position is unknown
+            let ack = metric_u64(&body, "walshadow_emitter_ack_lsn").unwrap_or(0);
+            let replay = metric_u64(&body, "walshadow_shadow_replay_lsn").unwrap_or(0);
+            if ack > ack_at_boot && replay > 0 && metric_u64(&body, stalled_lsn).unwrap_or(0) == 0 {
                 break;
             }
             if std::time::Instant::now() > deadline {
@@ -644,7 +679,7 @@ async fn wire_drop_midsegment_shadow_resumes_streaming() {
 
     let spill_dir = tmp.path().join("wd-spill");
     fs::create_dir_all(&spill_dir).unwrap();
-    let bin = env!("CARGO_BIN_EXE_walshadow-stream");
+    let bin = std::env::var("CARGO_BIN_EXE_walshadow-stream").unwrap();
     let stderr_path = tmp.path().join("wd-daemon.stderr.log");
     let stderr_file = fs::File::create(&stderr_path).unwrap();
     let metrics_addr: SocketAddr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
@@ -827,11 +862,15 @@ async fn process_restart_preserves_shadow_postmaster() {
         .unwrap()
         .to_string();
     let spill = tmp.path().join("spill");
+    let stale_temp = filtered.join("0000000100000000000000FF.tmp");
     for round in 0..3 {
+        if round == 2 {
+            fs::write(&stale_temp, b"crash residue").unwrap();
+        }
         let metrics_port = ports::reserve_port();
         let metrics_addr: SocketAddr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
         let log = tmp.path().join(format!("daemon-{round}.log"));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_walshadow-stream"))
+        let mut child = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-stream").unwrap())
             .args([
                 "--host",
                 source.config().socket_dir.to_str().unwrap(),
@@ -862,6 +901,8 @@ async fn process_restart_preserves_shadow_postmaster() {
                 &metrics_addr.to_string(),
                 "--status-interval",
                 "1",
+                "--catalog-hold-timeout",
+                "1",
                 "--retention-bytes",
                 "0",
             ])
@@ -890,6 +931,27 @@ async fn process_restart_preserves_shadow_postmaster() {
             }
             source.psql_one("SELECT pg_switch_wal()")?;
             tokio::time::sleep(Duration::from_secs(2)).await;
+            if round == 2 {
+                // Stop while a catalog boundary holds for a paused shadow
+                shadow.psql_one("SELECT pg_wal_replay_pause()")?;
+                source.psql_one("CREATE TABLE restart_hold (id int)")?;
+                let started = Instant::now();
+                while http_get(metrics_addr, "/metrics")
+                    .ok()
+                    .and_then(|body| {
+                        metric_u64(&body, "walshadow_catalog_boundary_stalled_lsn").ok()
+                    })
+                    .unwrap_or(0)
+                    == 0
+                {
+                    anyhow::ensure!(
+                        started.elapsed() < Duration::from_secs(15),
+                        "catalog boundary never stalled"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                anyhow::ensure!(!stale_temp.exists(), "stale write temp survived startup");
+            }
             let signal = if round == 1 { "-KILL" } else { "-TERM" };
             let status = Command::new("kill")
                 .args([signal, &child.id().to_string()])
@@ -906,11 +968,15 @@ async fn process_restart_preserves_shadow_postmaster() {
         if result.is_err() {
             tools::stop_gracefully(&mut child);
         }
-        assert!(
-            result.is_ok(),
-            "{result:?}\n{}",
-            fs::read_to_string(&log).unwrap()
-        );
+        let log = fs::read_to_string(&log).unwrap();
+        assert!(result.is_ok(), "{result:?}\n{log}");
+        if round == 2 {
+            shadow.psql_one("SELECT pg_wal_replay_resume()").unwrap();
+            assert!(
+                log.contains("stopping during catalog boundary hold"),
+                "{log}"
+            );
+        }
         assert!(shadow.is_running().unwrap());
         assert_eq!(
             fs::read_to_string(data.join("postmaster.pid"))

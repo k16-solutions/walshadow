@@ -9,7 +9,9 @@ use futures::{StreamExt, stream as futures_stream};
 use walrus::config::Settings;
 use walrus::storage::DynStorage;
 
-use crate::record::{WAL_SEG_SIZE, segments_covering};
+use walrus::pg::wal::segment::SegmentName;
+
+use crate::record::WAL_SEG_SIZE;
 use crate::source::timeline::{TimelineHistory, history_filename};
 
 /// Initialize archive storage once so invalid `[backup]` settings fail at startup.
@@ -154,7 +156,7 @@ impl Archive {
 
 fn segment_candidates(history: &TimelineHistory, owner: u32, seg_start: u64) -> Vec<String> {
     let name_of = |tli| {
-        segments_covering(tli, seg_start..seg_start + WAL_SEG_SIZE)[0]
+        SegmentName::from_lsn(tli, seg_start, WAL_SEG_SIZE)
             .format()
             .to_string()
     };
@@ -179,6 +181,24 @@ fn extends(known: &TimelineHistory, next: &TimelineHistory) -> bool {
     })
 }
 
+pub async fn fetch_history(
+    settings: &Settings,
+    storage: &DynStorage,
+    timeline: u32,
+) -> Result<Option<Vec<u8>>> {
+    let name = history_filename(timeline);
+    match walrus::pg::wal::fetch::read_segment(settings, storage, &name).await {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e)
+            if e.downcast_ref::<walrus::pg::wal::fetch::ArchiveNotFound>()
+                .is_some() =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.context(format!("fetch {name}"))),
+    }
+}
+
 /// Check that archive and source have matching timeline histories, since replay
 /// uses source history to choose archived segment names. PG writes no history
 /// file for timeline 1, so a never-promoted source has nothing to compare
@@ -191,9 +211,14 @@ pub async fn verify_history(
         return Ok(());
     }
     let name = history_filename(source.target());
-    let raw = walrus::pg::wal::fetch::read_segment(settings, storage, &name)
-        .await
-        .with_context(|| format!("fetch {name}"))?;
+    let Some(raw) = fetch_history(settings, storage, source.target()).await? else {
+        tracing::warn!(
+            target: "walshadow::archive",
+            timeline = source.target(),
+            "archive holds no {name}; skipping the timeline history cross-check",
+        );
+        return Ok(());
+    };
     let archived =
         TimelineHistory::parse(source.target(), &raw).with_context(|| format!("parse {name}"))?;
     anyhow::ensure!(
@@ -271,15 +296,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reject_an_archive_missing_the_sources_own_history() {
+    async fn tolerate_an_archive_missing_the_sources_own_history() {
         let tmp = tempfile::tempdir().unwrap();
         let (settings, storage) = fs_archive(&tmp.path().join("archive"));
         archive_history_file(&settings, &storage, 2, "1\t0/3000000\tpromotion\n").await;
         let source = TimelineHistory::parse(3, b"1\t0/3000000\tpromotion\n").unwrap();
+        verify_history(&settings, &storage, &source).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fail_on_an_archived_history_that_cannot_be_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("archive");
+        let (settings, storage) = fs_archive(&root);
+        std::fs::create_dir_all(root.join("wal_005").join(history_filename(3))).unwrap();
+        let source = TimelineHistory::parse(3, b"1\t0/3000000\tpromotion\n").unwrap();
         let err = verify_history(&settings, &storage, &source)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("00000003.history"), "{err:#}");
+        assert!(
+            err.to_string().contains("fetch 00000003.history"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reject_an_archived_history_that_disagrees_with_the_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (settings, storage) = fs_archive(&tmp.path().join("archive"));
+        archive_history_file(&settings, &storage, 3, "1\t0/4000000\tpromotion\n").await;
+        let source = TimelineHistory::parse(3, b"1\t0/3000000\tpromotion\n").unwrap();
+        let err = verify_history(&settings, &storage, &source)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("disagrees"), "{err:#}");
     }
 
     #[tokio::test]
@@ -456,8 +506,7 @@ mod tests {
         };
         let storage = settings.build_storage().unwrap();
         for index in [0u64, 1, 3] {
-            let name =
-                segments_covering(1, index * WAL_SEG_SIZE..(index + 1) * WAL_SEG_SIZE)[0].format();
+            let name = SegmentName::from_lsn(1, index * WAL_SEG_SIZE, WAL_SEG_SIZE).format();
             let path = tmp.path().join(name);
             fs::write(&path, vec![index as u8; WAL_SEG_SIZE as usize]).unwrap();
             walrus::pg::wal::push::handle(&settings, storage.clone(), &path)

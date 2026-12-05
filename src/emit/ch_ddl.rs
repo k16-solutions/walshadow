@@ -55,7 +55,7 @@ use crate::schema::{
     ReplIdent, SchemaDiff, SchemaEvent, replident_key_attnums,
 };
 use crate::table_rules::{PartitionRoute, TableRule, TableRules};
-use ahash::{HashMap, HashSet};
+use foldhash::{HashMap, HashSet};
 use tokio_postgres::types::Oid;
 
 /// Knobs that don't ride the INSERT pump. [`DdlApplicator`] rebuilds them
@@ -120,15 +120,6 @@ impl DdlBoot {
             auto_create_name_all: cfg.auto_create_name_all.clone(),
             runtime_config_schema: cfg.runtime_config_schema.clone(),
         }
-    }
-}
-
-/// Boot knobs for a refresh. `replicate_all` reads the live snapshot instead:
-/// a tenant attaches with nothing in scope and widens once primed
-fn live_boot(config: &DdlConfig, snap: &ResolvedConfig) -> DdlBoot {
-    DdlBoot {
-        replicate_all: snap.replicate_all,
-        ..config.boot()
     }
 }
 
@@ -343,7 +334,7 @@ pub fn is_system_namespace(ns: &str, runtime_config_schema: Option<&str>) -> boo
 pub struct DdlApplicator {
     /// `None` for Snowflake, which applies DDL through `snowflake`
     client: Option<ChConn>,
-    snowflake: Option<Arc<crate::destination::snowflake::runtime::SnowflakeRuntime>>,
+    snowflake: Option<Arc<crate::snowflake::runtime::SnowflakeRuntime>>,
     config: DdlConfig,
     /// Live config layers. `refresh_config` folds a republished snapshot
     /// into `config` (namespaces + drop strategy) at each apply, so SIGHUP
@@ -361,7 +352,7 @@ pub struct DdlApplicator {
     ensured_databases: HashMap<(Option<String>, String), Arc<EmitterConfig>>,
     /// ClickHouse `(host:port, database)` scopes a tenant owns; a route
     /// outside them is refused. `None` outside tenants
-    reserved: Option<Arc<crate::tenants::ChScopes>>,
+    reserved: Option<Arc<crate::tenant::ChScopes>>,
     /// Last destination truncated in full, with source record position.
     /// Partitions share this record and need no separate delete markers
     truncated: Option<(u64, TableTarget)>,
@@ -420,54 +411,6 @@ impl DdlApplicator {
         &self.config
     }
 
-    /// Resolve and validate a Snowflake opt-in route before any remote DDL.
-    /// ClickHouse callers keep the resolver's existing mapping derivation.
-    pub async fn snowflake_opt_in_mapping(
-        &mut self,
-        desc: &RelDescriptor,
-        db_override: Option<&str>,
-        table_override: Option<&str>,
-    ) -> Result<Option<TableMapping>, EmitterError> {
-        self.refresh_config();
-        let Some(runtime) = self.snowflake.as_ref() else {
-            return Ok(None);
-        };
-        let expected = snowflake_target(desc, runtime);
-        let settings = self.config.rules.settings(&desc.rel_name);
-        for candidate in [db_override, settings.target_database.as_deref()] {
-            if candidate.is_some_and(|value| value != expected.database.as_str()) {
-                return Err(EmitterError::Config(format!(
-                    "Snowflake database override for {} is unsupported",
-                    desc.rel_name
-                )));
-            }
-        }
-        for candidate in [table_override, settings.target_table.as_deref()] {
-            if candidate.is_some_and(|value| value != expected.table.as_str()) {
-                return Err(EmitterError::Config(format!(
-                    "Snowflake table override for {} is unsupported",
-                    desc.rel_name
-                )));
-            }
-        }
-        let mapping = TableMapping {
-            target: expected,
-            columns: snowflake_columns(desc, &self.config.column_rules)?,
-            tees: Vec::new(),
-        };
-        validate_snowflake_route(desc, &mapping, runtime)?;
-        Ok(Some(mapping))
-    }
-
-    pub fn defer_snowflake_publication(&self, desc: &RelDescriptor) -> Result<(), EmitterError> {
-        if let Some(runtime) = &self.snowflake {
-            runtime
-                .defer_publication(desc)
-                .map_err(|e| EmitterError::Config(e.to_string()))?;
-        }
-        Ok(())
-    }
-
     /// Fold a republished snapshot into `config` (namespaces, drop strategy,
     /// table + column rules). `target_database`, `soft_delete` and the
     /// system-column names are boot-only, so they carry over. No-op until the
@@ -478,7 +421,7 @@ impl DdlApplicator {
             return;
         }
         let snap = self.config_rx.borrow_and_update();
-        self.config = DdlConfig::from_resolved(&snap, live_boot(&self.config, &snap));
+        self.config = DdlConfig::from_resolved(&snap, tenant::live_boot(&self.config, &snap));
     }
 
     /// Create destination for a relation present before streaming
@@ -521,93 +464,6 @@ impl DdlApplicator {
         }
     }
 
-    async fn apply_snowflake(
-        &mut self,
-        event: &SchemaEvent,
-        snowflake: &crate::destination::snowflake::runtime::SnowflakeRuntime,
-        commit_lsn: u64,
-        cfg: &DdlConfig,
-    ) -> Result<(), EmitterError> {
-        match event {
-            SchemaEvent::Added { desc } => self.apply_added(desc, cfg).await,
-            SchemaEvent::Changed { old, new, diff } => {
-                let renamed_table = old.rel_name != new.rel_name;
-                let source_name = if renamed_table {
-                    &old.rel_name
-                } else {
-                    &new.rel_name
-                };
-                let Some(mut mapped) = self.mapping_for(source_name).await else {
-                    self.stats.skipped += 1;
-                    return Ok(());
-                };
-                if !diff.type_changes.is_empty() {
-                    return Err(EmitterError::Config(format!(
-                        "Snowflake schema change for {} includes unsupported type changes",
-                        new.rel_name
-                    )));
-                }
-                if renamed_table {
-                    if self.mapping_for(&new.rel_name).await.is_some() {
-                        return Err(EmitterError::Config(format!(
-                            "Snowflake rename target {} is already mapped",
-                            new.rel_name
-                        )));
-                    }
-                    mapped = TableMapping {
-                        target: snowflake_target(new, snowflake),
-                        columns: snowflake_columns(new, &cfg.column_rules)?,
-                        tees: Vec::new(),
-                    };
-                } else {
-                    fold_diff_into_mapping(&mut mapped, new, diff, &[], &cfg.column_rules);
-                }
-                validate_snowflake_route(new, &mapped, snowflake)?;
-                snowflake
-                    .apply_schema_at(event, commit_lsn)
-                    .await
-                    .map_err(|e| EmitterError::Config(e.to_string()))?;
-                if renamed_table {
-                    if let Some(resolver) = &self.resolver {
-                        resolver
-                            .rename_snowflake_mapping(&old.rel_name, &new.rel_name, mapped)
-                            .await;
-                    } else {
-                        self.mapping
-                            .mutate(|m| {
-                                let map = Arc::make_mut(m);
-                                map.remove(&old.rel_name);
-                                map.insert(new.rel_name.clone(), Arc::new(mapped));
-                            })
-                            .await;
-                    }
-                } else {
-                    self.fold_mapping_diff(new, diff, &[], cfg).await;
-                }
-                self.stats.alters_applied += 1;
-                Ok(())
-            }
-            SchemaEvent::Dropped { rel_name, .. } => {
-                if self.mapping_for(rel_name).await.is_none() {
-                    self.stats.skipped += 1;
-                    return Ok(());
-                }
-                match cfg.drop_strategy_for(&rel_name.namespace) {
-                    DropTableStrategy::Drop => {
-                        snowflake
-                            .apply_schema_at(event, commit_lsn)
-                            .await
-                            .map_err(|e| EmitterError::Config(e.to_string()))?;
-                        self.forget_mapping(rel_name).await;
-                        self.stats.drops_applied += 1;
-                    }
-                    _ => self.stats.skipped += 1,
-                }
-                Ok(())
-            }
-        }
-    }
-
     async fn apply_added(
         &mut self,
         desc: &RelDescriptor,
@@ -615,7 +471,7 @@ impl DdlApplicator {
     ) -> Result<(), EmitterError> {
         match routing(desc, Some(&cfg.rules)) {
             Routing::Own => {}
-            Routing::Ancestor(root) => return self.admit_partition(desc, root, cfg).await,
+            Routing::Ancestor(root) => return self.admit_partition(desc, root, cfg),
             Routing::Excluded => {
                 self.stats.skipped += 1;
                 return Ok(());
@@ -623,15 +479,9 @@ impl DdlApplicator {
         }
         // Mapped dest created from the mapping when missing; IF NOT EXISTS
         // no-ops an operator-managed table and re-creates after strategy=drop.
-        if let Some(m) = self.mapping_for(&desc.rel_name).await {
-            if let Some(snowflake) = &self.snowflake {
-                validate_snowflake_route(desc, &m, snowflake)?;
-                snowflake
-                    .ensure_table(desc)
-                    .await
-                    .map_err(|e| EmitterError::Config(e.to_string()))?;
-                self.stats.creates_applied += 1;
-                return Ok(());
+        if let Some(m) = self.mapping_for(&desc.rel_name) {
+            if let Some(snowflake) = self.snowflake.clone() {
+                return self.snowflake_ensure_mapped(desc, &m, &snowflake).await;
             }
             let settings = cfg.rule_for(desc);
             let shape = cfg.create_shape(&settings);
@@ -646,35 +496,8 @@ impl DdlApplicator {
             self.stats.skipped += 1;
             return Ok(());
         }
-        if let Some(snowflake) = &self.snowflake {
-            if !cfg.auto_creates(desc) {
-                self.stats.skipped += 1;
-                return Ok(());
-            }
-            let settings = cfg.rule_for(desc);
-            let target = cfg.create_target(&settings, &desc.rel_name);
-            let columns = snowflake_columns(desc, &cfg.column_rules)?;
-            let expected = snowflake_target(desc, snowflake);
-            if (settings.target_database.is_some() || settings.target_table.is_some())
-                && target != expected
-            {
-                return Err(EmitterError::Config(format!(
-                    "Snowflake table target override for {} is unsupported",
-                    desc.rel_name
-                )));
-            }
-            snowflake
-                .ensure_table(desc)
-                .await
-                .map_err(|e| EmitterError::Config(e.to_string()))?;
-            self.stats.creates_applied += 1;
-            let mapping = TableMapping {
-                target: expected,
-                columns,
-                tees: Vec::new(),
-            };
-            self.register_mapping(desc, mapping).await;
-            return Ok(());
+        if let Some(snowflake) = self.snowflake.clone() {
+            return self.snowflake_add_unmapped(desc, cfg, &snowflake).await;
         }
         let Some((cols, mapping)) = derive_added(cfg, desc) else {
             self.stats.skipped += 1;
@@ -742,35 +565,17 @@ impl DdlApplicator {
     /// `auto_create` or an existing mapping. Unlike `apply_added`, does
     /// not gate on the namespace opt-in set and does not write the routing map
     /// — the [`crate::config::ConfigResolver`] owns the opt-in mapping so it
-    /// survives the republish full-swap. Returns `false` when the descriptor
-    /// has no bridgeable shape (nothing created; caller should not map it).
-    /// Idempotent: `IF NOT EXISTS` no-ops a re-create.
-    pub async fn ensure_ch_table(&mut self, desc: &RelDescriptor) -> Result<bool, EmitterError> {
+    /// survives the republish full-swap. Idempotent: `IF NOT EXISTS` no-ops
+    /// a re-create.
+    pub async fn ensure_ch_table(&mut self, desc: &RelDescriptor) -> Result<(), EmitterError> {
         self.refresh_config();
         if let Some(snowflake) = self.snowflake.clone() {
-            snowflake_columns(desc, &self.config.column_rules)?;
-            if let Some(mapping) = self.mapping_for(&desc.rel_name).await {
-                validate_snowflake_route(desc, &mapping, &snowflake)?;
-            }
-            snowflake
-                .ensure_table(desc)
-                .await
-                .map_err(|e| EmitterError::Config(e.to_string()))?;
-            self.stats.creates_applied += 1;
-            return Ok(true);
+            return self.snowflake_ensure_table(desc, &snowflake).await;
         }
         let settings = self.config.rule_for(desc);
         let target = self.config.create_target(&settings, &desc.rel_name);
         let shape = self.config.create_shape(&settings);
-        let Some(cols) = descriptor_columns(desc, &self.config.column_rules) else {
-            tracing::warn!(
-                target: "walshadow::ch_ddl",
-                qname = %desc.rel_name,
-                "opt-in skipped: no bridgeable CH shape",
-            );
-            self.stats.skipped += 1;
-            return Ok(false);
-        };
+        let cols = descriptor_columns(desc, &self.config.column_rules);
         self.ensure_database(&target).await?;
         self.execute(&target, &render_create_table(desc, &cols, &target, &shape))
             .await?;
@@ -780,8 +585,7 @@ impl DdlApplicator {
             columns: cols.iter().map(DestColumn::mapping).collect(),
             tees: settings.tee.clone().unwrap_or_default(),
         };
-        self.create_tees(desc, &mapping, &cols, &shape).await?;
-        Ok(true)
+        self.create_tees(desc, &mapping, &cols, &shape).await
     }
 
     async fn apply_changed(
@@ -804,14 +608,14 @@ impl DdlApplicator {
             }
             match after {
                 // Keep previous destination without further writes
-                Routing::Ancestor(root) => return self.admit_partition(new, root, cfg).await,
+                Routing::Ancestor(root) => return self.admit_partition(new, root, cfg),
                 Routing::Excluded => {
                     self.stats.skipped += 1;
                     return Ok(());
                 }
                 // Schema changes while attached did not update old mapping
                 Routing::Own if !matches!(before, Routing::Own) => {
-                    if self.mapping_for(&new.rel_name).await.is_some() {
+                    if self.mapping_for(&new.rel_name).is_some() {
                         self.forget_mapping(&new.rel_name).await;
                     }
                     return self.apply_added(new, cfg).await;
@@ -820,7 +624,7 @@ impl DdlApplicator {
             }
         }
         let key = new.rel_name.clone();
-        let Some((mapped_at, mapping)) = self.mapping_snapshot(&key).await else {
+        let Some((mapped_at, mapping)) = self.mapping_snapshot(&key) else {
             // No target, can't ALTER; `Added` handles the
             // not-yet-learned case
             self.stats.skipped += 1;
@@ -828,7 +632,7 @@ impl DdlApplicator {
         };
         let targets: Vec<TableTarget> = mapping.targets().collect();
         // ClickHouse can reject key retypes; defer renames, additions, and drops
-        ensure_unmoved(&self.mapping, &key, &mapped_at).await?;
+        ensure_unmoved(&self.mapping, &key, &mapped_at)?;
         let columns = &mapping.columns;
         let retypes = plan_retypes(old, new, diff, columns, &cfg.column_rules);
         for clause in retypes.iter().flat_map(retype_clauses) {
@@ -849,7 +653,7 @@ impl DdlApplicator {
             // Operator TOML rename makes the source rename a no-op from
             // CH's POV (TOML still maps src_attnum to the same CH name);
             // detect via whether the CH column name changed
-            ensure_unmoved(&self.mapping, &key, &mapped_at).await?;
+            ensure_unmoved(&self.mapping, &key, &mapped_at)?;
             let already_renamed = columns.iter().any(|c| &c.target_name == new_name)
                 || !columns.iter().any(|c| &c.target_name == old_name);
             if already_renamed {
@@ -869,11 +673,7 @@ impl DdlApplicator {
         for att in &diff.added_columns {
             let pk_member = replident_key_attnums(new).contains(&att.attnum);
             let att = resolve_disk_default(oracle.as_deref(), new.rfn.db_node, att).await;
-            let Ok(resolved) = type_bridge::map(&att, pk_member) else {
-                // Unbridged type; operator TOML override is the recovery path
-                self.stats.skipped += 1;
-                continue;
-            };
+            let resolved = type_bridge::map(&att, pk_member);
             let (name, resolved) = apply_column_rule(
                 &att.name,
                 resolved,
@@ -937,7 +737,7 @@ impl DdlApplicator {
                 }
             }
         }
-        let Some((_, mapping)) = self.mapping_snapshot(rel).await else {
+        let Some((_, mapping)) = self.mapping_snapshot(rel) else {
             self.stats.skipped += 1;
             return Ok(());
         };
@@ -995,7 +795,7 @@ impl DdlApplicator {
             // the record
             Routing::Ancestor(_) if desc.kind == 'p' => return Ok(()),
             Routing::Ancestor(root) => {
-                let Some(mapping) = self.mapping_for(&root.rel_name).await else {
+                let Some(mapping) = self.mapping_for(&root.rel_name) else {
                     return Ok(());
                 };
                 if self
@@ -1010,7 +810,7 @@ impl DdlApplicator {
                     .await;
             }
         }
-        let Some((_, mapping)) = self.mapping_snapshot(&desc.rel_name).await else {
+        let Some((_, mapping)) = self.mapping_snapshot(&desc.rel_name) else {
             return Ok(());
         };
         if let Some(snowflake) = &self.snowflake {
@@ -1030,24 +830,24 @@ impl DdlApplicator {
 
     /// Check routing requirements. Return `false` for excluded partitions
     /// and partitions using root's destination
-    pub async fn owns_destination(&mut self, desc: &RelDescriptor) -> Result<bool, EmitterError> {
+    pub fn owns_destination(&mut self, desc: &RelDescriptor) -> Result<bool, EmitterError> {
         self.refresh_config();
         let cfg = self.config.clone();
         match routing(desc, Some(&cfg.rules)) {
             Routing::Own => Ok(true),
             Routing::Excluded => Ok(false),
-            Routing::Ancestor(root) => self.admit_partition(desc, root, &cfg).await.map(|()| false),
+            Routing::Ancestor(root) => self.admit_partition(desc, root, &cfg).map(|()| false),
         }
     }
 
     /// Use root's `initial_load` for attached rows, defaulting to `copy`
-    pub async fn partition_load(&mut self, desc: &RelDescriptor) -> InitialLoadMode {
+    pub fn partition_load(&mut self, desc: &RelDescriptor) -> InitialLoadMode {
         self.refresh_config();
         let cfg = self.config.clone();
         let Routing::Ancestor(root) = routing(desc, Some(&cfg.rules)) else {
             return InitialLoadMode::None;
         };
-        if self.mapping_for(&root.rel_name).await.is_none() {
+        if self.mapping_for(&root.rel_name).is_none() {
             return InitialLoadMode::None;
         }
         cfg.owner_rule(&desc.ancestors, root)
@@ -1063,13 +863,13 @@ impl DdlApplicator {
 
     /// Check whether a partition can use `root`'s destination.
     /// Skip check until that destination exists
-    async fn admit_partition(
+    fn admit_partition(
         &mut self,
         desc: &RelDescriptor,
         root: &RelDescriptor,
         cfg: &DdlConfig,
     ) -> Result<(), EmitterError> {
-        if self.mapping_for(&root.rel_name).await.is_none() {
+        if self.mapping_for(&root.rel_name).is_none() {
             self.stats.skipped += 1;
             return Ok(());
         }
@@ -1087,7 +887,7 @@ impl DdlApplicator {
         at: Stamp,
     ) -> Result<(), EmitterError> {
         let rel = &leaving.rel_name;
-        let Some(mapping) = self.mapping_for(&root.rel_name).await else {
+        let Some(mapping) = self.mapping_for(&root.rel_name) else {
             self.stats.skipped += 1;
             return Ok(());
         };
@@ -1170,16 +970,15 @@ impl DdlApplicator {
 
     /// Resolve mapping against a held snapshot, which later ALTER steps
     /// re-check for displacement
-    async fn mapping_snapshot(&mut self, rel: &RelName) -> Option<(MappingSnapshot, TableMapping)> {
-        let at = self.mapping.snapshot().await;
+    fn mapping_snapshot(&self, rel: &RelName) -> Option<(MappingSnapshot, TableMapping)> {
+        let at = self.mapping.snapshot();
         let mapping = at.get(rel).map(|m| m.as_ref().clone())?;
         Some((at, mapping))
     }
 
-    async fn mapping_for(&mut self, rel: &RelName) -> Option<TableMapping> {
+    fn mapping_for(&self, rel: &RelName) -> Option<TableMapping> {
         self.mapping
             .with(|m| m.get(rel).map(|t| t.as_ref().clone()))
-            .await
     }
 
     /// Operator opt-out (`replicate=false`); nothing excluded without a
@@ -1209,7 +1008,7 @@ impl DdlApplicator {
         event: &SchemaEvent,
         mapping: &MappingSnapshot,
         config: Option<&ResolvedConfig>,
-    ) -> Result<Option<(RelName, Option<TableMapping>)>, EmitterError> {
+    ) -> Option<(RelName, Option<TableMapping>)> {
         // Resolver owns opt-outs, frozen routing state does not include them
         let excluded = match event {
             SchemaEvent::Added { desc } | SchemaEvent::Changed { new: desc, .. }
@@ -1221,56 +1020,19 @@ impl DdlApplicator {
         };
         let cfg = self.plan_config(config);
         if let Some(snowflake) = &self.snowflake {
-            return predict_snowflake_route_effect(&cfg, mapping, event, excluded, snowflake);
+            // Refusals surface from `predict_route_effects` and the apply
+            return snowflake::predict_snowflake_route_effect(
+                &cfg, mapping, event, excluded, snowflake,
+            )
+            .ok()
+            .flatten();
         }
         predict_route_effect(&cfg, mapping, event, excluded)
     }
 
-    /// A source table rename changes two route keys in one WAL interval.
-    pub async fn predict_route_effects(
-        &mut self,
-        event: &SchemaEvent,
-        mapping: &MappingSnapshot,
-        config: Option<&ResolvedConfig>,
-    ) -> Result<Vec<(RelName, Option<TableMapping>)>, EmitterError> {
-        if let (Some(runtime), SchemaEvent::Changed { old, new, diff }) = (&self.snowflake, event)
-            && old.rel_name != new.rel_name
-            && mapping.contains_key(&old.rel_name)
-        {
-            if mapping.contains_key(&new.rel_name) {
-                return Err(EmitterError::Config(format!(
-                    "Snowflake rename target {} is already mapped",
-                    new.rel_name
-                )));
-            }
-            if !diff.type_changes.is_empty() {
-                return Err(EmitterError::Config(format!(
-                    "Snowflake schema change for {} includes unsupported type changes",
-                    new.rel_name
-                )));
-            }
-            let cfg = self.plan_config(config);
-            let next = TableMapping {
-                target: snowflake_target(new, runtime),
-                columns: snowflake_columns(new, &cfg.column_rules)?,
-                tees: Vec::new(),
-            };
-            validate_snowflake_route(new, &next, runtime)?;
-            return Ok(vec![
-                (old.rel_name.clone(), None),
-                (new.rel_name.clone(), Some(next)),
-            ]);
-        }
-        Ok(self
-            .predict_route_mapping(event, mapping, config)
-            .await?
-            .into_iter()
-            .collect())
-    }
-
     fn plan_config(&self, frozen: Option<&ResolvedConfig>) -> DdlConfig {
         frozen
-            .map(|rc| DdlConfig::from_resolved(rc, live_boot(&self.config, rc)))
+            .map(|rc| DdlConfig::from_resolved(rc, tenant::live_boot(&self.config, rc)))
             .unwrap_or_else(|| self.config.clone())
     }
 
@@ -1296,18 +1058,12 @@ impl DdlApplicator {
         }
     }
 
-    /// Run one DDL statement with the same bounded timeout +
-    /// reconnect/retry as the INSERT pump. DDL applies inside the
-    /// reorder barrier, so a half-open socket would otherwise park the
-    /// barrier and ack frontier indefinitely. Every emitted statement is
-    /// idempotent (`IF [NOT] EXISTS`, `RENAME COLUMN IF EXISTS`,
-    /// `TRUNCATE`), so a reconnect resends and CH no-ops the second apply.
     async fn ensure_database(&mut self, target: &TableTarget) -> Result<(), EmitterError> {
         let client = self.ch()?;
         client.select(target.instance.as_deref())?;
         let config = client.config();
         if let Some(reserved) = &self.reserved
-            && !reserved.contains(&crate::tenants::ch_scope(&config.conn, &target.database))
+            && !reserved.contains(&crate::tenant::ch_scope(&config.conn, &target.database))
         {
             return Err(EmitterError::Config(format!(
                 "{} on {}:{} is outside this tenant's destinations; tenants write disjoint \
@@ -1339,23 +1095,13 @@ impl DdlApplicator {
         self.execute_selected(sql).await
     }
 
-    /// Refuse ClickHouse routes outside `scopes`, the databases this tenant's
-    /// config reserves for it
-    pub fn reserve_destinations(&mut self, scopes: Arc<crate::tenants::ChScopes>) {
-        self.reserved = Some(scopes);
-    }
-
-    /// ClickHouse connection; Snowflake mode has none
-    fn ch(&mut self) -> Result<&mut ChConn, EmitterError> {
-        self.client.as_mut().ok_or_else(|| {
-            EmitterError::Config("ClickHouse DDL attempted in Snowflake mode".into())
-        })
-    }
-
+    /// Run one DDL statement with the same reconnect/retry as the INSERT pump.
+    /// Every emitted statement is idempotent (`IF [NOT] EXISTS`, `RENAME
+    /// COLUMN IF EXISTS`, `TRUNCATE`), so a reconnect resends and CH no-ops
+    /// the second apply
     async fn execute_selected(&mut self, sql: &str) -> Result<(), EmitterError> {
         tracing::debug!(target: "walshadow::ch_ddl", sql = %sql, "applying");
         let client = self.ch()?;
-        let query_timeout = client.config().insert_timeout;
         client
             .retry_when(
                 |e| {
@@ -1369,7 +1115,7 @@ impl DdlApplicator {
                         )
                 },
                 |mut client| async move {
-                    let result = exec_drain(&mut client, sql, query_timeout).await;
+                    let result = exec_drain(&mut client, sql).await;
                     (client, result)
                 },
                 |e, attempt| {
@@ -1389,138 +1135,6 @@ impl DdlApplicator {
     }
 }
 
-fn snowflake_columns(
-    desc: &RelDescriptor,
-    rules: &ColumnRules,
-) -> Result<Vec<ColumnMapping>, EmitterError> {
-    let mut names = HashSet::default();
-    let mut columns = Vec::new();
-    for attr in desc.attributes.iter().filter(|a| !a.dropped) {
-        let rule = rules.settings(&desc.rel_name, &attr.name);
-        let target_name = rule.target_name.unwrap_or_else(|| attr.name.clone());
-        if target_name != attr.name || rule.target_type.is_some() {
-            return Err(EmitterError::Config(format!(
-                "Snowflake column remapping/type overrides are not supported for {}.{}",
-                desc.rel_name, attr.name
-            )));
-        }
-        if target_name.is_empty() || !names.insert(target_name.to_ascii_uppercase()) {
-            return Err(EmitterError::Config(format!(
-                "invalid or duplicate Snowflake column name {} on {}",
-                target_name, desc.rel_name
-            )));
-        }
-        columns.push(ColumnMapping {
-            src_attnum: attr.attnum,
-            target_name,
-            target_type: crate::destination::snowflake::types::type_for(attr.type_oid, attr.typmod)
-                .sql(),
-            type_pinned: false,
-        });
-    }
-    Ok(columns)
-}
-
-fn snowflake_target(
-    desc: &RelDescriptor,
-    runtime: &crate::destination::snowflake::runtime::SnowflakeRuntime,
-) -> TableTarget {
-    let namespace = runtime
-        .config
-        .schema_mapping
-        .get(desc.rel_name.namespace.as_ref())
-        .map(String::as_str)
-        .unwrap_or(&desc.rel_name.namespace);
-    TableTarget::new(namespace, &desc.rel_name.name)
-}
-
-fn validate_snowflake_route(
-    desc: &RelDescriptor,
-    mapping: &TableMapping,
-    runtime: &crate::destination::snowflake::runtime::SnowflakeRuntime,
-) -> Result<(), EmitterError> {
-    validate_complete_snowflake_mapping(desc, mapping)?;
-    let expected = snowflake_target(desc, runtime);
-    if mapping.target != expected {
-        return Err(EmitterError::Config(format!(
-            "Snowflake route for {} targets {} instead of {}",
-            desc.rel_name, mapping.target, expected
-        )));
-    }
-    for attr in desc.attributes.iter().filter(|a| !a.dropped) {
-        if !mapping
-            .columns
-            .iter()
-            .any(|c| c.src_attnum == attr.attnum && c.target_name == attr.name)
-        {
-            return Err(EmitterError::Config(format!(
-                "Snowflake column remapping is not supported for {}.{}",
-                desc.rel_name, attr.name
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn predict_snowflake_route_effect(
-    cfg: &DdlConfig,
-    mapping: &MappingSnapshot,
-    event: &SchemaEvent,
-    excluded: bool,
-    runtime: &crate::destination::snowflake::runtime::SnowflakeRuntime,
-) -> Result<Option<(RelName, Option<TableMapping>)>, EmitterError> {
-    if let SchemaEvent::Added { desc } = event {
-        if mapping.contains_key(&desc.rel_name) || excluded || !cfg.auto_creates(desc) {
-            return Ok(None);
-        }
-        let target = snowflake_target(desc, runtime);
-        let columns = snowflake_columns(desc, &cfg.column_rules)?;
-        return Ok(Some((
-            desc.rel_name.clone(),
-            Some(TableMapping {
-                target,
-                columns,
-                tees: Vec::new(),
-            }),
-        )));
-    }
-    if let SchemaEvent::Changed { new, diff, .. } = event
-        && !diff.type_changes.is_empty()
-    {
-        return Err(EmitterError::Config(format!(
-            "Snowflake schema change for {} includes unsupported type changes",
-            new.rel_name
-        )));
-    }
-    let effect = predict_route_effect(cfg, mapping, event, excluded)?;
-    if let SchemaEvent::Changed { new, .. } = event
-        && let Some((_, Some(mapped))) = &effect
-    {
-        validate_snowflake_route(new, mapped, runtime)?;
-    }
-    Ok(effect)
-}
-
-fn validate_complete_snowflake_mapping(
-    desc: &RelDescriptor,
-    mapping: &TableMapping,
-) -> Result<(), EmitterError> {
-    let wanted: HashSet<i16> = desc
-        .attributes
-        .iter()
-        .filter(|a| !a.dropped)
-        .map(|a| a.attnum)
-        .collect();
-    let got: HashSet<i16> = mapping.columns.iter().map(|c| c.src_attnum).collect();
-    if wanted != got || got.len() != mapping.columns.len() {
-        return Err(EmitterError::Config(format!(
-            "Snowflake mapping for {} would omit or duplicate a source column",
-            desc.rel_name
-        )));
-    }
-    Ok(())
-}
-
 /// Predict mapping edit without executing DDL
 ///
 /// Return `None` to keep map, `Some((rel, None))` to remove relation
@@ -1529,35 +1143,32 @@ fn predict_route_effect(
     mapping: &MappingSnapshot,
     event: &SchemaEvent,
     excluded: bool,
-) -> Result<Option<(RelName, Option<TableMapping>)>, EmitterError> {
+) -> Option<(RelName, Option<TableMapping>)> {
     match event {
         SchemaEvent::Added { desc } => {
             if mapping.contains_key(&desc.rel_name) || excluded {
-                return Ok(None);
+                return None;
             }
-            Ok(derive_added(cfg, desc).map(|(_, m)| (desc.rel_name.clone(), Some(m))))
+            derive_added(cfg, desc).map(|(_, m)| (desc.rel_name.clone(), Some(m)))
         }
         SchemaEvent::Changed { old, new, diff } => {
             if old.is_partition() || new.is_partition() {
                 match routing(new, Some(&cfg.rules)) {
-                    Routing::Ancestor(_) | Routing::Excluded => return Ok(None),
+                    Routing::Ancestor(_) | Routing::Excluded => return None,
                     Routing::Own if !matches!(routing(old, Some(&cfg.rules)), Routing::Own) => {
                         if mapping.contains_key(&new.rel_name) || excluded {
-                            return Ok(None);
+                            return None;
                         }
-                        return Ok(
-                            derive_added(cfg, new).map(|(_, m)| (new.rel_name.clone(), Some(m)))
-                        );
+                        return derive_added(cfg, new)
+                            .map(|(_, m)| (new.rel_name.clone(), Some(m)));
                     }
                     Routing::Own => {}
                 }
             }
-            let Some(mut m) = mapping.get(&new.rel_name).map(|m| m.as_ref().clone()) else {
-                return Ok(None);
-            };
+            let mut m = mapping.get(&new.rel_name).map(|m| m.as_ref().clone())?;
             let retypes = plan_retypes(old, new, diff, &m.columns, &cfg.column_rules);
             fold_diff_into_mapping(&mut m, new, diff, &retypes, &cfg.column_rules);
-            Ok(Some((new.rel_name.clone(), Some(m))))
+            Some((new.rel_name.clone(), Some(m)))
         }
         SchemaEvent::Dropped { rel_name, .. } => {
             if !mapping.contains_key(rel_name)
@@ -1566,22 +1177,22 @@ fn predict_route_effect(
                     DropTableStrategy::Drop
                 )
             {
-                return Ok(None);
+                return None;
             }
-            Ok(Some((rel_name.clone(), None)))
+            Some((rel_name.clone(), None))
         }
     }
 }
 
 /// `CREATE TABLE` plus row-routing mapping `Added` derives for an unmapped,
 /// unexcluded rel, so rows and DDL land in same place. `None` when out of
-/// scope or without a bridgeable shape
+/// scope
 fn derive_added(cfg: &DdlConfig, desc: &RelDescriptor) -> Option<(Vec<DestColumn>, TableMapping)> {
     if !cfg.auto_creates(desc) {
         return None;
     }
     let settings = cfg.rule_for(desc);
-    let cols = descriptor_columns(desc, &cfg.column_rules)?;
+    let cols = descriptor_columns(desc, &cfg.column_rules);
     let mapping = TableMapping {
         target: cfg.create_target(&settings, &desc.rel_name),
         columns: cols.iter().map(DestColumn::mapping).collect(),
@@ -1793,12 +1404,12 @@ fn retype_clauses(retype: &Retype) -> Vec<String> {
 }
 
 /// Reject ALTER continuation after concurrent route republish
-async fn ensure_unmoved(
+fn ensure_unmoved(
     mapping: &MappingHandle,
     rel: &RelName,
     at: &MappingSnapshot,
 ) -> Result<(), EmitterError> {
-    if mapping.unmoved(at).await {
+    if mapping.unmoved(at) {
         Ok(())
     } else {
         Err(EmitterError::Config(format!(
@@ -1863,15 +1474,13 @@ impl DestColumn {
     }
 }
 
-/// Bridged descriptor columns, `None` when a type can't be bridged
-fn descriptor_columns(desc: &RelDescriptor, rules: &ColumnRules) -> Option<Vec<DestColumn>> {
+/// Bridged descriptor columns
+fn descriptor_columns(desc: &RelDescriptor, rules: &ColumnRules) -> Vec<DestColumn> {
     let pk_attnums = replident_key_attnums(desc);
     let mut cols = Vec::with_capacity(desc.attributes.len());
     for att in desc.attributes.iter().filter(|a| !a.dropped) {
         let pk_member = pk_attnums.contains(&att.attnum);
-        // Skip the half-renderable CREATE; operator installs a
-        // TOML override and re-triggers via Added on next refetch
-        let resolved = type_bridge::map(att, pk_member).ok()?;
+        let resolved = type_bridge::map(att, pk_member);
         let (name, resolved) = apply_column_rule(
             &att.name,
             resolved,
@@ -1883,7 +1492,7 @@ fn descriptor_columns(desc: &RelDescriptor, rules: &ColumnRules) -> Option<Vec<D
             resolved,
         });
     }
-    Some(cols)
+    cols
 }
 
 /// Mapped columns, the emitter's INSERT contract. Mapping keeps no defaults
@@ -2207,7 +1816,7 @@ async fn ensure_instance_database(cfg: &EmitterConfig) -> Result<bool, EmitterEr
 mod tests {
     use super::*;
     use crate::mapping::{ColumnMapping, TableMapping, derive_columns_for_mapping};
-    use ahash::HashSetExt;
+    use foldhash::HashSetExt;
     use std::sync::LazyLock;
 
     static SYS: LazyLock<Arc<SystemColumns>> = LazyLock::new(Arc::default);
@@ -2255,8 +1864,8 @@ mod tests {
         target: &TableTarget,
         shape: &CreateShape<'_>,
         rules: &ColumnRules,
-    ) -> Option<String> {
-        descriptor_columns(desc, rules).map(|cols| render_create_table(desc, &cols, target, shape))
+    ) -> String {
+        render_create_table(desc, &descriptor_columns(desc, rules), target, shape)
     }
 
     fn render_from_mapping(
@@ -2315,7 +1924,7 @@ mod tests {
     #[test]
     fn auto_create_name_names_derived_destinations_only() {
         use crate::mapping::NamespaceMapping;
-        use ahash::{HashMap, HashMapExt};
+        use foldhash::{HashMap, HashMapExt};
         let mut namespaces = HashMap::new();
         namespaces.insert(
             "public".to_string(),
@@ -2420,7 +2029,7 @@ mod tests {
     #[test]
     fn per_namespace_target_and_drop_override_global() {
         use crate::mapping::NamespaceMapping;
-        use ahash::{HashMap, HashMapExt};
+        use foldhash::{HashMap, HashMapExt};
         let mut namespaces = HashMap::new();
         namespaces.insert(
             "analytics".to_string(),
@@ -2473,7 +2082,7 @@ mod tests {
 
     #[test]
     fn with_drop_strategy_overrides_global_default() {
-        use ahash::{HashMap, HashMapExt};
+        use foldhash::{HashMap, HashMapExt};
         let cfg = DdlConfig {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Retain,
@@ -2537,38 +2146,6 @@ mod tests {
     }
 
     #[test]
-    fn snowflake_mapping_rejects_missing_and_duplicate_columns() {
-        let descriptor = desc(
-            "records",
-            vec![
-                att(1, "id", INT4OID, true, None),
-                att(2, "value", TEXTOID, false, None),
-            ],
-            Some(vec![1]),
-        );
-        let columns = snowflake_columns(&descriptor, &ColumnRules::default()).unwrap();
-        assert_eq!(columns.len(), 2);
-        let mut mapping = TableMapping {
-            tees: Vec::new(),
-            target: TableTarget::new("DB", "records"),
-            columns,
-        };
-        validate_complete_snowflake_mapping(&descriptor, &mapping).unwrap();
-        mapping.columns.pop();
-        assert!(validate_complete_snowflake_mapping(&descriptor, &mapping).is_err());
-
-        let duplicate = desc(
-            "records",
-            vec![
-                att(1, "ID", INT4OID, true, None),
-                att(2, "id", TEXTOID, false, None),
-            ],
-            Some(vec![1]),
-        );
-        assert!(snowflake_columns(&duplicate, &ColumnRules::default()).is_err());
-    }
-
-    #[test]
     fn pattern_entry_decides_scope_and_destination() {
         use crate::table_rules::{TableRule, TableRulesBuilder};
         let mut b = TableRulesBuilder::new();
@@ -2614,7 +2191,7 @@ mod tests {
             runtime_config_schema: Some("walshadow".into()),
             target_database: "default".into(),
             source_database: "app".into(),
-            namespaces: ahash::HashMap::default(),
+            namespaces: foldhash::HashMap::default(),
             soft_delete: false,
             system: Arc::default(),
             rules: Arc::new(rules),
@@ -2742,8 +2319,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let sql = render_from_desc(&d, &dest("db", &d), &shape(false), &b.finish().0)
-            .expect("renderable");
+        let sql = render_from_desc(&d, &dest("db", &d), &shape(false), &b.finish().0);
         assert!(sql.contains("`order_id` Int32"), "{sql}");
         assert!(sql.contains("`net_amount` Decimal(38, 9)"), "{sql}");
         assert!(sql.ends_with("ORDER BY (`order_id`)"), "{sql}");
@@ -2763,8 +2339,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let sql = render_from_desc(&d, &dest("db", &d), &shape(false), &b.finish().0)
-            .expect("renderable");
+        let sql = render_from_desc(&d, &dest("db", &d), &shape(false), &b.finish().0);
         assert!(sql.ends_with("ORDER BY (`_lsn`)"), "{sql}");
     }
 
@@ -2785,7 +2360,7 @@ mod tests {
             TSVECTOROID,
             &short_varlena(&[0x01, 0x20, 0x00]),
         )));
-        let resolved = type_bridge::map(&labels, false).unwrap();
+        let resolved = type_bridge::map(&labels, false);
         assert_eq!(
             add_column_clause("labels", &resolved),
             "ADD COLUMN IF NOT EXISTS `labels` String"
@@ -2800,8 +2375,7 @@ mod tests {
             &dest("default", &d),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.contains("`labels` String,"), "{sql}");
         assert!(!sql.contains("DEFAULT"), "{sql}");
     }
@@ -2814,11 +2388,52 @@ mod tests {
         labels.type_byval = false;
         labels.type_len = -1;
         labels.type_storage = 'x';
-        let resolved = type_bridge::map(&labels, false).unwrap();
+        let resolved = type_bridge::map(&labels, false);
         assert_eq!(
             add_column_clause("labels", &resolved),
             r#"ADD COLUMN IF NOT EXISTS `labels` String DEFAULT '{"a": 1}'"#
         );
+    }
+
+    /// Tier-3 fast default renders through shadow; no oracle or a failed
+    /// render leaves raw default in place
+    #[tokio::test(flavor = "current_thread")]
+    async fn disk_default_resolves_through_oracle() {
+        use crate::decode::heap_decoder::{raw_missing_array, short_varlena};
+        use crate::ops::bridge::{self, Bridge};
+        const TSVECTOROID: u32 = 3614;
+        let mut native = vec![0, 1, 1, 5];
+        native.extend_from_slice(b"value");
+        native.push(6);
+        native.extend_from_slice(b"String");
+        native.push(3);
+        native.extend_from_slice(b"'a'");
+        let (_tmp, path) = bridge::tests::spawn_worker(vec![
+            Some(bridge::tests::hello_body(
+                bridge::PROTO_VERSION,
+                bridge::PROJECTION_VERSION,
+            )),
+            Some(native),
+            Some(bridge::tests::remote_body("no typoutput")),
+        ]);
+        let oracle = Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap()));
+        let mut tsv = att(2, "tsv", TSVECTOROID, false, None);
+        tsv.type_byval = false;
+        tsv.type_len = -1;
+        tsv.type_storage = 'x';
+        tsv.missing_default = Some(MissingDefault::Raw(raw_missing_array(
+            TSVECTOROID,
+            &short_varlena(b"\x01\x00\x00\x00"),
+        )));
+        let unresolved = resolve_disk_default(None, 5, &tsv).await;
+        assert!(matches!(unresolved, Cow::Borrowed(_)));
+        let rendered = resolve_disk_default(Some(&oracle), 5, &tsv).await;
+        assert_eq!(
+            rendered.missing_default,
+            Some(MissingDefault::Text("'a'".into()))
+        );
+        let refused = resolve_disk_default(Some(&oracle), 5, &tsv).await;
+        assert!(matches!(refused, Cow::Borrowed(_)));
     }
 
     #[test]
@@ -2836,8 +2451,7 @@ mod tests {
             &dest("default", &d),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.contains("CREATE TABLE IF NOT EXISTS `default`.`orders`"));
         assert!(sql.contains("`id` Int32"));
         assert!(sql.contains("`body` Nullable(String)"));
@@ -2868,8 +2482,7 @@ mod tests {
             &dest("default", &d),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.ends_with("ORDER BY (`id`)"), "{sql}");
         assert!(!sql.contains("ORDER BY _lsn"), "{sql}");
     }
@@ -2890,8 +2503,7 @@ mod tests {
             &dest("default", &d),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.contains("`v` Nullable(String)"), "{sql}");
         assert!(
             sql.ends_with(
@@ -2949,8 +2561,7 @@ mod tests {
             &dest("default", &d),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.contains("`a` Int32"), "{sql}");
         assert!(sql.contains("`b` Int32"), "{sql}");
         assert!(!sql.contains("`a` Nullable"), "{sql}");
@@ -2974,8 +2585,7 @@ mod tests {
             &dest("default", &d),
             &shape(true),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         // Column always present; soft_delete only drops it from the engine
         assert!(sql.contains("`_is_deleted` Bool"));
         assert!(sql.contains("ENGINE = ReplacingMergeTree(`_lsn`)"));
@@ -2998,7 +2608,7 @@ mod tests {
                 engine: Some(engine),
                 ..shape(false)
             };
-            render_from_desc(&d, &dest("default", &d), &shape, &ColumnRules::default()).unwrap()
+            render_from_desc(&d, &dest("default", &d), &shape, &ColumnRules::default())
         };
         let sql = render("CoalescingMergeTree");
         assert!(
@@ -3027,8 +2637,7 @@ mod tests {
             &dest("default", &d),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.ends_with("ORDER BY (`_lsn`)"));
     }
 
@@ -3053,8 +2662,7 @@ mod tests {
             &dest("default", &d),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(!sql.contains("`key` Nullable"), "{sql}");
         assert!(!sql.contains("`tenant` Nullable"), "{sql}");
         assert!(sql.contains("`body` Nullable(String)"), "{sql}");
@@ -3074,8 +2682,7 @@ mod tests {
             &dest("default", &d),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.ends_with("ORDER BY (`_lsn`)"), "{sql}");
     }
 
@@ -3084,8 +2691,7 @@ mod tests {
         let mut a = att(1, "ship_at", TIMESTAMPTZOID, false, None);
         a.typmod = 3;
         let d = desc("t", vec![a], None);
-        let sql =
-            render_from_desc(&d, &dest("db", &d), &shape(false), &ColumnRules::default()).unwrap();
+        let sql = render_from_desc(&d, &dest("db", &d), &shape(false), &ColumnRules::default());
         assert!(
             sql.contains("`ship_at` Nullable(DateTime64(3, 'UTC'))"),
             "{sql}"
@@ -3171,8 +2777,7 @@ mod tests {
                 partition_by: None,
             },
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.contains("`_peerdb_version` UInt64"), "{sql}");
         assert!(
             sql.contains("`_peerdb_synced_at` DateTime64(6, 'UTC')"),
@@ -3207,8 +2812,7 @@ mod tests {
                 partition_by: None,
             },
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(!sql.contains("_is_deleted"), "{sql}");
         assert!(sql.contains("ENGINE = ReplacingMergeTree(`_lsn`)"), "{sql}");
         assert!(sql.ends_with("ORDER BY (`_lsn`)"), "{sql}");
@@ -3237,8 +2841,7 @@ mod tests {
                 partition_by: None,
             },
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(sql.ends_with("ORDER BY (`tenant`, `id`)"), "{sql}");
     }
 
@@ -3265,8 +2868,7 @@ mod tests {
                     partition_by: None,
                 },
                 &ColumnRules::default(),
-            )
-            .unwrap();
+            );
             assert!(sql.ends_with("ORDER BY (`id`)"), "{keys:?}: {sql}");
         }
     }
@@ -3296,7 +2898,6 @@ mod tests {
                 },
                 &ColumnRules::default(),
             )
-            .unwrap()
         };
         let sql = mk(&["tenant".to_string()]);
         assert!(
@@ -3363,15 +2964,6 @@ mod tests {
             DropTableStrategy::Warn
         );
         assert!("bogus".parse::<DropTableStrategy>().is_err());
-    }
-
-    #[test]
-    fn render_create_table_skips_when_type_unbridged() {
-        // type_bridge falls back to String for unknown OIDs today, so
-        // this never hits None; revisit if the bridge grows strictness
-        let d = desc("t", vec![att(1, "id", 99999, true, None)], None);
-        let sql = render_from_desc(&d, &dest("db", &d), &shape(false), &ColumnRules::default());
-        assert!(sql.is_some(), "fallback path keeps the CREATE renderable");
     }
 
     #[test]
@@ -3474,7 +3066,7 @@ mod tests {
         );
     }
 
-    fn orders_mapping() -> (RelName, ahash::HashMap<RelName, TableMapping>) {
+    fn orders_mapping() -> (RelName, foldhash::HashMap<RelName, TableMapping>) {
         let rel = RelName::new("public", "orders");
         let map = [(
             rel.clone(),
@@ -3498,7 +3090,7 @@ mod tests {
     async fn mapping_snapshot_returns_pinned_table() {
         let (rel, map) = orders_mapping();
         let handle = crate::mapping::mapping_handle(map);
-        let target = handle.with(|m| m.get(&rel).map(|t| t.target.clone())).await;
+        let target = handle.with(|m| m.get(&rel).map(|t| t.target.clone()));
         assert_eq!(target, Some(TableTarget::new("default", "orders")));
     }
 
@@ -3506,11 +3098,10 @@ mod tests {
     async fn republish_mid_alter_fails_instead_of_panicking() {
         let (rel, map) = orders_mapping();
         let handle = crate::mapping::mapping_handle(map);
-        let at = handle.snapshot().await;
-        ensure_unmoved(&handle, &rel, &at).await.unwrap();
-        handle.publish(Arc::new(ahash::HashMap::default())).await;
+        let at = handle.snapshot();
+        ensure_unmoved(&handle, &rel, &at).unwrap();
+        handle.publish(Arc::new(foldhash::HashMap::default())).await;
         let err = ensure_unmoved(&handle, &rel, &at)
-            .await
             .expect_err("republish invalidates the resolved target");
         assert!(matches!(err, EmitterError::Config(_)), "{err}");
     }
@@ -3519,8 +3110,8 @@ mod tests {
     async fn prediction_ignores_a_republish_under_the_frozen_version() {
         let (rel, map) = orders_mapping();
         let handle = crate::mapping::mapping_handle(map);
-        let frozen = handle.snapshot().await;
-        handle.publish(Arc::new(ahash::HashMap::default())).await;
+        let frozen = handle.snapshot();
+        handle.publish(Arc::new(foldhash::HashMap::default())).await;
         let cfg = DdlConfig {
             instances: Default::default(),
             drop_table_strategy: DropTableStrategy::Drop,
@@ -3531,7 +3122,7 @@ mod tests {
             runtime_config_schema: None,
             target_database: "default".into(),
             source_database: "app".into(),
-            namespaces: ahash::HashMap::default(),
+            namespaces: foldhash::HashMap::default(),
             soft_delete: false,
             system: Arc::default(),
             rules: Arc::default(),
@@ -3542,16 +3133,14 @@ mod tests {
             rel_name: rel.clone(),
             partition: None,
         };
-        let predicted = predict_route_effect(&cfg, &frozen, &dropped, false).unwrap();
+        let predicted = predict_route_effect(&cfg, &frozen, &dropped, false);
         assert!(
             matches!(predicted, Some((r, None)) if r == rel),
             "frozen version still maps the rel"
         );
-        let live = handle.snapshot().await;
+        let live = handle.snapshot();
         assert!(
-            predict_route_effect(&cfg, &live, &dropped, false)
-                .unwrap()
-                .is_none(),
+            predict_route_effect(&cfg, &live, &dropped, false).is_none(),
             "live handle moved on"
         );
     }
@@ -3570,7 +3159,7 @@ mod tests {
             runtime_config_schema: None,
             target_database: "default".into(),
             source_database: "app".into(),
-            namespaces: ahash::HashMap::default(),
+            namespaces: foldhash::HashMap::default(),
             soft_delete: false,
             system: Arc::default(),
             rules: Arc::default(),
@@ -3584,23 +3173,17 @@ mod tests {
             )),
         };
         let empty = MappingSnapshot::default();
-        let predicted = predict_route_effect(&cfg, &empty, &added, false).unwrap();
+        let predicted = predict_route_effect(&cfg, &empty, &added, false);
         assert!(
             matches!(&predicted, Some((r, Some(m))) if &*r.name == "fresh" && m.target.table == "public_fresh"),
             "{predicted:?}"
         );
         assert!(
-            predict_route_effect(&cfg, &empty, &added, true)
-                .unwrap()
-                .is_none(),
+            predict_route_effect(&cfg, &empty, &added, true).is_none(),
             "operator opt-out wins"
         );
         cfg.replicate_all = false;
-        assert!(
-            predict_route_effect(&cfg, &empty, &added, false)
-                .unwrap()
-                .is_none()
-        );
+        assert!(predict_route_effect(&cfg, &empty, &added, false).is_none());
     }
 
     #[tokio::test]
@@ -3622,15 +3205,13 @@ mod tests {
             type_changes: vec![],
         };
         mutate_mapping_for_diff(&handle, &new, &diff, &[], &ColumnRules::default()).await;
-        let folded = handle
-            .with(|m| {
-                m.get(&RelName::new("public", "orders"))
-                    .unwrap()
-                    .columns
-                    .iter()
-                    .any(|c| c.src_attnum == 2 && c.target_name == "c")
-            })
-            .await;
+        let folded = handle.with(|m| {
+            m.get(&RelName::new("public", "orders"))
+                .unwrap()
+                .columns
+                .iter()
+                .any(|c| c.src_attnum == 2 && c.target_name == "c")
+        });
         assert!(folded);
 
         // Unmapped relation: early return
@@ -3772,8 +3353,7 @@ mod tests {
             partition_by: Some("intDiv(id, 1000)"),
             ..shape(false)
         };
-        let sql =
-            render_from_desc(&m, &dest("db", &m), &partitioned, &ColumnRules::default()).unwrap();
+        let sql = render_from_desc(&m, &dest("db", &m), &partitioned, &ColumnRules::default());
         assert!(sql.contains("`_leaf_oid` UInt32"), "{sql}");
         assert!(
             sql.contains("\nPARTITION BY intDiv(id, 1000)\nORDER BY (`id`, `region`)"),
@@ -3786,7 +3366,7 @@ mod tests {
             }),
             ..partitioned
         };
-        let sql = render_from_desc(&m, &dest("db", &m), &off, &ColumnRules::default()).unwrap();
+        let sql = render_from_desc(&m, &dest("db", &m), &off, &ColumnRules::default());
         assert!(!sql.contains("_leaf_oid"), "{sql}");
         let plain = desc("t", vec![att(1, "id", INT4OID, true, None)], Some(vec![1]));
         let sql = render_from_desc(
@@ -3794,8 +3374,7 @@ mod tests {
             &dest("db", &plain),
             &shape(false),
             &ColumnRules::default(),
-        )
-        .unwrap();
+        );
         assert!(
             !sql.contains("_leaf_oid"),
             "only partitioned tables carry it: {sql}"
@@ -3810,7 +3389,7 @@ mod tests {
                 order_by,
                 ..shape(false)
             };
-            render_from_desc(&m, &dest("db", &m), &shape, &ColumnRules::default()).unwrap()
+            render_from_desc(&m, &dest("db", &m), &shape, &ColumnRules::default())
         };
         let sql = render(&["_leaf_oid".to_owned(), "id".to_owned(), "region".to_owned()]);
         assert!(
@@ -3838,7 +3417,7 @@ mod tests {
             runtime_config_schema: None,
             target_database: "default".into(),
             source_database: "app".into(),
-            namespaces: ahash::HashMap::default(),
+            namespaces: foldhash::HashMap::default(),
             soft_delete: false,
             system: Arc::default(),
             rules: Arc::default(),
@@ -3852,29 +3431,17 @@ mod tests {
         let added = SchemaEvent::Added {
             desc: Arc::new(leaf.clone()),
         };
-        assert!(
-            predict_route_effect(&cfg, &empty, &added, false)
-                .unwrap()
-                .is_none()
-        );
+        assert!(predict_route_effect(&cfg, &empty, &added, false).is_none());
         let root = SchemaEvent::Added {
             desc: Arc::new(m.clone()),
         };
-        assert!(
-            predict_route_effect(&cfg, &empty, &root, false)
-                .unwrap()
-                .is_some()
-        );
+        assert!(predict_route_effect(&cfg, &empty, &root, false).is_some());
         let attach = SchemaEvent::Changed {
             old: standalone.clone(),
             new: Arc::new(leaf.clone()),
             diff: SchemaDiff::default(),
         };
-        assert!(
-            predict_route_effect(&cfg, &empty, &attach, false)
-                .unwrap()
-                .is_none()
-        );
+        assert!(predict_route_effect(&cfg, &empty, &attach, false).is_none());
         let own = DdlConfig {
             rules: Arc::new(rules_with(
                 "m_eu",
@@ -3891,9 +3458,7 @@ mod tests {
             diff: SchemaDiff::default(),
         };
         assert!(
-            predict_route_effect(&own, &empty, &altered, false)
-                .unwrap()
-                .is_none(),
+            predict_route_effect(&own, &empty, &altered, false).is_none(),
             "unmapped partition with its own destination"
         );
         let detach = SchemaEvent::Changed {
@@ -3901,15 +3466,213 @@ mod tests {
             new: standalone,
             diff: SchemaDiff::default(),
         };
-        let predicted = predict_route_effect(&cfg, &empty, &detach, false).unwrap();
+        let predicted = predict_route_effect(&cfg, &empty, &detach, false);
         assert!(
             matches!(&predicted, Some((r, Some(_))) if &*r.name == "m_eu"),
             "{predicted:?}"
         );
-        assert!(
-            predict_route_effect(&cfg, &empty, &detach, true)
-                .unwrap()
-                .is_none()
+        assert!(predict_route_effect(&cfg, &empty, &detach, true).is_none());
+    }
+
+    fn base_cfg() -> DdlConfig {
+        DdlConfig {
+            instances: Default::default(),
+            drop_table_strategy: DropTableStrategy::Warn,
+            detach_strategy: DropTableStrategy::Retain,
+            auto_create_namespaces: HashSet::new(),
+            replicate_all: false,
+            auto_create_name_all: None,
+            runtime_config_schema: None,
+            target_database: "default".into(),
+            source_database: "app".into(),
+            namespaces: foldhash::HashMap::default(),
+            soft_delete: false,
+            system: Arc::default(),
+            rules: Arc::default(),
+            column_rules: Arc::default(),
+        }
+    }
+
+    /// Applicator whose connection refuses every dial, so a path that
+    /// reaches ClickHouse fails the test
+    fn offline(cfg: DdlConfig, map: foldhash::HashMap<RelName, TableMapping>) -> DdlApplicator {
+        let emitter = EmitterConfig {
+            conn: crate::emit::ch_emitter::InstanceConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            },
+            retry: crate::emit::ch_emitter::RetryConfig {
+                max_attempts: 0,
+                ..Default::default()
+            },
+            ..EmitterConfig::default()
+        };
+        DdlApplicator {
+            client: Some(ChConn::deferred(DestEmitter::new(Arc::new(emitter), None))),
+            snowflake: None,
+            config: cfg,
+            config_rx: watch::channel(Arc::new(ResolvedConfig::default())).1,
+            mapping: crate::mapping::mapping_handle(map),
+            resolver: None,
+            oracle: None,
+            ensured_databases: HashMap::default(),
+            reserved: None,
+            truncated: None,
+            stats: DdlStats::default(),
+        }
+    }
+
+    const STAMP: Stamp = Stamp {
+        lsn: 0x500,
+        xid: 7,
+        commit_ts: 0,
+    };
+
+    #[tokio::test]
+    async fn warn_strategy_retains_destination_on_drop() {
+        let (rel, map) = orders_mapping();
+        let mut app = offline(base_cfg(), map);
+        let dropped = SchemaEvent::Dropped {
+            oid: 16400,
+            rel_name: rel.clone(),
+            partition: None,
+        };
+        app.apply_at(&dropped, None, STAMP).await.unwrap();
+        assert_eq!((app.stats.skipped, app.stats.drops_applied), (1, 0));
+        assert!(app.mapping_for(&rel).is_some(), "mapping kept");
+    }
+
+    /// Pre-declared renames and unmapped retypes leave ClickHouse alone and
+    /// fold into the mapping
+    #[tokio::test]
+    async fn noop_alters_fold_without_touching_clickhouse() {
+        let (rel, mut map) = orders_mapping();
+        map.get_mut(&rel).unwrap().columns.push(ColumnMapping {
+            src_attnum: 2,
+            target_name: "label".into(),
+            target_type: "Nullable(String)".into(),
+            type_pinned: false,
+        });
+        let mut app = offline(base_cfg(), map);
+        let attrs = |name: &str, unmapped_oid| {
+            vec![
+                att(1, "id", INT4OID, true, None),
+                att(2, name, TEXTOID, false, None),
+                att(3, "extra", unmapped_oid, false, None),
+            ]
+        };
+        let old = desc("orders", attrs("title", INT4OID), Some(vec![1]));
+        let new = desc("orders", attrs("label", TEXTOID), Some(vec![1]));
+        let diff = SchemaDiff {
+            added_columns: vec![],
+            dropped_columns: vec![],
+            renamed_columns: vec![(2, "title".into(), "label".into())],
+            type_changes: vec![(old.attributes[2].clone(), new.attributes[2].clone())],
+        };
+        let changed = SchemaEvent::Changed {
+            old: Arc::new(old),
+            new: Arc::new(new),
+            diff,
+        };
+        app.apply_at(&changed, None, STAMP).await.unwrap();
+        assert_eq!(app.stats.alters_applied, 0);
+        let names: Vec<String> = app
+            .mapping_for(&rel)
+            .unwrap()
+            .columns
+            .iter()
+            .map(|c| c.target_name.clone())
+            .collect();
+        assert_eq!(names, ["id", "label"]);
+    }
+
+    #[tokio::test]
+    async fn excluded_partition_changes_skip_and_unmapped_root_loads_nothing() {
+        let (_, leaf) = partition_pair();
+        let excluded = rules_with(
+            "m_eu",
+            TableRule {
+                replicate: Some(false),
+                ..TableRule::default()
+            },
         );
+        let cfg = DdlConfig {
+            rules: Arc::new(excluded),
+            ..base_cfg()
+        };
+        let mut app = offline(cfg, foldhash::HashMap::default());
+        let leaf = Arc::new(leaf);
+        let altered = SchemaEvent::Changed {
+            old: leaf.clone(),
+            new: leaf.clone(),
+            diff: SchemaDiff::default(),
+        };
+        app.apply_at(&altered, None, STAMP).await.unwrap();
+        assert_eq!(app.stats.skipped, 1);
+        let mut app = offline(base_cfg(), foldhash::HashMap::default());
+        assert_eq!(app.partition_load(&leaf), InitialLoadMode::None);
+        let ghost = Arc::new(desc("ghost", vec![att(1, "id", INT4OID, true, None)], None));
+        let unmapped = SchemaEvent::Changed {
+            old: ghost.clone(),
+            new: ghost.clone(),
+            diff: SchemaDiff::default(),
+        };
+        app.apply_at(&unmapped, None, STAMP).await.unwrap();
+        assert_eq!(
+            app.stats.skipped, 1,
+            "unmapped relation has nothing to alter"
+        );
+        app.truncate(&ghost, STAMP).await.unwrap();
+    }
+
+    /// Detach drops the stale leaf mapping before re-deriving the leaf as
+    /// its own relation
+    #[tokio::test]
+    async fn detached_partition_forgets_its_stale_mapping() {
+        let (_, leaf) = partition_pair();
+        let stale = TableMapping {
+            target: TableTarget::new("default", "m_eu"),
+            columns: Vec::new(),
+            tees: Vec::new(),
+        };
+        let map = [(leaf.rel_name.clone(), stale)].into_iter().collect();
+        let mut app = offline(base_cfg(), map);
+        let standalone = RelDescriptor {
+            ancestors: Vec::new(),
+            ..leaf.clone()
+        };
+        let detach = SchemaEvent::Changed {
+            old: Arc::new(leaf.clone()),
+            new: Arc::new(standalone),
+            diff: SchemaDiff::default(),
+        };
+        app.apply_at(&detach, None, STAMP).await.unwrap();
+        assert!(app.mapping_for(&leaf.rel_name).is_none());
+        assert_eq!(app.stats.creates_applied, 0);
+    }
+
+    /// A partition sharing the record of its root's full truncate adds no
+    /// delete markers
+    #[tokio::test]
+    async fn partition_truncate_folds_into_root_truncate() {
+        let (m, leaf) = partition_pair();
+        let target = TableTarget::new("default", "m");
+        let mapping = TableMapping {
+            target: target.clone(),
+            columns: Vec::new(),
+            tees: Vec::new(),
+        };
+        let map = [(m.rel_name.clone(), mapping)].into_iter().collect();
+        let mut app = offline(base_cfg(), map);
+        app.truncated = Some((STAMP.lsn, target));
+        app.truncate(&leaf, STAMP).await.unwrap();
+        assert_eq!(app.stats.alters_applied, 0);
     }
 }
+
+// k16 fork: Snowflake DDL and tenant destination scopes (see FORK.md)
+#[path = "../snowflake/ext/emit/ch_ddl.rs"]
+mod snowflake;
+#[path = "../tenant/ext/emit/ch_ddl.rs"]
+mod tenant;

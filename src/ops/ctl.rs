@@ -44,27 +44,10 @@ impl Cli {
     pub fn into_parts(self) -> Result<(PathBuf, Command)> {
         let mut command = self.command.into_command()?;
         if let Some(id) = self.tenant {
-            command = scope_to_tenant(command, &id);
+            command = tenant::scope_to_tenant(command, &id);
         }
         Ok((self.socket, command))
     }
-}
-
-/// Read verbs carry `tenant = "<id>"`; config writes nest under
-/// `[tenant.<id>]` so they land in that tenant's view
-fn scope_to_tenant(mut command: Command, id: &str) -> Command {
-    match command.verb.as_str() {
-        "apply" | "unset" if !command.reads_stdin => {
-            let mut tenant = Table::new();
-            tenant.insert(id.into(), Value::Table(std::mem::take(&mut command.body)));
-            command.body.insert("tenant".into(), Value::Table(tenant));
-        }
-        "tables" | "columns" | "schemas" => {
-            command.body.insert("tenant".into(), id.into());
-        }
-        _ => {}
-    }
-    command
 }
 
 #[derive(Debug, Subcommand)]
@@ -95,24 +78,17 @@ enum CtlCommand {
         database: Option<String>,
     },
     /// Start replicating one table
+    ///
+    /// A table in another database belongs to that database's tenant: name it
+    /// with `--tenant`
     Add {
         schema: String,
         table: String,
         #[arg(long, value_enum)]
         initial_load: Option<InitialLoad>,
-        /// Nest under `[database.<dbname>]` to name another source database
-        /// Defaults to `[source] dbname`
-        #[arg(long)]
-        database: Option<String>,
     },
     /// Stop replicating one table, retain ClickHouse table
-    Remove {
-        schema: String,
-        table: String,
-        /// Name another source database, see `add --database`
-        #[arg(long)]
-        database: Option<String>,
-    },
+    Remove { schema: String, table: String },
     /// Freeze WAL consumption
     Pause,
     /// Resume WAL consumption
@@ -130,53 +106,9 @@ enum CtlCommand {
     Unset,
     /// Manage tenants: client databases sharing this daemon's slot
     #[command(subcommand)]
-    Tenant(TenantCommand),
+    Tenant(tenant::TenantCommand),
     #[command(external_subcommand)]
     External(Vec<String>),
-}
-
-#[derive(Debug, Subcommand)]
-enum TenantCommand {
-    /// Every tenant with its database, phase and lag
-    List,
-    /// One tenant's declaration, passwords masked
-    Show { id: String },
-    /// Declare a tenant; it attaches, loads its tables and then streams.
-    /// The spec holds the tenant's sections (`[snowflake]`, `[stream]`,
-    /// `[table.*]`, …) as in a single-database config
-    Add {
-        id: String,
-        #[arg(long)]
-        dbname: String,
-        /// Spec file; `-` reads stdin
-        #[arg(long)]
-        spec: Option<PathBuf>,
-        #[arg(long, value_enum)]
-        initial_load: Option<InitialLoad>,
-        /// Accept a re-attach with fresh initial loads, when replacing a
-        /// tenant changes what it was built with
-        #[arg(long)]
-        acknowledge_resync: bool,
-    },
-    /// Replace a tenant's spec. Credentials, role, warehouse and table rules
-    /// apply live; a new database or destination identity re-attaches it.
-    /// Other changes that re-attach it need `--acknowledge-resync`
-    Update {
-        id: String,
-        #[arg(long)]
-        dbname: Option<String>,
-        #[arg(long)]
-        spec: Option<PathBuf>,
-        /// Accept a re-attach with fresh initial loads
-        #[arg(long)]
-        acknowledge_resync: bool,
-    },
-    /// Stop and forget a tenant; its destination data stays
-    Remove { id: String },
-    /// Stop a tenant without forgetting it; it holds no WAL while detached
-    Detach { id: String },
-    /// Re-attach a detached tenant, reloading every table
-    Attach { id: String },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -235,27 +167,16 @@ impl CtlCommand {
                 schema,
                 table,
                 initial_load,
-                database,
             } => {
                 let mut block = pair("replicate", true.into());
                 if let Some(mode) = initial_load {
                     block.insert("initial_load".into(), mode.as_str().into());
                 }
-                Ok(sugar(
-                    "apply",
-                    table_block(database.as_deref(), &schema, &table, block),
-                ))
+                Ok(sugar("apply", table_block(&schema, &table, block)))
             }
-            Self::Remove {
-                schema,
-                table,
-                database,
-            } => {
+            Self::Remove { schema, table } => {
                 let block = pair("replicate", false.into());
-                Ok(sugar(
-                    "apply",
-                    table_block(database.as_deref(), &schema, &table, block),
-                ))
+                Ok(sugar("apply", table_block(&schema, &table, block)))
             }
             Self::Source { url } => Ok(sugar(
                 "apply",
@@ -271,73 +192,6 @@ impl CtlCommand {
             }
         }
     }
-}
-
-impl TenantCommand {
-    fn into_command(self) -> Result<Command> {
-        let id_body = |id: String| pair("id", id.into());
-        match self {
-            Self::List => Ok(sugar("tenants", Table::new())),
-            Self::Show { id } => Ok(sugar("tenant-show", id_body(id))),
-            Self::Remove { id } => Ok(sugar("tenant-remove", id_body(id))),
-            Self::Detach { id } => {
-                let mut body = id_body(id);
-                body.insert("state".into(), "detached".into());
-                Ok(sugar("tenant-state", body))
-            }
-            Self::Attach { id } => {
-                let mut body = id_body(id);
-                body.insert("state".into(), "active".into());
-                Ok(sugar("tenant-state", body))
-            }
-            Self::Add {
-                id,
-                dbname,
-                spec,
-                initial_load,
-                acknowledge_resync,
-            } => {
-                let mut body = read_spec(spec.as_deref())?;
-                body.insert("dbname".into(), dbname.into());
-                if let Some(mode) = initial_load {
-                    body.insert("initial_load".into(), mode.as_str().into());
-                }
-                Ok(sugar(
-                    "tenant-put",
-                    acked(tenant_block(&id, body), acknowledge_resync),
-                ))
-            }
-            Self::Update {
-                id,
-                dbname,
-                spec,
-                acknowledge_resync,
-            } => {
-                let mut body = read_spec(spec.as_deref())?;
-                match dbname {
-                    Some(db) => {
-                        body.insert("dbname".into(), db.into());
-                    }
-                    None if !body.contains_key("dbname") => anyhow::bail!(
-                        "update replaces the whole spec: pass --dbname or put dbname in the spec"
-                    ),
-                    None => {}
-                }
-                Ok(sugar(
-                    "tenant-put",
-                    acked(tenant_block(&id, body), acknowledge_resync),
-                ))
-            }
-        }
-    }
-}
-
-/// A `tenant-put` body, with the acknowledgement of a resync when given
-fn acked(mut body: Table, acknowledge_resync: bool) -> Table {
-    if acknowledge_resync {
-        body.insert("acknowledge_resync".into(), true.into());
-    }
-    body
 }
 
 /// A spec is the tenant's sections as TOML, from a file or stdin (`-`)
@@ -391,60 +245,9 @@ pub fn render(verb: &str, payload: &str) -> String {
             })
             .unwrap_or_else(|| payload.into()),
         "columns" => render_columns(&root).unwrap_or_else(|| payload.into()),
-        "tenants" => render_tenants(&root).unwrap_or_else(|| payload.into()),
+        "tenants" => tenant::render_tenants(&root).unwrap_or_else(|| payload.into()),
         _ => payload.into(),
     }
-}
-
-fn render_tenants(root: &Table) -> Option<String> {
-    let rows = root.get("tenants")?.as_array()?;
-    let cells: Vec<[String; 6]> = rows
-        .iter()
-        .filter_map(Value::as_table)
-        .map(|t| {
-            let num = |k: &str| {
-                t.get(k)
-                    .and_then(Value::as_integer)
-                    .map_or(String::new(), |n| n.to_string())
-            };
-            [
-                str_of(t, "id"),
-                str_of(t, "dbname"),
-                str_of(t, "desired"),
-                str_of(t, "phase"),
-                num("lag_bytes"),
-                str_of(t, "ack_lsn"),
-            ]
-        })
-        .collect();
-    let header = [
-        "TENANT",
-        "DATABASE",
-        "DESIRED",
-        "PHASE",
-        "LAG_BYTES",
-        "ACK_LSN",
-    ];
-    let mut widths = header.map(str::len);
-    for row in &cells {
-        for (w, c) in widths.iter_mut().zip(row) {
-            *w = (*w).max(c.len());
-        }
-    }
-    let line = |cols: [&str; 6]| {
-        cols.iter()
-            .zip(widths)
-            .map(|(c, w)| format!("{c:<w$}"))
-            .collect::<Vec<_>>()
-            .join("  ")
-            .trim_end()
-            .to_string()
-    };
-    let mut out = vec![line(header)];
-    for row in &cells {
-        out.push(line(row.each_ref().map(String::as_str)));
-    }
-    Some(out.join("\n"))
 }
 
 fn render_tables(root: &Table) -> Option<String> {
@@ -545,13 +348,9 @@ fn db_body(db: Option<&str>) -> Table {
     body
 }
 
-/// Keep database, schema, and table names as separate TOML keys
-fn table_block(db: Option<&str>, ns: &str, rel: &str, block: Table) -> Table {
-    let scoped = section("table", section(ns, pair(rel, Value::Table(block))));
-    let Some(db) = db else {
-        return scoped;
-    };
-    section("database", section(db, scoped))
+/// Keep schema and table names as separate TOML keys
+fn table_block(ns: &str, rel: &str, block: Table) -> Table {
+    section("table", section(ns, pair(rel, Value::Table(block))))
 }
 
 #[cfg(test)]
@@ -577,19 +376,17 @@ mod tests {
         );
     }
 
-    /// Nest entries under `[database.<dbname>]` to name another database
+    /// The daemon refuses `[database.<dbname>]` sections, so add and remove
+    /// can't write one; another database's tables go through `--tenant`
     #[test]
-    fn add_can_name_the_source_database() {
-        let c = cmd(&["add", "public", "users", "--database", "app"]);
-        assert_eq!(
-            toml::to_string(&c.body).unwrap(),
-            "[database.app.table.public.users]\nreplicate = true\n"
-        );
-        let c = cmd(&["remove", "public", "users", "--database", "app"]);
-        assert_eq!(
-            toml::to_string(&c.body).unwrap(),
-            "[database.app.table.public.users]\nreplicate = false\n"
-        );
+    fn add_and_remove_take_no_database() {
+        for verb in ["add", "remove"] {
+            let error = err(&[verb, "public", "users", "--database", "app"]);
+            assert!(
+                error.contains("unexpected argument '--database'"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -743,5 +540,23 @@ mod tests {
     fn unknown_payload_passes_through() {
         assert_eq!(render("status", "paused = false\n"), "paused = false\n");
         assert_eq!(render("tables", "not toml ["), "not toml [");
+        assert_eq!(render("schemas", "schemas = 3\n"), "schemas = 3\n");
+        assert_eq!(render("schemas", "schemas = [\"a\", \"b\"]\n"), "a\nb");
+    }
+
+    #[test]
+    fn initial_load_names_match_config_spelling() {
+        let names = [
+            InitialLoad::None,
+            InitialLoad::Copy,
+            InitialLoad::BaseBackup,
+            InitialLoad::ObjectStore,
+        ]
+        .map(InitialLoad::as_str);
+        assert_eq!(names, ["none", "copy", "base_backup", "object_store"]);
     }
 }
+
+// k16 fork: `ctl tenant` and tenant scoping (see FORK.md)
+#[path = "../tenant/ext/ops/ctl.rs"]
+mod tenant;

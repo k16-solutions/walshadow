@@ -41,7 +41,7 @@ Physical WAL carries every database of the cluster, and shadow replays all
 their catalogs, so one pump and one slot can serve many source databases.
 Each [tenant](../docs/tenants.md) owns a descriptor log, transaction buffer,
 catalog capture, bridge pool, pipeline and destination for one database. The
-[router](../src/source/tenant_router.rs) sends each record to the tenant
+[router](../src/tenant/router.rs) sends each record to the tenant
 whose database wrote it (block locators, truncate payloads, commit dbinfo,
 boundary database) and broadcasts records that name none; idle tenants get
 position heartbeats so their acks move. The session's resume floor is the
@@ -50,12 +50,14 @@ least tenant resume floor. Tenant wiring lives in
 
 ## Commit pipeline
 
-![Commit pipeline: bounded DecodeJob queue fans out to M workers, rows merge through one batcher, InsertBatch queue fans out to N inserters, and separate Register, Placed and Acked events advance a contiguous watermark](workers.svg)
+![Commit pipeline: reorder places rows inline, one batcher feeds a conversion pool and ClickHouse inserters, and acknowledgements advance a contiguous watermark](workers.svg)
 
 `BufferingDecoderSink` and `ReorderSink` share one record-queue worker
 `ReorderSink` plans each commit and places its rows onto the batcher in order
-`[ch].inserter_pool_size` sizes the inserter pool
-Each inserter owns a ClickHouse connection and can take any sealed batch
+Batcher seals per-table batches. A separate conversion pool resolves PostgreSQL
+types before inserters send complete Native blocks. Conversion concurrency
+matches oracle capacity; `[ch].inserter_pool_size` sizes the inserter pool
+Each inserter owns a ClickHouse connection and takes any ready batch
 
 Sequence numbers identify work slices, not necessarily whole transactions
 Only a commit's final slice publishes its LSN, after all earlier work finishes
@@ -80,7 +82,7 @@ acknowledgements
 
 Streaming wiring lives in [stream/](../src/bin/stream/), queue ownership
 in [queueing_record_sink.rs](../src/source/queueing_record_sink.rs), and pool
-assembly in [pipeline/mod.rs](../src/emit/pipeline/mod.rs)
+assembly in [pipeline/tail.rs](../src/emit/pipeline/tail.rs)
 
 ## Diagram sources
 

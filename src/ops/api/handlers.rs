@@ -18,7 +18,7 @@ use super::routes::Route;
 use super::{ApiState, RequestCtx, error_response};
 use crate::ops::redact::{json_to_toml, redact_toml, toml_to_json};
 use crate::ops::tenant_service::{Mutation, Outcome, Precondition, ServiceError, ServiceResult};
-use crate::tenants::{Desired, TenantDecl, TenantState, TenantsConfig, tenant_dir};
+use crate::tenant::{Desired, TenantDecl, TenantState, TenantsConfig, tenant_dir};
 
 type Reply = std::result::Result<Response, ApiError>;
 
@@ -253,7 +253,7 @@ fn outcome_json(out: &Outcome) -> Value {
         "tenant": out.tenant,
         "classification": out.change.label(),
         "reasons": match &out.change {
-            crate::tenants::Change::Rebind { reasons, .. } => reasons.clone(),
+            crate::tenant::Change::Rebind { reasons, .. } => reasons.clone(),
             _ => Vec::new(),
         },
         "etag": out.etag,
@@ -548,7 +548,7 @@ async fn jobs(State(st): State<ApiState>) -> Json<Value> {
 /// Where a tenant's destination is, without credentials
 fn destination_summary(decl: &TenantDecl, root: &toml::Table) -> Value {
     let eff = decl.effective_table(root);
-    match crate::destination::config::DestinationConfig::from_table(&eff) {
+    match crate::snowflake::config::DestinationConfig::from_table(&eff) {
         Ok(d) => match d.snowflake {
             Some(sf) => json!({
                 "kind": "snowflake",
@@ -557,7 +557,7 @@ fn destination_summary(decl: &TenantDecl, root: &toml::Table) -> Value {
             }),
             None => {
                 let scopes = crate::ch_emitter::EmitterConfig::from_table(&eff)
-                    .map(|cfg| crate::tenants::clickhouse_scopes(&cfg))
+                    .map(|cfg| crate::tenant::clickhouse_scopes(&cfg))
                     .unwrap_or_default();
                 json!({
                     "kind": "clickhouse",
@@ -857,7 +857,7 @@ async fn create(
         .and_then(Value::as_str)
         .ok_or_else(|| fail(&ctx, 400, "invalid_body", "the body needs an id"))?
         .to_string();
-    crate::tenants::validate_id(&id)
+    crate::tenant::validate_id(&id)
         .map_err(|e| fail(&ctx, 400, "invalid_id", format!("{e:#}")))?;
     let decl = decl_from_json(&ctx, &id, &body)?;
     let ask = Ask {
@@ -1046,10 +1046,10 @@ async fn delete_intent(
     let snap = st.ctx.metrics.snapshot().await;
     let view = tenant_json(&st, &decl, &root, &snap, false).await;
     let outbox =
-        crate::destination::config::DestinationConfig::from_table(&decl.effective_table(&root))
+        crate::snowflake::config::DestinationConfig::from_table(&decl.effective_table(&root))
             .ok()
             .and_then(|d| d.snowflake)
-            .is_some_and(|sf| sf.ack_after == crate::destination::config::AckAfter::Outbox);
+            .is_some_and(|sf| sf.ack_after == crate::snowflake::config::AckAfter::Outbox);
     let mut warnings = Vec::new();
     if outbox {
         warnings.push(

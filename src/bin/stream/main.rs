@@ -31,12 +31,9 @@ compile_error!(
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// Enable every callsite so coverage runs evaluate tracing field expressions
 #[cfg(test)]
-#[ctor::ctor(unsafe)]
-fn enable_tracing() {
-    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-}
+#[path = "../../../tests/common/tools.rs"]
+mod tools;
 
 mod api;
 mod archive;
@@ -50,8 +47,11 @@ mod shadow_proc;
 mod sinks;
 mod source_db;
 mod source_recovery;
-mod tenant;
 mod tracing_setup;
+
+// k16 fork: the tenant feature's half of the binary; see FORK.md
+#[path = "../../tenant/bin/stream/tenant.rs"]
+mod tenant;
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -63,7 +63,8 @@ use walshadow::boundary_hold::AttachSlot;
 use walshadow::metrics::MetricsRegistry;
 
 use crate::args::{
-    ApiDocsArgs, ApiKeyArgs, Args, InitArgs, cli_base, url_base, validate_transport_args,
+    ApiDocsArgs, ApiKeyArgs, Args, InitArgs, cli_base, url_base, validate_scratch_dir,
+    validate_transport_args,
 };
 use crate::runtime_cfg::spawn_shutdown_signals;
 use crate::session::run_session;
@@ -152,7 +153,7 @@ async fn run_ctl(socket: &Path, cmd: walshadow::ctl::Command) -> Result<()> {
     let doc = walshadow::control::encode_request(&cmd.verb, body)?;
     let mut stream = tokio::net::UnixStream::connect(socket)
         .await
-        .with_context(|| format!("connect control socket {}", socket.display()))?;
+        .context(format!("connect control socket {}", socket.display()))?;
     stream.write_all(doc.as_bytes()).await?;
     stream.flush().await?;
     stream.shutdown().await.ok();
@@ -181,14 +182,9 @@ async fn run(mut args: Args, crashes: Arc<walshadow::ops::crash::CrashStore>) ->
 
     args.url_base = url_base(&args)?;
     validate_transport_args(&args)?;
+    validate_scratch_dir(&args)?;
     let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-        .inspect_err(|e| {
-            tracing::warn!(
-                target: "walshadow::sighup",
-                error = %e,
-                "SIGHUP install failed",
-            );
-        })?;
+        .context("install SIGHUP")?;
     let shutdown = spawn_shutdown_signals()?;
 
     let metrics = MetricsRegistry::new();
@@ -229,11 +225,7 @@ async fn run(mut args: Args, crashes: Arc<walshadow::ops::crash::CrashStore>) ->
         let ctx = ctx
             .clone()
             .context("--control-socket requires --ch-config")?;
-        Some(
-            walshadow::control::serve(sock, ctx)
-                .await
-                .context("bind control socket")?,
-        )
+        Some(walshadow::control::serve(sock, ctx).context("bind control socket")?)
     } else {
         None
     };

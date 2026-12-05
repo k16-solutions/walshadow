@@ -19,8 +19,8 @@ use hmac::{Hmac, Mac};
 use toml::{Table, Value};
 
 use crate::control::{PublishError, PublishOpts, ReloadCause, ReloadTx, SharedCtx};
-use crate::ops::tenant_ctl::{mirror_registry, tenant_fragment_path};
-use crate::tenants::{
+use crate::tenant::ctl::{mirror_registry, tenant_fragment_path};
+use crate::tenant::{
     Change, Desired, Phase, RebindFence, Registry, Resource, TenantDecl, TenantState,
     TenantsConfig, classify_change, decls_from_rows, registry_ddl, tenant_dir, validate_id,
 };
@@ -320,7 +320,7 @@ impl TenantService {
         if let Some(next) = &next {
             crate::ch_emitter::merge_tables(&mut preview, next.to_fragment());
         }
-        crate::ops::tenant_ctl::validate_with(&preview, self.ctx.spill_dir.as_deref())
+        crate::tenant::ctl::validate_with(&preview, self.ctx.spill_dir.as_deref())
             .map_err(|e| ServiceError::new(422, "invalid_config", format!("{e:#}")))?;
         let change = match (&current, &next) {
             (_, None) => Change::Live,
@@ -892,7 +892,7 @@ async fn record_detaching(dir: &Path, m: &Mutation) -> ServiceResult<TenantState
             format!(
                 "could not record the detach in {}, so nothing changed and the tenant stays \
                  attached; retry: {e:#}",
-                dir.join(crate::tenants::STATE_FILE).display()
+                dir.join(crate::tenant::STATE_FILE).display()
             ),
         )
     };
@@ -1283,8 +1283,8 @@ mod tests {
         let decl = f.current("a").await;
         let fence = RebindFence::load(&dir).await.unwrap();
         assert!(matches!(
-            crate::tenants::boot_resume(&state, &decl, &root, fence.as_ref()).unwrap(),
-            crate::tenants::BootResume::Fresh(why) if why.contains("rebind-b")
+            crate::tenant::boot_resume(&state, &decl, &root, fence.as_ref()).unwrap(),
+            crate::tenant::BootResume::Fresh(why) if why.contains("rebind-b")
         ));
     }
 
@@ -1692,7 +1692,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
         f.register("a").await;
         // The mirror's temp path is a directory, so writing the mirror fails
         // while the config, which reads only `.toml` fragments, still loads
-        let mirror = crate::ops::tenant_ctl::registry_mirror_path(&f.svc.ctx.ch_config);
+        let mirror = crate::tenant::ctl::registry_mirror_path(&f.svc.ctx.ch_config);
         std::fs::create_dir(mirror.with_extension("tmp")).unwrap();
         let generation = f.svc.ctx.reloader.current().generation;
         let err = f
@@ -1846,7 +1846,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
         // And an attach's claim sees the alias as a's directory
         let root = f.root().await;
         let tenants = TenantsConfig::from_table(&root).unwrap().unwrap();
-        let reservations = crate::tenants::Reservations::default();
+        let reservations = crate::tenant::Reservations::default();
         reservations
             .claim(
                 "a",

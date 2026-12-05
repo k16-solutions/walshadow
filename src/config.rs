@@ -42,7 +42,7 @@ use crate::mapping::{
 use crate::runtime_config::{ConfigEvent, ConfigOverlay, TableRow};
 use crate::schema::{RelDescriptor, RelName, SchemaDiff};
 use crate::table_rules::{MatchKind, TableRule, TableRules, TableRulesBuilder};
-use ahash::{HashMap, HashSet};
+use foldhash::{HashMap, HashSet};
 
 #[derive(Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
@@ -140,21 +140,6 @@ impl SourceConn {
             sslmode: self.sslmode,
             tls: TlsParams::resolve(&walrus::config::Vars::default()),
         }
-    }
-
-    /// Standby endpoint for bulk reads, `None` when `[source]` names none
-    pub fn replica_pg_config(&self) -> Option<PgConfig> {
-        if self.replica_host.is_none() && self.replica_user.is_none() {
-            return None;
-        }
-        let mut cfg = self.to_pg_config();
-        if let Some(host) = &self.replica_host {
-            cfg.host = host.clone();
-        }
-        if let Some(user) = &self.replica_user {
-            cfg.user = user.clone();
-        }
-        Some(cfg)
     }
 
     /// Credential-free endpoint for logs, metrics labels, and `ctl status`
@@ -432,7 +417,7 @@ pub struct ConfigResolver {
     /// a sequence bumped on every change. A leaf lock, never taken under
     /// `inner`: reloads snapshot it first
     activation: std::sync::Mutex<(Activation, u64)>,
-    reserved: std::sync::OnceLock<Arc<crate::tenants::ChScopes>>,
+    reserved: std::sync::OnceLock<Arc<crate::tenant::ChScopes>>,
     /// Tests: refuse every reload, running the hook first
     #[cfg(any(test, feature = "test-support"))]
     refuse: std::sync::Mutex<Option<RefuseHook>>,
@@ -450,39 +435,6 @@ pub struct ResolverBoot {
     /// TOAST heaps shadow can replay. `None` outside shadow mode, which reads
     /// values from destination mirror
     pub shadow_toast: Option<ShadowHeld>,
-}
-
-/// While priming, nothing is in scope whatever the config says; once primed,
-/// the tables in scope at the tenant's start carry their initial load as
-/// opt-ins, persisted by the tenant so a restart resumes unfinished loads
-#[derive(Debug, Default, Clone)]
-pub struct Activation {
-    pub priming: bool,
-    pub opt_ins: HashMap<RelName, TableRow>,
-}
-
-impl Activation {
-    fn apply(&self, base: &mut EmitterConfig) {
-        if self.priming {
-            // Table rules scope relations too (`[table.*] replicate = true`),
-            // not only opt-ins: clear them all until the start scope publishes
-            base.replicate_all = false;
-            base.table_opt_ins.clear();
-            base.table_initial_loads.clear();
-            base.table_entries.clear();
-        }
-        for (rel, row) in &self.opt_ins {
-            let entry = base
-                .table_opt_ins
-                .entry(rel.clone())
-                .or_insert_with(|| row.clone());
-            // A table rule naming no initial load takes the start scope's,
-            // so `[tenant.<id>] initial_load` covers explicit tables too
-            if entry.initial_load.is_none() {
-                entry.initial_load.clone_from(&row.initial_load);
-            }
-        }
-    }
 }
 
 impl ConfigResolver {
@@ -535,15 +487,6 @@ impl ConfigResolver {
         (this, rx)
     }
 
-    /// Replace the activation layer; the next [`reload`](Self::reload) or
-    /// [`reload_from`](Self::reload_from) publishes it, whatever revision it
-    /// carries
-    pub fn set_activation(&self, activation: Activation) {
-        let mut held = self.activation.lock().unwrap();
-        held.0 = activation;
-        held.1 += 1;
-    }
-
     /// Tests: refuse every reload from now on, running `hook` as each one
     /// refuses; `None` stops refusing
     #[cfg(any(test, feature = "test-support"))]
@@ -574,72 +517,6 @@ impl ConfigResolver {
             .as_ref()
             .and_then(|a| a.generation)
     }
-
-    /// What `base` would resolve to under this resolver's overlay and CLI
-    /// layers, without publishing: lets a tenant decide its start scope from
-    /// the full config before any of it takes effect
-    pub async fn preview(&self, base: &EmitterConfig) -> ResolvedConfig {
-        let inner = self.inner.lock().await;
-        let prev = self.tx.borrow().column_rules.clone();
-        Self::resolve(base, &inner.overlay, &self.cli, &inner.opt_in, &prev).0
-    }
-
-    /// Serve tenant `id`: reloads see only its effective config
-    pub fn bind_tenant(&self, id: &str) {
-        let _ = self.tenant.set(id.to_string());
-    }
-
-    /// Bind before any mapping is published; seeded runtime rows obey the
-    /// same destination reservations as later WAL updates
-    pub fn reserve_destinations(
-        &self,
-        scopes: Arc<crate::tenants::ChScopes>,
-    ) -> Result<(), EmitterError> {
-        let _ = self.reserved.set(scopes);
-        self.check_destinations(&self.tx.borrow())
-    }
-
-    fn check_destinations(&self, resolved: &ResolvedConfig) -> Result<(), EmitterError> {
-        let Some(scopes) = self.reserved.get() else {
-            return Ok(());
-        };
-        // TOAST mirrors use each connection's default database even before
-        // any user relation is mapped
-        for conn in std::iter::once(&resolved.conn).chain(resolved.instances.values()) {
-            if !scopes.contains(&crate::tenants::ch_scope(conn, &conn.database)) {
-                return Err(EmitterError::Config(format!(
-                    "{}:{} database {} is outside this tenant's reserved destinations; \
-                     detach and re-attach after reserving it in the tenant config",
-                    conn.host, conn.port, conn.database,
-                )));
-            }
-        }
-        for mapping in resolved.tables.values() {
-            for target in mapping.targets() {
-                let conn = match target.instance.as_deref() {
-                    Some(name) => resolved.instances.get(name).ok_or_else(|| {
-                        EmitterError::Config(format!("unknown ClickHouse instance `{name}`"))
-                    })?,
-                    None => &resolved.conn,
-                };
-                if !scopes.contains(&crate::tenants::ch_scope(conn, &target.database)) {
-                    return Err(EmitterError::Config(format!(
-                        "{} on {}:{} is outside this tenant's reserved destinations; \
-                         detach and re-attach after reserving it in the tenant config",
-                        target.sql(),
-                        conn.host,
-                        conn.port,
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn tenant(&self) -> Option<&str> {
-        self.tenant.get().map(String::as_str)
-    }
-
     /// `None` unless `[toast] mode = "shadow"`
     pub fn shadow_toast(&self) -> Option<&ShadowHeld> {
         self.shadow_toast.as_ref()
@@ -743,22 +620,6 @@ impl ConfigResolver {
         self.republish(&inner).await;
     }
 
-    /// Install a destination-validated opt-in mapping. Snowflake callers
-    /// prepare this from source identity and neutral types before remote DDL,
-    /// then publish it through the same resolver layer as CH opt-ins.
-    pub async fn materialize_prepared_opt_in(&self, desc: &RelDescriptor, mapping: TableMapping) {
-        let mut inner = self.inner.lock().await;
-        let rel = desc.rel_name.clone();
-        inner.opt_in.mappings.insert(rel.clone(), mapping);
-        inner.opt_in.derived.remove(&rel);
-        inner.opt_in.excluded.remove(&rel);
-        inner.opt_in.pending_decl.remove(&rel);
-        self.pending_decl
-            .store(inner.opt_in.pending_decl.len() as u64, Ordering::Relaxed);
-        self.opt_in_total.fetch_add(1, Ordering::Relaxed);
-        self.republish(&inner).await;
-    }
-
     /// Take a rel out of scope (`replicate=false` / `TableRemoved`): drop its
     /// mapping + any pending decl, record the exclusion so republish keeps it
     /// out even when TOML-mapped, republish. In-flight
@@ -814,25 +675,6 @@ impl ConfigResolver {
         let mut inner = self.inner.lock().await;
         inner.opt_in.derived.insert(desc.rel_name.clone(), mapping);
         inner.opt_in.note_partition(desc);
-        self.republish(&inner).await;
-    }
-
-    /// Move a Snowflake relation's source name at a fenced DDL barrier.
-    /// Suppress the old configured name so a later republish cannot restore
-    /// a stale route to the renamed warehouse view.
-    pub async fn rename_snowflake_mapping(
-        &self,
-        old: &RelName,
-        new: &RelName,
-        mapping: TableMapping,
-    ) {
-        let mut inner = self.inner.lock().await;
-        inner.opt_in.mappings.remove(old);
-        inner.opt_in.derived.remove(old);
-        inner.opt_in.pending_decl.remove(old);
-        inner.opt_in.excluded.insert(old.clone());
-        inner.opt_in.excluded.remove(new);
-        inner.opt_in.derived.insert(new.clone(), mapping);
         self.republish(&inner).await;
     }
 
@@ -1290,14 +1132,14 @@ impl ConfigResolver {
         activation_seq: u64,
     ) -> Result<(), EmitterError> {
         let mut merged = (*source).clone();
-        crate::tenants::reject_database_sections(&merged)
+        crate::tenant::reject_database_sections(&merged)
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            crate::ops::tenant_ctl::validate(&merged)
+            crate::tenant::ctl::validate(&merged)
                 .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         }
         if let Some(id) = self.tenant.get() {
-            let tenants = crate::tenants::TenantsConfig::from_table(&merged)
+            let tenants = crate::tenant::TenantsConfig::from_table(&merged)
                 .map_err(|e| EmitterError::Config(format!("{e:#}")))?
                 .ok_or_else(|| EmitterError::Config("tenants are no longer configured".into()))?;
             // Removal and detach are the tenant supervisor's; this tenant's
@@ -1307,7 +1149,7 @@ impl ConfigResolver {
             };
             merged = decl.effective_table(&merged);
         }
-        let selection = crate::destination::config::DestinationConfig::from_table(&merged)
+        let selection = crate::snowflake::config::DestinationConfig::from_table(&merged)
             .map_err(|e| EmitterError::Config(e.to_string()))?;
         // This resolver's own database, not whichever one `[source]` names
         let mut base = EmitterConfig::for_database(&merged, &self.dbname)?;
@@ -1318,7 +1160,7 @@ impl ConfigResolver {
                 }
                 // Credentials, role, warehouse and timing apply live; what
                 // durable state is bound to, and pool sizes, do not
-                crate::destination::config::check_snowflake_routing(&base)
+                crate::snowflake::config::check_snowflake_routing(&base)
                     .map_err(|e| EmitterError::Config(e.to_string()))?;
                 runtime
                     .update_settings(&config)
@@ -1362,7 +1204,11 @@ impl ConfigResolver {
 mod tests {
     use super::*;
     use crate::runtime_config::{ColumnRow, GlobalRow, NamespaceRow, TableRow};
-    use ahash::HashMapExt;
+    use foldhash::HashMapExt;
+    // k16 fork: feature tests that share these fixtures (see FORK.md)
+    include!("tenant/ext/config/tests.rs");
+    include!("standby/ext/config/tests.rs");
+    include!("snowflake/ext/config/tests.rs");
 
     fn base_with(drop_strategy: &str) -> EmitterConfig {
         EmitterConfig::from_toml_str(&format!(
@@ -1373,38 +1219,6 @@ mod tests {
 
     fn dummy_handles() -> MappingHandle {
         crate::mapping::mapping_handle(HashMap::new())
-    }
-
-    /// A tenant's start scope carries its initial load onto a table rule that
-    /// names none, and leaves one that does alone
-    #[test]
-    fn activation_fills_a_missing_initial_load_only() {
-        let mut base = EmitterConfig::from_toml_str(
-            "[ch]\n[table.public.early]\nreplicate = true\ntarget_table = \"early\"\n\
-             [table.public.kept]\nreplicate = true\ninitial_load = \"none\"\n",
-        )
-        .unwrap();
-        let row = |load: &str| TableRow {
-            replicate: Some(true),
-            initial_load: Some(load.into()),
-            ..TableRow::default()
-        };
-        let early = RelName::new("public", "early");
-        let kept = RelName::new("public", "kept");
-        Activation {
-            priming: false,
-            opt_ins: [(early.clone(), row("copy")), (kept.clone(), row("copy"))]
-                .into_iter()
-                .collect(),
-        }
-        .apply(&mut base);
-        let load = |rel: &RelName| base.table_opt_ins[rel].initial_load.clone();
-        assert_eq!(load(&early).as_deref(), Some("copy"));
-        assert_eq!(load(&kept).as_deref(), Some("none"));
-        assert_eq!(
-            base.table_opt_ins[&early].target_table.as_deref(),
-            Some("early")
-        );
     }
 
     #[test]
@@ -1964,7 +1778,7 @@ mod tests {
         );
     }
 
-    fn auto_create_set(base: &EmitterConfig, overlay: &ConfigOverlay) -> ahash::HashSet<String> {
+    fn auto_create_set(base: &EmitterConfig, overlay: &ConfigOverlay) -> foldhash::HashSet<String> {
         use crate::emit::ch_ddl::DdlConfig;
         let (r, _) = ConfigResolver::resolve(
             base,
@@ -2131,110 +1945,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tenant_runtime_retarget_keeps_both_published_maps_in_reserved_scope() {
-        let base = base_with("retain");
-        let mapping = dummy_handles();
-        let (resolver, rx) = ConfigResolver::new(
-            &base,
-            CliOverrides::default(),
-            None,
-            toml::Table::new(),
-            mapping.clone(),
-            ResolverBoot::default(),
-        );
-        resolver
-            .reserve_destinations(Arc::new(crate::tenants::clickhouse_scopes(&base)))
-            .unwrap();
-        let desc = rel_desc("public", "events");
-        resolver.materialize_opt_in(&desc, None, None).await;
-        let prior = rx.borrow().clone();
-        resolver
-            .apply_config_event(ConfigEvent::TableUpserted {
-                rel: desc.rel_name.clone(),
-                row: TableRow {
-                    target_database: Some("another_tenant".into()),
-                    ..Default::default()
-                },
-            })
-            .await;
-        assert!(Arc::ptr_eq(&prior, &rx.borrow()));
-        assert_eq!(resolver.rejections(), 1);
-        assert_eq!(
-            mapping.snapshot().await[&desc.rel_name].target.database,
-            "default"
-        );
-        resolver
-            .apply_config_event(ConfigEvent::TableUpserted {
-                rel: desc.rel_name.clone(),
-                row: TableRow {
-                    target_table: Some("renamed".into()),
-                    ..Default::default()
-                },
-            })
-            .await;
-        assert_eq!(rx.borrow().tables[&desc.rel_name].target.table, "renamed");
-        assert_eq!(resolver.rejections(), 0);
-    }
-
-    #[tokio::test]
-    async fn tenant_seed_and_tees_cannot_publish_unreserved_routes() {
-        let base = base_with("retain");
-        let (resolver, rx) = ConfigResolver::new(
-            &base,
-            CliOverrides::default(),
-            None,
-            toml::Table::new(),
-            dummy_handles(),
-            ResolverBoot::default(),
-        );
-        let desc = rel_desc("public", "events");
-        resolver
-            .materialize_opt_in(&desc, Some("another_tenant".into()), None)
-            .await;
-        assert!(
-            resolver
-                .reserve_destinations(Arc::new(crate::tenants::clickhouse_scopes(&base)))
-                .is_err()
-        );
-        assert_eq!(
-            rx.borrow().tables[&desc.rel_name].target.database,
-            "another_tenant"
-        );
-
-        let tee_base = EmitterConfig::from_toml_str(
-            "[ch]\n[table.public.events]\nreplicate = true\n\
-             tee = [{ database = 'another_tenant', table = 'audit' }]\n",
-        )
-        .unwrap();
-        let (resolver, rx) = ConfigResolver::new(
-            &tee_base,
-            CliOverrides::default(),
-            None,
-            toml::Table::new(),
-            dummy_handles(),
-            ResolverBoot::default(),
-        );
-        resolver
-            .reserve_destinations(Arc::new(crate::tenants::clickhouse_scopes(&base)))
-            .unwrap();
-        let mapping = TableMapping {
-            target: TableTarget::new("default", "events"),
-            columns: Vec::new(),
-            tees: vec![crate::mapping::Tee {
-                database: Some("another_tenant".into()),
-                table: "audit".into(),
-                instance: None,
-                engine: None,
-                order_by: Vec::new(),
-                primary_key: Vec::new(),
-            }],
-        };
-        resolver.register_derived_mapping(&desc, mapping).await;
-        assert!(rx.borrow().tables.is_empty());
-        assert_eq!(resolver.rejections(), 1);
-    }
-
-    #[tokio::test]
     async fn materialize_opt_in_derives_maps() {
         let base = base_with("retain");
         let mapping = dummy_handles();
@@ -2259,7 +1969,7 @@ mod tests {
         );
         assert!(!t.columns.is_empty(), "columns derived from descriptor");
         // Fenced routing map written for the decode pool.
-        assert!(mapping.with(|m| m.contains_key(&rel)).await);
+        assert!(mapping.with(|m| m.contains_key(&rel)));
         assert_eq!(resolver.opt_in_total(), 1);
     }
 
@@ -2388,7 +2098,7 @@ mod tests {
             snap.tables
                 .get(&RelName::new(ns, rel))
                 .map(|t| t.target.table.clone())
-                .unwrap_or_else(|| panic!("{ns}.{rel} unmapped"))
+                .expect("table mapped")
         };
         assert_eq!(table_of("audit", "events"), "events", "$table$ is bare");
         assert_eq!(table_of("shop", "items"), "wh_items");
@@ -2397,6 +2107,38 @@ mod tests {
             "app_logs",
             "a namespace with no entry derives from its own name",
         );
+    }
+
+    #[tokio::test]
+    async fn opt_in_routing_takes_overlay_namespace_template() {
+        let base = EmitterConfig::from_toml_str("[ch]\n").unwrap();
+        let (resolver, rx) = ConfigResolver::new(
+            &base,
+            CliOverrides::default(),
+            None,
+            toml::Table::new(),
+            dummy_handles(),
+            ResolverBoot::default(),
+        );
+        for (namespace, name) in [("ops", "ovl_$table$"), ("bad", "$bogus$")] {
+            let row = NamespaceRow {
+                auto_create_name: Some(name.into()),
+                ..NamespaceRow::default()
+            };
+            let namespace = namespace.into();
+            let event = ConfigEvent::NamespaceUpserted { namespace, row };
+            resolver.apply_config_event(event).await;
+        }
+        for ns in ["ops", "bad"] {
+            resolver
+                .materialize_opt_in(&rel_desc(ns, "t"), None, None)
+                .await;
+        }
+        let snap = rx.borrow();
+        let table_of = |ns: &str| snap.tables[&RelName::new(ns, "t")].target.table.clone();
+        assert_eq!(table_of("ops"), "ovl_t");
+        assert_eq!(table_of("bad"), "bad_t", "rejected template keeps default");
+        assert!(snap.namespaces["bad"].auto_create_name.is_none());
     }
 
     #[tokio::test]
@@ -2423,7 +2165,7 @@ mod tests {
             !rx.borrow_and_update().tables.contains_key(&rel),
             "opt-out drops the mapping"
         );
-        assert!(!mapping.with(|m| m.contains_key(&rel)).await);
+        assert!(!mapping.with(|m| m.contains_key(&rel)));
         assert_eq!(resolver.opt_out_total(), 1);
         assert!(resolver.is_excluded(&rel_desc("public", "events")).await);
 
@@ -2463,63 +2205,19 @@ mod tests {
             .await;
         assert!(rx.changed().await.is_ok());
         assert!(rx.borrow_and_update().tables.contains_key(&rel));
-        assert!(mapping.with(|m| m.contains_key(&rel)).await);
+        assert!(mapping.with(|m| m.contains_key(&rel)));
         // Unrelated overlay apply full-swaps handle, derived mapping must survive
         resolver
             .apply_config_event(ConfigEvent::GlobalCleared)
             .await;
         assert!(rx.changed().await.is_ok());
         assert!(rx.borrow_and_update().tables.contains_key(&rel));
-        assert!(mapping.with(|m| m.contains_key(&rel)).await);
+        assert!(mapping.with(|m| m.contains_key(&rel)));
         // Source DROP TABLE under strategy=Drop forgets it everywhere
         resolver.forget_derived_mapping(&rel).await;
-        assert!(!mapping.with(|m| m.contains_key(&rel)).await);
+        assert!(!mapping.with(|m| m.contains_key(&rel)));
         assert!(rx.changed().await.is_ok());
         assert!(!rx.borrow_and_update().tables.contains_key(&rel));
-    }
-
-    #[tokio::test]
-    async fn snowflake_rename_moves_mapping_and_suppresses_old_name_on_republish() {
-        let base = base_with("retain");
-        let mapping = dummy_handles();
-        let (resolver, _rx) = ConfigResolver::new(
-            &base,
-            CliOverrides::default(),
-            None,
-            toml::Table::new(),
-            mapping.clone(),
-            ResolverBoot::default(),
-        );
-        let old = RelName::new("public", "before");
-        let new = RelName::new("public", "after");
-        resolver
-            .register_derived_mapping(
-                &crate::schema::int4_rel(16400, "before", 'r', &[(1, "id")]),
-                TableMapping {
-                    tees: Vec::new(),
-                    target: TableTarget::new("default", "before"),
-                    columns: Vec::new(),
-                },
-            )
-            .await;
-        resolver
-            .rename_snowflake_mapping(
-                &old,
-                &new,
-                TableMapping {
-                    tees: Vec::new(),
-                    target: TableTarget::new("default", "after"),
-                    columns: Vec::new(),
-                },
-            )
-            .await;
-        assert!(!mapping.with(|m| m.contains_key(&old)).await);
-        assert!(mapping.with(|m| m.contains_key(&new)).await);
-        resolver
-            .apply_config_event(ConfigEvent::GlobalCleared)
-            .await;
-        assert!(!mapping.with(|m| m.contains_key(&old)).await);
-        assert!(mapping.with(|m| m.contains_key(&new)).await);
     }
 
     #[tokio::test]
@@ -2547,11 +2245,11 @@ mod tests {
         resolver
             .materialize_opt_in(&rel_desc("public", "events"), None, None)
             .await;
-        assert!(mapping.with(|m| m.contains_key(&rel)).await);
+        assert!(mapping.with(|m| m.contains_key(&rel)));
         // Source DROP under strategy=Drop: mapping forgotten, opt-in row
         // re-parked so the next CREATE re-materialises it
         resolver.forget_derived_mapping(&rel).await;
-        assert!(!mapping.with(|m| m.contains_key(&rel)).await);
+        assert!(!mapping.with(|m| m.contains_key(&rel)));
         assert_eq!(resolver.pending_decl_count(), 1);
         let row = resolver.take_pending_decl(&rel).await.expect("re-parked");
         assert_eq!(row.replicate, Some(true));
@@ -2602,15 +2300,12 @@ mod tests {
             m.get(&RelName::new("public", "events"))
                 .is_some_and(|t| t.columns.iter().any(|c| c.src_attnum == 2))
         };
-        assert!(
-            mapping.with(|m| has_note(m)).await,
-            "fold reaches the handle"
-        );
+        assert!(mapping.with(|m| has_note(m)), "fold reaches the handle");
         resolver
             .apply_config_event(ConfigEvent::GlobalCleared)
             .await;
         assert!(
-            mapping.with(|m| has_note(m)).await,
+            mapping.with(|m| has_note(m)),
             "fold survives the republish full-swap"
         );
     }
@@ -2967,38 +2662,6 @@ mod tests {
     }
 
     #[test]
-    fn source_conn_replica_overrides_host_and_user() {
-        let root: toml::Table = toml::from_str(
-            "[source]\nhost = \"primary\"\nuser = \"repl\"\npassword = \"pw\"\n\
-             dbname = \"app\"\nreplica_user = \"repl|replica\"\n",
-        )
-        .unwrap();
-        let conn = SourceConn::from_table(&root).unwrap();
-        let replica = conn.replica_pg_config().expect("replica configured");
-        assert_eq!(
-            (replica.host.as_str(), replica.user.as_str()),
-            ("primary", "repl|replica")
-        );
-        assert_eq!(replica.password.as_deref(), Some("pw"));
-        assert_eq!(replica.database, "app");
-        assert_eq!(conn.to_pg_config().user, "repl");
-
-        let moved: toml::Table =
-            toml::from_str("[source]\nhost = \"primary\"\nreplica_host = \"standby\"\n").unwrap();
-        let replica = SourceConn::from_table(&moved).unwrap().replica_pg_config();
-        assert_eq!(replica.map(|r| r.host), Some("standby".into()));
-
-        let bare: toml::Table =
-            toml::from_str("[source]\nhost = \"primary\"\nreplica_user = \"\"\n").unwrap();
-        assert!(
-            SourceConn::from_table(&bare)
-                .unwrap()
-                .replica_pg_config()
-                .is_none()
-        );
-    }
-
-    #[test]
     fn source_conn_parses_string_and_integer_port() {
         let root: toml::Table = toml::from_str(
             "[source]\nhost = \"db.internal\"\nport = 5433\nuser = \"repl\"\n\
@@ -3123,7 +2786,7 @@ mod tests {
         };
         let published = doc("");
         let applied = doc("[tenant.a.table.public.items]\nreplicate = true\n");
-        let tenants = crate::tenants::TenantsConfig::from_table(&published)
+        let tenants = crate::tenant::TenantsConfig::from_table(&published)
             .unwrap()
             .unwrap();
         let base =
@@ -3180,97 +2843,6 @@ mod tests {
         // A stale revision with nothing new is a no-op too
         resolver.reload_from(&published, Some(1)).await.unwrap();
         assert!(Arc::ptr_eq(&snap, &rx.borrow()));
-    }
-
-    #[tokio::test]
-    async fn tenant_reload_cannot_repoint_an_empty_pipeline_outside_reserved_scopes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let base = base_with("retain");
-        let (resolver, rx) = ConfigResolver::new(
-            &base,
-            CliOverrides::default(),
-            Some(path.clone()),
-            toml::Table::new(),
-            dummy_handles(),
-            ResolverBoot::default(),
-        );
-        resolver
-            .reserve_destinations(Arc::new(crate::tenants::clickhouse_scopes(&base)))
-            .unwrap();
-        let prior = rx.borrow().clone();
-        tokio::fs::write(&path, "[ch]\nhost = 'another_tenant'\n")
-            .await
-            .unwrap();
-        let err = resolver.reload().await.unwrap_err().to_string();
-        assert!(
-            err.contains("outside this tenant's reserved destinations"),
-            "{err}"
-        );
-        assert!(Arc::ptr_eq(&prior, &rx.borrow()));
-        assert!(rx.borrow().tables.is_empty());
-    }
-
-    #[tokio::test]
-    async fn tenant_reload_rejects_shared_destinations_before_publishing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let config = |database: &str| {
-            format!(
-                "[source]\ndbname = 'postgres'\n[tenants]\n\
-             [tenant.a]\ndbname = 'app'\n[tenant.a.ch]\nhost = 'ch'\ndatabase = 'a'\n\
-             [tenant.b]\ndbname = 'other'\n[tenant.b.ch]\nhost = 'ch'\ndatabase = '{database}'\n",
-            )
-        };
-        let root: toml::Table = toml::from_str(&config("b")).unwrap();
-        let tenants = crate::tenants::TenantsConfig::from_table(&root)
-            .unwrap()
-            .unwrap();
-        let base =
-            EmitterConfig::from_table(&tenants.get("a").unwrap().effective_table(&root)).unwrap();
-        let (resolver, rx) = ConfigResolver::new(
-            &base,
-            CliOverrides::default(),
-            Some(path.clone()),
-            toml::Table::new(),
-            dummy_handles(),
-            ResolverBoot::default(),
-        );
-        resolver.bind_tenant("a");
-        tokio::fs::write(&path, config("b")).await.unwrap();
-        resolver.reload().await.unwrap();
-        let prior = rx.borrow().clone();
-        tokio::fs::write(&path, config("a")).await.unwrap();
-        let err = resolver.reload().await.unwrap_err().to_string();
-        assert!(err.contains("both reach ClickHouse database"), "{err}");
-        assert!(Arc::ptr_eq(&prior, &rx.borrow()));
-    }
-
-    #[tokio::test]
-    async fn reload_rejects_destination_change_without_publishing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let base = EmitterConfig::default();
-        let (resolver, rx) = ConfigResolver::new(
-            &base,
-            CliOverrides::default(),
-            Some(path.clone()),
-            toml::Table::new(),
-            dummy_handles(),
-            ResolverBoot::default(),
-        );
-        tokio::fs::write(&path, include_str!("../config/snowflake.toml"))
-            .await
-            .unwrap();
-        assert!(
-            resolver
-                .reload()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("destination requires")
-        );
-        assert!(!rx.has_changed().unwrap());
     }
 
     #[tokio::test]
@@ -3420,3 +2992,12 @@ mod tests {
         assert_eq!(rx.borrow().drop_table_strategy, DropTableStrategy::Drop);
     }
 }
+
+// k16 fork: tenant, standby and Snowflake extensions (see FORK.md)
+#[path = "tenant/ext/config.rs"]
+mod tenant;
+pub use tenant::Activation;
+#[path = "snowflake/ext/config.rs"]
+mod snowflake;
+#[path = "standby/ext/config.rs"]
+mod standby;

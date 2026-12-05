@@ -19,9 +19,11 @@ Use remaining guides as needed:
 - [Schema changes](schema-changes.md), supported DDL behavior
 - [Operations](operations.md), monitoring, restarts, and WAL retention
 - [HTTP API](api.md), authenticated health, metrics, crash reports, jobs, and tenant control
+- [Helm chart](../charts/walshadow/README.md), running walshadow on Kubernetes
 - [Planned source switchover](failover.md), controlled PostgreSQL primary moves
 - [Limitations](limitations.md), unsupported behavior and safeguards
 - [Development](development.md), builds, integration prerequisites, fixtures, and coverage
+- [Branching and releases](branching.md), merge rules, upstream syncs, release tags, and GitHub rules
 
 Read [architecture](../architecture/README.md) for system design and
 [plans](../plans/INDEX.md) for unfinished work

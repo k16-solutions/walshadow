@@ -242,78 +242,92 @@ async fn seed_skips_user_tables() {
     let _ = PG_CLASS_OID;
 }
 
-/// A catalog another database rotated before attach must be seeded too:
-/// shadow replays every database's catalogs, and bootstrap landing keeps
-/// only files the tracker calls catalog
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn seed_all_databases_covers_rotated_catalogs_of_other_databases() {
-    use walrus::pg::replication::conn::PgConfig;
-    use walrus::pg::replication::tls::{SslMode, TlsParams};
-
-    if !pg_available() {
-        eprintln!("skip: no initdb on PATH");
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let sh = make_cluster(&tmp, ports::PG_SOURCE_PORT);
+fn started_cluster(tmp: &tempfile::TempDir) -> Shadow {
+    let sh = make_cluster(tmp, ports::PG_SOURCE_PORT);
     sh.initdb().expect("initdb");
     sh.write_base_conf().expect("conf");
     sh.start().expect("start");
+    sh
+}
+
+/// Dropping replica identity index leaves `relreplident = 'i'` with no
+/// index, which PG treats as NOTHING
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relation_seed_reads_dropped_identity_index_as_nothing() {
+    if !pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sh = started_cluster(&tmp);
     let _stop = StopOnDrop { sh: &sh };
-    sh.psql_one("CREATE DATABASE tenant_b").expect("create db");
-    let tenant_b: u32 = sh
-        .psql_one("SELECT oid::int8 FROM pg_database WHERE datname = 'tenant_b'")
-        .unwrap()
-        .parse()
+    sh.apply_schema_dump(
+        "CREATE TABLE r (id int NOT NULL);\n\
+         CREATE UNIQUE INDEX r_id ON r (id);\n\
+         ALTER TABLE r REPLICA IDENTITY USING INDEX r_id;\n\
+         DROP INDEX r_id;\n",
+    )
+    .expect("orphan replica identity");
+
+    let client = connect(&sh).await;
+    let catalog = walshadow::backfill_bootstrap::seed_catalog_from_source(&client)
+        .await
+        .unwrap();
+    let replident: Vec<_> = catalog
+        .descriptors()
+        .filter(|d| d.rel_name.name.as_ref() == "r")
+        .map(|d| d.replident.clone())
+        .collect();
+    assert_eq!(replident, [walshadow::schema::ReplIdent::Nothing]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadow_toast_refuses_toast_index_outside_default_tablespace() {
+    if !pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let sh = started_cluster(&tmp);
+    let _stop = StopOnDrop { sh: &sh };
+    let location = tmp.path().join("ts");
+    std::fs::create_dir(&location).unwrap();
+    sh.apply_schema_dump(&format!(
+        "CREATE TABLESPACE ts LOCATION '{}';\n\
+         CREATE TABLE t (body text);\n",
+        location.display()
+    ))
+    .expect("create table");
+    let index = sh
+        .psql_one(
+            "SELECT ic.relname FROM pg_class t \
+             JOIN pg_index i ON i.indrelid = t.reltoastrelid \
+             JOIN pg_class ic ON ic.oid = i.indexrelid WHERE t.oid = 't'::regclass",
+        )
+        .unwrap();
+    sh.apply_schema_dump(&format!(
+        "SET allow_system_table_mods = on;\n\
+         ALTER INDEX pg_toast.{index} SET TABLESPACE ts;\n"
+    ))
+    .expect("move toast index");
+    let spc = sh
+        .psql_one("SELECT oid FROM pg_tablespace WHERE spcname = 'ts'")
         .unwrap();
 
-    let cfg = sh.config();
-    let pgcfg = PgConfig {
-        host: cfg.socket_dir.to_string_lossy().into_owned(),
-        port: cfg.port,
-        user: "postgres".into(),
-        password: None,
-        database: "postgres".into(),
-        application_name: "walshadow-test".into(),
-        sslmode: SslMode::Disable,
-        tls: TlsParams::default(),
-    };
-    let mut b_cfg = pgcfg.clone();
-    b_cfg.database = "tenant_b".into();
-    let b = walshadow::source_feed::open_sql_client(&b_cfg)
+    let client = connect(&sh).await;
+    let catalog = walshadow::backfill_bootstrap::seed_catalog_from_source(&client)
         .await
-        .expect("connect tenant_b");
-    // pg_description is unmapped: its rotation lands only in pg_class
-    b.batch_execute("VACUUM FULL pg_description")
-        .await
-        .expect("vacuum full");
-    let rotated: u32 = b
-        .query_one(
-            "SELECT pg_relation_filenode('pg_description'::regclass)::int8",
-            &[],
+        .unwrap();
+    let err = walshadow::toast::shadow_landing::toast_relations(
+        &client,
+        catalog.descriptors().map(std::sync::Arc::as_ref),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "bootstrap: TOAST index {index} is in tablespace {spc}; \
+             [toast] mode = shadow keeps files from default tablespace only"
         )
-        .await
-        .unwrap()
-        .get::<_, i64>(0) as u32;
-    assert!(rotated >= 16384, "rotation must escape the < 16384 rule");
-
-    let primary = connect(&sh).await;
-    let mut only_followed = CatalogTracker::new();
-    only_followed
-        .seed_from_source(&primary)
-        .await
-        .expect("seed");
-    assert!(
-        !only_followed.is_catalog(tenant_b, rotated),
-        "followed-database seed alone misses the other database's rotation",
-    );
-
-    let mut tracker = CatalogTracker::new();
-    walshadow::source_feed::seed_all_databases(&mut tracker, &primary, &pgcfg)
-        .await
-        .expect("seed all");
-    assert!(
-        tracker.is_catalog(tenant_b, rotated),
-        "rotated pg_description {rotated} of tenant_b must be catalog",
     );
 }

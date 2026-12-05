@@ -13,6 +13,8 @@ use walshadow::mapping::DropTableStrategy;
 use walshadow::retention::DEFAULT_RETENTION_BYTES;
 use walshadow::schema::RelName;
 
+use crate::bootstrap::paths_overlap;
+
 /// `cli_over_toml` plus a ≥1 clamp for pool/batch sizes.
 pub(crate) fn positive_usize(name: &str, cli: Option<usize>, toml: usize) -> usize {
     match cli_over_toml(cli, Some(toml)).unwrap_or(toml) {
@@ -184,8 +186,8 @@ pub(crate) struct Args {
     /// Start LSN in `X/Y` hex form. Defaults to source's current
     /// `pg_current_wal_lsn` (per `IDENTIFY_SYSTEM`), aligned down to a
     /// segment boundary.
-    #[arg(long)]
-    pub(crate) start_lsn: Option<String>,
+    #[arg(long, value_parser = walshadow::pg::parse_pg_lsn)]
+    pub(crate) start_lsn: Option<u64>,
     #[arg(long, default_value_t = 10)]
     pub(crate) status_interval: u64,
 
@@ -250,22 +252,18 @@ pub(crate) struct Args {
     /// leaves an apply LSN that never advances.
     #[arg(long, default_value_t = 60)]
     pub(crate) walsender_connect_timeout: u64,
-    /// Seconds a catalog-boundary publication hold may wait for shadow to
-    /// replay through a catalog-mutating commit before failing the daemon.
-    /// Keep well under source's `wal_sender_timeout` (default 60s): the
-    /// pump answers no source keepalives while parked.
+    /// Seconds without shadow replay progress before reporting a stalled
+    /// catalog boundary. Replay continues waiting for the boundary.
     #[arg(long, default_value_t = 30)]
     pub(crate) catalog_hold_timeout: u64,
     /// Soft cap on in-flight records for the `QueueingRecordSink` feeding
     /// the decoder / xact-drain worker. Past this watermark the pump
-    /// yields to let the worker drain; a stuck worker still surfaces via
-    /// the catalog `wait_for_replay` timeout on the err slot.
+    /// yields to let the worker drain.
     /// Overrides `[ch] decoder_queue_capacity`.
     #[arg(long)]
     pub(crate) decoder_queue_capacity: Option<usize>,
     /// Pump-side batch size for the `QueueingRecordSink`. Bigger
-    /// amortises per-send overhead but adds pump→worker latency (worker's
-    /// `wait_for_replay` lags one batch behind).
+    /// amortises per-send overhead but adds pump→worker latency.
     /// Overrides `[ch] decoder_batch_size`.
     #[arg(long)]
     pub(crate) decoder_batch_size: Option<usize>,
@@ -280,10 +278,13 @@ pub(crate) struct Args {
     /// throughput lever. Only with `--ch-config`.
     #[arg(long)]
     pub(crate) inserter_pool_size: Option<usize>,
-    /// Xact / TOAST spill and durable recovery state directory
-    /// Startup removes transient transaction spill only
+    /// Durable recovery state directory
     #[arg(long)]
     pub(crate) spill_dir: PathBuf,
+    /// Temporary transaction spill, body spool and plan directory, cleared at startup.
+    /// Defaults to `<spill-dir>/scratch`; may be a mount point
+    #[arg(long)]
+    pub(crate) scratch_dir: Option<PathBuf>,
     /// In-memory xact buffer budget in bytes, shared across open transactions
     #[arg(long, default_value_t = walshadow::xact_buffer::DEFAULT_XACT_BUFFER_MAX)]
     pub(crate) xact_buffer_max: usize,
@@ -440,10 +441,6 @@ pub(crate) struct Args {
     /// archiving to that same bucket.
     #[arg(long, default_value_t = false)]
     pub(crate) bootstrap_wal_from_archive: bool,
-    /// Maximum seconds to wait for shadow replay after bootstrap
-    /// Abort daemon when timeout expires
-    #[arg(long, default_value_t = 300)]
-    pub(crate) bootstrap_shadow_replay_timeout: u64,
 }
 
 impl Args {
@@ -451,6 +448,12 @@ impl Args {
         self.bridge_socket
             .clone()
             .unwrap_or_else(|| self.shadow_socket_dir.join("walshadow-bridge.sock"))
+    }
+
+    pub(crate) fn scratch_dir(&self) -> PathBuf {
+        self.scratch_dir
+            .clone()
+            .unwrap_or_else(|| walshadow::fs::scratch_dir(&self.spill_dir))
     }
 }
 
@@ -524,6 +527,33 @@ pub(crate) fn validate_transport_args(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Reject scratch paths that could erase recovery state at startup
+pub(crate) fn validate_scratch_dir(args: &Args) -> Result<()> {
+    let scratch = std::path::absolute(args.scratch_dir())?;
+    anyhow::ensure!(
+        !std::path::absolute(&args.spill_dir)?.starts_with(&scratch),
+        "--scratch-dir {} contains --spill-dir {}",
+        scratch.display(),
+        args.spill_dir.display(),
+    );
+    for (flag, other) in [
+        ("--out-dir", &args.out_dir),
+        ("--shadow-socket-dir", &args.shadow_socket_dir),
+        (
+            "--bootstrap-shadow-data-dir",
+            &args.bootstrap_shadow_data_dir,
+        ),
+    ] {
+        anyhow::ensure!(
+            !paths_overlap(&scratch, other),
+            "--scratch-dir {} overlaps {flag} {}",
+            scratch.display(),
+            other.display(),
+        );
+    }
+    Ok(())
+}
+
 /// CLI layer over a parsed `[ch]` config, applied to every database's copy
 pub(crate) fn finish_ch_config(mut cfg: EmitterConfig, args: &Args) -> EmitterConfig {
     if let Some(ms) = args.ch_flush_timeout_ms {
@@ -562,7 +592,7 @@ pub(crate) async fn build_emitter_config(
     pools: Option<(usize, usize)>,
 ) -> Result<Option<EmitterConfig>> {
     use anyhow::Context;
-    let destination = walshadow::destination::config::DestinationConfig::from_table(merged)
+    let destination = walshadow::snowflake::config::DestinationConfig::from_table(merged)
         .context("parse destination config")?;
     if !merged.contains_key("ch") && destination.snowflake.is_none() {
         return Ok(None);
@@ -579,15 +609,12 @@ pub(crate) async fn build_emitter_config(
         }
     }
     if let Some(snowflake) = destination.snowflake {
-        walshadow::destination::config::check_snowflake_routing(&cfg)?;
+        walshadow::snowflake::config::check_snowflake_routing(&cfg)?;
         cfg.row_budget = snowflake.batch_rows;
         cfg.byte_budget = snowflake.batch_bytes;
         cfg.flush_timeout = std::time::Duration::from_millis(snowflake.flush_interval_ms);
         cfg.snowflake = Some(
-            walshadow::destination::snowflake::runtime::SnowflakeRuntime::open(
-                snowflake, sysid, dbname,
-            )
-            .await?,
+            walshadow::snowflake::runtime::SnowflakeRuntime::open(snowflake, sysid, dbname).await?,
         );
     }
     Ok(Some(finish_ch_config(cfg, args)))
@@ -658,5 +685,66 @@ mod tests {
             "archive-only escape hatch must fail startup",
         );
         assert!(validate_transport_args(&args_from(&["--catalog-hold-timeout", "0"])).is_err());
+    }
+
+    #[test]
+    fn scratch_dir_defaults_under_spill_and_rejects_durable_overlap() {
+        let args = args_from(&[]);
+        assert_eq!(args.scratch_dir(), PathBuf::from("/tmp/spill/scratch"));
+        assert!(validate_scratch_dir(&args).is_ok());
+        assert!(validate_scratch_dir(&args_from(&["--scratch-dir", "/mnt/nvme"])).is_ok());
+        for dir in [
+            "/tmp/spill",
+            "/tmp",
+            "/tmp/out/x",
+            "/tmp/shadow-data",
+            "/tmp/sock",
+        ] {
+            assert!(
+                validate_scratch_dir(&args_from(&["--scratch-dir", dir])).is_err(),
+                "{dir} must be rejected",
+            );
+        }
+    }
+
+    #[test]
+    fn start_lsn_parses_at_argv() {
+        assert_eq!(
+            args_from(&["--start-lsn", "1/A0"]).start_lsn,
+            Some(0x1_0000_00A0)
+        );
+        let argv = ["walshadow-stream", "--out-dir", "o", "--spill-dir", "s"];
+        let err = Args::try_parse_from(argv.iter().chain(&["--start-lsn", "nope"])).unwrap_err();
+        assert!(err.to_string().contains("--start-lsn"), "{err}");
+    }
+
+    #[test]
+    fn positive_usize_clamps_zero_to_one() {
+        assert_eq!(positive_usize("pool", Some(0), 4), 1);
+        assert_eq!(positive_usize("pool", None, 4), 4);
+    }
+
+    #[test]
+    fn source_url_wins_over_flags_and_blank_ch_url_reads_unset() {
+        let mut args = args_from(&[
+            "--password",
+            "flag-pw",
+            "--source-url",
+            "postgres://alice@db.example:6543/app",
+            "--ch-url",
+            " ",
+        ]);
+        args.url_base = url_base(&args).unwrap();
+        assert!(!args.url_base.contains_key("ch"));
+        let base = cli_base(&args);
+        let source = base["source"].as_table().unwrap();
+        assert_eq!(source["host"].as_str(), Some("db.example"));
+        assert_eq!(source["port"].as_integer(), Some(6543));
+        assert_eq!(source["password"].as_str(), Some("flag-pw"));
+        let args = args_from(&["--ch-url", "clickhouse://ch.example:9440/dest"]);
+        let ch = url_base(&args).unwrap();
+        assert_eq!(ch["ch"]["database"].as_str(), Some("dest"));
+        assert!(url_base(&args_from(&["--source-url", "mysql://x"])).is_err());
+        assert!(url_base(&args_from(&["--ch-url", "http://x"])).is_err());
     }
 }

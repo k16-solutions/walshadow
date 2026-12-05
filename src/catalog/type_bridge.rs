@@ -43,12 +43,16 @@
 
 use crate::ascii_buf::{AsciiArray, AsciiBuf};
 use crate::ch::types;
-use crate::decode::codecs::{format_time_us, timetz_to_text};
+use crate::decode::codecs::{
+    format_time_us, macaddr_to_text, macaddr8_to_text, tid_to_text, timetz_to_text,
+};
 use crate::decode::heap_decoder::{self, ColumnValue};
+use crate::emit::ch_emitter::DATE32_PG_EPOCH_DAYS;
 use crate::schema::{
-    BOOLOID, BPCHAROID, BYTEAOID, CHAROID, CIDROID, DATEOID, FLOAT4OID, FLOAT8OID, INETOID,
-    INT2OID, INT4OID, INT8OID, INTERVALOID, JSONBOID, JSONOID, NAMEOID, NUMERICOID, OIDOID,
-    RelAttr, TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID, UUIDOID, VARCHAROID,
+    BOOLOID, BPCHAROID, BYTEAOID, CHAROID, CIDOID, CIDROID, DATEOID, FLOAT4OID, FLOAT8OID, INETOID,
+    INT2OID, INT4OID, INT8OID, INTERVALOID, JSONBOID, JSONOID, MONEYOID, NAMEOID, NUMERICOID,
+    OID8OID, OIDOID, PG_LSNOID, RelAttr, TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, TIMETZOID,
+    UUIDOID, VARCHAROID, XID8OID, XIDOID,
 };
 use clickhouse_c::{Allocator, Kind, TypeAst};
 use walrus::time::civil_from_days;
@@ -68,15 +72,9 @@ pub struct ResolvedColumn {
     pub default_sql: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum BridgeError {
-    #[error("unsupported PG type oid {type_oid} (name {type_name:?})")]
-    UnsupportedType { type_oid: u32, type_name: String },
-}
-
 /// `pk_member = true` forces non-nullable: CH refuses `Nullable` in `ORDER BY`
-pub fn map(att: &RelAttr, pk_member: bool) -> Result<ResolvedColumn, BridgeError> {
-    let inner = base_type_for(att)?;
+pub fn map(att: &RelAttr, pk_member: bool) -> ResolvedColumn {
+    let inner = base_type_for(att);
     let nullable = !pk_member
         && !att.not_null
         && !matches!(types::kind(&inner), Some(Kind::Array | Kind::Map));
@@ -86,21 +84,22 @@ pub fn map(att: &RelAttr, pk_member: bool) -> Result<ResolvedColumn, BridgeError
         inner.clone()
     };
     let default_sql = render_default(att, &inner);
-    Ok(ResolvedColumn {
+    ResolvedColumn {
         ch_type,
         default_sql,
-    })
+    }
 }
 
 /// Inner CH type without `Nullable(_)`; [`map`] adds wrap
-pub fn base_type_for(att: &RelAttr) -> Result<String, BridgeError> {
-    Ok(match att.type_oid {
+pub fn base_type_for(att: &RelAttr) -> String {
+    match att.type_oid {
         BOOLOID => "Bool".into(),
         CHAROID => "Int8".into(),
         INT2OID => "Int16".into(),
         INT4OID => "Int32".into(),
-        INT8OID => "Int64".into(),
-        OIDOID => "UInt32".into(),
+        INT8OID | MONEYOID => "Int64".into(),
+        OIDOID | XIDOID | CIDOID => "UInt32".into(),
+        OID8OID | XID8OID | PG_LSNOID => "UInt64".into(),
         FLOAT4OID => "Float32".into(),
         FLOAT8OID => "Float64".into(),
         NUMERICOID => numeric_ch_type(att.typmod),
@@ -129,7 +128,7 @@ pub fn base_type_for(att: &RelAttr) -> Result<String, BridgeError> {
                 "String".into()
             }
         }
-    })
+    }
 }
 
 /// PG array type name (`_int4`, `_text`, …) → `Array(Nullable(<elem>))` for
@@ -214,6 +213,7 @@ pub fn column_value_to_sql_literal(v: &ColumnValue, ch_inner: &str) -> Option<St
         ColumnValue::Int4(i) => Some(i.to_string()),
         ColumnValue::Int8(i) => Some(i.to_string()),
         ColumnValue::Oid(i) => Some(i.to_string()),
+        ColumnValue::Oid8(i) => Some(i.to_string()),
         ColumnValue::Float4(f) => Some(format_float(*f as f64)),
         ColumnValue::Float8(f) => Some(format_float(*f)),
         ColumnValue::Numeric(n) => {
@@ -240,7 +240,11 @@ pub fn column_value_to_sql_literal(v: &ColumnValue, ch_inner: &str) -> Option<St
             Some(sql_string_literal(s))
         }
         ColumnValue::Bytea(b) => Some(sql_bytes_literal(b)),
-        ColumnValue::Date(days) => Some(format!("toDate32({days})")),
+        // PG counts days from 2000-01-01, `toDate32` from 1970-01-01
+        ColumnValue::Date(days) => Some(format!(
+            "toDate32({})",
+            i64::from(*days) + i64::from(DATE32_PG_EPOCH_DAYS)
+        )),
         ColumnValue::Time(micros) => {
             let txt = format_time_us(*micros);
             Some(sql_string_literal(&txt))
@@ -259,8 +263,13 @@ pub fn column_value_to_sql_literal(v: &ColumnValue, ch_inner: &str) -> Option<St
         }
         ColumnValue::Interval(v) => Some(sql_string_literal(&v.to_text())),
         ColumnValue::Inet(v) => Some(sql_string_literal(&v.to_text())),
+        ColumnValue::MacAddr(b) => Some(sql_string_literal(&macaddr_to_text(b))),
+        ColumnValue::MacAddr8(b) => Some(sql_string_literal(&macaddr8_to_text(b))),
+        ColumnValue::Tid { block, offset } => {
+            Some(sql_string_literal(&tid_to_text(*block, *offset)))
+        }
         ColumnValue::Uuid(b) => Some(format!("toUUID({})", sql_string_literal(&format_uuid(b)))),
-        ColumnValue::PgPendingText { text, .. } => Some(sql_bytes_literal(text.as_bytes())),
+        ColumnValue::PgPendingText { text, .. } => pending_text_literal(text, ch_inner),
         ColumnValue::PgPending { .. }
         | ColumnValue::ExternalToast(_)
         | ColumnValue::Unsupported { .. } => None,
@@ -313,10 +322,9 @@ fn render_pg_timestamp(pg_micros: i64) -> AsciiBuf<32> {
     out
 }
 
-fn datetime64_scale(ch_inner: &str) -> Option<i32> {
+fn datetime64_scale(ch_inner: &str) -> Option<u32> {
     let ast = TypeAst::parse(ch_inner, Allocator::global(&mimalloc::MiMalloc)).ok()?;
-    let view = ast.view();
-    (view.kind() == Some(Kind::DateTime64)).then(|| view.datetime64_scale())
+    ast.view().datetime64_scale()
 }
 
 fn format_uuid(b: &[u8; 16]) -> AsciiArray<36> {
@@ -344,6 +352,76 @@ fn sql_string_literal(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// PG text of a type only shadow PG decodes. CH casts a default to its column
+/// type, which parses most PG text forms as is, but not an array's `{…}` nor
+/// the UTC offset `timestamptz_out` appends (`+00`)
+fn pending_text_literal(text: &str, ch_inner: &str) -> Option<String> {
+    match types::kind(ch_inner) {
+        Some(Kind::Array) if text.starts_with('[') && text.ends_with(']') => {
+            Some(sql_bytes_literal(text.as_bytes()))
+        }
+        Some(Kind::Array) => {
+            let items: Vec<String> = pg_array_items(text)?
+                .iter()
+                .map(|item| {
+                    item.as_deref()
+                        .map_or_else(|| "NULL".into(), sql_string_literal)
+                })
+                .collect();
+            Some(format!("[{}]", items.join(", ")))
+        }
+        // No text form ClickHouse casts to these
+        Some(Kind::Map | Kind::Object | Kind::QBit) => None,
+        // BC and ±infinity have no DateTime64 form
+        Some(Kind::DateTime64) if text.ends_with(" BC") || text.ends_with("infinity") => None,
+        Some(Kind::DateTime64) => Some(format!(
+            "parseDateTime64BestEffort({}, {}, 'UTC')",
+            sql_string_literal(text),
+            datetime64_scale(ch_inner).unwrap_or(6)
+        )),
+        _ => Some(sql_bytes_literal(text.as_bytes())),
+    }
+}
+
+/// Elements of a one-dimensional `array_out` text (`{1,NULL,"a b"}`), `None`
+/// for any other shape, eg multidimensional or with explicit bounds
+fn pg_array_items(text: &str) -> Option<Vec<Option<String>>> {
+    let body = text.strip_prefix('{')?.strip_suffix('}')?;
+    let mut items = Vec::new();
+    if body.is_empty() {
+        return Some(items);
+    }
+    let mut chars = body.chars().peekable();
+    loop {
+        let item = if chars.next_if_eq(&'"').is_some() {
+            let mut item = String::new();
+            loop {
+                match chars.next()? {
+                    '\\' => item.push(chars.next()?),
+                    '"' => break,
+                    c => item.push(c),
+                }
+            }
+            Some(item)
+        } else {
+            let mut raw = String::new();
+            while let Some(c) = chars.next_if(|&c| c != ',') {
+                if matches!(c, '{' | '}' | '"') {
+                    return None;
+                }
+                raw.push(c);
+            }
+            (!raw.eq_ignore_ascii_case("NULL")).then_some(raw)
+        };
+        items.push(item);
+        match chars.next() {
+            None => return Some(items),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
 }
 
 /// Raw bytes as CH binary literal via `unhex('…')`; round-trip safe for
@@ -449,20 +527,20 @@ mod tests {
     #[test]
     fn arrays_map_to_native_ch_array() {
         assert_eq!(
-            base_type_for(&named_attr(1007, "_int4", true)).unwrap(),
+            base_type_for(&named_attr(1007, "_int4", true)),
             "Array(Nullable(Int32))"
         );
         assert_eq!(
-            base_type_for(&named_attr(1016, "_int8", true)).unwrap(),
+            base_type_for(&named_attr(1016, "_int8", true)),
             "Array(Nullable(Int64))"
         );
         assert_eq!(
-            base_type_for(&named_attr(1009, "_text", true)).unwrap(),
+            base_type_for(&named_attr(1009, "_text", true)),
             "Array(Nullable(String))"
         );
         // Unsupported element type keeps array shape with String elements.
         assert_eq!(
-            base_type_for(&named_attr(1231, "_numeric", true)).unwrap(),
+            base_type_for(&named_attr(1231, "_numeric", true)),
             "Array(Nullable(String))"
         );
     }
@@ -470,7 +548,7 @@ mod tests {
     #[test]
     fn hstore_maps_to_ch_map() {
         assert_eq!(
-            base_type_for(&named_attr(99999, "hstore", true)).unwrap(),
+            base_type_for(&named_attr(99999, "hstore", true)),
             "Map(String, Nullable(String))"
         );
     }
@@ -478,13 +556,10 @@ mod tests {
     #[test]
     fn json_maps_to_ch_string() {
         for oid in [JSONOID, JSONBOID] {
-            assert_eq!(base_type_for(&attr(oid, -1, true, None)).unwrap(), "String");
+            assert_eq!(base_type_for(&attr(oid, -1, true, None)), "String");
+            assert_eq!(map(&attr(oid, -1, true, None), false).ch_type, "String");
             assert_eq!(
-                map(&attr(oid, -1, true, None), false).unwrap().ch_type,
-                "String"
-            );
-            assert_eq!(
-                map(&attr(oid, -1, false, None), false).unwrap().ch_type,
+                map(&attr(oid, -1, false, None), false).ch_type,
                 "Nullable(String)"
             );
         }
@@ -493,7 +568,7 @@ mod tests {
     #[test]
     fn vector_maps_to_array_float32() {
         assert_eq!(
-            base_type_for(&named_attr(99998, "vector", false)).unwrap(),
+            base_type_for(&named_attr(99998, "vector", false)),
             "Array(Float32)"
         );
     }
@@ -502,46 +577,30 @@ mod tests {
     fn composite_types_never_wrapped_in_nullable() {
         // nullable source array/hstore → bare Array/Map (CH forbids Nullable)
         assert_eq!(
-            map(&named_attr(1007, "_int4", false), false)
-                .unwrap()
-                .ch_type,
+            map(&named_attr(1007, "_int4", false), false).ch_type,
             "Array(Nullable(Int32))"
         );
         assert_eq!(
-            map(&named_attr(99999, "hstore", false), false)
-                .unwrap()
-                .ch_type,
+            map(&named_attr(99999, "hstore", false), false).ch_type,
             "Map(String, Nullable(String))"
         );
     }
 
     #[test]
     fn int_types_map_to_signed_ch() {
-        assert_eq!(
-            base_type_for(&attr(INT2OID, -1, true, None)).unwrap(),
-            "Int16"
-        );
-        assert_eq!(
-            base_type_for(&attr(INT4OID, -1, true, None)).unwrap(),
-            "Int32"
-        );
-        assert_eq!(
-            base_type_for(&attr(INT8OID, -1, true, None)).unwrap(),
-            "Int64"
-        );
-        assert_eq!(
-            base_type_for(&attr(OIDOID, -1, true, None)).unwrap(),
-            "UInt32"
-        );
+        assert_eq!(base_type_for(&attr(INT2OID, -1, true, None)), "Int16");
+        assert_eq!(base_type_for(&attr(INT4OID, -1, true, None)), "Int32");
+        assert_eq!(base_type_for(&attr(INT8OID, -1, true, None)), "Int64");
+        assert_eq!(base_type_for(&attr(OIDOID, -1, true, None)), "UInt32");
     }
 
     #[test]
     fn nullable_wraps_when_not_pk_and_not_not_null() {
-        let r = map(&attr(INT4OID, -1, false, None), false).unwrap();
+        let r = map(&attr(INT4OID, -1, false, None), false);
         assert_eq!(r.ch_type, "Nullable(Int32)");
-        let r = map(&attr(INT4OID, -1, true, None), false).unwrap();
+        let r = map(&attr(INT4OID, -1, true, None), false);
         assert_eq!(r.ch_type, "Int32");
-        let r = map(&attr(INT4OID, -1, false, None), true).unwrap();
+        let r = map(&attr(INT4OID, -1, false, None), true);
         assert_eq!(r.ch_type, "Int32", "pk_member forces non-nullable");
     }
 
@@ -550,84 +609,74 @@ mod tests {
         // typmod = ((precision << 16) | scale) + VARHDRSZ
         let tm = ((10i32 << 16) | 2) + VARHDRSZ;
         assert_eq!(
-            base_type_for(&attr(NUMERICOID, tm, true, None)).unwrap(),
+            base_type_for(&attr(NUMERICOID, tm, true, None)),
             "Decimal(10, 2)"
         );
         // numeric (no typmod) → String
-        assert_eq!(
-            base_type_for(&attr(NUMERICOID, -1, true, None)).unwrap(),
-            "String"
-        );
+        assert_eq!(base_type_for(&attr(NUMERICOID, -1, true, None)), "String");
         // p=38 Decimal128 boundary
         let tm = ((38i32 << 16) | 4) + VARHDRSZ;
         assert_eq!(
-            base_type_for(&attr(NUMERICOID, tm, true, None)).unwrap(),
+            base_type_for(&attr(NUMERICOID, tm, true, None)),
             "Decimal(38, 4)"
         );
         let tm = ((39i32 << 16) | 4) + VARHDRSZ;
         assert_eq!(
-            base_type_for(&attr(NUMERICOID, tm, true, None)).unwrap(),
+            base_type_for(&attr(NUMERICOID, tm, true, None)),
             "Decimal(39, 4)"
         );
         // p=76 Decimal256 ceiling
         let tm = ((76i32 << 16) | 10) + VARHDRSZ;
         assert_eq!(
-            base_type_for(&attr(NUMERICOID, tm, true, None)).unwrap(),
+            base_type_for(&attr(NUMERICOID, tm, true, None)),
             "Decimal(76, 10)"
         );
         // p=77 beyond Decimal256 → String
         let tm = ((77i32 << 16) | 10) + VARHDRSZ;
-        assert_eq!(
-            base_type_for(&attr(NUMERICOID, tm, true, None)).unwrap(),
-            "String"
-        );
+        assert_eq!(base_type_for(&attr(NUMERICOID, tm, true, None)), "String");
         // negative scale → String
         let tm = ((10i32 << 16) | 0xFFFF) + VARHDRSZ;
-        assert_eq!(
-            base_type_for(&attr(NUMERICOID, tm, true, None)).unwrap(),
-            "String"
-        );
+        assert_eq!(base_type_for(&attr(NUMERICOID, tm, true, None)), "String");
         let tm = ((50i32 << 16) | 2) + VARHDRSZ;
         assert_eq!(
-            base_type_for(&attr(NUMERICOID, tm, true, None)).unwrap(),
+            base_type_for(&attr(NUMERICOID, tm, true, None)),
             "Decimal(50, 2)"
         );
         // scale > precision → String
         let tm = ((50i32 << 16) | 60) + VARHDRSZ;
-        assert_eq!(
-            base_type_for(&attr(NUMERICOID, tm, true, None)).unwrap(),
-            "String"
-        );
+        assert_eq!(base_type_for(&attr(NUMERICOID, tm, true, None)), "String");
+    }
+
+    #[test]
+    fn integer_like_system_types_map_native() {
+        for (oid, want) in [
+            (XIDOID, "UInt32"),
+            (CIDOID, "UInt32"),
+            (XID8OID, "UInt64"),
+            (PG_LSNOID, "UInt64"),
+            (OID8OID, "UInt64"),
+            (MONEYOID, "Int64"),
+        ] {
+            assert_eq!(base_type_for(&attr(oid, -1, true, None)), want, "oid {oid}");
+        }
     }
 
     #[test]
     fn time_maps_native_timetz_and_interval_text() {
-        assert_eq!(
-            base_type_for(&attr(TIMEOID, -1, true, None)).unwrap(),
-            "Time64(6)"
-        );
-        assert_eq!(
-            base_type_for(&attr(TIMEOID, 0, true, None)).unwrap(),
-            "Time64(0)"
-        );
-        assert_eq!(
-            base_type_for(&attr(TIMETZOID, -1, true, None)).unwrap(),
-            "String"
-        );
-        assert_eq!(
-            base_type_for(&attr(INTERVALOID, -1, true, None)).unwrap(),
-            "String"
-        );
+        assert_eq!(base_type_for(&attr(TIMEOID, -1, true, None)), "Time64(6)");
+        assert_eq!(base_type_for(&attr(TIMEOID, 0, true, None)), "Time64(0)");
+        assert_eq!(base_type_for(&attr(TIMETZOID, -1, true, None)), "String");
+        assert_eq!(base_type_for(&attr(INTERVALOID, -1, true, None)), "String");
     }
 
     #[test]
     fn timestamp_typmod_drives_precision() {
         assert_eq!(
-            base_type_for(&attr(TIMESTAMPOID, 3, true, None)).unwrap(),
+            base_type_for(&attr(TIMESTAMPOID, 3, true, None)),
             "DateTime64(3, 'UTC')"
         );
         assert_eq!(
-            base_type_for(&attr(TIMESTAMPTZOID, -1, true, None)).unwrap(),
+            base_type_for(&attr(TIMESTAMPTZOID, -1, true, None)),
             "DateTime64(6, 'UTC')"
         );
     }
@@ -635,48 +684,40 @@ mod tests {
     #[test]
     fn text_family_collapses_to_string() {
         for oid in [TEXTOID, VARCHAROID, BPCHAROID, NAMEOID, BYTEAOID] {
-            assert_eq!(base_type_for(&attr(oid, -1, true, None)).unwrap(), "String");
+            assert_eq!(base_type_for(&attr(oid, -1, true, None)), "String");
         }
     }
 
     #[test]
     fn unknown_oid_falls_through_to_string() {
-        assert_eq!(
-            base_type_for(&attr(99999, -1, true, None)).unwrap(),
-            "String"
-        );
+        assert_eq!(base_type_for(&attr(99999, -1, true, None)), "String");
     }
 
     #[test]
     fn default_for_int_renders_literal_number() {
-        let r = map(&attr(INT4OID, -1, true, Some("7")), false).unwrap();
+        let r = map(&attr(INT4OID, -1, true, Some("7")), false);
         assert_eq!(r.ch_type, "Int32");
         assert_eq!(r.default_sql.as_deref(), Some("7"));
     }
 
     #[test]
+    fn unparseable_default_renders_no_default() {
+        let r = map(&attr(INT4OID, -1, true, Some("seven")), false);
+        assert_eq!(r.default_sql, None);
+    }
+
+    #[test]
     fn default_for_text_quotes_and_escapes() {
-        let r = map(&attr(TEXTOID, -1, true, Some("o'rly")), false).unwrap();
+        let r = map(&attr(TEXTOID, -1, true, Some("o'rly")), false);
         assert_eq!(r.default_sql.as_deref(), Some("'o''rly'"));
     }
 
     #[test]
     fn default_for_bool_renders_true_false() {
-        let r = map(&attr(BOOLOID, -1, true, Some("t")), false).unwrap();
+        let r = map(&attr(BOOLOID, -1, true, Some("t")), false);
         assert_eq!(r.default_sql.as_deref(), Some("true"));
-        let r = map(&attr(BOOLOID, -1, true, Some("f")), false).unwrap();
+        let r = map(&attr(BOOLOID, -1, true, Some("f")), false);
         assert_eq!(r.default_sql.as_deref(), Some("false"));
-    }
-
-    #[test]
-    fn default_for_timestamp_renders_text_bytes() {
-        let r = map(
-            &attr(TIMESTAMPTZOID, 6, true, Some("2024-01-02 03:04:05+00")),
-            false,
-        )
-        .unwrap();
-        let d = r.default_sql.expect("default rendered");
-        assert!(d.starts_with("unhex('"), "{d}");
     }
 
     /// Fringe varlena type with no local codec
@@ -696,7 +737,7 @@ mod tests {
     /// Preserve PostgreSQL `jsonb_out` text
     #[test]
     fn default_for_jsonb_text_renders_the_document() {
-        let r = map(&attr(JSONBOID, -1, true, Some(r#"{"a": 1}"#)), false).unwrap();
+        let r = map(&attr(JSONBOID, -1, true, Some(r#"{"a": 1}"#)), false);
         assert_eq!(r.default_sql.as_deref(), Some(r#"'{"a": 1}'"#));
     }
 
@@ -765,6 +806,15 @@ mod tests {
     }
 
     #[test]
+    fn column_value_date_shifts_to_unix_epoch() {
+        // 2024-01-01 is day 8766 after 2000-01-01, day 19723 after 1970-01-01
+        let lit = column_value_to_sql_literal(&ColumnValue::Date(8766), "Date32").unwrap();
+        assert_eq!(lit, "toDate32(19723)");
+        let lit = column_value_to_sql_literal(&ColumnValue::Date(0), "Date32").unwrap();
+        assert_eq!(lit, "toDate32(10957)");
+    }
+
+    #[test]
     fn column_value_bytea_renders_unhex_literal() {
         let lit =
             column_value_to_sql_literal(&ColumnValue::Bytea(vec![0xDE, 0xAD]), "String").unwrap();
@@ -804,5 +854,163 @@ mod tests {
         assert_eq!(datetime64_ch_type(6), "DateTime64(6, 'UTC')");
         assert_eq!(datetime64_ch_type(9), "DateTime64(6, 'UTC')");
         assert_eq!(datetime64_ch_type(-1), "DateTime64(6, 'UTC')");
+    }
+
+    fn array_attr(type_name: &str, missing: &str) -> RelAttr {
+        RelAttr {
+            type_name: type_name.into(),
+            type_byval: false,
+            type_len: -1,
+            ..attr(0, -1, true, Some(missing))
+        }
+    }
+
+    #[test]
+    fn timestamptz_text_default_parses_the_utc_offset() {
+        let r = map(
+            &attr(
+                TIMESTAMPTZOID,
+                -1,
+                true,
+                Some("2026-08-27 12:47:00.842306+00"),
+            ),
+            false,
+        );
+        assert_eq!(
+            r.default_sql.as_deref(),
+            Some("parseDateTime64BestEffort('2026-08-27 12:47:00.842306+00', 6, 'UTC')")
+        );
+        let r = map(
+            &attr(TIMESTAMPOID, 3, true, Some("2024-01-01 00:00:00")),
+            false,
+        );
+        assert_eq!(
+            r.default_sql.as_deref(),
+            Some("parseDateTime64BestEffort('2024-01-01 00:00:00', 3, 'UTC')")
+        );
+        for text in ["infinity", "-infinity", "0044-03-15 12:00:00+00 BC"] {
+            let r = map(&attr(TIMESTAMPTZOID, -1, true, Some(text)), false);
+            assert_eq!(r.default_sql, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn array_text_default_renders_a_clickhouse_array() {
+        for (type_name, text, expected) in [
+            ("_int4", "{90}", Some("['90']")),
+            ("_int8", "{1,NULL,-3}", Some("['1', NULL, '-3']")),
+            (
+                "_text",
+                r#"{"x y","q\"\\",NULL,"NULL",it's}"#,
+                Some(r#"['x y', 'q"\\', NULL, 'NULL', 'it''s']"#),
+            ),
+            ("_int4", "{}", Some("[]")),
+            ("_int4", "{{1,2},{3,4}}", None),
+            ("_int4", "[0:1]={1,2}", None),
+            ("_text", r#"{"unterminated}"#, None),
+        ] {
+            let r = map(&array_attr(type_name, text), false);
+            assert_eq!(r.default_sql.as_deref(), expected, "{type_name} {text}");
+        }
+    }
+
+    #[test]
+    fn vector_text_default_casts_from_its_bracketed_text() {
+        for type_name in ["vector", "halfvec"] {
+            let r = map(&array_attr(type_name, "[1,2,3]"), false);
+            assert_eq!(r.ch_type, "Array(Float32)");
+            assert_eq!(
+                r.default_sql.as_deref(),
+                Some("unhex('5b312c322c335d')"),
+                "{type_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_text_default_is_dropped() {
+        let r = map(&array_attr("hstore", r#""a"=>"1""#), false);
+        assert_eq!(r.ch_type, "Map(String, Nullable(String))");
+        assert_eq!(r.default_sql, None);
+    }
+
+    #[test]
+    fn other_pending_text_defaults_cast_from_their_text() {
+        let r = map(&attr(NUMERICOID, -1, true, Some("3.14")), false);
+        assert_eq!(r.default_sql.as_deref(), Some("unhex('332e3134')"));
+    }
+
+    #[test]
+    fn array_elements_map_per_type() {
+        for (name, inner) in [
+            ("_int2", "Int16"),
+            ("_oid", "UInt32"),
+            ("_float4", "Float32"),
+            ("_float8", "Float64"),
+            ("_bool", "Bool"),
+            ("_uuid", "UUID"),
+        ] {
+            assert_eq!(
+                base_type_for(&named_attr(0, name, true)),
+                format!("Array(Nullable({inner}))")
+            );
+        }
+        assert_eq!(base_type_for(&attr(CHAROID, -1, true, None)), "Int8");
+    }
+
+    #[test]
+    fn scalar_values_render_as_ch_literals() {
+        use crate::decode::codecs::InetValue;
+        let mut addr = [0u8; 16];
+        addr[..4].copy_from_slice(&[10, 0, 0, 1]);
+        let cases = [
+            (ColumnValue::Char(-3), "-3"),
+            (ColumnValue::Int2(7), "7"),
+            (ColumnValue::Int8(-1 << 40), "-1099511627776"),
+            (ColumnValue::Oid(4_000_000_000), "4000000000"),
+            (ColumnValue::Oid8(u64::MAX), "18446744073709551615"),
+            (ColumnValue::Float4(2.0), "2.0"),
+            (ColumnValue::Float8(f64::NEG_INFINITY), "-inf"),
+            (ColumnValue::Numeric(NumericKind::NaN), "nan"),
+            (ColumnValue::Numeric(NumericKind::PInf), "inf"),
+            (ColumnValue::Numeric(NumericKind::NInf), "-inf"),
+            (
+                ColumnValue::Inet(InetValue {
+                    family: 2,
+                    bits: 32,
+                    is_cidr: false,
+                    addr,
+                }),
+                "'10.0.0.1'",
+            ),
+            (
+                ColumnValue::MacAddr([0x08, 0, 0x2b, 1, 2, 3]),
+                "'08:00:2b:01:02:03'",
+            ),
+            (
+                ColumnValue::MacAddr8([0x08, 0, 0x2b, 1, 2, 3, 4, 5]),
+                "'08:00:2b:01:02:03:04:05'",
+            ),
+            (
+                ColumnValue::Tid {
+                    block: 12,
+                    offset: 3,
+                },
+                "'(12,3)'",
+            ),
+        ];
+        for (value, want) in cases {
+            assert_eq!(
+                column_value_to_sql_literal(&value, "String").as_deref(),
+                Some(want),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_array_text_has_no_default() {
+        assert_eq!(pg_array_items(r#"{"a"x}"#), None);
+        assert_eq!(pending_text_literal(r#"{"a"x}"#, "Array(String)"), None);
     }
 }

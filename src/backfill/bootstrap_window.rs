@@ -16,13 +16,15 @@ use walrus::pg::walparser::Oid;
 
 use crate::backfill::backup_page_walk::CatalogMap;
 use crate::backfill::wal_replay::{
-    DropSegments, ReplayStats, ReplayTargets, WalReplayInputs, WalReplaySink, pump_segments_through,
+    DropSegments, HeapTid, ReplayStats, ReplayTargets, WalReplayInputs, WalReplaySink,
+    pump_segments_through,
 };
 use crate::catalog::desc_log::{BatchRecord, DescLogIdentity, DescriptorLog, LogEntry, LogValue};
 use crate::config::ResolvedConfig;
 use crate::decode::visibility::PgXactPatch;
 use crate::emit::ch_emitter::EmitterStats;
 use crate::emit::pipeline::Fatal;
+use crate::emit::pipeline::ack::BufferedRowSender;
 use crate::emit::pipeline::tail::OwnedTail;
 use crate::mapping::MappingHandle;
 use crate::pos::Pos;
@@ -31,7 +33,7 @@ use crate::source::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
 use crate::source::wal_stream::WalStream;
 use crate::toast::ToastResolver;
 use crate::xact::xact_buffer::{XactBuffer, XactBufferConfig};
-use ahash::HashSet;
+use foldhash::HashSet;
 
 /// Wind-down poll while source sends no WAL
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -61,9 +63,11 @@ pub struct WindowLegConfig {
     pub wind_down: Duration,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowLegStats {
     pub replay: ReplayStats,
+    /// See [`WalReplaySink::take_replaced`]
+    pub replaced: HashSet<HeapTid>,
     /// Walk coverage floor, read starts at previous segment boundary
     pub from_lsn: u64,
     /// One past the last byte the leg covered
@@ -190,9 +194,9 @@ impl Leg {
                 drain_batch_bytes: cfg.dest.current().drain_batch_bytes,
                 ..XactBufferConfig::new(spill)
             })
-            .map_err(|e| anyhow::anyhow!("bootstrap window leg: xact buffer: {e}"))?,
+            .context("bootstrap window leg: xact buffer")?,
         ));
-        buffer.lock().await.clear_spill_dir().await.ok();
+        buffer.lock().await.clear_scratch_dir().ok();
 
         let (filter_rfns, targets) = replay_scope(&cfg.catalog);
         let tail = OwnedTail::spawn(
@@ -216,7 +220,7 @@ impl Leg {
             from_lsn,
             // Unknown user filenodes imply window DDL
             whole_db_filter: true,
-            mapping: cfg.mapping.snapshot().await,
+            mapping: cfg.mapping.snapshot(),
             stats: cfg.stats.clone(),
             budget: cfg.resolver.budget().cloned(),
             row_policy: cfg.dest.current().row_policy(),
@@ -227,6 +231,7 @@ impl Leg {
             ack: tail.ack.clone(),
             next_seq: 0,
             patch: Some(cfg.patch.clone()),
+            track_replaced: true,
         });
         Ok(Self { sink, tail, db_oid })
     }
@@ -235,7 +240,12 @@ impl Leg {
     ///
     /// `handoff` bounds the open-xact report: the pump rebuilds anything
     /// opened above it on its own
-    async fn close(self, from_lsn: u64, through_lsn: u64, handoff: u64) -> Result<WindowLegStats> {
+    async fn close(
+        mut self,
+        from_lsn: u64,
+        through_lsn: u64,
+        handoff: u64,
+    ) -> Result<WindowLegStats> {
         let open_floor = self
             .sink
             .xacts_opened_below(handoff)
@@ -243,6 +253,7 @@ impl Leg {
             .into_iter()
             .map(|(_, first_lsn)| first_lsn)
             .min();
+        let replaced = self.sink.take_replaced();
         let replay = match self.sink.finish().await {
             Ok(replay) => replay,
             Err(e) => {
@@ -256,6 +267,7 @@ impl Leg {
             .map_err(anyhow::Error::msg)?;
         Ok(WindowLegStats {
             replay,
+            replaced,
             from_lsn,
             through_lsn,
             open_floor,
@@ -327,7 +339,7 @@ async fn run_live(
         .await
         .context("bootstrap window leg: START_REPLICATION")?;
     let mut stream = WalStream::builder(timeline, WAL_SEG_SIZE, Pos::new(begin))
-        .map_err(|e| anyhow::anyhow!("bootstrap window leg: WalStream: {e}"))?;
+        .context("bootstrap window leg: WalStream")?;
     stream.filter_mut().set_target_db(leg.db_oid);
     let mut stream = stream.start();
     let mut seg_sink = DropSegments;
@@ -373,6 +385,10 @@ async fn run_live(
                 let (lsn, data) = (chunk.start_lsn, chunk.data);
                 if let Err(e) = stream.push(lsn, data, &mut leg.sink, &mut seg_sink).await {
                     break Err(anyhow::anyhow!("bootstrap window leg: push: {e}"));
+                }
+                // Bound row wait on a quiet source; under load a chunk spans many commits
+                if let Err(e) = leg.sink.flush_pending().await {
+                    break Err(anyhow::anyhow!("bootstrap window leg: flush: {e}"));
                 }
             }
             Ok(SourceEvent::TimelineEnd) => {
@@ -460,6 +476,17 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn scratch_log_below_a_file_fails_with_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        tokio::fs::write(&file, b"").await.unwrap();
+        let err = seed_scratch_log(&file.join("log"), ident(), &CatalogMap::new(), 0)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("create "), "{err}");
+    }
+
     /// TOAST records decode but do not route directly
     #[test]
     fn toast_rels_filter_but_do_not_target() {
@@ -534,6 +561,41 @@ mod tests {
         assert_eq!(
             segs.iter().map(|(s, _)| s.format()).collect::<Vec<_>>(),
             names,
+        );
+    }
+
+    #[tokio::test]
+    async fn leg_reports_spill_dir_it_cannot_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("xact_spill"), b"").unwrap();
+        let mut catalog = CatalogMap::new();
+        catalog.insert(desc(16400, 16400, "public", "t"));
+        let stats = Arc::new(EmitterStats::default());
+        let cfg = WindowLegConfig {
+            dest: crate::config::DestEmitter::new(Arc::default(), None),
+            mapping: crate::mapping::mapping_handle(Default::default()),
+            config: Arc::new(ResolvedConfig::default()),
+            stats,
+            resolver: ToastResolver::disabled(),
+            oracle: None,
+            fatal: Fatal::new(),
+            scratch_dir: tmp.path().to_path_buf(),
+            patch: Arc::default(),
+            catalog,
+            pg_major: 17,
+            system_id: "7300000000000000001".into(),
+            timeline: 1,
+            wind_down: Duration::ZERO,
+        };
+        let err = replay_segments(cfg, &[], WAL_SEG_SIZE, WAL_SEG_SIZE)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "bootstrap window leg: open: create {}: File exists (os error 17)",
+                tmp.path().join("xact_spill").display()
+            )
         );
     }
 }

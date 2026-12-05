@@ -35,7 +35,7 @@ use walshadow::heap_decoder::{
 use walshadow::pg::socket_conninfo;
 use walshadow::pos::Pos;
 use walshadow::shadow::{BridgeConf, Shadow, ShadowConfig};
-use walshadow::shadow_catalog::{ShadowCatalog, ShadowCatalogConfig};
+use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::spill::ToastChunk;
 use walshadow::toast::{ChunkRefMap, MemChunkStore, ToastResolver};
 use walshadow::xact_buffer::{
@@ -82,11 +82,6 @@ async fn open_catalog(shadow: &Shadow) -> ShadowCatalog {
         "postgres",
         "postgres",
     );
-    let cat_cfg = ShadowCatalogConfig {
-        replay_timeout: Duration::from_secs(5),
-        replay_poll: Duration::from_millis(20),
-        ..Default::default()
-    };
     let bridge = Arc::new(
         walshadow::bridge::connect_with_budget(
             shadow.bridge_socket().expect("bridge configured"),
@@ -96,7 +91,7 @@ async fn open_catalog(shadow: &Shadow) -> ShadowCatalog {
         .await
         .expect("bridge connect"),
     );
-    ShadowCatalog::connect(&conninfo, cat_cfg, bridge)
+    ShadowCatalog::connect(&conninfo, bridge)
         .await
         .expect("catalog connect")
 }
@@ -749,7 +744,7 @@ async fn abort_drops_xact_and_unlinks_spill_against_real_shadow() {
     }
     assert!(b.stats().spill_xacts_active >= 1);
     b.abort(11, Pos::new(200), &[]).await.unwrap();
-    let leftover: Vec<_> = std::fs::read_dir(walshadow::fs::scratch_dir(&spill_dir))
+    let leftover: Vec<_> = std::fs::read_dir(&spill_dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with("xid-"))
