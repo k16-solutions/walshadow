@@ -280,8 +280,6 @@ impl Harness {
             "direct",
             "--bootstrap-shadow-data-dir",
             tmp.path().join("shadow-data").to_str().unwrap(),
-            "--bootstrap-shadow-replay-timeout",
-            "120",
             "--bridge-lib-dir",
             fx::pgext_dir().to_str().unwrap(),
             "--api-bind",
