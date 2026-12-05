@@ -314,6 +314,7 @@ impl Passes {
             source_major: self.source_major,
             checkpoint,
             checkpoint_period: Duration::from_millis(1),
+            writer: None,
         }
     }
 

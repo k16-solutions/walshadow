@@ -1831,7 +1831,7 @@ pub(crate) async fn detach(
 /// replaced never routes. It is torn down off the loop, holding its claim
 /// until every writer joined, and the tenant attaches afresh once it has:
 /// nothing of the old binding writes after the new one starts
-pub(crate) async fn discard_superseded(
+pub(crate) fn discard_superseded(
     supervisor: &mut Supervisor,
     reloader: &walshadow::control::Reloader,
     t: Tenant,

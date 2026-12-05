@@ -1047,8 +1047,7 @@ async fn session_body(
                             sink,
                             decl,
                             &args.spill_dir,
-                        )
-                        .await;
+                        );
                     }
                     Ok(Some((t, sink, from_lsn))) => {
                         for db in &t.db_oids {
@@ -1617,8 +1616,7 @@ async fn session_body(
                             sink,
                             decl,
                             &args.spill_dir,
-                        )
-                        .await;
+                        );
                     }
                     Some(Ok(Some((t, sink, p0)))) => {
                         for db in &t.db_oids {
