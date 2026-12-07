@@ -16,7 +16,7 @@ pub fn validate(root: &Table) -> Result<()> {
     };
     for decl in &tenants.decls {
         check_destination(&decl.effective_table(root), true)
-            .map_err(|e| anyhow!("tenant {}: {e:#}", decl.id))?;
+            .with_context(|| format!("tenant {}", decl.id))?;
     }
     ensure_distinct_destinations(root, &tenants)
 }
@@ -251,7 +251,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
     #[test]
     fn snowflake_policy_applies_to_tenants_and_cannot_be_overridden_by_them() {
         validate(&root(&format!(
-            "{CLUSTER}[snowflake_policy]\nallowed_host_suffixes = [\"privatelink.internal\"]\n"
+            "{CLUSTER}[snowflake_policy]\nallowed_host_suffixes = [\"snowflake-proxy.example.internal\"]\n"
         )))
         .unwrap();
         assert!(
@@ -268,7 +268,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
                 "https://x.snowflakecomputing.com.example.net"
             )
         );
-        let err = validate(&root(&foreign)).unwrap_err().to_string();
+        let err = format!("{:#}", validate(&root(&foreign)).unwrap_err());
         assert!(err.contains("tenant acme"), "{err}");
         assert!(
             err.contains("x.snowflakecomputing.com.example.net"),
@@ -282,18 +282,18 @@ name = "{database}.INTERNAL.LOAD_STAGE"
                 "https://127.0.0.1"
             )
         );
-        let err = validate(&root(&ip_tenant)).unwrap_err().to_string();
+        let err = format!("{:#}", validate(&root(&ip_tenant)).unwrap_err());
         assert!(err.contains("tenant acme"), "{err}");
         assert!(err.contains("127.0.0.1"), "{err}");
 
-        let privatelink = format!(
-            "{CLUSTER}[snowflake_policy]\nallowed_host_suffixes = [\"privatelink.internal\"]\n{}",
+        let custom_dns = format!(
+            "{CLUSTER}[snowflake_policy]\nallowed_host_suffixes = [\"snowflake-proxy.example.internal\"]\n{}",
             snowflake_tenant("acme", "ACME_DB", "WALSHADOW_INTERNAL", "").replace(
                 "https://acme-test.snowflakecomputing.com",
-                "https://acct.privatelink.internal"
+                "https://acct.snowflake-proxy.example.internal"
             )
         );
-        validate(&root(&privatelink)).unwrap();
+        validate(&root(&custom_dns)).unwrap();
 
         let tenant_policy = format!(
             "{CLUSTER}{}",
@@ -316,36 +316,80 @@ name = "{database}.INTERNAL.LOAD_STAGE"
         assert!(validate(&root(&tenant_suffix_in_sf)).is_err());
     }
 
-    #[test]
-    fn credential_dir_policy_rejects_escaping_tenant_paths_with_tenant_and_path() {
+    #[tokio::test]
+    async fn credential_dir_checks_shape_at_load_and_target_at_read() {
         let dir = tempfile::tempdir().unwrap();
         let allowed = dir.path().join("secrets");
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&allowed).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let good = allowed.join("acme.tok");
+        let missing = allowed.join("late.tok");
+        let detached_deleted = allowed.join("detached.tok");
         let bad = outside.join("other.tok");
-        let link = allowed.join("link.tok");
         std::fs::write(&good, "ok-token\n").unwrap();
         std::fs::write(&bad, "FORBIDDEN_SECRET_DATA\n").unwrap();
-        std::os::unix::fs::symlink(&bad, &link).unwrap();
 
         let policy = format!(
             "{CLUSTER}[snowflake_policy]\ncredential_dir = {:?}\n",
             allowed.to_str().unwrap()
         );
-        let with_tok = |path: &std::path::Path| {
-            format!(
-                "{policy}{}",
-                snowflake_tenant("acme", "ACME_DB", "WALSHADOW_INTERNAL", "")
-                    .replace("/run/secrets/snowflake", path.to_str().unwrap())
-            )
+        let tenant_with = |id: &str, db: &str, path: &std::path::Path, extra: &str| {
+            snowflake_tenant(id, db, "WALSHADOW_INTERNAL", extra)
+                .replace("/run/secrets/snowflake", path.to_str().unwrap())
         };
-        validate(&root(&with_tok(&good))).unwrap();
+
+        let multi = root(&format!(
+            "{policy}{}{}{}",
+            tenant_with("acme", "ACME_DB", &good, ""),
+            tenant_with("late", "LATE_DB", &missing, ""),
+            tenant_with("gone", "GONE_DB", &detached_deleted, "").replace(
+                "dbname = \"gone_db\"",
+                "dbname = \"gone_db\"\nstate = \"detached\""
+            ),
+        ));
+        validate(&multi).unwrap();
+
+        let tenants = TenantsConfig::from_table(&multi).unwrap().unwrap();
+        assert_eq!(
+            tenants.get("gone").unwrap().desired,
+            crate::tenant::Desired::Detached
+        );
+        let read_tenant = |id: &str| {
+            let id = id.to_owned();
+            let decl = tenants.get(&id).unwrap();
+            let sf = crate::snowflake::config::DestinationConfig::from_table(
+                &decl.effective_table(&multi),
+            )
+            .unwrap()
+            .snowflake
+            .unwrap();
+            let http =
+                crate::snowflake::http::SnowflakeHttp::new(sf.http_config().unwrap()).unwrap();
+            async move {
+                http.token_for_test()
+                    .await
+                    .with_context(|| format!("tenant {id}"))
+            }
+        };
+        assert_eq!(
+            read_tenant("acme").await.unwrap(),
+            ("ok-token".to_owned(), "OAUTH")
+        );
+        let err = format!("{:#}", read_tenant("late").await.unwrap_err());
+        assert!(err.contains("tenant late"), "{err}");
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+
+        std::os::unix::fs::symlink(&bad, &missing).unwrap();
+        let err = format!("{:#}", read_tenant("late").await.unwrap_err());
+        assert!(err.contains("tenant late"), "{err}");
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+        assert!(!err.contains("FORBIDDEN_SECRET_DATA"), "{err}");
 
         let traversal = allowed.join("..").join("outside").join("other.tok");
-        for escaped in [bad.as_path(), traversal.as_path(), link.as_path()] {
-            let err = validate(&root(&with_tok(escaped))).unwrap_err().to_string();
+        for escaped in [bad.as_path(), traversal.as_path()] {
+            let cfg = format!("{policy}{}", tenant_with("acme", "ACME_DB", escaped, ""));
+            let err = format!("{:#}", validate(&root(&cfg)).unwrap_err());
             assert!(err.contains("tenant acme"), "{err}");
             assert!(err.contains(&escaped.display().to_string()), "{err}");
             assert!(!err.contains("FORBIDDEN_SECRET_DATA"), "{err}");

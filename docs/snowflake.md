@@ -115,23 +115,28 @@ Keep Snowflake credentials out of TOML. Choose one of:
   `SHA256:` public-key fingerprint. Use an unencrypted RSA PEM key readable only
   by the daemon. The transport signs a short-lived JWT from the key file.
 
-`account_url` accepts only HTTPS hosts under `snowflakecomputing.com` by
-default, matching by DNS label and rejecting IP literals. Daemon-level
-`[snowflake_policy]` controls extra host suffixes and credential-file
-containment; tenant specs (`[tenant.<id>]`, SQL registry rows and `ctl tenant`)
-cannot set it:
+`account_url` accepts only HTTPS hosts with at least one DNS label under
+`snowflakecomputing.com` or `snowflakecomputing.cn` by default, rejecting bare
+suffixes and IP literals. Standard PrivateLink hosts
+(`<account>.<region>.privatelink.snowflakecomputing.com`) are already allowed by
+default; add `allowed_host_suffixes` only for custom DNS or proxies, and
+Snowpipe Streaming ingest-host discovery enforces the same suffixes.
+`[snowflake_policy]` can be set only from operator config files and the control
+socket (which is operator-trusted, like the files), never from tenant specs
+(`[tenant.<id>]`, `ctl tenant`) or SQL registry rows:
 
 ```toml
 [snowflake_policy]
-allowed_host_suffixes = ["privatelink.internal"] # extra DNS suffixes beyond snowflakecomputing.com
-credential_dir = "/run/secrets/walshadow"        # confine token_file and private_key_file
+allowed_host_suffixes = ["snowflake-proxy.example.internal"] # extra DNS suffixes for custom DNS or proxies
+credential_dir = "/run/secrets/walshadow"                    # confine token_file and private_key_file
 ```
 
 When `credential_dir` is set, both `credential_dir` and each `token_file` or
-`private_key_file` must be existing absolute paths; symlinks and `..` are
-resolved before checking that the credential file stays inside `credential_dir`
-both at config load and before each credential read. Leaving `credential_dir`
-unset allows any path.
+`private_key_file` must be absolute paths. Config load checks path shape
+lexically after resolving `.` and `..` without requiring credential files to
+exist yet; each credential read canonicalizes the target and requires a regular
+file inside the canonical `credential_dir`. Leaving `credential_dir` unset is
+opt-in and allows any path; production deployments set it.
 
 Use the AWS SDK's renewable credential chain (instance/task role, web identity,
 or configured profile) for S3; no AWS access key belongs in the Snowflake

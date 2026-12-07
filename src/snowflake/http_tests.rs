@@ -71,6 +71,7 @@ pub(crate) async fn client(url: Url) -> SnowflakeHttp {
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
         credential_dir: None,
+        allowed_host_suffixes: Vec::new(),
     })
     .unwrap()
 }
@@ -90,6 +91,7 @@ fn rejects_non_https_and_credential_urls() {
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
         credential_dir: None,
+        allowed_host_suffixes: Vec::new(),
     };
     assert!(SnowflakeHttp::new(config("http://example.snowflakecomputing.com/")).is_err());
     assert!(SnowflakeHttp::new(config("https://u:p@example.snowflakecomputing.com/")).is_err());
@@ -321,15 +323,76 @@ fn rejected_rows_are_never_success() {
 #[test]
 fn hostname_cannot_escape_account_domain() {
     let account = Url::parse("https://acct.us-east-2.snowflakecomputing.com/").unwrap();
-    assert!(validate_ingest_host("ingest.snowflakecomputing.com.evil.test", &account).is_err());
-    assert!(validate_ingest_host("acct.us-east-2.ingest.snowflakecomputing.com", &account).is_ok());
-    assert!(validate_ingest_host("AB12345.ingest.xyzabc.snowflakecomputing.com", &account).is_ok());
     assert!(
-        validate_ingest_host("acct.ingest.privatelink.snowflakecomputing.com", &account).is_ok()
+        validate_ingest_host("ingest.snowflakecomputing.com.evil.test", &account, &[]).is_err()
     );
-    assert!(validate_ingest_host("acct.ingest.evil.test", &account).is_err());
-    assert!(validate_ingest_host("acct.ingest.snowflakecomputing.cn", &account).is_err());
-    assert!(validate_ingest_host("acct.ingest..snowflakecomputing.com", &account).is_err());
+    assert!(
+        validate_ingest_host(
+            "acct.us-east-2.ingest.snowflakecomputing.com",
+            &account,
+            &[]
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_ingest_host(
+            "AB12345.ingest.xyzabc.snowflakecomputing.com",
+            &account,
+            &[]
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_ingest_host(
+            "acct.ingest.privatelink.snowflakecomputing.com",
+            &account,
+            &[]
+        )
+        .is_ok()
+    );
+    assert!(validate_ingest_host("acct.ingest.evil.test", &account, &[]).is_err());
+    assert!(validate_ingest_host("acct.ingest.snowflakecomputing.cn", &account, &[]).is_err());
+    assert!(validate_ingest_host("acct.ingest..snowflakecomputing.com", &account, &[]).is_err());
+    assert!(validate_ingest_host("ingest.snowflakecomputing.com", &account, &[]).is_err());
+
+    let cn_account = Url::parse("https://acct.cn-northwest-1.snowflakecomputing.cn/").unwrap();
+    assert!(validate_ingest_host("acct.ingest.snowflakecomputing.cn", &cn_account, &[]).is_ok());
+    assert!(validate_ingest_host("acct.ingest.snowflakecomputing.com", &cn_account, &[]).is_err());
+
+    let custom_account = Url::parse("https://acct.snowflake-proxy.example.internal/").unwrap();
+    let extra = vec!["snowflake-proxy.example.internal".to_owned()];
+    assert!(
+        validate_ingest_host(
+            "acct.ingest.snowflake-proxy.example.internal",
+            &custom_account,
+            &extra
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_ingest_host(
+            "acct.ingest.snowflake-proxy.example.internal",
+            &custom_account,
+            &[]
+        )
+        .is_err()
+    );
+    assert!(
+        validate_ingest_host(
+            "acct.ingest.snowflakecomputing.com",
+            &custom_account,
+            &extra
+        )
+        .is_err()
+    );
+    assert!(
+        validate_ingest_host(
+            "ingest.snowflake-proxy.example.internal",
+            &custom_account,
+            &extra
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -596,22 +659,76 @@ fn a_held_submission_starts_polling_at_a_slower_step() {
 }
 
 #[tokio::test]
+async fn discover_ingest_host_accepts_configured_suffix_through_transport() {
+    let (url, task) = server(vec![
+        (200, "acct.ingest.snowflake-proxy.example.internal"),
+        (200, "acct.ingest.evil.example"),
+        (200, "acct.ingest.snowflake-proxy.example.internal"),
+    ])
+    .await;
+    let addr = url.socket_addrs(|| None).unwrap()[0];
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("token");
+    tokio::fs::write(&tok, "test-token\n").await.unwrap();
+    let account_url = Url::parse(&format!(
+        "http://acct.snowflake-proxy.example.internal:{}/",
+        addr.port()
+    ))
+    .unwrap();
+    let client = SnowflakeHttp {
+        client: Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(5))
+            .resolve("acct.snowflake-proxy.example.internal", addr)
+            .build()
+            .unwrap(),
+        config: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(HttpConfig {
+            account_url,
+            auth: AuthConfig::OAuthTokenFile { path: tok },
+            user_agent: "walshadow/test".into(),
+            database: Some("DB".into()),
+            schema: Some("PUBLIC".into()),
+            warehouse: Some("WH".into()),
+            role: None,
+            statement_timeout: Duration::from_secs(5),
+            sql_async: false,
+            credential_dir: None,
+            allowed_host_suffixes: vec!["snowflake-proxy.example.internal".into()],
+        }))),
+        cache: Default::default(),
+    };
+
+    assert_eq!(
+        client.discover_ingest_host().await.unwrap(),
+        "acct.ingest.snowflake-proxy.example.internal"
+    );
+    assert!(client.discover_ingest_host().await.is_err());
+    client.edit_config(|c| c.allowed_host_suffixes.clear());
+    assert!(client.discover_ingest_host().await.is_err());
+    assert_eq!(task.await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn token_rechecks_credential_dir_before_reading() {
     let root = tempfile::tempdir().unwrap();
     let allowed = root.path().join("secrets");
+    let nested = allowed.join("nested");
+    let k8s_data = allowed.join("..2026_12_07");
     let outside = root.path().join("outside");
-    std::fs::create_dir_all(&allowed).unwrap();
-    std::fs::create_dir_all(&outside).unwrap();
+    for dir in [&allowed, &nested, &k8s_data, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
 
     let inside_tok = allowed.join("oauth.tok");
+    let k8s_real = k8s_data.join("k8s.tok");
+    let k8s_link = allowed.join("k8s.tok");
     let outside_secret = outside.join("super-secret.txt");
     std::fs::write(&inside_tok, "valid-oauth-token\n").unwrap();
+    std::fs::write(&k8s_real, "k8s-oauth-token\n").unwrap();
     std::fs::write(&outside_secret, "TOP_SECRET_VALUE_DO_NOT_LEAK\n").unwrap();
+    std::os::unix::fs::symlink(&k8s_real, &k8s_link).unwrap();
 
-    let escaped_link = allowed.join("escaped.tok");
-    std::os::unix::fs::symlink(&outside_secret, &escaped_link).unwrap();
-
-    let make_client = |auth: AuthConfig| {
+    let make_client = |auth: AuthConfig, cred_dir: PathBuf| {
         SnowflakeHttp::for_test(HttpConfig {
             account_url: Url::parse("http://127.0.0.1:1/").unwrap(),
             auth,
@@ -622,33 +739,107 @@ async fn token_rechecks_credential_dir_before_reading() {
             role: None,
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
-            credential_dir: Some(allowed.clone()),
+            credential_dir: Some(cred_dir),
+            allowed_host_suffixes: Vec::new(),
         })
         .unwrap()
     };
 
-    let ok_client = make_client(AuthConfig::OAuthTokenFile {
-        path: inside_tok.clone(),
-    });
+    let ok_client = make_client(
+        AuthConfig::OAuthTokenFile {
+            path: inside_tok.clone(),
+        },
+        allowed.clone(),
+    );
     assert_eq!(
         ok_client.token().await.unwrap(),
         ("valid-oauth-token".to_owned(), "OAUTH")
     );
+    let k8s_client = make_client(
+        AuthConfig::OAuthTokenFile {
+            path: k8s_link.clone(),
+        },
+        allowed.clone(),
+    );
+    assert_eq!(
+        k8s_client.token().await.unwrap(),
+        ("k8s-oauth-token".to_owned(), "OAUTH")
+    );
 
-    let bad_oauth = make_client(AuthConfig::OAuthTokenFile {
-        path: escaped_link.clone(),
-    });
-    let err = format!("{:#}", bad_oauth.token().await.unwrap_err());
-    assert!(err.contains(&escaped_link.display().to_string()), "{err}");
-    assert!(!err.contains("TOP_SECRET_VALUE_DO_NOT_LEAK"), "{err}");
+    let post_load_link = allowed.join("created-after-load.tok");
+    let post_load_client = make_client(
+        AuthConfig::OAuthTokenFile {
+            path: post_load_link.clone(),
+        },
+        allowed.clone(),
+    );
+    let missing_err = format!("{:#}", post_load_client.token().await.unwrap_err());
+    assert!(
+        missing_err.contains(&post_load_link.display().to_string()),
+        "{missing_err}"
+    );
+    std::os::unix::fs::symlink(&outside_secret, &post_load_link).unwrap();
+    let escape_err = format!("{:#}", post_load_client.token().await.unwrap_err());
+    assert!(
+        escape_err.contains(&post_load_link.display().to_string()),
+        "{escape_err}"
+    );
+    assert!(
+        !escape_err.contains("TOP_SECRET_VALUE_DO_NOT_LEAK"),
+        "{escape_err}"
+    );
 
-    let bad_jwt = make_client(AuthConfig::JwtKeyFile {
-        account: "ACCT".into(),
-        user: "USER".into(),
-        private_key_path: escaped_link.clone(),
-        public_key_fingerprint: "SHA256:abc".into(),
-    });
+    let bad_jwt = make_client(
+        AuthConfig::JwtKeyFile {
+            account: "ACCT".into(),
+            user: "USER".into(),
+            private_key_path: post_load_link.clone(),
+            public_key_fingerprint: "SHA256:abc".into(),
+        },
+        allowed.clone(),
+    );
     let err = format!("{:#}", bad_jwt.token().await.unwrap_err());
-    assert!(err.contains(&escaped_link.display().to_string()), "{err}");
+    assert!(err.contains(&post_load_link.display().to_string()), "{err}");
     assert!(!err.contains("TOP_SECRET_VALUE_DO_NOT_LEAK"), "{err}");
+
+    let dir_target = make_client(
+        AuthConfig::OAuthTokenFile {
+            path: nested.clone(),
+        },
+        allowed.clone(),
+    );
+    let err = format!("{:#}", dir_target.token().await.unwrap_err());
+    assert!(err.contains("not a regular file"), "{err}");
+
+    let rel_path = make_client(
+        AuthConfig::OAuthTokenFile {
+            path: PathBuf::from("relative.tok"),
+        },
+        allowed.clone(),
+    );
+    assert!(rel_path.token().await.is_err());
+
+    let rel_dir = make_client(
+        AuthConfig::OAuthTokenFile {
+            path: inside_tok.clone(),
+        },
+        PathBuf::from("relative/dir"),
+    );
+    assert!(rel_dir.token().await.is_err());
+
+    let missing_dir = make_client(
+        AuthConfig::OAuthTokenFile {
+            path: root.path().join("no-dir").join("tok"),
+        },
+        root.path().join("no-dir"),
+    );
+    assert!(missing_dir.token().await.is_err());
+
+    let file_as_dir = make_client(
+        AuthConfig::OAuthTokenFile {
+            path: inside_tok.clone(),
+        },
+        inside_tok.clone(),
+    );
+    assert!(file_as_dir.token().await.is_err());
 }

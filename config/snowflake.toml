@@ -21,8 +21,10 @@ replicate = true
 initial_load = "copy"
 
 # Daemon-level Snowflake allowlists (rejected inside [tenant.<id>]).
+# Standard PrivateLink hosts (*.privatelink.snowflakecomputing.com) are allowed
+# by default; add allowed_host_suffixes only for custom DNS or proxies.
 # [snowflake_policy]
-# allowed_host_suffixes = ["privatelink.internal"]
+# allowed_host_suffixes = ["snowflake-proxy.example.internal"]
 # credential_dir = "/run/secrets/walshadow"
 
 [snowflake]

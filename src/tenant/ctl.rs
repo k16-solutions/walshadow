@@ -165,7 +165,7 @@ async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
                 )
                 .await
                 .context("upsert registry row")?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
+            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
         }
     }
     ctx.reloader.reload().await?;
@@ -193,7 +193,7 @@ async fn remove(ctx: &SharedCtx, body: &Table) -> Result<String> {
             client
                 .execute(&format!("DELETE FROM {s}.tenant WHERE id = $1"), &[&id])
                 .await?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
+            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
         }
     }
     ctx.reloader.reload().await?;
@@ -235,7 +235,7 @@ async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<String> {
                     &[&id, &state],
                 )
                 .await?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
+            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
         }
     }
     ctx.reloader.reload().await?;
@@ -273,8 +273,9 @@ async fn write_validated(ctx: &SharedCtx, path: &Path, fragment: Option<Table>) 
 
 /// Rewrite the registry mirror from the rows; returns whether it changed.
 /// The daemon polls this, so rows edited straight in SQL also take effect
-pub async fn mirror_registry(config: &Path, root: &Table, schema: &str) -> Result<bool> {
-    let client = crate::control::pg_connect(root, None).await?;
+pub async fn mirror_registry(config: &Path, cli_base: &Table, schema: &str) -> Result<bool> {
+    let root = crate::emitter_config::load_effective(config, cli_base.clone()).await?;
+    let client = crate::control::pg_connect(&root, None).await?;
     client.batch_execute(&registry_ddl(schema)).await?;
     let s = crate::pg::quote_ident(schema);
     let rows = client
@@ -288,12 +289,12 @@ pub async fn mirror_registry(config: &Path, root: &Table, schema: &str) -> Resul
         .iter()
         .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
         .collect();
-    write_registry_mirror(config, root, schema, &rows).await
+    write_registry_mirror(config, cli_base, schema, &rows).await
 }
 
-pub async fn write_registry_mirror(
+async fn write_registry_mirror(
     config: &Path,
-    root: &Table,
+    cli_base: &Table,
     schema: &str,
     rows: &[(String, String, String, String)],
 ) -> Result<bool> {
@@ -303,11 +304,8 @@ pub async fn write_registry_mirror(
         crate::emitter_config::merge_tables(&mut mirror, decl.to_fragment());
     }
     let path = registry_mirror_path(config);
-    let mut preview = root.clone();
-    preview.remove("tenant");
-    let on_disk = crate::emitter_config::load_merged_with(config, Some((&path, &mirror)))
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut preview = cli_base.clone();
+    let on_disk = crate::emitter_config::load_merged_with(config, Some((&path, &mirror))).await?;
     crate::emitter_config::merge_tables(&mut preview, on_disk);
     crate::tenant::check::validate(&preview)?;
     let text = format!(
@@ -403,7 +401,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         let cfg_path = dir.path().join("walshadow.toml");
         let base = "[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\nregistry = 'sql'\n";
         tokio::fs::write(&cfg_path, base).await.unwrap();
-        let root: Table = toml::from_str(base).unwrap();
+        let cli_base = Table::new();
 
         let bad_rows = vec![(
             "acme".into(),
@@ -413,7 +411,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         )];
         let err = format!(
             "{:#}",
-            write_registry_mirror(&cfg_path, &root, "walshadow", &bad_rows)
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &bad_rows)
                 .await
                 .unwrap_err()
         );
@@ -432,12 +430,12 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             "active".into(),
         )];
         assert!(
-            write_registry_mirror(&cfg_path, &root, "walshadow", &good_rows)
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &good_rows)
                 .await
                 .unwrap()
         );
         assert!(
-            !write_registry_mirror(&cfg_path, &root, "walshadow", &good_rows)
+            !write_registry_mirror(&cfg_path, &cli_base, "walshadow", &good_rows)
                 .await
                 .unwrap()
         );
@@ -447,7 +445,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
 
         let err = format!(
             "{:#}",
-            write_registry_mirror(&cfg_path, &root, "walshadow", &bad_rows)
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &bad_rows)
                 .await
                 .unwrap_err()
         );
@@ -464,14 +462,14 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             "acme".into(),
             "acme_db".into(),
             sf_spec(
-                "https://acct.privatelink.internal",
+                "https://acct.snowflake-proxy.example.internal",
                 "/run/secrets/snowflake",
-                "[snowflake_policy]\nallowed_host_suffixes = ['privatelink.internal']\n",
+                "[snowflake_policy]\nallowed_host_suffixes = ['snowflake-proxy.example.internal']\n",
             ),
             "active".into(),
         )];
         assert!(
-            write_registry_mirror(&cfg_path, &root, "walshadow", &policy_smuggle)
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &policy_smuggle)
                 .await
                 .is_err()
         );
@@ -484,7 +482,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
     }
 
     #[tokio::test]
-    async fn registry_mirror_enforces_daemon_policy_for_privatelink_and_credential_dir() {
+    async fn registry_mirror_reads_fresh_policy_and_enforces_credential_dir() {
         let dir = tempfile::tempdir().unwrap();
         let secrets = dir.path().join("secrets");
         let outside = dir.path().join("outside");
@@ -492,41 +490,40 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         std::fs::create_dir_all(&outside).unwrap();
         let good_tok = secrets.join("acme.tok");
         let bad_tok = outside.join("other.tok");
-        let escaped_link = secrets.join("link.tok");
+        let traversal = secrets.join("..").join("outside").join("other.tok");
         std::fs::write(&good_tok, "tok\n").unwrap();
         std::fs::write(&bad_tok, "SECRET_DO_NOT_LEAK\n").unwrap();
-        std::os::unix::fs::symlink(&bad_tok, &escaped_link).unwrap();
 
         let cfg_path = dir.path().join("walshadow.toml");
-        let base = format!(
-            "[source]\nhost = 'pg'\ndbname = 'postgres'\n\
-             [tenants]\nregistry = 'sql'\n\
+        let cli_base: Table =
+            toml::from_str("[source]\nhost = 'pg'\ndbname = 'postgres'\n").unwrap();
+        let with_suffix = format!(
+            "[tenants]\nregistry = 'sql'\n\
              [snowflake_policy]\n\
-             allowed_host_suffixes = ['privatelink.internal']\n\
+             allowed_host_suffixes = ['snowflake-proxy.example.internal']\n\
              credential_dir = {:?}\n",
             secrets.to_str().unwrap()
         );
-        tokio::fs::write(&cfg_path, &base).await.unwrap();
-        let root: Table = toml::from_str(&base).unwrap();
+        tokio::fs::write(&cfg_path, &with_suffix).await.unwrap();
 
         let escaped_rows = vec![(
             "acme".into(),
             "acme_db".into(),
             sf_spec(
-                "https://acct.privatelink.internal",
-                escaped_link.to_str().unwrap(),
+                "https://acct.snowflake-proxy.example.internal",
+                traversal.to_str().unwrap(),
                 "",
             ),
             "active".into(),
         )];
         let err = format!(
             "{:#}",
-            write_registry_mirror(&cfg_path, &root, "walshadow", &escaped_rows)
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &escaped_rows)
                 .await
                 .unwrap_err()
         );
         assert!(err.contains("tenant acme"), "{err}");
-        assert!(err.contains(&escaped_link.display().to_string()), "{err}");
+        assert!(err.contains(&traversal.display().to_string()), "{err}");
         assert!(!err.contains("SECRET_DO_NOT_LEAK"), "{err}");
         assert!(!registry_mirror_path(&cfg_path).exists());
 
@@ -534,16 +531,35 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             "acme".into(),
             "acme_db".into(),
             sf_spec(
-                "https://acct.privatelink.internal",
+                "https://acct.snowflake-proxy.example.internal",
                 good_tok.to_str().unwrap(),
                 "",
             ),
             "active".into(),
         )];
         assert!(
-            write_registry_mirror(&cfg_path, &root, "walshadow", &valid_rows)
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &valid_rows)
                 .await
                 .unwrap()
+        );
+
+        let without_suffix = format!(
+            "[tenants]\nregistry = 'sql'\n\
+             [snowflake_policy]\n\
+             credential_dir = {:?}\n",
+            secrets.to_str().unwrap()
+        );
+        tokio::fs::write(&cfg_path, &without_suffix).await.unwrap();
+        let err = format!(
+            "{:#}",
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &valid_rows)
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(
+            err.contains("acct.snowflake-proxy.example.internal"),
+            "{err}"
         );
     }
 
