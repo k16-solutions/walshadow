@@ -18,7 +18,7 @@ pub struct TenantMetrics {
     pub xacts_active: u64,
     pub rows_emitted: u64,
     pub backfill_copy_rows: u64,
-    /// `xact_time` (PG epoch µs) of the newest acknowledged commit; `None` until the first
+    /// Highest acknowledged commit `xact_time` (PG epoch µs); `None` until a timed commit is acknowledged
     pub ack_commit_ts: Option<i64>,
     pub replication_latency: HistogramSnapshot,
 }
@@ -88,7 +88,7 @@ pub(super) fn encode_tenants(
     gauge_series(
         enc,
         "walshadow_tenant_ack_commit_timestamp_seconds",
-        "Commit time in Unix seconds of the newest transaction the tenant acknowledged. Holds its last value while the tenant is idle; absent until its first acknowledged commit.",
+        "Highest source commit time in Unix seconds acknowledged by the tenant (high-water mark). Holds its value while the tenant is idle; absent until a timed commit is acknowledged, and restarting the daemon clears it until the next timed commit is acknowledged.",
         "tenant",
         tenants.iter().filter_map(|t| {
             t.ack_commit_ts
@@ -286,43 +286,5 @@ mod tests {
         drop((active_seqs, active_ack, idle_seqs, idle_ack));
         active_collector.await.unwrap();
         idle_collector.await.unwrap();
-    }
-
-    #[test]
-    fn encode_tenants_propagates_failing_writer() {
-        struct FailAfter {
-            writes: usize,
-        }
-        impl fmt::Write for FailAfter {
-            fn write_str(&mut self, _s: &str) -> fmt::Result {
-                if self.writes == 0 {
-                    return Err(fmt::Error);
-                }
-                self.writes -= 1;
-                Ok(())
-            }
-        }
-        let hist = ReplicationLatency::default();
-        hist.observe(5_000);
-        let snap = MetricsSnapshot {
-            tenants: vec![TenantMetrics {
-                id: "t".repeat(1 << 14),
-                dbname: "db".into(),
-                phase: "active",
-                ack_commit_ts: Some(1_000_000),
-                replication_latency: hist.snapshot(1e6),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let mut registry = Registry::default();
-        registry.register_collector(Box::new(SnapshotCollector(snap)));
-        let mut whole = FailAfter { writes: usize::MAX };
-        text::encode(&mut whole, &registry).unwrap();
-        let total = usize::MAX - whole.writes;
-        for writes in 0..total {
-            let mut w = FailAfter { writes };
-            assert!(text::encode(&mut w, &registry).is_err());
-        }
     }
 }

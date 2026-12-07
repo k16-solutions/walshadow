@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
+use walshadow::atomic_stats::HistogramSnapshot;
 use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
@@ -1663,17 +1664,16 @@ pub(crate) async fn metrics_view(
             let safe = b.resume_safe_lsn(t.emitter_ack.get()).get();
             (b.stats().xacts_active, safe)
         };
-        let (rows_emitted, backfill_copy_rows, replication_latency) =
-            t.emitter_stats.as_ref().map_or_else(
-                || (0, 0, walshadow::atomic_stats::HistogramSnapshot::default()),
-                |s| {
-                    (
-                        s.rows_emitted.load(Ordering::Relaxed),
-                        s.backfill_copy_rows.load(Ordering::Relaxed),
-                        s.replication_latency.snapshot(1e6),
-                    )
-                },
-            );
+        let (rows_emitted, backfill_copy_rows, replication_latency) = t
+            .emitter_stats
+            .as_ref()
+            .map_or((0, 0, HistogramSnapshot::default()), |s| {
+                (
+                    s.rows_emitted.load(Ordering::Relaxed),
+                    s.backfill_copy_rows.load(Ordering::Relaxed),
+                    s.replication_latency.snapshot(1e6),
+                )
+            });
         let ack_commit_ts = t.ack_probe.borrow().ack_commit_ts;
         let queue_depth = router
             .tenants()

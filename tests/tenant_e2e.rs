@@ -305,6 +305,28 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+
+    async fn wait_metrics(
+        &self,
+        pred: impl Fn(&str) -> bool,
+        what: &str,
+        timeout: Duration,
+    ) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let body = fx::http_get(self.metrics_addr, "/metrics").unwrap_or_default();
+            if pred(&body) {
+                return Ok(body);
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "metrics never satisfied {what}\n{body}\n{}",
+                    tail(&self.stderr())
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
 }
 
 impl Drop for Harness {
@@ -399,6 +421,30 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
             .any(|l| l.contains("tenant=b") && l.contains("ensure CH dest")),
         "explicit tables stay out of scope while priming"
     );
+    let idle_metrics = h
+        .wait_metrics(
+            |m| {
+                m.contains(
+                    "walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1",
+                )
+            },
+            "tenant a active",
+            t,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !idle_metrics.contains("walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}"),
+        "{idle_metrics}"
+    );
+    assert_eq!(
+        fx::parse_metric(
+            &idle_metrics,
+            "walshadow_tenant_replication_latency_seconds_count{tenant=\"a\"}",
+        ),
+        Some(0),
+        "{idle_metrics}"
+    );
 
     // Live changes stay in their own tenant
     let a = connect(&h.source, "app_a").await.unwrap();
@@ -454,9 +500,38 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     for id in ["a", "b", "c"] {
         assert!(listed.lines().any(|l| l.starts_with(id)), "{listed}");
     }
-    let metrics = fx::http_get(h.metrics_addr, "/metrics").unwrap();
+    let metrics = h
+        .wait_metrics(
+            |m| {
+                fx::parse_metric(
+                    m,
+                    "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
+                )
+                .is_some()
+            },
+            "tenant a ack_commit_timestamp_seconds",
+            t,
+        )
+        .await
+        .unwrap();
     assert!(
         metrics.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1"),
+        "{metrics}"
+    );
+    assert!(
+        fx::parse_metric(
+            &metrics,
+            "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
+        )
+        .is_some_and(|ts| ts > 0),
+        "{metrics}"
+    );
+    assert!(
+        fx::parse_metric(
+            &metrics,
+            "walshadow_tenant_replication_latency_seconds_count{tenant=\"a\"}",
+        )
+        .is_some_and(|n| n > 0),
         "{metrics}"
     );
     // A spec that fails validation is refused and changes nothing
