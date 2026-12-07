@@ -93,6 +93,7 @@ RUN chmod +x /usr/local/bin/walshadow-entrypoint \
         /var/run/postgresql \
         /var/run/walshadow \
         /etc/walshadow \
+        /etc/walshadow/walshadow.d \
         /etc/walshadow/ch-config.d
 
 USER postgres

@@ -63,8 +63,9 @@ including tables created later. `init` writes `[source]`, `[ch]`, and chosen
 through the same process and slot, declare a [tenant](tenants.md) per
 database, see [several databases](multi-database.md)
 
-Pass file with `--ch-config`. Loader also merges sibling directory formed by
-replacing `.toml` with `.d`, for example `ch-config.d/*.toml`
+Pass file with `--config` (`--ch-config` is an alias). Loader also merges
+sibling directory formed by replacing `.toml` with `.d`, for example
+`walshadow.d/*.toml`
 
 Invalid values and incompatible mapping fields fail validation instead of
 falling back silently. Unknown keys in `[table.*]` and `[namespace.*]` are
@@ -632,3 +633,25 @@ once and is rewritten with it. An unreadable `backfills.toml` stops boot:
 removing it re-runs every load and can orphan `__wsstg` staging tables.
 Greenfield bootstrap records every table it loaded as done there, so the first
 live boot streams those tables instead of loading them again.
+
+## Container entrypoint
+
+`docker/entrypoint.sh` prepares state directories and starts `walshadow-stream`.
+Subcommands `init` and `ctl` run directly without daemon flags.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `WALSHADOW_CONFIG` | `/etc/walshadow/walshadow.toml` | Config path passed to `--config`. Wins over `WALSHADOW_CH_CONFIG`. When both are unset and `/etc/walshadow/walshadow.toml` is absent, falls back to `/etc/walshadow/ch-config.toml` if present |
+| `WALSHADOW_CH_CONFIG` | unset | Alias for `WALSHADOW_CONFIG` |
+| `WALSHADOW_BOOTSTRAP_MODE` | unset (`direct`) | Sets `--bootstrap-mode`: `off`, `direct`, or `object_store`. When unset, defers to `[bootstrap] mode` in config, then `direct`. Use `off` in production so a lost shadow volume fails startup instead of starting a full rebuild |
+| `WALSHADOW_METRICS_BIND` | `0.0.0.0:9484` | Metrics listener address passed to `--metrics-bind` |
+| `WALSHADOW_SHADOW_DATA` | `/var/lib/walshadow/shadow-data` | Managed shadow data directory |
+| `WALSHADOW_OUT_DIR` | `/var/lib/walshadow/out` | Filtered WAL output directory |
+| `WALSHADOW_SPILL_DIR` | `/var/lib/walshadow/spill` | Durable recovery state directory |
+| `WALSHADOW_SHADOW_SOCKET_DIR` | `/var/run/postgresql` | Shadow PostgreSQL unix socket directory |
+| `WALSHADOW_SHADOW_PORT` | `5432` | Shadow PostgreSQL port |
+| `WALSHADOW_CONTROL_SOCKET` | `/var/run/walshadow/control.sock` | Control API unix socket path |
+| `WALSHADOW_STATUS_INTERVAL` | `5` | Source status interval in seconds |
+| `WALSHADOW_XACT_BUFFER_MAX` | `1073741824` | In-memory transaction buffer budget in bytes |
+| `WALSHADOW_DECODER_POOL` | unset | Overrides `--decoder-pool-size` |
+| `WALSHADOW_INSERTER_POOL` | unset | Overrides `--inserter-pool-size` |
