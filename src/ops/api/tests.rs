@@ -1767,6 +1767,35 @@ async fn raw_request_rejections_use_the_error_envelope_and_authenticate_first() 
     assert_eq!(api.frag("a"), tenant_a());
 }
 
+/// RUSTSEC-2026-0650: nested `RawValue` markers once bypassed serde_json's
+/// depth limit, so a 127 KB body under the size cap aborted the daemon
+#[tokio::test]
+async fn deeply_nested_raw_value_bodies_are_refused_without_overflowing() {
+    let api = Api::new(false, generous()).await;
+    let mut nested = "1".to_string();
+    for _ in 0..100 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    let res = api
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/v1/tenants/a")
+                .header("authorization", format!("Bearer {}", api.admin))
+                .header("content-type", "application/json")
+                .body(Body::from(nested))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 #[tokio::test]
 async fn rejected_dry_runs_never_append_audit_records() {
     let api = Api::new(false, generous()).await;
