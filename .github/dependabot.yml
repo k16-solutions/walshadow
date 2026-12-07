@@ -3,7 +3,7 @@ updates:
   - package-ecosystem: "docker"
     directory: "/docker"
     exclude-paths:
-      - "docker/Dockerfile.bench"
+      - "**/Dockerfile.bench"
     schedule:
       interval: "weekly"
     ignore:
