@@ -136,11 +136,10 @@ fn row_type_mismatch_fails_closed() {
         .unwrap_err()
         .to_string();
     assert!(!err.contains(secret), "{err}");
-    assert!(err.contains("DB.T"), "{err}");
-    assert!(err.contains("0x8"), "{err}");
-    assert!(err.contains("id"), "{err}");
-    assert!(err.contains("1700"), "{err}");
-    assert!(err.contains("Text(len=22"), "{err}");
+    assert_eq!(
+        err,
+        "DB.T at 0x8: column id (OID 1700) Text does not match NUMBER(38,10)"
+    );
 
     let big = "987654321098765432109876543210.1234567890";
     invalid.values[0] = SnowflakeValue::Number(big.into());
@@ -148,14 +147,9 @@ fn row_type_mismatch_fails_closed() {
         .unwrap_err()
         .to_string();
     assert!(!err.contains(big), "{err}");
-    assert!(err.contains("DB.T"), "{err}");
-    assert!(err.contains("0x8"), "{err}");
-    assert!(err.contains("id"), "{err}");
-    assert!(err.contains("1700"), "{err}");
-    assert!(err.contains("NUMBER(38,10)"), "{err}");
-    assert!(
-        err.contains(&redacted_value("numeric", big.as_bytes())),
-        "{err}"
+    assert_eq!(
+        err,
+        "DB.T at 0x8: column id (OID 1700) numeric(len=41) exceeds NUMBER(38,10)"
     );
 }
 

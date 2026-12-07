@@ -163,7 +163,7 @@ pub fn to_json(schema: &TableSchema, row: &SnowflakeRow, batch_id: &str) -> Resu
                     row.record_lsn,
                     column.source_name,
                     column.type_oid,
-                    redacted_value("numeric", value.as_bytes()),
+                    redacted_value("numeric", value.len()),
                 );
                 Value::String(value.clone())
             }
@@ -189,12 +189,13 @@ pub fn to_json(schema: &TableSchema, row: &SnowflakeRow, batch_id: &str) -> Resu
                 Value::String(value.clone())
             }
             _ => bail!(
-                "{}.{} at {:#X}: column {} (OID {}) {value:?} does not match {}",
+                "{}.{} at {:#X}: column {} (OID {}) {} does not match {}",
                 schema.database,
                 schema.table,
                 row.record_lsn,
                 column.source_name,
                 column.type_oid,
+                value.kind(),
                 column.data_type.sql(),
             ),
         };

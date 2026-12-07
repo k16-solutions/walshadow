@@ -443,7 +443,10 @@ fn source_dependent_values_defer_to_the_oracle() {
         None,
     ))
     .unwrap_err();
-    assert!(err.contains("no shadow oracle"), "{err}");
+    assert_eq!(
+        err,
+        "public.t at 0x2: column value (OID 790) needs the shadow's typoutput, but no shadow oracle is wired"
+    );
 }
 
 #[test]
@@ -499,240 +502,323 @@ fn fast_defaults_and_text_cells_read_locally() {
 }
 
 #[test]
-fn conversion_errors_redact_row_values_and_keep_column_metadata() {
+fn conversion_errors_redact_row_values() {
+    struct Case<'a> {
+        datum: DatumRef<'a>,
+        name: &'static str,
+        oid: u32,
+        typmod: i32,
+        override_type: Option<SnowflakeType>,
+        forbidden: &'static str,
+        expected: &'static str,
+    }
     let secret = "secret-ssn-123-45-6789";
-
-    let a_int = attr(1, "ssn", INT4OID, false);
-    let mut c_int = column(INT4OID);
-    c_int.source_name = "ssn".into();
-    let err = cell(DatumRef::Text(secret.as_bytes()), &a_int, &c_int).unwrap_err();
-    assert!(!err.contains(secret), "{err}");
-    assert!(err.contains("ssn"), "{err}");
-    assert!(err.contains(&INT4OID.to_string()), "{err}");
-    assert!(
-        err.contains(&redacted_value("text", secret.as_bytes())),
-        "{err}"
-    );
-
-    let a_ts = attr(1, "created_at", TIMESTAMPTZOID, false);
-    let mut c_ts = column(TIMESTAMPTZOID);
-    c_ts.source_name = "created_at".into();
-    let err = cell(DatumRef::Text(secret.as_bytes()), &a_ts, &c_ts).unwrap_err();
-    assert!(!err.contains(secret), "{err}");
-    assert!(err.contains("created_at"), "{err}");
-    assert!(err.contains(&TIMESTAMPTZOID.to_string()), "{err}");
-    assert!(
-        err.contains(&redacted_value("text", secret.as_bytes())),
-        "{err}"
-    );
-
-    let mut a_num = attr(1, "account_balance", NUMERICOID, false);
-    a_num.typmod = ((5 << 16) | 2) + 4;
-    let mut c_num = column(NUMERICOID);
-    c_num.source_name = "account_balance".into();
-    c_num.data_type = type_for(NUMERICOID, a_num.typmod);
-    let err = cell(DatumRef::Text(secret.as_bytes()), &a_num, &c_num).unwrap_err();
-    assert!(!err.contains(secret), "{err}");
-    assert!(err.contains("account_balance"), "{err}");
-    assert!(err.contains(&NUMERICOID.to_string()), "{err}");
-    assert!(
-        err.contains(&redacted_value("text", secret.as_bytes())),
-        "{err}"
-    );
-
-    let err = cell(build::numeric("987654321.12").view(), &a_num, &c_num).unwrap_err();
-    assert!(!err.contains("987654321"), "{err}");
-    assert!(err.contains("account_balance"), "{err}");
-    assert!(err.contains(&NUMERICOID.to_string()), "{err}");
-    assert!(err.contains("NUMBER(5,2)"), "{err}");
-    assert!(
-        err.contains(&redacted_value("numeric", b"987654321.12")),
-        "{err}"
-    );
-
-    let a_text = attr(1, "ssn", TEXTOID, false);
-    let mut c_mismatch = column(TEXTOID);
-    c_mismatch.source_name = "ssn".into();
-    c_mismatch.data_type = SnowflakeType::Boolean;
-    let err = cell(DatumRef::Varlena(secret.as_bytes()), &a_text, &c_mismatch).unwrap_err();
-    assert!(!err.contains(secret), "{err}");
-    assert!(err.contains("ssn"), "{err}");
-    assert!(err.contains(&TEXTOID.to_string()), "{err}");
-    assert!(err.contains("cannot be encoded losslessly"), "{err}");
-    assert!(
-        err.contains(&redacted_value("stored", secret.as_bytes())),
-        "{err}"
-    );
-
     let mut bad_utf8 = secret.as_bytes().to_vec();
     bad_utf8.push(0xff);
-    let mut c_text = column(TEXTOID);
-    c_text.source_name = "notes".into();
-    let err = cell(DatumRef::Varlena(&bad_utf8), &a_text, &c_text).unwrap_err();
-    assert!(!err.contains(secret), "{err}");
-    assert!(err.contains("notes"), "{err}");
-    assert!(err.contains(&TEXTOID.to_string()), "{err}");
-    assert!(err.contains(&redacted_value("bytes", &bad_utf8)), "{err}");
+    let numeric_5_2 = ((5 << 16) | 2) + 4;
+    let num_overflow = build::numeric("987654321.12");
+    let bad_date = build::date(3_000_000);
+    let bad_time = build::micros(99_999_999_999);
+    let bad_ts = build::micros(i64::MAX);
+    let bad_tstz = build::micros(i64::MIN);
+    let bad_tz_offset = build::timetz(0, 77_777);
+    let bad_tz_time = build::timetz(99_999_999_999, 0);
+    let f4_inf = Datum::fixed(&f32::INFINITY.to_le_bytes());
+    let f8_nan = Datum::fixed(&f64::NAN.to_le_bytes());
+    let case = |datum, name, oid, forbidden, expected| Case {
+        datum,
+        name,
+        oid,
+        typmod: -1,
+        override_type: None,
+        forbidden,
+        expected,
+    };
 
-    let a_date = attr(1, "dob", DATEOID, false);
-    let mut c_date = column(DATEOID);
-    c_date.source_name = "dob".into();
-    let days = 3_000_000i32;
-    let err = cell(build::date(days).view(), &a_date, &c_date).unwrap_err();
-    assert!(!err.contains("10213"), "{err}");
-    assert!(err.contains("dob"), "{err}");
-    assert!(err.contains(&DATEOID.to_string()), "{err}");
-    assert!(
-        err.contains(&redacted_value("date", &days.to_le_bytes())),
-        "{err}"
-    );
-
-    let a_time = attr(1, "at_time", TIMEOID, false);
-    let mut c_time = column(TIMEOID);
-    c_time.source_name = "at_time".into();
-    let micros = 99_999_999_999i64;
-    let err = cell(build::micros(micros).view(), &a_time, &c_time).unwrap_err();
-    assert!(!err.contains("99999999999"), "{err}");
-    assert!(err.contains("at_time"), "{err}");
-    assert!(err.contains(&TIMEOID.to_string()), "{err}");
-    assert!(
-        err.contains(&redacted_value("time", &micros.to_le_bytes())),
-        "{err}"
-    );
-
-    let a_tz = attr(1, "at_timetz", TIMETZOID, false);
-    let mut c_tz = column(TIMETZOID);
-    c_tz.source_name = "at_timetz".into();
-    let err = cell(build::timetz(0, 77_777).view(), &a_tz, &c_tz).unwrap_err();
-    assert!(!err.contains("77777"), "{err}");
-    assert!(err.contains("at_timetz"), "{err}");
-    assert!(err.contains(&TIMETZOID.to_string()), "{err}");
-
-    let a_f4 = attr(1, "ratio", FLOAT4OID, false);
-    let mut c_f4 = column(FLOAT4OID);
-    c_f4.source_name = "ratio".into();
-    let err = cell(
-        Datum::fixed(&f32::INFINITY.to_le_bytes()).view(),
-        &a_f4,
-        &c_f4,
-    )
-    .unwrap_err();
-    assert!(err.contains("ratio"), "{err}");
-    assert!(err.contains(&FLOAT4OID.to_string()), "{err}");
-    assert!(
-        err.contains(&redacted_value("float", &f32::INFINITY.to_le_bytes())),
-        "{err}"
-    );
+    let cases = [
+        case(
+            DatumRef::Text(secret.as_bytes()),
+            "ssn",
+            INT4OID,
+            secret,
+            "column ssn (OID 23) text(len=22): does not parse as its type",
+        ),
+        case(
+            DatumRef::Text(secret.as_bytes()),
+            "created_at",
+            TIMESTAMPTZOID,
+            secret,
+            "column created_at (OID 1184) text(len=22): cannot be encoded losslessly as TIMESTAMP_TZ(6)",
+        ),
+        Case {
+            typmod: numeric_5_2,
+            ..case(
+                DatumRef::Text(secret.as_bytes()),
+                "account_balance",
+                NUMERICOID,
+                secret,
+                "column account_balance (OID 1700) text(len=22): malformed numeric text",
+            )
+        },
+        Case {
+            typmod: numeric_5_2,
+            ..case(
+                num_overflow.view(),
+                "account_balance",
+                NUMERICOID,
+                "987654321",
+                "column account_balance (OID 1700) numeric(len=12): exceeds NUMBER(5,2)",
+            )
+        },
+        Case {
+            override_type: Some(SnowflakeType::Boolean),
+            ..case(
+                DatumRef::Varlena(secret.as_bytes()),
+                "ssn",
+                TEXTOID,
+                secret,
+                "column ssn (OID 25) stored(len=22): cannot be encoded losslessly as BOOLEAN; resolve with the shadow oracle",
+            )
+        },
+        case(
+            DatumRef::Varlena(&bad_utf8),
+            "notes",
+            TEXTOID,
+            secret,
+            "column notes (OID 25) bytes(len=23): holds invalid UTF-8",
+        ),
+        case(
+            bad_date.view(),
+            "dob",
+            DATEOID,
+            "10213",
+            "column dob (OID 1082) date(len=4): date year outside Snowflake range",
+        ),
+        case(
+            bad_time.view(),
+            "at_time",
+            TIMEOID,
+            "99999999999",
+            "column at_time (OID 1083) time(len=8): time outside day",
+        ),
+        case(
+            bad_ts.view(),
+            "at_ts",
+            TIMESTAMPOID,
+            "9223372036854775807",
+            "column at_ts (OID 1114) timestamp(len=8): timestamp outside Snowflake range",
+        ),
+        case(
+            bad_tstz.view(),
+            "at_tstz",
+            TIMESTAMPTZOID,
+            "-9223372036854775808",
+            "column at_tstz (OID 1184) timestamptz(len=8): timestamp outside Snowflake range",
+        ),
+        case(
+            bad_tz_offset.view(),
+            "at_timetz",
+            TIMETZOID,
+            "77777",
+            "column at_timetz (OID 1266) timetz(len=12): timetz offset outside PostgreSQL range",
+        ),
+        case(
+            bad_tz_time.view(),
+            "at_timetz",
+            TIMETZOID,
+            "99999999999",
+            "column at_timetz (OID 1266) timetz(len=12): time outside day",
+        ),
+        case(
+            f4_inf.view(),
+            "ratio",
+            FLOAT4OID,
+            "inf",
+            "column ratio (OID 700) float(len=4): non-finite float (NaN or Infinity) cannot be preserved in Snowflake FLOAT",
+        ),
+        case(
+            f8_nan.view(),
+            "ratio",
+            FLOAT8OID,
+            "NaN",
+            "column ratio (OID 701) float(len=8): non-finite float (NaN or Infinity) cannot be preserved in Snowflake FLOAT",
+        ),
+    ];
+    for tc in cases {
+        let mut a = attr(1, tc.name, tc.oid, false);
+        a.typmod = tc.typmod;
+        let mut c = column(tc.oid);
+        c.source_name = tc.name.into();
+        c.data_type = tc
+            .override_type
+            .unwrap_or_else(|| type_for(tc.oid, tc.typmod));
+        let err = cell(tc.datum, &a, &c).unwrap_err();
+        if !tc.expected.contains(tc.forbidden) {
+            assert!(!err.contains(tc.forbidden), "{err}");
+        }
+        assert_eq!(err, tc.expected);
+    }
 
     let d = desc();
     let s = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
-    let bad_change = Change {
+    for (new, lsn, expected) in [
+        (
+            Some(vec![DatumRef::Text(secret.as_bytes()), DatumRef::Null]),
+            0xABCD,
+            "public.t at 0xABCD: column id (OID 20) text(len=22): does not parse as its type",
+        ),
+        (
+            Some(vec![DatumRef::Null, DatumRef::Null]),
+            0xDEAD,
+            "public.t at 0xDEAD: key column id is NULL",
+        ),
+        (
+            None,
+            0xBEEF,
+            "public.t at 0xBEEF: WAL tuple image is missing",
+        ),
+    ] {
+        let change = Change {
+            op: HeapOp::Insert,
+            new,
+            old: None,
+            record_lsn: lsn,
+            commit_lsn: lsn + 1,
+            ordinal: 0,
+        };
+        let err = futures::executor::block_on(change_rows(&s, &d, &[change], lineage(), None))
+            .unwrap_err();
+        assert!(!err.contains(secret), "{err}");
+        assert_eq!(err, expected);
+    }
+}
+
+#[test]
+fn value_and_oracle_cell_redaction_labels() {
+    for (v, expected) in [
+        (SnowflakeValue::Null, "Null"),
+        (SnowflakeValue::Boolean(true), "Boolean"),
+        (SnowflakeValue::Number("1".into()), "Number"),
+        (SnowflakeValue::Float(1.0), "Float"),
+        (SnowflakeValue::Binary(vec![1]), "Binary"),
+        (SnowflakeValue::Text("a".into()), "Text"),
+        (SnowflakeValue::Date("2026-01-01".into()), "Date"),
+        (SnowflakeValue::Time("00:00:00".into()), "Time"),
+        (
+            SnowflakeValue::TimestampNtz("2026-01-01 00:00:00".into()),
+            "TimestampNtz",
+        ),
+        (
+            SnowflakeValue::TimestampTz("2026-01-01 00:00:00 +00:00".into()),
+            "TimestampTz",
+        ),
+    ] {
+        assert_eq!(v.kind(), expected);
+    }
+    assert_eq!(redacted_oracle_cell(&OracleCell::Default), "default(len=0)");
+    assert_eq!(
+        redacted_oracle_cell(&OracleCell::Literal(b"abc".to_vec())),
+        "literal(len=3)"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oracle_render_errors_redact_remote_message_and_keep_transport_errors() {
+    use crate::ops::bridge::{
+        Bridge, PROJECTION_VERSION, PROTO_VERSION,
+        tests::{hello_body, remote_body, spawn_worker},
+    };
+    use crate::ops::oracle::Oracle;
+    use std::sync::Arc;
+
+    let sentinel = "secret-sentinel";
+    let pg_err = format!(r#"invalid input value for enum mood: "{sentinel}""#);
+    let (_tmp, path) = spawn_worker(vec![
+        Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+        Some(remote_body(&pg_err)),
+        Some(remote_body(&pg_err)),
+        Some(remote_body(&pg_err)),
+        Some(vec![7]),
+        Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+        Some(vec![7]),
+    ]);
+    let oracle = Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap()));
+
+    let mut d = desc();
+    d.attributes[1] = attr(2, "mood", 99_999, false);
+    let s = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
+    let id = build::int8(1);
+
+    let single = Change {
         op: HeapOp::Insert,
-        new: Some(vec![DatumRef::Text(secret.as_bytes()), DatumRef::Null]),
+        new: Some(vec![id.view(), DatumRef::Varlena(b"raw1")]),
         old: None,
         record_lsn: 0xABCD,
         commit_lsn: 0xABCE,
         ordinal: 0,
     };
-    let err = futures::executor::block_on(change_rows(&s, &d, &[bad_change], lineage(), None))
+    let err = change_rows(&s, &d, &[single], lineage(), Some(&oracle))
+        .await
         .unwrap_err();
-    assert!(!err.contains(secret), "{err}");
-    assert!(err.contains("public.t"), "{err}");
-    assert!(err.contains("0xABCD"), "{err}");
-    assert!(err.contains("id"), "{err}");
-    assert!(err.contains(&INT8OID.to_string()), "{err}");
-
-    let null_key = Change {
-        op: HeapOp::Insert,
-        new: Some(vec![DatumRef::Null, DatumRef::Null]),
-        old: None,
-        record_lsn: 0xDEAD,
-        commit_lsn: 0xDEAE,
-        ordinal: 0,
-    };
-    let err =
-        futures::executor::block_on(change_rows(&s, &d, &[null_key], lineage(), None)).unwrap_err();
-    assert!(err.contains("public.t"), "{err}");
-    assert!(err.contains("0xDEAD"), "{err}");
-    assert!(err.contains("key column id is NULL"), "{err}");
-
-    let missing_img = Change {
-        op: HeapOp::Insert,
-        new: None,
-        old: None,
-        record_lsn: 0xBEEF,
-        commit_lsn: 0xBEF0,
-        ordinal: 0,
-    };
-    let err = futures::executor::block_on(change_rows(&s, &d, &[missing_img], lineage(), None))
-        .unwrap_err();
-    assert!(err.contains("public.t"), "{err}");
-    assert!(err.contains("0xBEEF"), "{err}");
-    assert!(err.contains("WAL tuple image is missing"), "{err}");
-}
-
-#[test]
-fn debug_formatting_redacts_row_values_and_keys() {
-    let secret = "secret-ssn-123-45-6789";
-    let values = [
-        SnowflakeValue::Null,
-        SnowflakeValue::Boolean(true),
-        SnowflakeValue::Number("987654321".into()),
-        SnowflakeValue::Float(12345.6789),
-        SnowflakeValue::Binary(secret.as_bytes().to_vec()),
-        SnowflakeValue::Text(secret.into()),
-        SnowflakeValue::Date("2026-12-01".into()),
-        SnowflakeValue::Time("12:34:56.789012".into()),
-        SnowflakeValue::TimestampNtz("2026-12-01 12:34:56.000000".into()),
-        SnowflakeValue::TimestampTz("2026-12-01 12:34:56.000000 +00:00".into()),
-    ];
-    for value in &values {
-        let formatted = format!("{value:?}");
-        for needle in [
-            secret,
-            "987654321",
-            "12345.6789",
-            "2026-12-01",
-            "12:34:56",
-            "115, 101, 99",
-        ] {
-            assert!(!formatted.contains(needle), "{formatted}");
-        }
-    }
-    assert_eq!(format!("{:?}", SnowflakeValue::Null), "Null");
+    assert!(!err.contains(sentinel), "{err}");
     assert_eq!(
-        format!("{:?}", SnowflakeValue::Text(secret.into())),
-        redacted_value("Text", secret.as_bytes())
+        err,
+        "public.t at 0xABCD: shadow oracle rejected typoutput render for column mood (OID 99999) disk_raw(len=4)"
     );
 
-    let cells = [
-        Cell::Value(SnowflakeValue::Text(secret.into())),
-        Cell::Render(OracleCell::Default),
-        Cell::Render(OracleCell::DiskRaw(secret.as_bytes().to_vec())),
-        Cell::Render(OracleCell::TextInput(secret.as_bytes().to_vec())),
-        Cell::Render(OracleCell::Literal(secret.as_bytes().to_vec())),
-        Cell::Render(OracleCell::BinaryInput(secret.as_bytes().to_vec())),
+    let multi = [
+        Change {
+            op: HeapOp::Insert,
+            new: Some(vec![id.view(), DatumRef::Varlena(b"raw1")]),
+            old: None,
+            record_lsn: 0x1000,
+            commit_lsn: 0x1001,
+            ordinal: 0,
+        },
+        Change {
+            op: HeapOp::Insert,
+            new: Some(vec![id.view(), DatumRef::Send(b"bin")]),
+            old: None,
+            record_lsn: 0x2000,
+            commit_lsn: 0x2001,
+            ordinal: 1,
+        },
     ];
-    for c in &cells {
-        let formatted = format!("{c:?}");
-        assert!(!formatted.contains(secret), "{formatted}");
-        assert!(!formatted.contains("115, 101, 99"), "{formatted}");
-    }
+    let err = change_rows(&s, &d, &multi, lineage(), Some(&oracle))
+        .await
+        .unwrap_err();
+    assert!(!err.contains(sentinel), "{err}");
+    assert_eq!(
+        err,
+        "public.t at 0x1000..=0x2000: shadow oracle rejected typoutput render for column mood (OID 99999) binary_input(len=3), column mood (OID 99999) disk_raw(len=4)"
+    );
 
-    let row = SnowflakeRow {
-        values: vec![SnowflakeValue::Text(secret.into())],
-        key: format!(r#"["1:s:22:{secret}"]"#),
-        source_identity: "source".into(),
-        relation_incarnation: 1,
-        load_generation: 0,
-        commit_lsn: 3,
-        record_lsn: 2,
-        row_ordinal: 0,
-        event_id: "evt".into(),
-        deleted: false,
+    let mut text_rows = vec![vec![
+        Cell::Value(SnowflakeValue::Number("1".into())),
+        Cell::Render(OracleCell::TextInput(b"secret".to_vec())),
+    ]];
+    let err = render_cells(Some(&oracle), &s, &d, &mut text_rows, &[0x3000])
+        .await
+        .unwrap_err();
+    assert!(!err.contains(sentinel), "{err}");
+    assert_eq!(
+        err,
+        "public.t at 0x3000: shadow oracle rejected typoutput render for column mood (OID 99999) text_input(len=6)"
+    );
+
+    let proto = Change {
+        op: HeapOp::Insert,
+        new: Some(vec![id.view(), DatumRef::Varlena(b"raw1")]),
+        old: None,
+        record_lsn: 0x4000,
+        commit_lsn: 0x4001,
+        ordinal: 0,
     };
-    let formatted = format!("{row:?}");
-    assert!(!formatted.contains(secret), "{formatted}");
-    assert!(formatted.contains("key(len="), "{formatted}");
-    assert!(formatted.contains("Text(len=22"), "{formatted}");
+    let err = change_rows(&s, &d, &[proto], lineage(), Some(&oracle))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "public.t at 0x4000: render: oracle bridge: bridge protocol: response status 7"
+    );
 }
