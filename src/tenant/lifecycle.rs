@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::metrics::TenantMetrics;
+use crate::tenant::reason::DEFAULT_MAX_BACKOFF_SECS;
+use crate::tenant::router::Eviction;
 use crate::tenant::{
     Desired, DetachReason, EvictionBackoff, Phase, TenantDecl, TenantState, TenantsConfig,
     format_utc_secs,
@@ -37,6 +40,35 @@ impl DetachedInfo {
             next_retry_at: None,
         }
     }
+
+    fn sync_backoff(&mut self, backoff: Option<EvictionBackoff>) {
+        if !self.quarantined {
+            self.next_retry_at = None;
+            return;
+        }
+        self.next_retry_at = backoff.and_then(|b| {
+            self.next_retry_at.or_else(|| {
+                self.detached_at
+                    .map(|at| at.saturating_add(b.delay(self.eviction_count).as_secs()))
+            })
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetryState {
+    eviction_count: u32,
+    active_since: Option<u64>,
+}
+
+impl RetryState {
+    fn is_healthy(self, now: u64, backoff: Option<EvictionBackoff>) -> bool {
+        let Some(since) = self.active_since else {
+            return false;
+        };
+        let threshold = backoff.map_or(DEFAULT_MAX_BACKOFF_SECS, |b| b.max.as_secs());
+        now.saturating_sub(since) >= threshold
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,37 +79,24 @@ pub enum BootAction {
     Quarantined,
 }
 
+#[derive(Clone, Copy)]
+pub struct ReconcileConfig<'a> {
+    pub tenants: &'a TenantsConfig,
+    pub root: &'a toml::Table,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReconcilePlan {
-    pub detach: Vec<(String, DetachReason, String)>,
+    pub detach: Vec<(String, Eviction)>,
     pub attach: Vec<String>,
-    pub skipped_quarantined: Vec<String>,
     pub clear_quarantine: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RetryAttempt {
-    pub id: String,
-    pub eviction_count: u32,
-    pub reason_class: Option<DetachReason>,
-    pub reason: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnattachedView {
-    pub phase: &'static str,
-    pub detach_reason: Option<DetachReason>,
-    pub detach_detail: Option<String>,
-    pub detached_at: Option<u64>,
-    pub next_retry_at: Option<u64>,
-    pub evictions: [u64; DetachReason::EVICTION_COUNT],
 }
 
 #[derive(Default)]
 pub struct TenantTracker {
     detached: BTreeMap<String, DetachedInfo>,
-    retry_attempts: BTreeMap<String, u32>,
-    evictions: BTreeMap<String, [u64; DetachReason::EVICTION_COUNT]>,
+    retry_attempts: BTreeMap<String, RetryState>,
+    evictions: BTreeMap<String, [u64; DetachReason::COUNT]>,
 }
 
 impl TenantTracker {
@@ -86,25 +105,36 @@ impl TenantTracker {
         decl: &TenantDecl,
         state: Option<&TenantState>,
         ignore_cursor: bool,
+        backoff: Option<EvictionBackoff>,
+        now: u64,
     ) -> BootAction {
         if decl.desired == Desired::Detached {
-            let info = match state {
-                Some(s) if s.phase == Phase::Detached => DetachedInfo {
+            let info = if let Some(s) = state
+                && s.phase == Phase::Detached
+            {
+                DetachedInfo {
                     reason_class: s.reason_class.or(Some(DetachReason::Operator)),
                     detail: s.reason.clone(),
                     detached_at: s.detached_at,
                     quarantined: false,
                     eviction_count: 0,
                     next_retry_at: None,
-                },
-                _ => DetachedInfo::operator_configured(),
+                }
+            } else {
+                DetachedInfo::operator_configured()
             };
             self.detached.insert(decl.id.clone(), info);
             return BootAction::Detached;
         }
         if let Some(s) = state {
             if s.phase == Phase::Detached && s.quarantined {
-                let info = DetachedInfo::from_state(s);
+                let mut info = DetachedInfo::from_state(s);
+                info.sync_backoff(backoff);
+                let msg = if info.next_retry_at.is_some() {
+                    "skipping re-attach of quarantined tenant at boot; automatic retry scheduled"
+                } else {
+                    "skipping re-attach of quarantined tenant at boot; run `ctl tenant attach` to retry"
+                };
                 tracing::info!(
                     target: "walshadow::tenant",
                     tenant = %decl.id,
@@ -115,17 +145,31 @@ impl TenantTracker {
                         .map(format_utc_secs)
                         .as_deref()
                         .unwrap_or("none"),
-                    "skipping re-attach of quarantined tenant at boot; run `ctl tenant attach` to retry",
+                    "{msg}",
                 );
                 self.detached.insert(decl.id.clone(), info);
                 return BootAction::Quarantined;
             }
             if s.phase == Phase::Active && s.dbname == decl.dbname && !ignore_cursor {
+                if s.eviction_count > 0 {
+                    self.retry_attempts.insert(
+                        decl.id.clone(),
+                        RetryState {
+                            eviction_count: s.eviction_count,
+                            active_since: Some(now),
+                        },
+                    );
+                }
                 return BootAction::Resume;
             }
             if s.phase == Phase::Priming && s.eviction_count > 0 {
-                self.retry_attempts
-                    .insert(decl.id.clone(), s.eviction_count);
+                self.retry_attempts.insert(
+                    decl.id.clone(),
+                    RetryState {
+                        eviction_count: s.eviction_count,
+                        active_since: None,
+                    },
+                );
             }
         }
         BootAction::Attach
@@ -135,40 +179,57 @@ impl TenantTracker {
         &mut self,
         id: &str,
         state: &mut TenantState,
-        class: DetachReason,
-        detail: String,
+        ev: Eviction,
         now: u64,
         backoff: Option<EvictionBackoff>,
-    ) -> DetachedInfo {
-        let prior = self
+    ) {
+        let retry_prior = self
             .retry_attempts
             .remove(id)
-            .unwrap_or(0)
-            .max(self.detached.get(id).map_or(0, |d| d.eviction_count));
-        state.mark_detached(class, detail, now, prior, backoff);
-        if let Some(idx) = class.eviction_index() {
+            .filter(|r| !r.is_healthy(now, backoff))
+            .map_or(0, |r| r.eviction_count);
+        let prior = retry_prior.max(self.detached.get(id).map_or(0, |d| d.eviction_count));
+        state.mark_detached(ev.reason, ev.detail, now, prior, backoff);
+        if let Some(idx) = ev.reason.eviction_index() {
             self.evictions.entry(id.to_string()).or_default()[idx] += 1;
         }
-        let info = DetachedInfo::from_state(state);
-        self.detached.insert(id.to_string(), info.clone());
-        info
+        self.detached
+            .insert(id.to_string(), DetachedInfo::from_state(state));
     }
 
-    pub fn on_manual_attach(&mut self, id: &str) {
+    pub fn on_active(&mut self, id: &str, now: u64) {
         self.detached.remove(id);
-        self.retry_attempts.remove(id);
+        if let Some(retry) = self.retry_attempts.get_mut(id) {
+            retry.active_since = Some(now);
+        }
     }
 
-    pub fn on_active(&mut self, id: &str) {
+    pub fn settle_healthy(&mut self, now: u64, backoff: Option<EvictionBackoff>) -> Vec<String> {
+        let healthy: Vec<String> = self
+            .retry_attempts
+            .iter()
+            .filter(|(_, r)| r.is_healthy(now, backoff))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &healthy {
+            self.retry_attempts.remove(id);
+        }
+        healthy
+    }
+
+    pub fn is_tracked(&self, id: &str) -> bool {
+        self.detached.contains_key(id) || self.retry_attempts.contains_key(id)
+    }
+
+    pub fn forget_detached(&mut self, id: &str) {
         self.detached.remove(id);
-        self.retry_attempts.remove(id);
     }
 
     pub fn pending_eviction_count(&self, id: &str) -> u32 {
-        self.retry_attempts.get(id).copied().unwrap_or(0)
+        self.retry_attempts.get(id).map_or(0, |r| r.eviction_count)
     }
 
-    pub fn evictions(&self, id: &str) -> [u64; DetachReason::EVICTION_COUNT] {
+    pub fn evictions(&self, id: &str) -> [u64; DetachReason::COUNT] {
         self.evictions.get(id).copied().unwrap_or_default()
     }
 
@@ -178,75 +239,145 @@ impl TenantTracker {
 
     pub fn reconcile<'a>(
         &mut self,
-        old: &TenantsConfig,
-        next: &TenantsConfig,
-        old_root: &toml::Table,
-        next_root: &toml::Table,
+        old: ReconcileConfig<'_>,
+        next: ReconcileConfig<'_>,
         attached: impl Iterator<Item = &'a str>,
         force_attach: &BTreeSet<String>,
+        persisted: &BTreeMap<String, TenantState>,
     ) -> ReconcilePlan {
         let attached: BTreeSet<&str> = attached.collect();
         let mut plan = ReconcilePlan::default();
+        let mut clear_quarantine = BTreeSet::new();
         for id in &attached {
-            match next.get(id) {
+            match next.tenants.get(id) {
                 None => plan.detach.push((
                     id.to_string(),
-                    DetachReason::Operator,
-                    "removed from config".into(),
+                    Eviction::new(DetachReason::Operator, "removed from config"),
                 )),
                 Some(d) if d.desired == Desired::Detached => plan.detach.push((
                     id.to_string(),
-                    DetachReason::Operator,
-                    "detached by operator".into(),
+                    Eviction::new(DetachReason::Operator, "detached by operator"),
                 )),
                 Some(d) => {
                     let rebind = old
+                        .tenants
                         .get(id)
                         .map(|o| {
-                            o.identity_differs_across(d, old_root, next_root)
+                            o.identity_differs_across(d, old.root, next.root)
                                 .unwrap_or(true)
                         })
                         .unwrap_or(false);
                     if rebind {
                         plan.detach.push((
                             id.to_string(),
-                            DetachReason::Operator,
-                            "database or destination identity changed; re-attaching".into(),
+                            Eviction::new(
+                                DetachReason::Operator,
+                                "database or destination identity changed; re-attaching",
+                            ),
                         ));
                         plan.attach.push(id.to_string());
                     }
                 }
             }
         }
-        self.detached.retain(|id, _| next.get(id).is_some());
-        self.retry_attempts.retain(|id, _| next.get(id).is_some());
-        for d in &next.decls {
+        let removed_detached: Vec<String> = self
+            .detached
+            .keys()
+            .filter(|id| next.tenants.get(id).is_none())
+            .cloned()
+            .collect();
+        for id in removed_detached {
+            if let Some(info) = self.detached.remove(&id)
+                && info.quarantined
+            {
+                clear_quarantine.insert(id);
+            }
+        }
+        let removed_retrying: Vec<String> = self
+            .retry_attempts
+            .keys()
+            .filter(|id| next.tenants.get(id).is_none() && !attached.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in removed_retrying {
+            self.retry_attempts.remove(&id);
+            clear_quarantine.insert(id);
+        }
+        for info in self.detached.values_mut() {
+            info.sync_backoff(next.tenants.retry_backoff);
+        }
+        for d in &next.tenants.decls {
             if d.desired != Desired::Detached || attached.contains(d.id.as_str()) {
                 continue;
             }
-            self.retry_attempts.remove(&d.id);
+            let had_retry = self.retry_attempts.remove(&d.id).is_some();
             if let Some(info) = self.detached.get_mut(&d.id) {
-                if info.quarantined {
+                if info.quarantined || had_retry {
                     info.quarantined = false;
                     info.eviction_count = 0;
                     info.next_retry_at = None;
-                    plan.clear_quarantine.push(d.id.clone());
+                    clear_quarantine.insert(d.id.clone());
                 }
             } else {
-                self.detached
-                    .insert(d.id.clone(), DetachedInfo::operator_configured());
+                let persisted_state = persisted.get(&d.id);
+                if had_retry
+                    || persisted_state.is_some_and(|s| s.quarantined || s.eviction_count > 0)
+                {
+                    clear_quarantine.insert(d.id.clone());
+                }
+                let info = if let Some(s) = persisted_state
+                    && s.phase == Phase::Detached
+                {
+                    DetachedInfo {
+                        reason_class: s.reason_class.or(Some(DetachReason::Operator)),
+                        detail: s.reason.clone(),
+                        detached_at: s.detached_at,
+                        quarantined: false,
+                        eviction_count: 0,
+                        next_retry_at: None,
+                    }
+                } else {
+                    DetachedInfo::operator_configured()
+                };
+                self.detached.insert(d.id.clone(), info);
             }
         }
-        for d in &next.decls {
+        for d in &next.tenants.decls {
             if d.desired != Desired::Active || attached.contains(d.id.as_str()) {
                 continue;
             }
             if force_attach.contains(&d.id) {
-                self.on_manual_attach(&d.id);
+                self.detached.remove(&d.id);
+                self.retry_attempts.remove(&d.id);
+                clear_quarantine.insert(d.id.clone());
                 plan.attach.push(d.id.clone());
-            } else if let Some(info) = self.detached.get(&d.id)
+                continue;
+            }
+            if !self.is_tracked(&d.id)
+                && let Some(s) = persisted.get(&d.id)
+            {
+                if s.phase == Phase::Detached && s.quarantined {
+                    let mut info = DetachedInfo::from_state(s);
+                    info.sync_backoff(next.tenants.retry_backoff);
+                    self.detached.insert(d.id.clone(), info);
+                } else if s.phase == Phase::Priming && s.eviction_count > 0 {
+                    self.retry_attempts.insert(
+                        d.id.clone(),
+                        RetryState {
+                            eviction_count: s.eviction_count,
+                            active_since: None,
+                        },
+                    );
+                }
+            }
+            if let Some(info) = self.detached.get(&d.id)
                 && info.quarantined
             {
+                let msg = if info.next_retry_at.is_some() {
+                    "skipping re-attach of quarantined tenant on reload; automatic retry scheduled"
+                } else {
+                    "skipping re-attach of quarantined tenant on reload; run `ctl tenant attach` to retry"
+                };
                 tracing::info!(
                     target: "walshadow::tenant",
                     tenant = %d.id,
@@ -257,14 +388,14 @@ impl TenantTracker {
                         .map(format_utc_secs)
                         .as_deref()
                         .unwrap_or("none"),
-                    "skipping re-attach of quarantined tenant on reload; run `ctl tenant attach` to retry",
+                    "{msg}",
                 );
-                plan.skipped_quarantined.push(d.id.clone());
             } else {
                 self.detached.remove(&d.id);
                 plan.attach.push(d.id.clone());
             }
         }
+        plan.clear_quarantine = clear_quarantine.into_iter().collect();
         plan
     }
 
@@ -273,7 +404,7 @@ impl TenantTracker {
         next: &TenantsConfig,
         attached: impl Iterator<Item = &'a str>,
         now: u64,
-    ) -> Vec<RetryAttempt> {
+    ) -> Vec<String> {
         if next.retry_backoff.is_none() {
             return Vec::new();
         }
@@ -289,10 +420,15 @@ impl TenantTracker {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let mut out = Vec::with_capacity(due_ids.len());
-        for id in due_ids {
-            let info = self.detached.remove(&id).expect("due id present");
-            self.retry_attempts.insert(id.clone(), info.eviction_count);
+        for id in &due_ids {
+            let info = self.detached.remove(id).expect("due id present");
+            self.retry_attempts.insert(
+                id.clone(),
+                RetryState {
+                    eviction_count: info.eviction_count,
+                    active_since: None,
+                },
+            );
             tracing::info!(
                 target: "walshadow::tenant",
                 tenant = %id,
@@ -301,50 +437,44 @@ impl TenantTracker {
                 reason = info.detail.as_deref().unwrap_or(""),
                 "retrying quarantined tenant after backoff",
             );
-            out.push(RetryAttempt {
-                id,
-                eviction_count: info.eviction_count,
-                reason_class: info.reason_class,
-                reason: info.detail,
-            });
         }
-        out
+        due_ids
     }
 
-    pub fn unattached_view(&self, decl: &TenantDecl) -> UnattachedView {
-        let evictions = self.evictions(&decl.id);
+    pub fn unattached_metrics(&self, decl: &TenantDecl) -> TenantMetrics {
+        let base = TenantMetrics {
+            id: decl.id.clone(),
+            dbname: decl.dbname.clone(),
+            evictions: self.evictions(&decl.id),
+            ..Default::default()
+        };
         if decl.desired == Desired::Detached {
             let info = self.detached.get(&decl.id);
-            return UnattachedView {
+            return TenantMetrics {
                 phase: "detached",
                 detach_reason: info
                     .and_then(|d| d.reason_class)
                     .or(Some(DetachReason::Operator)),
                 detach_detail: info.and_then(|d| d.detail.clone()),
                 detached_at: info.and_then(|d| d.detached_at),
-                next_retry_at: None,
-                evictions,
+                ..base
             };
         }
         if let Some(info) = self.detached.get(&decl.id)
             && info.quarantined
         {
-            return UnattachedView {
+            return TenantMetrics {
                 phase: "detached",
                 detach_reason: info.reason_class,
                 detach_detail: info.detail.clone(),
                 detached_at: info.detached_at,
                 next_retry_at: info.next_retry_at,
-                evictions,
+                ..base
             };
         }
-        UnattachedView {
+        TenantMetrics {
             phase: "pending",
-            detach_reason: None,
-            detach_detail: None,
-            detached_at: None,
-            next_retry_at: None,
-            evictions,
+            ..base
         }
     }
 }
@@ -357,6 +487,10 @@ mod tests {
         let root: toml::Table = toml::from_str(text).unwrap();
         let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
         (root, cfg)
+    }
+
+    fn rc<'a>(cfg: &'a TenantsConfig, root: &'a toml::Table) -> ReconcileConfig<'a> {
+        ReconcileConfig { tenants: cfg, root }
     }
 
     const TWO_TENANTS: &str = "\
@@ -372,8 +506,7 @@ mod tests {
         tracker.record_detached(
             "a",
             &mut state_a,
-            DetachReason::Lag,
-            "fell 500 bytes behind".into(),
+            Eviction::new(DetachReason::Lag, "fell 500 bytes behind"),
             1_700_000_000,
             cfg.retry_backoff,
         );
@@ -381,27 +514,32 @@ mod tests {
         assert_eq!(tracker.evictions("a")[DetachReason::Lag.index()], 1);
 
         let none = BTreeSet::new();
+        let empty = BTreeMap::new();
         for _ in 0..3 {
-            let plan = tracker.reconcile(&cfg, &cfg, &root, &root, ["b"].into_iter(), &none);
+            let plan = tracker.reconcile(
+                rc(&cfg, &root),
+                rc(&cfg, &root),
+                ["b"].into_iter(),
+                &none,
+                &empty,
+            );
             assert!(plan.attach.is_empty());
             assert!(plan.detach.is_empty());
-            assert_eq!(plan.skipped_quarantined, ["a"]);
+            assert!(plan.clear_quarantine.is_empty());
         }
 
         let (root_with_c, cfg_with_c) =
             parse(&format!("{TWO_TENANTS}[tenant.c]\ndbname = 'c_db'\n"));
         let plan = tracker.reconcile(
-            &cfg,
-            &cfg_with_c,
-            &root,
-            &root_with_c,
+            rc(&cfg, &root),
+            rc(&cfg_with_c, &root_with_c),
             ["b"].into_iter(),
             &none,
+            &empty,
         );
         assert_eq!(plan.attach, ["c"]);
-        assert_eq!(plan.skipped_quarantined, ["a"]);
 
-        let view_a = tracker.unattached_view(cfg.get("a").unwrap());
+        let view_a = tracker.unattached_metrics(cfg.get("a").unwrap());
         assert_eq!(view_a.phase, "detached");
         assert_eq!(view_a.detach_reason, Some(DetachReason::Lag));
         assert_eq!(
@@ -412,18 +550,329 @@ mod tests {
         assert_eq!(view_a.next_retry_at, None);
 
         let force = BTreeSet::from(["a".to_string()]);
-        let plan = tracker.reconcile(&cfg, &cfg, &root, &root, ["b"].into_iter(), &force);
+        let plan = tracker.reconcile(
+            rc(&cfg, &root),
+            rc(&cfg, &root),
+            ["b"].into_iter(),
+            &force,
+            &empty,
+        );
         assert_eq!(plan.attach, ["a"]);
-        assert!(plan.skipped_quarantined.is_empty());
+        assert_eq!(plan.clear_quarantine, ["a"]);
         assert!(tracker.detached("a").is_none());
         assert_eq!(
-            tracker.unattached_view(cfg.get("a").unwrap()).phase,
+            tracker.unattached_metrics(cfg.get("a").unwrap()).phase,
             "pending"
         );
         assert_eq!(
             tracker.evictions("a")[DetachReason::Lag.index()],
             1,
             "eviction counter stays monotonic after manual attach"
+        );
+    }
+
+    #[test]
+    fn stall_retry_activate_stall_doubles_backoff_until_healthy() {
+        let (_, cfg) = parse(
+            "[tenants]\n\
+             retry_initial_backoff_secs = 10\n\
+             retry_max_backoff_secs = 60\n\
+             [tenant.a]\ndbname = 'a_db'\n\
+             [tenant.b]\ndbname = 'b_db'\n",
+        );
+        let mut tracker = TenantTracker::default();
+
+        let mut state_a = TenantState::new("a", "a_db", 100);
+        tracker.record_detached(
+            "a",
+            &mut state_a,
+            Eviction::new(DetachReason::Stall, "stalled"),
+            1000,
+            cfg.retry_backoff,
+        );
+        assert_eq!(state_a.eviction_count, 1);
+        assert_eq!(state_a.next_retry_at, Some(1010));
+
+        assert_eq!(tracker.due_retries(&cfg, ["b"].into_iter(), 1010), ["a"]);
+        assert_eq!(tracker.pending_eviction_count("a"), 1);
+
+        tracker.on_active("a", 1015);
+        assert!(tracker.settle_healthy(1074, cfg.retry_backoff).is_empty());
+        assert_eq!(tracker.pending_eviction_count("a"), 1);
+
+        let mut active_state = TenantState::new("a", "a_db", 100);
+        active_state.phase = Phase::Active;
+        active_state.eviction_count = 1;
+        tracker.record_detached(
+            "a",
+            &mut active_state,
+            Eviction::new(DetachReason::Stall, "stalled again"),
+            1020,
+            cfg.retry_backoff,
+        );
+        assert_eq!(active_state.eviction_count, 2);
+        assert_eq!(active_state.next_retry_at, Some(1040));
+
+        assert_eq!(tracker.due_retries(&cfg, ["b"].into_iter(), 1040), ["a"]);
+        tracker.on_active("a", 1045);
+        assert_eq!(tracker.settle_healthy(1105, cfg.retry_backoff), ["a"]);
+        assert_eq!(tracker.pending_eviction_count("a"), 0);
+
+        let mut after_healthy = TenantState::new("a", "a_db", 100);
+        after_healthy.eviction_count = 2;
+        tracker.record_detached(
+            "a",
+            &mut after_healthy,
+            Eviction::new(DetachReason::Stall, "stalled much later"),
+            1200,
+            cfg.retry_backoff,
+        );
+        assert_eq!(after_healthy.eviction_count, 1);
+        assert_eq!(after_healthy.next_retry_at, Some(1210));
+    }
+
+    #[test]
+    fn failed_attach_before_dir_replace_does_not_count_up_from_stale_state() {
+        let (root, cfg) = parse(
+            "[tenants]\n\
+             retry_initial_backoff_secs = 10\n\
+             retry_max_backoff_secs = 60\n\
+             [tenant.a]\ndbname = 'a_db'\n",
+        );
+        let mut tracker = TenantTracker::default();
+        let mut stale = TenantState::new("a", "a_db", 100);
+        stale.eviction_count = 3;
+        tracker.record_detached(
+            "a",
+            &mut stale,
+            Eviction::new(DetachReason::Attach, "first"),
+            1000,
+            cfg.retry_backoff,
+        );
+        assert_eq!(stale.eviction_count, 1);
+
+        let force = BTreeSet::from(["a".to_string()]);
+        let empty = BTreeMap::new();
+        let plan = tracker.reconcile(
+            rc(&cfg, &root),
+            rc(&cfg, &root),
+            std::iter::empty(),
+            &force,
+            &empty,
+        );
+        assert_eq!(plan.clear_quarantine, ["a"]);
+        assert_eq!(plan.attach, ["a"]);
+
+        let mut unreplaced = TenantState::new("a", "a_db", 100);
+        unreplaced.eviction_count = 4;
+        tracker.record_detached(
+            "a",
+            &mut unreplaced,
+            Eviction::new(DetachReason::Attach, "db missing"),
+            1050,
+            cfg.retry_backoff,
+        );
+        assert_eq!(unreplaced.eviction_count, 1);
+        assert_eq!(unreplaced.next_retry_at, Some(1060));
+    }
+
+    #[test]
+    fn operator_detach_and_removal_clear_quarantine_for_retrying_and_quarantined_tenants() {
+        let (root_on, cfg_on) = parse(
+            "[tenants]\n\
+             retry_initial_backoff_secs = 10\n\
+             retry_max_backoff_secs = 60\n\
+             [tenant.a]\ndbname = 'a_db'\n\
+             [tenant.b]\ndbname = 'b_db'\n\
+             [tenant.c]\ndbname = 'c_db'\n",
+        );
+        let mut tracker = TenantTracker::default();
+        for id in ["a", "b", "c"] {
+            let mut s = TenantState::new(id, &format!("{id}_db"), 100);
+            tracker.record_detached(
+                id,
+                &mut s,
+                Eviction::new(DetachReason::Error, "boom"),
+                1000,
+                cfg_on.retry_backoff,
+            );
+        }
+        assert_eq!(
+            tracker.due_retries(&cfg_on, std::iter::empty(), 1010),
+            ["a", "b", "c"]
+        );
+        let mut s_c = TenantState::new("c", "c_db", 100);
+        tracker.record_detached(
+            "c",
+            &mut s_c,
+            Eviction::new(DetachReason::Attach, "still broken"),
+            1010,
+            cfg_on.retry_backoff,
+        );
+
+        let (root_next, cfg_next) = parse(
+            "[tenants]\n\
+             retry_initial_backoff_secs = 10\n\
+             retry_max_backoff_secs = 60\n\
+             [tenant.a]\ndbname = 'a_db'\nstate = 'detached'\n",
+        );
+        let none = BTreeSet::new();
+        let empty = BTreeMap::new();
+        let plan = tracker.reconcile(
+            rc(&cfg_on, &root_on),
+            rc(&cfg_next, &root_next),
+            std::iter::empty(),
+            &none,
+            &empty,
+        );
+        assert_eq!(plan.clear_quarantine, ["a", "b", "c"]);
+        assert_eq!(tracker.pending_eviction_count("a"), 0);
+        assert_eq!(tracker.pending_eviction_count("b"), 0);
+        assert!(tracker.detached("b").is_none());
+        assert!(tracker.detached("c").is_none());
+        assert!(!tracker.detached("a").unwrap().quarantined);
+    }
+
+    #[test]
+    fn reconcile_consults_persisted_state_when_tenant_returns() {
+        let (root_only_b, cfg_only_b) = parse("[tenants]\n[tenant.b]\ndbname = 'b_db'\n");
+        let (root_with_all, cfg_with_all) = parse(
+            "[tenants]\n\
+             [tenant.a]\ndbname = 'a_db'\n\
+             [tenant.b]\ndbname = 'b_db'\n\
+             [tenant.c]\ndbname = 'c_db'\n\
+             [tenant.d]\ndbname = 'd_db'\nstate = 'detached'\n",
+        );
+        let mut tracker = TenantTracker::default();
+        let mut quarantined_a = TenantState::new("a", "a_db", 100);
+        quarantined_a.mark_detached(DetachReason::Lag, "fell behind".into(), 1000, 1, None);
+        let mut priming_c = TenantState::new("c", "c_db", 100);
+        priming_c.phase = Phase::Priming;
+        priming_c.eviction_count = 2;
+        let mut quarantined_d = TenantState::new("d", "d_db", 100);
+        quarantined_d.mark_detached(DetachReason::Stall, "stalled".into(), 1000, 0, None);
+
+        let persisted = BTreeMap::from([
+            ("a".to_string(), quarantined_a),
+            ("c".to_string(), priming_c),
+            ("d".to_string(), quarantined_d),
+        ]);
+        let none = BTreeSet::new();
+        let plan = tracker.reconcile(
+            rc(&cfg_only_b, &root_only_b),
+            rc(&cfg_with_all, &root_with_all),
+            ["b"].into_iter(),
+            &none,
+            &persisted,
+        );
+        assert_eq!(plan.attach, ["c"]);
+        assert_eq!(plan.clear_quarantine, ["d"]);
+        assert!(tracker.detached("a").unwrap().quarantined);
+        assert_eq!(tracker.detached("a").unwrap().eviction_count, 2);
+        assert_eq!(tracker.pending_eviction_count("c"), 2);
+        assert!(!tracker.detached("d").unwrap().quarantined);
+        assert_eq!(
+            tracker.detached("d").unwrap().reason_class,
+            Some(DetachReason::Stall)
+        );
+    }
+
+    #[test]
+    fn backoff_policy_toggle_on_reload_and_restart_derives_or_clears_next_retry() {
+        let (root_off, cfg_off) = parse(TWO_TENANTS);
+        let (root_on, cfg_on) = parse(
+            "[tenants]\n\
+             retry_initial_backoff_secs = 15\n\
+             retry_max_backoff_secs = 60\n\
+             [tenant.a]\ndbname = 'a_db'\n\
+             [tenant.b]\ndbname = 'b_db'\n",
+        );
+        let mut tracker = TenantTracker::default();
+        let mut state_a = TenantState::new("a", "a_db", 100);
+        tracker.record_detached(
+            "a",
+            &mut state_a,
+            Eviction::new(DetachReason::Lag, "fell behind"),
+            1000,
+            cfg_off.retry_backoff,
+        );
+        assert_eq!(state_a.next_retry_at, None);
+        assert_eq!(
+            tracker
+                .unattached_metrics(cfg_off.get("a").unwrap())
+                .next_retry_at,
+            None
+        );
+
+        let none = BTreeSet::new();
+        let empty = BTreeMap::new();
+        tracker.reconcile(
+            rc(&cfg_off, &root_off),
+            rc(&cfg_on, &root_on),
+            ["b"].into_iter(),
+            &none,
+            &empty,
+        );
+        assert_eq!(tracker.detached("a").unwrap().next_retry_at, Some(1015));
+        assert_eq!(
+            tracker
+                .unattached_metrics(cfg_on.get("a").unwrap())
+                .next_retry_at,
+            Some(1015)
+        );
+
+        tracker.reconcile(
+            rc(&cfg_on, &root_on),
+            rc(&cfg_off, &root_off),
+            ["b"].into_iter(),
+            &none,
+            &empty,
+        );
+        assert_eq!(tracker.detached("a").unwrap().next_retry_at, None);
+        assert_eq!(
+            tracker
+                .unattached_metrics(cfg_off.get("a").unwrap())
+                .next_retry_at,
+            None
+        );
+        assert!(
+            tracker
+                .due_retries(&cfg_off, ["b"].into_iter(), 9999)
+                .is_empty()
+        );
+
+        let mut booted_on = TenantTracker::default();
+        assert_eq!(
+            booted_on.boot_action(
+                cfg_on.get("a").unwrap(),
+                Some(&state_a),
+                false,
+                cfg_on.retry_backoff,
+                1005,
+            ),
+            BootAction::Quarantined
+        );
+        assert_eq!(booted_on.detached("a").unwrap().next_retry_at, Some(1015));
+
+        let mut state_with_retry = state_a.clone();
+        state_with_retry.next_retry_at = Some(1015);
+        let mut booted_off = TenantTracker::default();
+        assert_eq!(
+            booted_off.boot_action(
+                cfg_off.get("a").unwrap(),
+                Some(&state_with_retry),
+                false,
+                cfg_off.retry_backoff,
+                1005,
+            ),
+            BootAction::Quarantined
+        );
+        assert_eq!(booted_off.detached("a").unwrap().next_retry_at, None);
+        assert_eq!(
+            booted_off
+                .unattached_metrics(cfg_off.get("a").unwrap())
+                .next_retry_at,
+            None
         );
     }
 
@@ -437,21 +886,20 @@ mod tests {
         );
         let mut tracker = TenantTracker::default();
         let none = BTreeSet::new();
+        let empty = BTreeMap::new();
 
         let plan = tracker.reconcile(
-            &cfg_active,
-            &cfg_det,
-            &root_active,
-            &root_det,
+            rc(&cfg_active, &root_active),
+            rc(&cfg_det, &root_det),
             ["a", "b"].into_iter(),
             &none,
+            &empty,
         );
         assert_eq!(
             plan.detach,
             vec![(
                 "a".into(),
-                DetachReason::Operator,
-                "detached by operator".into()
+                Eviction::new(DetachReason::Operator, "detached by operator")
             )]
         );
         assert!(plan.attach.is_empty());
@@ -460,24 +908,22 @@ mod tests {
         tracker.record_detached(
             "a",
             &mut state_a,
-            DetachReason::Operator,
-            "detached by operator".into(),
+            Eviction::new(DetachReason::Operator, "detached by operator"),
             1_700_000_010,
             cfg_det.retry_backoff,
         );
         assert!(!tracker.detached("a").unwrap().quarantined);
-        assert_eq!(tracker.evictions("a"), [0; DetachReason::EVICTION_COUNT]);
-        let view_a = tracker.unattached_view(cfg_det.get("a").unwrap());
+        assert_eq!(tracker.evictions("a"), [0; DetachReason::COUNT]);
+        let view_a = tracker.unattached_metrics(cfg_det.get("a").unwrap());
         assert_eq!(view_a.phase, "detached");
         assert_eq!(view_a.detach_reason, Some(DetachReason::Operator));
 
         let plan = tracker.reconcile(
-            &cfg_det,
-            &cfg_active,
-            &root_det,
-            &root_active,
+            rc(&cfg_det, &root_det),
+            rc(&cfg_active, &root_active),
             ["b"].into_iter(),
             &none,
+            &empty,
         );
         assert_eq!(plan.attach, ["a"]);
 
@@ -487,35 +933,34 @@ mod tests {
              [tenant.b]\ndbname = 'b_db'\n",
         );
         let plan = tracker.reconcile(
-            &cfg_active,
-            &cfg_rebind,
-            &root_active,
-            &root_rebind,
+            rc(&cfg_active, &root_active),
+            rc(&cfg_rebind, &root_rebind),
             ["a", "b"].into_iter(),
             &none,
+            &empty,
         );
         assert_eq!(plan.detach.len(), 1);
         assert_eq!(plan.detach[0].0, "a");
-        assert_eq!(plan.detach[0].1, DetachReason::Operator);
+        assert_eq!(plan.detach[0].1.reason, DetachReason::Operator);
         assert_eq!(plan.attach, ["a"]);
 
         let (root_only_b, cfg_only_b) = parse("[tenants]\n[tenant.b]\ndbname = 'b_db'\n");
         let plan = tracker.reconcile(
-            &cfg_rebind,
-            &cfg_only_b,
-            &root_rebind,
-            &root_only_b,
+            rc(&cfg_rebind, &root_rebind),
+            rc(&cfg_only_b, &root_only_b),
             ["a", "b"].into_iter(),
             &none,
+            &empty,
         );
         assert_eq!(
             plan.detach,
             vec![(
                 "a".into(),
-                DetachReason::Operator,
-                "removed from config".into()
+                Eviction::new(DetachReason::Operator, "removed from config")
             )]
         );
+        tracker.forget_detached("a");
+        assert!(tracker.detached("a").is_none());
     }
 
     #[test]
@@ -532,19 +977,18 @@ mod tests {
         tracker.record_detached(
             "a",
             &mut state_a,
-            DetachReason::Stall,
-            "stalled".into(),
+            Eviction::new(DetachReason::Stall, "stalled"),
             1_700_000_000,
             EvictionBackoff::from_secs(Some(10), Some(60)).unwrap(),
         );
         let none = BTreeSet::new();
+        let empty = BTreeMap::new();
         let plan = tracker.reconcile(
-            &cfg_active,
-            &cfg_det,
-            &root_active,
-            &root_det,
+            rc(&cfg_active, &root_active),
+            rc(&cfg_det, &root_det),
             ["b"].into_iter(),
             &none,
+            &empty,
         );
         assert_eq!(plan.clear_quarantine, ["a"]);
         assert!(!tracker.detached("a").unwrap().quarantined);
@@ -558,7 +1002,7 @@ mod tests {
     #[tokio::test]
     async fn exponential_backoff_schedule_survives_daemon_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let (root, cfg) = parse(
+        let (_, cfg) = parse(
             "[tenants]\n\
              retry_initial_backoff_secs = 10\n\
              retry_max_backoff_secs = 30\n\
@@ -570,8 +1014,7 @@ mod tests {
         tracker.record_detached(
             "a",
             &mut state_a,
-            DetachReason::Error,
-            "pipeline failed: boom".into(),
+            Eviction::new(DetachReason::Error, "pipeline failed: boom"),
             1000,
             cfg.retry_backoff,
         );
@@ -582,7 +1025,13 @@ mod tests {
         let mut restarted = TenantTracker::default();
         let loaded = TenantState::load(dir.path()).await.unwrap();
         assert_eq!(
-            restarted.boot_action(cfg.get("a").unwrap(), loaded.as_ref(), false),
+            restarted.boot_action(
+                cfg.get("a").unwrap(),
+                loaded.as_ref(),
+                false,
+                cfg.retry_backoff,
+                1005,
+            ),
             BootAction::Quarantined
         );
         assert!(
@@ -590,19 +1039,14 @@ mod tests {
                 .due_retries(&cfg, ["b"].into_iter(), 1009)
                 .is_empty()
         );
-        let due = restarted.due_retries(&cfg, ["b"].into_iter(), 1010);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].id, "a");
-        assert_eq!(due[0].eviction_count, 1);
-        assert_eq!(due[0].reason_class, Some(DetachReason::Error));
+        assert_eq!(restarted.due_retries(&cfg, ["b"].into_iter(), 1010), ["a"]);
         assert_eq!(restarted.pending_eviction_count("a"), 1);
 
         let mut fresh_state = TenantState::new("a", "a_db", 0);
         restarted.record_detached(
             "a",
             &mut fresh_state,
-            DetachReason::Attach,
-            "attach failed: conn refused".into(),
+            Eviction::new(DetachReason::Attach, "attach failed: conn refused"),
             1010,
             cfg.retry_backoff,
         );
@@ -613,16 +1057,13 @@ mod tests {
                 .due_retries(&cfg, ["b"].into_iter(), 1029)
                 .is_empty()
         );
-        let due = restarted.due_retries(&cfg, ["b"].into_iter(), 1030);
-        assert_eq!(due.len(), 1);
-        assert_eq!(due[0].eviction_count, 2);
+        assert_eq!(restarted.due_retries(&cfg, ["b"].into_iter(), 1030), ["a"]);
 
         let mut third = TenantState::new("a", "a_db", 0);
         restarted.record_detached(
             "a",
             &mut third,
-            DetachReason::Attach,
-            "attach failed again".into(),
+            Eviction::new(DetachReason::Attach, "attach failed again"),
             1030,
             cfg.retry_backoff,
         );
@@ -636,26 +1077,22 @@ mod tests {
                 .is_empty()
         );
 
-        let due = restarted.due_retries(&cfg, ["b"].into_iter(), 1060);
-        assert_eq!(due.len(), 1);
-        restarted.on_active("a");
-        assert_eq!(restarted.pending_eviction_count("a"), 0);
-        let mut after_active = TenantState::new("a", "a_db", 100);
+        assert_eq!(restarted.due_retries(&cfg, ["b"].into_iter(), 1060), ["a"]);
+        restarted.on_active("a", 1065);
+        let mut after_healthy = TenantState::new("a", "a_db", 100);
         restarted.record_detached(
             "a",
-            &mut after_active,
-            DetachReason::Stall,
-            "stalled".into(),
+            &mut after_healthy,
+            Eviction::new(DetachReason::Stall, "stalled"),
             2000,
             cfg.retry_backoff,
         );
-        assert_eq!(after_active.eviction_count, 1);
-        assert_eq!(after_active.next_retry_at, Some(2010));
-        let _ = root;
+        assert_eq!(after_healthy.eviction_count, 1);
+        assert_eq!(after_healthy.next_retry_at, Some(2010));
     }
 
     #[test]
-    fn boot_action_covers_resume_attach_detached_and_mid_retry_priming() {
+    fn boot_action_covers_resume_attach_detached_and_mid_retry_states() {
         let (_, cfg) = parse(
             "[tenants]\n\
              [tenant.a]\ndbname = 'a_db'\n\
@@ -665,29 +1102,37 @@ mod tests {
         let a = cfg.get("a").unwrap();
         let b = cfg.get("b").unwrap();
 
-        assert_eq!(tracker.boot_action(a, None, false), BootAction::Attach);
+        assert_eq!(
+            tracker.boot_action(a, None, false, None, 1000),
+            BootAction::Attach
+        );
 
         let mut active = TenantState::new("a", "a_db", 10);
         active.phase = Phase::Active;
+        active.eviction_count = 2;
         assert_eq!(
-            tracker.boot_action(a, Some(&active), false),
+            tracker.boot_action(a, Some(&active), false, None, 1000),
             BootAction::Resume
         );
+        assert_eq!(tracker.pending_eviction_count("a"), 2);
         assert_eq!(
-            tracker.boot_action(a, Some(&active), true),
+            tracker.boot_action(a, Some(&active), true, None, 1000),
             BootAction::Attach
         );
 
         let mut priming = TenantState::new("a", "a_db", 10);
         priming.phase = Phase::Priming;
-        priming.eviction_count = 2;
+        priming.eviction_count = 3;
         assert_eq!(
-            tracker.boot_action(a, Some(&priming), false),
+            tracker.boot_action(a, Some(&priming), false, None, 1000),
             BootAction::Attach
         );
-        assert_eq!(tracker.pending_eviction_count("a"), 2);
+        assert_eq!(tracker.pending_eviction_count("a"), 3);
 
-        assert_eq!(tracker.boot_action(b, None, false), BootAction::Detached);
+        assert_eq!(
+            tracker.boot_action(b, None, false, None, 1000),
+            BootAction::Detached
+        );
         assert_eq!(
             tracker.detached("b").unwrap().reason_class,
             Some(DetachReason::Operator)
@@ -702,7 +1147,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            tracker.boot_action(b, Some(&det), false),
+            tracker.boot_action(b, Some(&det), false, None, 1000),
             BootAction::Detached
         );
         assert_eq!(
@@ -714,17 +1159,16 @@ mod tests {
     #[test]
     fn every_eviction_reason_increments_its_own_counter() {
         let mut tracker = TenantTracker::default();
-        for reason in DetachReason::EVICTIONS {
+        for reason in DetachReason::ALL.into_iter().filter(|r| r.is_eviction()) {
             let mut state = TenantState::new("a", "a_db", 10);
             tracker.record_detached(
                 "a",
                 &mut state,
-                reason,
-                format!("detail for {}", reason.label()),
+                Eviction::new(reason, format!("detail for {}", reason.label())),
                 1_700_000_000,
                 None,
             );
         }
-        assert_eq!(tracker.evictions("a"), [1, 1, 1, 1, 1]);
+        assert_eq!(tracker.evictions("a"), [1, 1, 1, 1, 1, 0]);
     }
 }

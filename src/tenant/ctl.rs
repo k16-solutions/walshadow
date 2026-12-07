@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use toml::{Table, Value};
 
-use crate::control::{SharedCtx, ok, ok_toml};
+use crate::control::{Reloader, SharedCtx, ok, ok_toml};
 use crate::tenant::{
     Registry, TenantDecl, TenantsConfig, decls_from_rows, format_utc_secs, registry_ddl,
     validate_id,
@@ -39,6 +39,19 @@ pub fn registry_mirror_path(config: &Path) -> PathBuf {
 
 async fn merged(ctx: &SharedCtx) -> Result<Table> {
     Ok(crate::emitter_config::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
+}
+
+impl Reloader {
+    pub fn request_tenant_attach(&self, id: &str) {
+        self.force_attach
+            .lock()
+            .expect("force_attach lock")
+            .insert(id.to_string());
+    }
+
+    pub fn take_tenant_attaches(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut *self.force_attach.lock().expect("force_attach lock"))
+    }
 }
 
 /// The verbs as methods: `ops::control` dispatches to them without naming
@@ -388,7 +401,7 @@ mod tests {
             cfg.push_str(&format!(
                 "[tenant.{id}]\ndbname = '{id}_db'\n[tenant.{id}.ch]\nhost = 'ch'\ndatabase = '{id}'\n"
             ));
-            let mut evictions = [0; DetachReason::EVICTION_COUNT];
+            let mut evictions = [0; DetachReason::COUNT];
             if let Some(idx) = reason.eviction_index() {
                 evictions[idx] = 1;
             }

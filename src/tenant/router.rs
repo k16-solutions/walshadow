@@ -151,6 +151,15 @@ pub struct Eviction {
     pub detail: String,
 }
 
+impl Eviction {
+    pub fn new(reason: DetachReason, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: detail.into(),
+        }
+    }
+}
+
 /// One tenant's entry point: its hold sink (capture + queueing worker)
 pub struct RoutedTenant<S = BoundaryHoldSink> {
     pub id: String,
@@ -322,11 +331,11 @@ impl<S: TenantSink> TenantRouter<S> {
             .collect()
     }
 
-    pub fn mark_evicted(&mut self, id: &str, reason: DetachReason, detail: String) {
+    pub fn mark_evicted(&mut self, id: &str, ev: Eviction) {
         if let Some(t) = self.get_mut(id)
             && t.evicted.is_none()
         {
-            t.evicted = Some(Eviction { reason, detail });
+            t.evicted = Some(ev);
         }
     }
 
@@ -787,18 +796,12 @@ mod tests {
     #[test]
     fn mark_evicted_keeps_first_reason() {
         let mut r = router(true, vec![("a", 5, Fake::default())]);
-        r.mark_evicted("a", DetachReason::Error, "first".into());
-        r.mark_evicted("a", DetachReason::Lag, "second".into());
+        r.mark_evicted("a", Eviction::new(DetachReason::Error, "first"));
+        r.mark_evicted("a", Eviction::new(DetachReason::Lag, "second"));
         let ev = r.evictions();
         assert_eq!(
             ev,
-            vec![(
-                "a".into(),
-                Eviction {
-                    reason: DetachReason::Error,
-                    detail: "first".into(),
-                }
-            )]
+            vec![("a".into(), Eviction::new(DetachReason::Error, "first"))]
         );
     }
 

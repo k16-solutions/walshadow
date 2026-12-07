@@ -23,7 +23,7 @@ pub struct TenantMetrics {
     pub detach_detail: Option<String>,
     pub detached_at: Option<u64>,
     pub next_retry_at: Option<u64>,
-    pub evictions: [u64; DetachReason::EVICTION_COUNT],
+    pub evictions: [u64; DetachReason::COUNT],
 }
 
 pub(super) fn encode_tenants(
@@ -119,10 +119,10 @@ pub(super) fn encode_tenants(
         MetricType::Counter,
     )?;
     for t in tenants {
-        for (reason, count) in DetachReason::EVICTIONS.into_iter().zip(t.evictions) {
+        for reason in DetachReason::ALL.into_iter().filter(|r| r.is_eviction()) {
             evictions
                 .encode_family(&[("tenant", t.id.as_str()), ("reason", reason.label())])?
-                .encode_counter::<NoLabelSet, _, u64>(&count, None)?;
+                .encode_counter::<NoLabelSet, _, u64>(&t.evictions[reason.index()], None)?;
         }
     }
     Ok(())
@@ -149,7 +149,7 @@ mod tests {
                     dbname: "globex_db".into(),
                     phase: "detached",
                     detach_reason: Some(DetachReason::Lag),
-                    evictions: [1, 2, 3, 4, 5],
+                    evictions: [1, 2, 3, 4, 5, 0],
                     ..Default::default()
                 },
             ],

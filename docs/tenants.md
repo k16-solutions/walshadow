@@ -34,7 +34,7 @@ slot = "walshadow_cluster"
 stall_timeout_secs = 300     # evict a tenant whose queue refuses records this long
 max_lag_bytes = 21474836480  # evict a tenant trailing the pump by more (optional)
 # retry_initial_backoff_secs = 60  # auto-retry evicted tenants (off by default)
-# retry_max_backoff_secs = 3600    # backoff cap when auto-retry is enabled
+# retry_max_backoff_secs = 3600    # backoff cap, default max(initial, 3600)
 decoder_pool_size = 2        # per-tenant pool defaults
 inserter_pool_size = 2
 bridge_workers = 2           # shadow bridge workers per tenant database
@@ -201,15 +201,18 @@ rest:
 An evicted tenant is detached and quarantined: it stops holding WAL, and
 `tenant.toml` persists the reason class, full reason text, detach time,
 quarantine state and next retry time. By default it stays detached across
-config reloads, SIGHUP, registry polls and daemon restarts until an operator
-runs `ctl tenant attach`, which clears quarantine and re-attaches with fresh
-initial loads. The other tenants never stop.
+config reloads, SIGHUP, registry polls and daemon restarts. Fixing the config
+and reloading does not re-attach a quarantined tenant; only `ctl tenant attach`
+or a scheduled retry clears quarantine and re-attaches with fresh initial
+loads. Legacy `tenant.toml` files without quarantine fields re-attach once
+after upgrade without migration. The other tenants never stop.
 
 Set `[tenants] retry_initial_backoff_secs` (and optionally
-`retry_max_backoff_secs`, default 3600) to retry quarantined tenants
-automatically with exponential backoff capped at the max. The next retry time
-persists in `tenant.toml` across restarts. Operator detaches (`ctl tenant
-detach` or `state = "detached"`) are not evictions and never auto-retry.
+`retry_max_backoff_secs`, default `max(retry_initial_backoff_secs, 3600)`) to
+retry quarantined tenants automatically with exponential backoff capped at the
+max. The next retry time persists in `tenant.toml` across restarts. Operator
+detaches (`ctl tenant detach` or `state = "detached"`) are not evictions and
+never auto-retry.
 
 `ctl tenant list` shows the detach timestamp and reason for detached tenants.
 

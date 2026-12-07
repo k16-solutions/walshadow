@@ -19,28 +19,12 @@ crate::label_class! {
 }
 
 impl DetachReason {
-    pub const EVICTION_COUNT: usize = 5;
-    pub const EVICTIONS: [Self; Self::EVICTION_COUNT] = [
-        Self::Stall,
-        Self::Lag,
-        Self::Error,
-        Self::Open,
-        Self::Attach,
-    ];
-
     pub fn is_eviction(self) -> bool {
         !matches!(self, Self::Operator)
     }
 
     pub fn eviction_index(self) -> Option<usize> {
-        match self {
-            Self::Stall => Some(0),
-            Self::Lag => Some(1),
-            Self::Error => Some(2),
-            Self::Open => Some(3),
-            Self::Attach => Some(4),
-            Self::Operator => None,
-        }
+        self.is_eviction().then(|| self.index())
     }
 }
 
@@ -74,7 +58,7 @@ impl EvictionBackoff {
 
     pub fn delay(&self, eviction_count: u32) -> Duration {
         let shift = eviction_count.saturating_sub(1).min(63);
-        let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+        let factor = 1u64 << shift;
         let secs = self
             .initial
             .as_secs()
@@ -112,13 +96,14 @@ mod tests {
             DetachReason::LABELS,
             ["stall", "lag", "error", "open", "attach", "operator"]
         );
-        for (i, reason) in DetachReason::EVICTIONS.into_iter().enumerate() {
-            assert!(reason.is_eviction());
-            assert_eq!(reason.eviction_index(), Some(i));
-            assert_eq!(reason.index(), i);
+        for reason in DetachReason::ALL {
+            if reason.is_eviction() {
+                assert_eq!(reason.eviction_index(), Some(reason.index()));
+            } else {
+                assert_eq!(reason.eviction_index(), None);
+            }
         }
         assert!(!DetachReason::Operator.is_eviction());
-        assert_eq!(DetachReason::Operator.eviction_index(), None);
 
         #[derive(Serialize, Deserialize, PartialEq, Debug)]
         struct Wrap {

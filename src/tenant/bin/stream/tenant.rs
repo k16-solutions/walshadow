@@ -1057,22 +1057,18 @@ impl Supervisor {
         }
     }
 
-    pub fn queue_attach_now(&mut self, id: &str) {
+    fn queue_attach_now(&mut self, id: &str) {
         self.retry_at.remove(id);
         self.queue_attach(id);
     }
 
-    pub fn queue_due_retries(
-        &mut self,
-        tcfg: &walshadow::tenant::TenantsConfig,
-        tenants: &[Tenant],
-    ) {
+    fn queue_due_retries(&mut self, tcfg: &walshadow::tenant::TenantsConfig, tenants: &[Tenant]) {
         let now = walshadow::tenant::now_unix_secs();
-        for retry in self
+        for id in self
             .tracker
             .due_retries(tcfg, tenants.iter().map(|t| t.id.as_str()), now)
         {
-            self.queue_attach_now(&retry.id);
+            self.queue_attach_now(&id);
         }
     }
 
@@ -1085,7 +1081,12 @@ impl Supervisor {
     }
 
     /// First queued tenant whose retry, if any, is due
-    pub fn next_attach(&mut self) -> Option<String> {
+    pub fn next_attach(
+        &mut self,
+        tcfg: &walshadow::tenant::TenantsConfig,
+        tenants: &[Tenant],
+    ) -> Option<String> {
+        self.queue_due_retries(tcfg, tenants);
         let now = Instant::now();
         let at = self
             .attach_queue
@@ -1115,14 +1116,27 @@ impl Supervisor {
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<Option<(Tenant, BoundaryHoldSink, u64)>> {
         use walshadow::tenant::lifecycle::BootAction;
-        use walshadow::tenant::{TenantState, tenant_dir};
+        use walshadow::tenant::{TenantState, now_unix_secs, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
         let state = TenantState::load(&dir).await?;
-        match self
-            .tracker
-            .boot_action(decl, state.as_ref(), args.ignore_cursor)
-        {
-            BootAction::Detached | BootAction::Quarantined => return Ok(None),
+        match self.tracker.boot_action(
+            decl,
+            state.as_ref(),
+            args.ignore_cursor,
+            tenants.retry_backoff,
+            now_unix_secs(),
+        ) {
+            BootAction::Detached => {
+                if state
+                    .as_ref()
+                    .is_some_and(|s| s.quarantined || s.eviction_count > 0)
+                {
+                    self.clear_persisted_quarantine(&args.spill_dir, &decl.id)
+                        .await;
+                }
+                return Ok(None);
+            }
+            BootAction::Quarantined => return Ok(None),
             BootAction::Attach => {
                 self.queue_attach(&decl.id);
                 return Ok(None);
@@ -1281,14 +1295,13 @@ impl Supervisor {
         out
     }
 
-    /// Persist `reason` as the tenant's detached state
+    /// Persist `ev` as the tenant's detached state
     pub async fn record_detached(
         &mut self,
         spill_dir: &Path,
+        tcfg: &walshadow::tenant::TenantsConfig,
         decl: &walshadow::tenant::TenantDecl,
-        reason_class: walshadow::tenant::DetachReason,
-        reason: String,
-        backoff: Option<walshadow::tenant::EvictionBackoff>,
+        ev: walshadow::tenant::router::Eviction,
     ) {
         use walshadow::tenant::{TenantState, now_unix_secs, tenant_dir};
         self.forget(&decl.id);
@@ -1301,10 +1314,9 @@ impl Supervisor {
         self.tracker.record_detached(
             &decl.id,
             &mut state,
-            reason_class,
-            reason,
+            ev,
             now_unix_secs(),
-            backoff,
+            tcfg.retry_backoff,
         );
         if let Err(e) = state.store(&dir).await {
             tracing::error!(
@@ -1316,12 +1328,21 @@ impl Supervisor {
         }
     }
 
-    pub async fn clear_persisted_quarantine(&mut self, spill_dir: &Path, id: &str) {
+    async fn clear_persisted_quarantine(&mut self, spill_dir: &Path, id: &str) {
         use walshadow::tenant::{TenantState, tenant_dir};
-        self.forget(id);
         let dir = tenant_dir(spill_dir, id);
-        let Ok(Some(mut state)) = TenantState::load(&dir).await else {
-            return;
+        let mut state = match TenantState::load(&dir).await {
+            Ok(Some(state)) => state,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!(
+                    target: "walshadow::tenant",
+                    tenant = %id,
+                    error = %format!("{e:#}"),
+                    "could not load tenant state to clear quarantine",
+                );
+                return;
+            }
         };
         state.quarantined = false;
         state.eviction_count = 0;
@@ -1379,7 +1400,7 @@ async fn resolve_start_lsn(cfg: &PgConfig) -> Result<u64> {
 /// every in-scope table opts in with its initial load, bounded at the next
 /// barrier past `start`. Persisted before publication, so a restart resumes
 /// unfinished loads
-pub(crate) async fn activate(
+async fn activate(
     t: &Tenant,
     args: &Args,
     merged: &toml::Table,
@@ -1501,39 +1522,214 @@ pub(crate) async fn pinning(tenants: &[Tenant]) -> Option<(&Tenant, AckSnapshot)
     None
 }
 
+pub(crate) struct SessionRefs<'a> {
+    pub tenants: &'a mut Vec<Tenant>,
+    pub router: &'a mut walshadow::tenant::router::TenantRouter,
+    pub stream: &'a mut WalStream,
+    pub supervisor: &'a mut Supervisor,
+    pub reloader: &'a walshadow::control::Reloader,
+    pub spill_dir: &'a Path,
+}
+
+impl<'a> SessionRefs<'a> {
+    pub fn new(
+        tenants: &'a mut Vec<Tenant>,
+        router: &'a mut walshadow::tenant::router::TenantRouter,
+        stream: &'a mut WalStream,
+        supervisor: &'a mut Supervisor,
+        reloader: &'a walshadow::control::Reloader,
+        spill_dir: &'a Path,
+    ) -> Self {
+        Self {
+            tenants,
+            router,
+            stream,
+            supervisor,
+            reloader,
+            spill_dir,
+        }
+    }
+}
+
+pub(crate) async fn apply_reconcile(
+    tenants_cfg: &mut Option<walshadow::tenant::TenantsConfig>,
+    merged: &mut toml::Table,
+    next: walshadow::tenant::TenantsConfig,
+    next_merged: toml::Table,
+    shadow_lifecycle: &ShadowLifecycle,
+    ctx: &mut SessionRefs<'_>,
+) {
+    use std::collections::BTreeMap;
+    use walshadow::tenant::lifecycle::ReconcileConfig;
+    use walshadow::tenant::{TenantState, tenant_dir};
+    let old = tenants_cfg.take().expect("tenants mode");
+    let old_merged = std::mem::replace(merged, next_merged);
+    let next = tenants_cfg.insert(next);
+    let force_attach = ctx.reloader.take_tenant_attaches();
+    let mut persisted = BTreeMap::new();
+    for d in &next.decls {
+        if ctx.tenants.iter().any(|t| t.id == d.id) || ctx.supervisor.tracker.is_tracked(&d.id) {
+            continue;
+        }
+        let dir = tenant_dir(ctx.spill_dir, &d.id);
+        match TenantState::load(&dir).await {
+            Ok(Some(state)) => {
+                persisted.insert(d.id.clone(), state);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                target: "walshadow::tenant",
+                tenant = %d.id,
+                error = %format!("{e:#}"),
+                "could not load tenant state during reconcile",
+            ),
+        }
+    }
+    let plan = ctx.supervisor.tracker.reconcile(
+        ReconcileConfig {
+            tenants: &old,
+            root: &old_merged,
+        },
+        ReconcileConfig {
+            tenants: next,
+            root: merged,
+        },
+        ctx.tenants.iter().map(|t| t.id.as_str()),
+        &force_attach,
+        &persisted,
+    );
+    for (id, ev) in plan.detach {
+        detach(&id, ev, true, next, ctx).await;
+        if next.get(&id).is_none() {
+            ctx.supervisor.tracker.forget_detached(&id);
+        }
+    }
+    for id in &plan.clear_quarantine {
+        ctx.supervisor
+            .clear_persisted_quarantine(ctx.spill_dir, id)
+            .await;
+        if !plan.attach.contains(id) {
+            ctx.supervisor.forget(id);
+        }
+    }
+    for id in plan.attach {
+        if force_attach.contains(&id) {
+            ctx.supervisor.queue_attach_now(&id);
+        } else {
+            ctx.supervisor.queue_attach(&id);
+        }
+    }
+    if let Err(e) = publish_tenant_bridges(shadow_lifecycle, wanted_databases(next)).await {
+        tracing::warn!(
+            target: "walshadow::tenant",
+            error = %format!("{e:#}"),
+            "publishing tenant bridges failed",
+        );
+    }
+}
+
+pub(crate) async fn evict_tenants(
+    tcfg: &walshadow::tenant::TenantsConfig,
+    ctx: &mut SessionRefs<'_>,
+) {
+    use walshadow::tenant::router::Eviction;
+    use walshadow::tenant::{DetachReason, now_unix_secs};
+    for id in ctx
+        .supervisor
+        .tracker
+        .settle_healthy(now_unix_secs(), tcfg.retry_backoff)
+    {
+        ctx.supervisor
+            .clear_persisted_quarantine(ctx.spill_dir, &id)
+            .await;
+    }
+    let mut evict = ctx.router.evictions();
+    let head = ctx.router.last_record_end();
+    for t in ctx.tenants.iter() {
+        let limit = tcfg
+            .get(&t.id)
+            .and_then(|d| d.max_lag_bytes)
+            .or(tcfg.max_lag_bytes);
+        if let Some(limit) = limit
+            && !evict.iter().any(|(id, _)| id == &t.id)
+        {
+            let lag = head.saturating_sub(t.resume_safe().await.get());
+            if lag > limit {
+                evict.push((
+                    t.id.clone(),
+                    Eviction::new(
+                        DetachReason::Lag,
+                        format!("fell {lag} bytes behind the pump, over its {limit} limit"),
+                    ),
+                ));
+            }
+        }
+    }
+    for (id, ev) in evict {
+        detach(&id, ev, false, tcfg, ctx).await;
+    }
+}
+
+pub(crate) async fn activate_primed(
+    supervisor: &mut Supervisor,
+    tenants: &[Tenant],
+    args: &Args,
+    merged: &toml::Table,
+    tcfg: &walshadow::tenant::TenantsConfig,
+    router: &mut walshadow::tenant::router::TenantRouter,
+) {
+    use walshadow::tenant::router::Eviction;
+    use walshadow::tenant::{DetachReason, now_unix_secs};
+    let head = router.last_record_end();
+    for (id, start) in supervisor.primed(head) {
+        let Some(t) = tenants.iter().find(|t| t.id == id) else {
+            continue;
+        };
+        let Some(decl) = tcfg.get(&id) else {
+            continue;
+        };
+        match activate(t, args, merged, decl, start).await {
+            Ok(_) => supervisor.tracker.on_active(&id, now_unix_secs()),
+            Err(e) => {
+                tracing::error!(
+                    target: "walshadow::tenant",
+                    tenant = %id,
+                    error = %format!("{e:#}"),
+                    "tenant activation failed; evicting",
+                );
+                router.mark_evicted(
+                    &id,
+                    Eviction::new(DetachReason::Error, format!("activation failed: {e:#}")),
+                );
+            }
+        }
+    }
+}
+
 /// Take a tenant out of the session: stop routing to it, stop following its
 /// database, stop its pipeline (drained when `graceful` and it finishes
-/// within `drain_limit`), and persist it detached with `reason`
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn detach(
+/// within `stall_timeout`), and persist it detached with `ev`
+async fn detach(
     id: &str,
-    reason_class: walshadow::tenant::DetachReason,
-    reason: String,
+    ev: walshadow::tenant::router::Eviction,
     graceful: bool,
-    drain_limit: Duration,
-    backoff: Option<walshadow::tenant::EvictionBackoff>,
-    tenants: &mut Vec<Tenant>,
-    router: &mut walshadow::tenant::router::TenantRouter,
-    stream: &mut WalStream,
-    supervisor: &mut Supervisor,
-    reloader: &walshadow::control::Reloader,
-    spill_dir: &Path,
-    decl: Option<&walshadow::tenant::TenantDecl>,
+    tcfg: &walshadow::tenant::TenantsConfig,
+    ctx: &mut SessionRefs<'_>,
 ) {
-    let routed = router.detach(id);
-    reloader.set_tenant_resolver(id, None).await;
-    let Some(at) = tenants.iter().position(|t| t.id == id) else {
-        supervisor.forget(id);
+    let routed = ctx.router.detach(id);
+    ctx.reloader.set_tenant_resolver(id, None).await;
+    let Some(at) = ctx.tenants.iter().position(|t| t.id == id) else {
+        ctx.supervisor.forget(id);
         return;
     };
-    let t = tenants.remove(at);
+    let t = ctx.tenants.remove(at);
     for db in &t.db_oids {
-        stream.filter_mut().remove_target_db(*db);
+        ctx.stream.filter_mut().remove_target_db(*db);
     }
     let dbname = t.dbname.clone();
     let sink = routed.map(|r| r.sink);
     if graceful {
-        match tokio::time::timeout(drain_limit, t.shutdown(sink)).await {
+        match tokio::time::timeout(tcfg.stall_timeout, t.shutdown(sink)).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => tracing::warn!(
                 target: "walshadow::tenant",
@@ -1552,7 +1748,7 @@ pub(crate) async fn detach(
         t.abandon();
     }
     let fallback;
-    let decl = match decl {
+    let decl = match tcfg.get(id) {
         Some(d) => d,
         None => {
             fallback = walshadow::tenant::TenantDecl {
@@ -1569,12 +1765,12 @@ pub(crate) async fn detach(
     tracing::warn!(
         target: "walshadow::tenant",
         tenant = %id,
-        reason_class = reason_class.label(),
-        reason = %reason,
+        reason_class = ev.reason.label(),
+        reason = %ev.detail,
         "tenant detached; it no longer holds WAL, and re-attaching resyncs it",
     );
-    supervisor
-        .record_detached(spill_dir, decl, reason_class, reason, backoff)
+    ctx.supervisor
+        .record_detached(ctx.spill_dir, tcfg, decl, ev)
         .await;
 }
 
@@ -1652,18 +1848,7 @@ pub(crate) async fn metrics_view(
     let mut out = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
         let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
-            let view = supervisor.tracker.unattached_view(decl);
-            out.push(walshadow::metrics::TenantMetrics {
-                id: decl.id.clone(),
-                dbname: decl.dbname.clone(),
-                phase: view.phase,
-                detach_reason: view.detach_reason,
-                detach_detail: view.detach_detail,
-                detached_at: view.detached_at,
-                next_retry_at: view.next_retry_at,
-                evictions: view.evictions,
-                ..Default::default()
-            });
+            out.push(supervisor.tracker.unattached_metrics(decl));
             continue;
         };
         let (xacts_active, resume_safe) = {

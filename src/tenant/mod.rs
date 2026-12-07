@@ -518,7 +518,7 @@ impl TenantState {
         self.reason_class = Some(class);
         self.detached_at = Some(now);
         if class.is_eviction() {
-            let count = self.eviction_count.max(prior_evictions).saturating_add(1);
+            let count = prior_evictions.saturating_add(1);
             self.quarantined = true;
             self.eviction_count = count;
             self.next_retry_at = backoff.map(|b| now.saturating_add(b.delay(count).as_secs()));
@@ -534,7 +534,6 @@ impl TenantState {
         self.reason_class = None;
         self.detached_at = None;
         self.quarantined = false;
-        self.eviction_count = 0;
         self.next_retry_at = None;
     }
 
@@ -774,10 +773,14 @@ mod tests {
         assert_eq!(s.eviction_count, 0);
         assert_eq!(s.next_retry_at, None);
 
+        s.eviction_count = 2;
         s.clear_detach();
         assert_eq!(s.reason, None);
         assert_eq!(s.reason_class, None);
         assert_eq!(s.detached_at, None);
+        assert!(!s.quarantined);
+        assert_eq!(s.next_retry_at, None);
+        assert_eq!(s.eviction_count, 2);
     }
 
     #[test]
