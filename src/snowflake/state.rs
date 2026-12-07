@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize};
 
+use super::types::redacted_value;
 use crate::toast::fetched::FetchedValue;
 use crate::toast::{ChunkAssembler, ChunkStore, ChunkStoreError, ToastRow};
 
@@ -26,13 +27,25 @@ pub struct StateIdentity {
     pub destination_fingerprint: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DurableBatch {
     pub id: String,
     pub channel: String,
     pub sequence: u64,
     pub expected_rows: u64,
     pub payload: Vec<u8>,
+}
+
+impl std::fmt::Debug for DurableBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DurableBatch")
+            .field("id", &self.id)
+            .field("channel", &self.channel)
+            .field("sequence", &self.sequence)
+            .field("expected_rows", &self.expected_rows)
+            .field("payload", &redacted_value("payload", &self.payload))
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +75,7 @@ pub struct GenerationRecord {
     pub phase: GenerationPhase,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PendingRow {
     pub id: String,
     pub relation_oid: u32,
@@ -70,6 +83,19 @@ pub struct PendingRow {
     pub xmax: u32,
     pub record_lsn: u64,
     pub payload: Vec<u8>,
+}
+
+impl std::fmt::Debug for PendingRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingRow")
+            .field("id", &self.id)
+            .field("relation_oid", &self.relation_oid)
+            .field("xmin", &self.xmin)
+            .field("xmax", &self.xmax)
+            .field("record_lsn", &self.record_lsn)
+            .field("payload", &redacted_value("payload", &self.payload))
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

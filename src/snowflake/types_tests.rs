@@ -279,6 +279,10 @@ fn temporal_values_keep_snowflake_text() {
         SnowflakeValue::Time("01:02:03.000001".into())
     );
     assert_eq!(
+        value(TIMESTAMPOID, &build::micros(86_400_000_000)),
+        SnowflakeValue::TimestampNtz("2000-01-02 00:00:00.000000".into())
+    );
+    assert_eq!(
         value(TIMESTAMPTZOID, &build::micros(86_400_000_000)),
         SnowflakeValue::TimestampTz("2000-01-02 00:00:00.000000 +00:00".into())
     );
@@ -492,4 +496,243 @@ fn fast_defaults_and_text_cells_read_locally() {
     let mut ts = attr(1, "c", TIMESTAMPTZOID, false);
     ts.missing_default = Some(MissingDefault::Text("2026-09-22 00:00:00+00".into()));
     assert!(needs_oracle(&ts));
+}
+
+#[test]
+fn conversion_errors_redact_row_values_and_keep_column_metadata() {
+    let secret = "secret-ssn-123-45-6789";
+
+    let a_int = attr(1, "ssn", INT4OID, false);
+    let mut c_int = column(INT4OID);
+    c_int.source_name = "ssn".into();
+    let err = cell(DatumRef::Text(secret.as_bytes()), &a_int, &c_int).unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+    assert!(err.contains("ssn"), "{err}");
+    assert!(err.contains(&INT4OID.to_string()), "{err}");
+    assert!(
+        err.contains(&redacted_value("text", secret.as_bytes())),
+        "{err}"
+    );
+
+    let a_ts = attr(1, "created_at", TIMESTAMPTZOID, false);
+    let mut c_ts = column(TIMESTAMPTZOID);
+    c_ts.source_name = "created_at".into();
+    let err = cell(DatumRef::Text(secret.as_bytes()), &a_ts, &c_ts).unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+    assert!(err.contains("created_at"), "{err}");
+    assert!(err.contains(&TIMESTAMPTZOID.to_string()), "{err}");
+    assert!(
+        err.contains(&redacted_value("text", secret.as_bytes())),
+        "{err}"
+    );
+
+    let mut a_num = attr(1, "account_balance", NUMERICOID, false);
+    a_num.typmod = ((5 << 16) | 2) + 4;
+    let mut c_num = column(NUMERICOID);
+    c_num.source_name = "account_balance".into();
+    c_num.data_type = type_for(NUMERICOID, a_num.typmod);
+    let err = cell(DatumRef::Text(secret.as_bytes()), &a_num, &c_num).unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+    assert!(err.contains("account_balance"), "{err}");
+    assert!(err.contains(&NUMERICOID.to_string()), "{err}");
+    assert!(
+        err.contains(&redacted_value("text", secret.as_bytes())),
+        "{err}"
+    );
+
+    let err = cell(build::numeric("987654321.12").view(), &a_num, &c_num).unwrap_err();
+    assert!(!err.contains("987654321"), "{err}");
+    assert!(err.contains("account_balance"), "{err}");
+    assert!(err.contains(&NUMERICOID.to_string()), "{err}");
+    assert!(err.contains("NUMBER(5,2)"), "{err}");
+    assert!(
+        err.contains(&redacted_value("numeric", b"987654321.12")),
+        "{err}"
+    );
+
+    let a_text = attr(1, "ssn", TEXTOID, false);
+    let mut c_mismatch = column(TEXTOID);
+    c_mismatch.source_name = "ssn".into();
+    c_mismatch.data_type = SnowflakeType::Boolean;
+    let err = cell(DatumRef::Varlena(secret.as_bytes()), &a_text, &c_mismatch).unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+    assert!(err.contains("ssn"), "{err}");
+    assert!(err.contains(&TEXTOID.to_string()), "{err}");
+    assert!(err.contains("cannot be encoded losslessly"), "{err}");
+    assert!(
+        err.contains(&redacted_value("stored", secret.as_bytes())),
+        "{err}"
+    );
+
+    let mut bad_utf8 = secret.as_bytes().to_vec();
+    bad_utf8.push(0xff);
+    let mut c_text = column(TEXTOID);
+    c_text.source_name = "notes".into();
+    let err = cell(DatumRef::Varlena(&bad_utf8), &a_text, &c_text).unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+    assert!(err.contains("notes"), "{err}");
+    assert!(err.contains(&TEXTOID.to_string()), "{err}");
+    assert!(err.contains(&redacted_value("bytes", &bad_utf8)), "{err}");
+
+    let a_date = attr(1, "dob", DATEOID, false);
+    let mut c_date = column(DATEOID);
+    c_date.source_name = "dob".into();
+    let days = 3_000_000i32;
+    let err = cell(build::date(days).view(), &a_date, &c_date).unwrap_err();
+    assert!(!err.contains("10213"), "{err}");
+    assert!(err.contains("dob"), "{err}");
+    assert!(err.contains(&DATEOID.to_string()), "{err}");
+    assert!(
+        err.contains(&redacted_value("date", &days.to_le_bytes())),
+        "{err}"
+    );
+
+    let a_time = attr(1, "at_time", TIMEOID, false);
+    let mut c_time = column(TIMEOID);
+    c_time.source_name = "at_time".into();
+    let micros = 99_999_999_999i64;
+    let err = cell(build::micros(micros).view(), &a_time, &c_time).unwrap_err();
+    assert!(!err.contains("99999999999"), "{err}");
+    assert!(err.contains("at_time"), "{err}");
+    assert!(err.contains(&TIMEOID.to_string()), "{err}");
+    assert!(
+        err.contains(&redacted_value("time", &micros.to_le_bytes())),
+        "{err}"
+    );
+
+    let a_tz = attr(1, "at_timetz", TIMETZOID, false);
+    let mut c_tz = column(TIMETZOID);
+    c_tz.source_name = "at_timetz".into();
+    let err = cell(build::timetz(0, 77_777).view(), &a_tz, &c_tz).unwrap_err();
+    assert!(!err.contains("77777"), "{err}");
+    assert!(err.contains("at_timetz"), "{err}");
+    assert!(err.contains(&TIMETZOID.to_string()), "{err}");
+
+    let a_f4 = attr(1, "ratio", FLOAT4OID, false);
+    let mut c_f4 = column(FLOAT4OID);
+    c_f4.source_name = "ratio".into();
+    let err = cell(
+        Datum::fixed(&f32::INFINITY.to_le_bytes()).view(),
+        &a_f4,
+        &c_f4,
+    )
+    .unwrap_err();
+    assert!(err.contains("ratio"), "{err}");
+    assert!(err.contains(&FLOAT4OID.to_string()), "{err}");
+    assert!(
+        err.contains(&redacted_value("float", &f32::INFINITY.to_le_bytes())),
+        "{err}"
+    );
+
+    let d = desc();
+    let s = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
+    let bad_change = Change {
+        op: HeapOp::Insert,
+        new: Some(vec![DatumRef::Text(secret.as_bytes()), DatumRef::Null]),
+        old: None,
+        record_lsn: 0xABCD,
+        commit_lsn: 0xABCE,
+        ordinal: 0,
+    };
+    let err = futures::executor::block_on(change_rows(&s, &d, &[bad_change], lineage(), None))
+        .unwrap_err();
+    assert!(!err.contains(secret), "{err}");
+    assert!(err.contains("public.t"), "{err}");
+    assert!(err.contains("0xABCD"), "{err}");
+    assert!(err.contains("id"), "{err}");
+    assert!(err.contains(&INT8OID.to_string()), "{err}");
+
+    let null_key = Change {
+        op: HeapOp::Insert,
+        new: Some(vec![DatumRef::Null, DatumRef::Null]),
+        old: None,
+        record_lsn: 0xDEAD,
+        commit_lsn: 0xDEAE,
+        ordinal: 0,
+    };
+    let err =
+        futures::executor::block_on(change_rows(&s, &d, &[null_key], lineage(), None)).unwrap_err();
+    assert!(err.contains("public.t"), "{err}");
+    assert!(err.contains("0xDEAD"), "{err}");
+    assert!(err.contains("key column id is NULL"), "{err}");
+
+    let missing_img = Change {
+        op: HeapOp::Insert,
+        new: None,
+        old: None,
+        record_lsn: 0xBEEF,
+        commit_lsn: 0xBEF0,
+        ordinal: 0,
+    };
+    let err = futures::executor::block_on(change_rows(&s, &d, &[missing_img], lineage(), None))
+        .unwrap_err();
+    assert!(err.contains("public.t"), "{err}");
+    assert!(err.contains("0xBEEF"), "{err}");
+    assert!(err.contains("WAL tuple image is missing"), "{err}");
+}
+
+#[test]
+fn debug_formatting_redacts_row_values_and_keys() {
+    let secret = "secret-ssn-123-45-6789";
+    let values = [
+        SnowflakeValue::Null,
+        SnowflakeValue::Boolean(true),
+        SnowflakeValue::Number("987654321".into()),
+        SnowflakeValue::Float(12345.6789),
+        SnowflakeValue::Binary(secret.as_bytes().to_vec()),
+        SnowflakeValue::Text(secret.into()),
+        SnowflakeValue::Date("2026-12-01".into()),
+        SnowflakeValue::Time("12:34:56.789012".into()),
+        SnowflakeValue::TimestampNtz("2026-12-01 12:34:56.000000".into()),
+        SnowflakeValue::TimestampTz("2026-12-01 12:34:56.000000 +00:00".into()),
+    ];
+    for value in &values {
+        let formatted = format!("{value:?}");
+        for needle in [
+            secret,
+            "987654321",
+            "12345.6789",
+            "2026-12-01",
+            "12:34:56",
+            "115, 101, 99",
+        ] {
+            assert!(!formatted.contains(needle), "{formatted}");
+        }
+    }
+    assert_eq!(format!("{:?}", SnowflakeValue::Null), "Null");
+    assert_eq!(
+        format!("{:?}", SnowflakeValue::Text(secret.into())),
+        redacted_value("Text", secret.as_bytes())
+    );
+
+    let cells = [
+        Cell::Value(SnowflakeValue::Text(secret.into())),
+        Cell::Render(OracleCell::Default),
+        Cell::Render(OracleCell::DiskRaw(secret.as_bytes().to_vec())),
+        Cell::Render(OracleCell::TextInput(secret.as_bytes().to_vec())),
+        Cell::Render(OracleCell::Literal(secret.as_bytes().to_vec())),
+        Cell::Render(OracleCell::BinaryInput(secret.as_bytes().to_vec())),
+    ];
+    for c in &cells {
+        let formatted = format!("{c:?}");
+        assert!(!formatted.contains(secret), "{formatted}");
+        assert!(!formatted.contains("115, 101, 99"), "{formatted}");
+    }
+
+    let row = SnowflakeRow {
+        values: vec![SnowflakeValue::Text(secret.into())],
+        key: format!(r#"["1:s:22:{secret}"]"#),
+        source_identity: "source".into(),
+        relation_incarnation: 1,
+        load_generation: 0,
+        commit_lsn: 3,
+        record_lsn: 2,
+        row_ordinal: 0,
+        event_id: "evt".into(),
+        deleted: false,
+    };
+    let formatted = format!("{row:?}");
+    assert!(!formatted.contains(secret), "{formatted}");
+    assert!(formatted.contains("key(len="), "{formatted}");
+    assert!(formatted.contains("Text(len=22"), "{formatted}");
 }

@@ -1,5 +1,5 @@
 //! Immutable Parquet objects for explicit Snowflake S3-stage COPY.
-use super::types::{SnowflakeRow, SnowflakeType, SnowflakeValue, TableSchema};
+use super::types::{SnowflakeRow, SnowflakeType, SnowflakeValue, TableSchema, redacted_value};
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -157,7 +157,13 @@ pub fn to_json(schema: &TableSchema, row: &SnowflakeRow, batch_id: &str) -> Resu
             (SnowflakeType::Number { precision, scale }, SnowflakeValue::Number(value)) => {
                 ensure!(
                     decimal_fits(value, precision, scale),
-                    "invalid or out-of-range Snowflake decimal"
+                    "{}.{} at {:#X}: column {} (OID {}) {} exceeds NUMBER({precision},{scale})",
+                    schema.database,
+                    schema.table,
+                    row.record_lsn,
+                    column.source_name,
+                    column.type_oid,
+                    redacted_value("numeric", value.as_bytes()),
                 );
                 Value::String(value.clone())
             }
@@ -183,8 +189,13 @@ pub fn to_json(schema: &TableSchema, row: &SnowflakeRow, batch_id: &str) -> Resu
                 Value::String(value.clone())
             }
             _ => bail!(
-                "Snowflake row value does not match column type {}",
-                column.name
+                "{}.{} at {:#X}: column {} (OID {}) {value:?} does not match {}",
+                schema.database,
+                schema.table,
+                row.record_lsn,
+                column.source_name,
+                column.type_oid,
+                column.data_type.sql(),
             ),
         };
         ensure!(

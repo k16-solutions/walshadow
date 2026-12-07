@@ -129,11 +129,34 @@ fn stage_rejects_oversized_rows_and_unsafe_paths() {
 
 #[test]
 fn row_type_mismatch_fails_closed() {
+    let secret = "secret-ssn-123-45-6789";
     let mut invalid = row();
-    invalid.values[0] = SnowflakeValue::Text("123".into());
-    assert!(to_json(&schema(), &invalid, "batch").is_err());
-    invalid.values[0] = SnowflakeValue::Number("123456789012345678901234567890.1234567890".into());
-    assert!(to_json(&schema(), &invalid, "batch").is_err());
+    invalid.values[0] = SnowflakeValue::Text(secret.into());
+    let err = to_json(&schema(), &invalid, "batch")
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret), "{err}");
+    assert!(err.contains("DB.T"), "{err}");
+    assert!(err.contains("0x8"), "{err}");
+    assert!(err.contains("id"), "{err}");
+    assert!(err.contains("1700"), "{err}");
+    assert!(err.contains("Text(len=22"), "{err}");
+
+    let big = "987654321098765432109876543210.1234567890";
+    invalid.values[0] = SnowflakeValue::Number(big.into());
+    let err = to_json(&schema(), &invalid, "batch")
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(big), "{err}");
+    assert!(err.contains("DB.T"), "{err}");
+    assert!(err.contains("0x8"), "{err}");
+    assert!(err.contains("id"), "{err}");
+    assert!(err.contains("1700"), "{err}");
+    assert!(err.contains("NUMBER(38,10)"), "{err}");
+    assert!(
+        err.contains(&redacted_value("numeric", big.as_bytes())),
+        "{err}"
+    );
 }
 
 #[test]
