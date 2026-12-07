@@ -49,6 +49,7 @@ separate validation.
 cargo build --release --bin walshadow-stream
 cp config/snowflake.toml /etc/walshadow/snowflake.toml
 # Edit PostgreSQL/Snowflake identifiers, paths, stage location, and selected tables.
+walshadow-stream validate --config /etc/walshadow/snowflake.toml
 ```
 
 The example is [config/snowflake.toml](../config/snowflake.toml). Select exactly
@@ -56,6 +57,11 @@ one destination with `[destination] kind = "snowflake"`; do not include `[ch]`.
 `walshadow-stream init` currently writes ClickHouse configuration, so edit the
 Snowflake TOML directly. Use `--config` (the existing `--ch-config` spelling is
 an alias) to supply the file.
+
+`walshadow-stream validate --config <path>` loads root config, sibling `.d`
+fragments in lexical order, and tenant declarations, running startup checks
+without connecting to PostgreSQL or Snowflake. It prints errors with file and
+key to stderr and exits non-zero on failure.
 
 `database` and `internal_schema` take ASCII letters, digits and underscores
 only, because Snowpipe Streaming addresses them by name. The stage bucket,

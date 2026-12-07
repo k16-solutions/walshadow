@@ -1,10 +1,10 @@
 //! Config checks for declared tenants, run at boot, on reload and before a
 //! control verb lands a change
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail};
 use toml::Table;
 
-use crate::tenant::TenantsConfig;
+use crate::tenant::{TenantDecl, TenantsConfig};
 
 /// Every tenant parses and every tenant's effective config parses: what
 /// the daemon checks at boot, so an accepted change stays restart-safe
@@ -20,20 +20,64 @@ pub fn validate(root: &Table) -> Result<()> {
     ensure_distinct_destinations(root, &tenants)
 }
 
+pub(crate) fn emitter_error_key(msg: &str) -> Option<String> {
+    let rest = msg.strip_prefix("config: ").unwrap_or(msg);
+    if let Some(key) = crate::snowflake::config::serde_key(rest) {
+        return Some(key);
+    }
+    if let Some(after) = rest.strip_prefix('`') {
+        return after.split_once('`').map(|(k, _)| k.to_owned());
+    }
+    if let Some(after) = rest.strip_prefix('[') {
+        return after.split_once(']').map(|(k, _)| k.to_owned());
+    }
+    if let Some((prefix, _)) = rest.split_once(':')
+        && !prefix.is_empty()
+        && !prefix.contains(' ')
+    {
+        return Some(prefix.to_owned());
+    }
+    None
+}
+
+pub(crate) fn destination_errors(root: &Table, tenant: bool) -> Vec<(Option<String>, String)> {
+    let mut errors = Vec::new();
+    let dest = match crate::snowflake::config::DestinationConfig::from_table_keyed(root) {
+        Ok(dest) => Some(dest),
+        Err((key, e)) => {
+            errors.push((Some(key), format!("{e:#}")));
+            None
+        }
+    };
+    let cfg = match crate::emitter_config::EmitterConfig::from_table(root) {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            let msg = e.to_string();
+            errors.push((emitter_error_key(&msg), msg));
+            None
+        }
+    };
+    if let Some(cfg) = cfg.as_ref() {
+        if dest.as_ref().is_some_and(|d| d.snowflake.is_some()) {
+            if let Err((key, e)) = crate::snowflake::config::check_snowflake_routing_keyed(cfg) {
+                errors.push((Some(key), format!("{e:#}")));
+            }
+        } else if tenant && cfg.toast.uses_local() {
+            errors.push((
+                Some("toast.mode".into()),
+                "the [toast] local store is single-database only".into(),
+            ));
+        }
+    }
+    errors
+}
+
 /// The destination section and table rules parse, and a Snowflake
 /// destination uses no ClickHouse-only routing
 fn check_destination(root: &Table, tenant: bool) -> Result<()> {
-    let dest =
-        crate::snowflake::config::DestinationConfig::from_table(root).context("destination")?;
-    let cfg = crate::emitter_config::EmitterConfig::from_table(root).map_err(|e| anyhow!("{e}"))?;
-    if dest.snowflake.is_some() {
-        crate::snowflake::config::check_snowflake_routing(&cfg)?;
+    if let Some((_, msg)) = destination_errors(root, tenant).into_iter().next() {
+        bail!("{msg}");
     }
-    // The session owns a local store's floor, cover and release
-    ensure!(
-        !tenant || !cfg.toast.uses_local(),
-        "the [toast] local store is single-database only"
-    );
     Ok(())
 }
 
@@ -41,48 +85,72 @@ fn check_destination(root: &Table, tenant: bool) -> Result<()> {
 /// database (whatever their internal schemas), one ClickHouse database or
 /// one state directory would collide on tables, channels, receipts and
 /// state locks
-fn ensure_distinct_destinations(root: &Table, tenants: &TenantsConfig) -> Result<()> {
+pub(crate) fn distinct_destination_errors(
+    root: &Table,
+    decls: &[TenantDecl],
+) -> Vec<(String, String)> {
+    let mut errors = Vec::new();
     let mut seen_snowflake = std::collections::BTreeMap::new();
     let mut seen_state = std::collections::BTreeMap::new();
     let mut seen_ch = std::collections::BTreeMap::new();
-    for decl in &tenants.decls {
+    for decl in decls {
         let eff = decl.effective_table(root);
-        let dest = crate::snowflake::config::DestinationConfig::from_table(&eff)?;
+        let Ok(dest) = crate::snowflake::config::DestinationConfig::from_table(&eff) else {
+            continue;
+        };
         if let Some(sf) = dest.snowflake {
             let key = (
                 sf.account_url.to_ascii_lowercase(),
                 sf.database.to_ascii_uppercase(),
             );
             if let Some(other) = seen_snowflake.insert(key, decl.id.clone()) {
-                bail!(
-                    "tenants {other} and {} share Snowflake database {}; give each tenant \
-                     its own database",
-                    decl.id,
-                    sf.database,
-                );
+                errors.push((
+                    format!("tenant.{}.snowflake.database", decl.id),
+                    format!(
+                        "tenants {other} and {} share Snowflake database {}; give each tenant \
+                         its own database",
+                        decl.id, sf.database,
+                    ),
+                ));
             }
             if let Some(other) = seen_state.insert(sf.state.directory.clone(), decl.id.clone()) {
-                bail!(
-                    "tenants {other} and {} share Snowflake state directory {}",
-                    decl.id,
-                    sf.state.directory.display()
-                );
+                errors.push((
+                    format!("tenant.{}.snowflake.state.directory", decl.id),
+                    format!(
+                        "tenants {other} and {} share Snowflake state directory {}",
+                        decl.id,
+                        sf.state.directory.display()
+                    ),
+                ));
             }
-        } else if eff.contains_key("ch") {
-            let cfg = crate::emitter_config::EmitterConfig::from_table(&eff)
-                .map_err(|e| anyhow!("tenant {}: {e}", decl.id))?;
+        } else if eff.contains_key("ch")
+            && let Ok(cfg) = crate::emitter_config::EmitterConfig::from_table(&eff)
+        {
             for (endpoint, database) in crate::tenant::clickhouse_scopes(&cfg) {
                 let key = (endpoint.clone(), database.clone());
                 if let Some(other) = seen_ch.insert(key, decl.id.clone()) {
-                    bail!(
-                        "tenants {other} and {} both reach ClickHouse database {database} on \
-                         {endpoint}; give each tenant its own databases, including \
-                         `[ch] database`, namespace and table overrides, instances and tees",
-                        decl.id,
-                    );
+                    errors.push((
+                        format!("tenant.{}.ch", decl.id),
+                        format!(
+                            "tenants {other} and {} both reach ClickHouse database {database} on \
+                             {endpoint}; give each tenant its own databases, including \
+                             `[ch] database`, namespace and table overrides, instances and tees",
+                            decl.id,
+                        ),
+                    ));
                 }
             }
         }
+    }
+    errors
+}
+
+fn ensure_distinct_destinations(root: &Table, tenants: &TenantsConfig) -> Result<()> {
+    if let Some((_, msg)) = distinct_destination_errors(root, &tenants.decls)
+        .into_iter()
+        .next()
+    {
+        bail!("{msg}");
     }
     Ok(())
 }

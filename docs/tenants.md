@@ -129,6 +129,10 @@ A spec holds the tenant's sections without the `tenant.<id>.` prefix
 (`[snowflake]`, `[stream]`, `[table.public.orders]`, …); `--spec -` reads
 stdin. Every change is validated against the whole merged config before it
 lands, then reloaded; SIGHUP after editing fragments by hand does the same.
+Run `walshadow-stream validate --config <path>` in CI or pre-install hooks to
+check root config, `.d` fragments and tenant declarations offline; with
+`registry = "sql"`, it validates the mirrored `70-registry.toml` if present
+without connecting to PostgreSQL.
 
 | Change | Effect |
 |---|---|
