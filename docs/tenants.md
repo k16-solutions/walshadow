@@ -218,10 +218,20 @@ Every tenant reports under a `tenant` label:
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |
+| `walshadow_tenant_ack_commit_timestamp_seconds` | Source commit time (Unix seconds) of the newest acknowledged transaction; absent until the first acknowledged commit |
+| `walshadow_tenant_replication_latency_seconds` | Commit-to-acknowledgment latency histogram per confirmed commit (1 ms doubling to 131 s) |
 | `walshadow_tenant_queue_depth` | Records waiting for the tenant's decoder |
 | `walshadow_tenant_xacts_active` | Transactions the tenant buffers |
 | `walshadow_tenant_rows_emitted_total` | Rows delivered |
 | `walshadow_tenant_backfill_copy_rows` | Rows its COPY initial loads shipped |
+
+`walshadow_tenant_ack_commit_timestamp_seconds` advances only when a commit for
+that tenant is acknowledged. While a tenant's database is idle, the gauge holds
+its last acknowledged commit time even as `walshadow_tenant_ack_lsn` moves over
+idle WAL, so `time() - walshadow_tenant_ack_commit_timestamp_seconds` grows
+with database idleness unless periodic heartbeat writes keep it moving. Initial
+loads, table backfills and aborts do not move the gauge or record samples in
+`walshadow_tenant_replication_latency_seconds`.
 
 Alert on `walshadow_tenant_lag_bytes` approaching `max_lag_bytes`, and on
 `phase="detached"` for a tenant you expect active.
