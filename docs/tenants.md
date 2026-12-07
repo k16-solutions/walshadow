@@ -210,7 +210,11 @@ receipt.
 
 ## Monitor
 
-Every tenant reports under a `tenant` label:
+Every tenant reports under a `tenant` label, and daemon-wide pipeline metrics
+aggregate across attached tenants (sum for byte gauges and counters, min for
+`decoder_commit` LSN and `ack` commit timestamp, max for
+`catalog_boundary_stalled` LSN, merged histograms for latency and TOAST fetch
+batch size).
 
 | Metric | Meaning |
 |---|---|
@@ -218,10 +222,19 @@ Every tenant reports under a `tenant` label:
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |
+| `walshadow_tenant_decoder_commit_lsn` | Highest commit drained for this tenant |
+| `walshadow_tenant_ack_commit_timestamp_seconds` | Unix commit time of newest acked transaction |
 | `walshadow_tenant_queue_depth` | Records waiting for the tenant's decoder |
-| `walshadow_tenant_xacts_active` | Transactions the tenant buffers |
-| `walshadow_tenant_rows_emitted_total` | Rows delivered |
-| `walshadow_tenant_backfill_copy_rows` | Rows its COPY initial loads shipped |
+| `walshadow_tenant_xacts_active`, `walshadow_tenant_xact_bytes_in_memory`, `walshadow_tenant_spill_*`, `walshadow_tenant_xacts_*` | Transaction buffer occupancy, spill and commit/abort counters |
+| `walshadow_tenant_drain_*_bytes`, `walshadow_tenant_toast_xact_spool_bytes` | Active commit-drain residency and transaction TOAST spool |
+| `walshadow_tenant_resident_payload_*`, `walshadow_tenant_memory_budget_*` | Per-tenant memory budget occupancy, peak, waits and overshoots |
+| `walshadow_tenant_buffer_bytes{tenant,buffer}` | Insert pipeline `insert_output` and `batcher_open` bytes |
+| `walshadow_tenant_worker_seconds_total{tenant,worker,state}` | Batcher and inserter wall time by state |
+| `walshadow_tenant_oracle_*` | Oracle blocks, rows, cells, errors and resolve time |
+| `walshadow_tenant_catalog_boundary_*` | Catalog-boundary holds, failures, seconds and stalled LSN |
+| `walshadow_tenant_decoder_*`, `walshadow_tenant_raw_stash_*`, `walshadow_tenant_toast_stash_buffered_total` | Decoder throughput, lock waits and stash counters |
+| `walshadow_tenant_rows_emitted_total`, `walshadow_tenant_emitter_*`, `walshadow_tenant_xact_plan_*`, `walshadow_tenant_toast_*`, `walshadow_tenant_pending_*` | Pipeline delivery, planning, TOAST and pending-visibility counters |
+| `walshadow_tenant_backfill_copy_rows`, `walshadow_tenant_backfill_copy_bytes_total` | Rows and payload bytes its COPY initial loads shipped |
 
 Alert on `walshadow_tenant_lag_bytes` approaching `max_lag_bytes`, and on
 `phase="detached"` for a tenant you expect active.

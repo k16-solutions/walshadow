@@ -1934,16 +1934,21 @@ async fn session_body(
             .update(|snap| {
                 snap.source_mode = source_recovery.mode_stats.gauge();
                 snap.errors = source_recovery.mode_stats.errors;
-                // k16 fork: every tenant's queue, the first one's pipeline
                 merge_worker_seconds(
                     &mut snap.worker_seconds,
                     pipeline_worker_seconds(
                         &pump_clock,
                         record_sink.decoder_xact.send_wait_seconds(),
                         record_sink.decoder_xact.queue_seconds(),
-                        tenants.first().and_then(|t| t.emitter_stats.as_deref()),
+                        tenants_cfg
+                            .is_none()
+                            .then(|| tenants.first().and_then(|t| t.emitter_stats.as_deref()))
+                            .flatten(),
                     ),
                 );
+                if tenants_cfg.is_some() {
+                    tenant::merge_emitter_worker_seconds(&mut snap.worker_seconds, &tenants);
+                }
                 snap.archive_restore_active = 0;
                 if let SourcePath::Archive(reader) = &path {
                     snap.archive_restore_active = 1;
@@ -2220,9 +2225,6 @@ async fn session_body(
         );
         let now_dispatched = stream.dispatched_lsn();
         let advanced = now_dispatched != prev_dispatched;
-        // Pipeline-shaped metrics describe the first tenant; every tenant
-        // also reports under its own label, and every followed database
-        // under its `database` label
         let primary = tenants.first();
         let (xact_stats, drain_resident, xact_line) = match primary {
             Some(t) => {
@@ -2274,8 +2276,15 @@ async fn session_body(
                 );
             }
         }
+        let staged_metrics = if tenants_cfg.is_some() {
+            let staged = MetricsRegistry::new();
+            staged.set(metrics.snapshot().await).await;
+            Some(staged)
+        } else {
+            None
+        };
         populate_metrics(
-            &metrics,
+            staged_metrics.as_ref().unwrap_or(&metrics),
             received,
             source_wal_end,
             Pos::new(now_dispatched),
@@ -2334,10 +2343,18 @@ async fn session_body(
             },
         )
         .await;
-        if let Some(tcfg) = &tenants_cfg {
-            let view =
-                tenant::metrics_view(&tenants, tcfg, &supervisor, &record_sink.decoder_xact).await;
-            metrics.update(|snap| snap.tenants = view).await;
+        if let (Some(tcfg), Some(staged)) = (&tenants_cfg, staged_metrics) {
+            let mut snap = staged.snapshot().await;
+            tenant::apply_metrics(
+                &mut snap,
+                &tenants,
+                tcfg,
+                &supervisor,
+                &record_sink.decoder_xact,
+                bootstrap_metrics.as_ref().map(|b| &*b.oracle),
+            )
+            .await;
+            metrics.set(snap).await;
         }
         if advanced {
             let new_segs = (now_dispatched - prev_dispatched) / WAL_SEG_SIZE;

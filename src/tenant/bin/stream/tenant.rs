@@ -1636,62 +1636,83 @@ impl Supervisor {
     }
 }
 
-/// Every declared tenant as the metrics endpoint and `ctl tenant list` see it
-pub(crate) async fn metrics_view(
+pub(crate) fn merge_emitter_worker_seconds(
+    into: &mut Vec<(&'static str, walshadow::metrics::WorkerState, f64)>,
+    tenants: &[Tenant],
+) {
+    walshadow::tenant::metrics::merge_emitter_worker_seconds(
+        into,
+        tenants.iter().filter_map(|t| t.emitter_stats.as_deref()),
+    );
+}
+
+pub(crate) async fn apply_metrics(
+    snap: &mut walshadow::metrics::MetricsSnapshot,
     tenants: &[Tenant],
     config: &walshadow::tenant::TenantsConfig,
     supervisor: &Supervisor,
     router: &walshadow::tenant::router::TenantRouter,
-) -> Vec<walshadow::metrics::TenantMetrics> {
+    bootstrap_oracle: Option<&walshadow::oracle::OracleStats>,
+) {
     let head = router.last_record_end();
-    let mut out = Vec::with_capacity(config.decls.len());
+    let mut entries = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
         let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
-            out.push(walshadow::metrics::TenantMetrics {
-                id: decl.id.clone(),
-                dbname: decl.dbname.clone(),
+            entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Inactive {
+                id: &decl.id,
+                dbname: &decl.dbname,
                 phase: match decl.desired {
                     walshadow::tenant::Desired::Detached => "detached",
                     walshadow::tenant::Desired::Active => "pending",
                 },
-                ..Default::default()
             });
             continue;
         };
-        let (xacts_active, resume_safe) = {
+        let ack_lsn = t.emitter_ack.get();
+        let (xact_stats, drain_resident, resume_safe_lsn) = {
             let mut b = t.xact_buffer.lock().await;
-            let safe = b.resume_safe_lsn(t.emitter_ack.get()).get();
-            (b.stats().xacts_active, safe)
+            let safe = b.resume_safe_lsn(ack_lsn).get();
+            let stats = b.stats().clone();
+            let resident = walshadow::tenant::metrics::DrainResidentBytes::from_buffer(&b);
+            (stats, resident, safe)
         };
-        let emitted = t.emitter_stats.as_ref().map_or((0, 0), |s| {
-            (
-                s.rows_emitted.load(Ordering::Relaxed),
-                s.backfill_copy_rows.load(Ordering::Relaxed),
-            )
-        });
         let queue_depth = router
             .tenants()
             .iter()
             .find(|r| r.id == t.id)
             .map_or(0, |r| r.sink.in_flight());
-        out.push(walshadow::metrics::TenantMetrics {
-            id: t.id.clone(),
-            dbname: t.dbname.clone(),
-            phase: if supervisor.is_priming(&t.id) {
-                "priming"
-            } else {
-                "active"
-            },
-            ack_lsn: t.emitter_ack.get().get(),
-            resume_safe_lsn: resume_safe,
-            lag_bytes: head.saturating_sub(resume_safe),
-            queue_depth,
-            xacts_active,
-            rows_emitted: emitted.0,
-            backfill_copy_rows: emitted.1,
-        });
+        entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Attached(
+            Box::new(walshadow::tenant::metrics::AttachedTenantMetrics {
+                id: &t.id,
+                dbname: &t.dbname,
+                phase: if supervisor.is_priming(&t.id) {
+                    "priming"
+                } else {
+                    "active"
+                },
+                ack_lsn: ack_lsn.get(),
+                resume_safe_lsn,
+                lag_bytes: head.saturating_sub(resume_safe_lsn),
+                queue_depth,
+                ack_commit_ts: t.ack_probe.borrow().ack_commit_ts,
+                xact_stats,
+                drain_resident,
+                budget: t.pipeline.as_ref().map(|p| &p.budget),
+                oracle: t.oracle.as_ref().map(|o| o.stats.as_ref()),
+                decoder: t.decoder_stats.as_ref(),
+                emitter: t.emitter_stats.as_deref(),
+                boundary_hold: t.boundary_hold_stats.as_ref(),
+            }),
+        ));
     }
-    out
+    let db_name = |oid: u32| {
+        tenants
+            .iter()
+            .find(|t| t.db_oids.contains(&oid))
+            .map(|t| t.dbname.clone())
+            .unwrap_or_default()
+    };
+    walshadow::tenant::metrics::apply_tenant_metrics(snap, &entries, bootstrap_oracle, &db_name);
 }
 
 /// Mirror the SQL registry into its config fragment every poll, reloading
