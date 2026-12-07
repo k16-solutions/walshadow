@@ -195,7 +195,7 @@ pub fn to_json(schema: &TableSchema, row: &SnowflakeRow, batch_id: &str) -> Resu
                 row.record_lsn,
                 column.source_name,
                 column.type_oid,
-                value.kind(),
+                value.redacted(),
                 column.data_type.sql(),
             ),
         };

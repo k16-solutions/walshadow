@@ -11,7 +11,7 @@ use crate::schema::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SnowflakeType {
@@ -58,19 +58,20 @@ pub enum SnowflakeValue {
     TimestampTz(String),
 }
 impl SnowflakeValue {
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Self::Null => "Null",
-            Self::Boolean(_) => "Boolean",
-            Self::Number(_) => "Number",
-            Self::Float(_) => "Float",
-            Self::Binary(_) => "Binary",
-            Self::Text(_) => "Text",
-            Self::Date(_) => "Date",
-            Self::Time(_) => "Time",
-            Self::TimestampNtz(_) => "TimestampNtz",
-            Self::TimestampTz(_) => "TimestampTz",
-        }
+    pub(super) fn redacted(&self) -> String {
+        let (kind, len) = match self {
+            Self::Null => ("Null", 0),
+            Self::Boolean(_) => ("Boolean", 1),
+            Self::Number(s) => ("Number", s.len()),
+            Self::Float(_) => ("Float", 8),
+            Self::Binary(b) => ("Binary", b.len()),
+            Self::Text(s) => ("Text", s.len()),
+            Self::Date(s) => ("Date", s.len()),
+            Self::Time(s) => ("Time", s.len()),
+            Self::TimestampNtz(s) => ("TimestampNtz", s.len()),
+            Self::TimestampTz(s) => ("TimestampTz", s.len()),
+        };
+        redacted_value(kind, len)
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -553,27 +554,16 @@ pub fn image_cells(
     Ok(cells)
 }
 
-pub(super) fn redacted_oracle_cell(cell: &OracleCell) -> String {
-    match cell {
-        OracleCell::DiskRaw(b) => redacted_value("disk_raw", b.len()),
-        OracleCell::TextInput(b) => redacted_value("text_input", b.len()),
-        OracleCell::BinaryInput(b) => redacted_value("binary_input", b.len()),
-        OracleCell::Default => redacted_value("default", 0),
-        OracleCell::Literal(b) => redacted_value("literal", b.len()),
-    }
-}
-
 /// Render every [`Cell::Render`] of `rows` through the shadow in one round
 /// trip per request-size batch, leaving only values
-pub async fn render_cells(
+pub(super) async fn render_cells(
     oracle: Option<&crate::ops::oracle::Oracle>,
     schema: &TableSchema,
     desc: &RelDescriptor,
-    rows: &mut [Vec<Cell>],
-    row_lsns: &[u64],
+    rows: &mut [(u64, Vec<Cell>)],
 ) -> Result<(), String> {
     let mut pending = Vec::new();
-    for (r, row) in rows.iter().enumerate() {
+    for (r, (lsn, row)) in rows.iter().enumerate() {
         for (i, cell) in row.iter().enumerate() {
             if let Cell::Render(raw) = cell {
                 let c = &schema.columns[i];
@@ -582,7 +572,7 @@ pub async fn render_cells(
                     .iter()
                     .find(|a| a.attnum == c.attnum)
                     .map_or(-1, |a| a.typmod);
-                pending.push((r, i, c.type_oid, typmod, raw.clone()));
+                pending.push((r, *lsn, i, c.type_oid, typmod, raw.clone()));
             }
         }
     }
@@ -591,7 +581,7 @@ pub async fn render_cells(
     }
     let (min_lsn, max_lsn) = pending
         .iter()
-        .map(|(r, ..)| row_lsns[*r])
+        .map(|&(_, lsn, ..)| lsn)
         .fold((u64::MAX, 0u64), |(lo, hi), lsn| (lo.min(lsn), hi.max(lsn)));
     let at = if min_lsn == max_lsn {
         format!("{} at {min_lsn:#X}", desc.rel_name)
@@ -599,7 +589,7 @@ pub async fn render_cells(
         format!("{} at {min_lsn:#X}..={max_lsn:#X}", desc.rel_name)
     };
     let oracle = oracle.ok_or_else(|| {
-        let c = &schema.columns[pending[0].1];
+        let c = &schema.columns[pending[0].2];
         format!(
             "{at}: column {} (OID {}) needs the shadow's typoutput, but no shadow oracle is wired",
             c.source_name, c.type_oid
@@ -607,33 +597,49 @@ pub async fn render_cells(
     })?;
     let cells: Vec<_> = pending
         .iter()
-        .map(|(_, _, oid, typmod, cell)| (*oid, *typmod, cell))
+        .map(|(_, _, _, oid, typmod, cell)| (*oid, *typmod, cell))
         .collect();
     let texts = oracle
         .render_text_cells(desc.rfn.db_node, &cells)
         .await
         .map_err(|e| {
             if matches!(e, OracleError::Bridge(BridgeError::Remote(_))) {
-                let summary: BTreeSet<String> = pending
-                    .iter()
-                    .map(|(_, i, oid, _, cell)| {
-                        format!(
-                            "column {} (OID {oid}) {}",
-                            schema.columns[*i].source_name,
-                            redacted_oracle_cell(cell)
-                        )
+                let mut groups: BTreeMap<(&str, u32, &str), (usize, usize, usize)> =
+                    BTreeMap::new();
+                for (_, _, i, oid, _, cell) in &pending {
+                    let (kind, len) = match cell {
+                        OracleCell::DiskRaw(b) => ("disk_raw", b.len()),
+                        OracleCell::TextInput(b) => ("text_input", b.len()),
+                        OracleCell::BinaryInput(b) => ("binary_input", b.len()),
+                        OracleCell::Default | OracleCell::Literal(_) => ("other", 0),
+                    };
+                    groups
+                        .entry((schema.columns[*i].source_name.as_str(), *oid, kind))
+                        .and_modify(|(count, lo, hi)| {
+                            *count += 1;
+                            *lo = (*lo).min(len);
+                            *hi = (*hi).max(len);
+                        })
+                        .or_insert((1, len, len));
+                }
+                let summary = groups
+                    .into_iter()
+                    .map(|((name, oid, kind), (count, lo, hi))| {
+                        if lo == hi {
+                            format!("column {name} (OID {oid}) {kind} x{count} len={lo}")
+                        } else {
+                            format!("column {name} (OID {oid}) {kind} x{count} len={lo}..={hi}")
+                        }
                     })
-                    .collect();
-                format!(
-                    "{at}: shadow oracle rejected typoutput render for {}",
-                    summary.into_iter().collect::<Vec<_>>().join(", ")
-                )
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{at}: shadow oracle rejected typoutput render for {summary}")
             } else {
                 format!("{at}: render: {e}")
             }
         })?;
-    for ((r, i, ..), text) in pending.into_iter().zip(texts) {
-        rows[r][i] = Cell::Value(SnowflakeValue::Text(text));
+    for ((r, _, i, ..), text) in pending.into_iter().zip(texts) {
+        rows[r].1[i] = Cell::Value(SnowflakeValue::Text(text));
     }
     Ok(())
 }
@@ -702,7 +708,10 @@ pub async fn change_rows_ending(
     let mut push =
         |n: usize, change: &Change<'_>, image: Option<&[DatumRef<'_>]>, deleted: bool| {
             let image = image.ok_or_else(|| at(change, "WAL tuple image is missing".into()))?;
-            cells.push(image_cells(schema, desc, image, deleted).map_err(|e| at(change, e))?);
+            cells.push((
+                change.record_lsn,
+                image_cells(schema, desc, image, deleted).map_err(|e| at(change, e))?,
+            ));
             planned.push((n, deleted));
             Ok::<_, String>(())
         };
@@ -724,16 +733,12 @@ pub async fn change_rows_ending(
             HeapOp::Truncate => return Err("TRUNCATE requires a table generation barrier".into()),
         }
     }
-    let row_lsns: Vec<u64> = planned
-        .iter()
-        .map(|(n, _)| changes[*n].record_lsn)
-        .collect();
-    render_cells(oracle, schema, desc, &mut cells, &row_lsns).await?;
+    render_cells(oracle, schema, desc, &mut cells).await?;
     let mut rows: Vec<SnowflakeRow> = Vec::with_capacity(cells.len());
     let mut ends = vec![0; changes.len()];
     // Change and kind of `rows.last()`
     let mut last: Option<(usize, bool)> = None;
-    for ((n, deleted), cells) in planned.into_iter().zip(cells) {
+    for ((n, deleted), (_, cells)) in planned.into_iter().zip(cells) {
         let change = &changes[n];
         let row = SnowflakeRow::from_values(
             schema,

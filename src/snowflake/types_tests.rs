@@ -509,7 +509,7 @@ fn conversion_errors_redact_row_values() {
         oid: u32,
         typmod: i32,
         override_type: Option<SnowflakeType>,
-        forbidden: &'static str,
+        forbidden: Option<&'static str>,
         expected: &'static str,
     }
     let secret = "secret-ssn-123-45-6789";
@@ -540,14 +540,14 @@ fn conversion_errors_redact_row_values() {
             DatumRef::Text(secret.as_bytes()),
             "ssn",
             INT4OID,
-            secret,
+            Some(secret),
             "column ssn (OID 23) text(len=22): does not parse as its type",
         ),
         case(
             DatumRef::Text(secret.as_bytes()),
             "created_at",
             TIMESTAMPTZOID,
-            secret,
+            Some(secret),
             "column created_at (OID 1184) text(len=22): cannot be encoded losslessly as TIMESTAMP_TZ(6)",
         ),
         Case {
@@ -556,7 +556,7 @@ fn conversion_errors_redact_row_values() {
                 DatumRef::Text(secret.as_bytes()),
                 "account_balance",
                 NUMERICOID,
-                secret,
+                Some(secret),
                 "column account_balance (OID 1700) text(len=22): malformed numeric text",
             )
         },
@@ -566,7 +566,7 @@ fn conversion_errors_redact_row_values() {
                 num_overflow.view(),
                 "account_balance",
                 NUMERICOID,
-                "987654321",
+                Some("987654321"),
                 "column account_balance (OID 1700) numeric(len=12): exceeds NUMBER(5,2)",
             )
         },
@@ -576,7 +576,7 @@ fn conversion_errors_redact_row_values() {
                 DatumRef::Varlena(secret.as_bytes()),
                 "ssn",
                 TEXTOID,
-                secret,
+                Some(secret),
                 "column ssn (OID 25) stored(len=22): cannot be encoded losslessly as BOOLEAN; resolve with the shadow oracle",
             )
         },
@@ -584,63 +584,63 @@ fn conversion_errors_redact_row_values() {
             DatumRef::Varlena(&bad_utf8),
             "notes",
             TEXTOID,
-            secret,
+            Some(secret),
             "column notes (OID 25) bytes(len=23): holds invalid UTF-8",
         ),
         case(
             bad_date.view(),
             "dob",
             DATEOID,
-            "10213",
+            Some("10213"),
             "column dob (OID 1082) date(len=4): date year outside Snowflake range",
         ),
         case(
             bad_time.view(),
             "at_time",
             TIMEOID,
-            "99999999999",
+            Some("99999999999"),
             "column at_time (OID 1083) time(len=8): time outside day",
         ),
         case(
             bad_ts.view(),
             "at_ts",
             TIMESTAMPOID,
-            "9223372036854775807",
+            Some("9223372036854775807"),
             "column at_ts (OID 1114) timestamp(len=8): timestamp outside Snowflake range",
         ),
         case(
             bad_tstz.view(),
             "at_tstz",
             TIMESTAMPTZOID,
-            "-9223372036854775808",
+            Some("-9223372036854775808"),
             "column at_tstz (OID 1184) timestamptz(len=8): timestamp outside Snowflake range",
         ),
         case(
             bad_tz_offset.view(),
             "at_timetz",
             TIMETZOID,
-            "77777",
+            Some("77777"),
             "column at_timetz (OID 1266) timetz(len=12): timetz offset outside PostgreSQL range",
         ),
         case(
             bad_tz_time.view(),
             "at_timetz",
             TIMETZOID,
-            "99999999999",
+            Some("99999999999"),
             "column at_timetz (OID 1266) timetz(len=12): time outside day",
         ),
         case(
             f4_inf.view(),
             "ratio",
             FLOAT4OID,
-            "inf",
+            Some("inf"),
             "column ratio (OID 700) float(len=4): non-finite float (NaN or Infinity) cannot be preserved in Snowflake FLOAT",
         ),
         case(
             f8_nan.view(),
             "ratio",
             FLOAT8OID,
-            "NaN",
+            None,
             "column ratio (OID 701) float(len=8): non-finite float (NaN or Infinity) cannot be preserved in Snowflake FLOAT",
         ),
     ];
@@ -653,8 +653,8 @@ fn conversion_errors_redact_row_values() {
             .override_type
             .unwrap_or_else(|| type_for(tc.oid, tc.typmod));
         let err = cell(tc.datum, &a, &c).unwrap_err();
-        if !tc.expected.contains(tc.forbidden) {
-            assert!(!err.contains(tc.forbidden), "{err}");
+        if let Some(forbidden) = tc.forbidden {
+            assert!(!err.contains(forbidden), "{err}");
         }
         assert_eq!(err, tc.expected);
     }
@@ -694,32 +694,27 @@ fn conversion_errors_redact_row_values() {
 }
 
 #[test]
-fn value_and_oracle_cell_redaction_labels() {
+fn value_redaction_labels() {
     for (v, expected) in [
-        (SnowflakeValue::Null, "Null"),
-        (SnowflakeValue::Boolean(true), "Boolean"),
-        (SnowflakeValue::Number("1".into()), "Number"),
-        (SnowflakeValue::Float(1.0), "Float"),
-        (SnowflakeValue::Binary(vec![1]), "Binary"),
-        (SnowflakeValue::Text("a".into()), "Text"),
-        (SnowflakeValue::Date("2026-01-01".into()), "Date"),
-        (SnowflakeValue::Time("00:00:00".into()), "Time"),
+        (SnowflakeValue::Null, "Null(len=0)"),
+        (SnowflakeValue::Boolean(true), "Boolean(len=1)"),
+        (SnowflakeValue::Number("1".into()), "Number(len=1)"),
+        (SnowflakeValue::Float(1.0), "Float(len=8)"),
+        (SnowflakeValue::Binary(vec![1, 2]), "Binary(len=2)"),
+        (SnowflakeValue::Text("abc".into()), "Text(len=3)"),
+        (SnowflakeValue::Date("2026-01-01".into()), "Date(len=10)"),
+        (SnowflakeValue::Time("00:00:00".into()), "Time(len=8)"),
         (
             SnowflakeValue::TimestampNtz("2026-01-01 00:00:00".into()),
-            "TimestampNtz",
+            "TimestampNtz(len=19)",
         ),
         (
             SnowflakeValue::TimestampTz("2026-01-01 00:00:00 +00:00".into()),
-            "TimestampTz",
+            "TimestampTz(len=26)",
         ),
     ] {
-        assert_eq!(v.kind(), expected);
+        assert_eq!(v.redacted(), expected);
     }
-    assert_eq!(redacted_oracle_cell(&OracleCell::Default), "default(len=0)");
-    assert_eq!(
-        redacted_oracle_cell(&OracleCell::Literal(b"abc".to_vec())),
-        "literal(len=3)"
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -763,7 +758,7 @@ async fn oracle_render_errors_redact_remote_message_and_keep_transport_errors() 
     assert!(!err.contains(sentinel), "{err}");
     assert_eq!(
         err,
-        "public.t at 0xABCD: shadow oracle rejected typoutput render for column mood (OID 99999) disk_raw(len=4)"
+        "public.t at 0xABCD: shadow oracle rejected typoutput render for column mood (OID 99999) disk_raw x1 len=4"
     );
 
     let multi = [
@@ -773,6 +768,14 @@ async fn oracle_render_errors_redact_remote_message_and_keep_transport_errors() 
             old: None,
             record_lsn: 0x1000,
             commit_lsn: 0x1001,
+            ordinal: 0,
+        },
+        Change {
+            op: HeapOp::Insert,
+            new: Some(vec![id.view(), DatumRef::Varlena(b"longerraw")]),
+            old: None,
+            record_lsn: 0x1500,
+            commit_lsn: 0x1501,
             ordinal: 0,
         },
         Change {
@@ -790,20 +793,23 @@ async fn oracle_render_errors_redact_remote_message_and_keep_transport_errors() 
     assert!(!err.contains(sentinel), "{err}");
     assert_eq!(
         err,
-        "public.t at 0x1000..=0x2000: shadow oracle rejected typoutput render for column mood (OID 99999) binary_input(len=3), column mood (OID 99999) disk_raw(len=4)"
+        "public.t at 0x1000..=0x2000: shadow oracle rejected typoutput render for column mood (OID 99999) binary_input x1 len=3, column mood (OID 99999) disk_raw x2 len=4..=9"
     );
 
-    let mut text_rows = vec![vec![
-        Cell::Value(SnowflakeValue::Number("1".into())),
-        Cell::Render(OracleCell::TextInput(b"secret".to_vec())),
-    ]];
-    let err = render_cells(Some(&oracle), &s, &d, &mut text_rows, &[0x3000])
+    let mut text_rows = vec![(
+        0x3000,
+        vec![
+            Cell::Value(SnowflakeValue::Number("1".into())),
+            Cell::Render(OracleCell::TextInput(b"secret".to_vec())),
+        ],
+    )];
+    let err = render_cells(Some(&oracle), &s, &d, &mut text_rows)
         .await
         .unwrap_err();
     assert!(!err.contains(sentinel), "{err}");
     assert_eq!(
         err,
-        "public.t at 0x3000: shadow oracle rejected typoutput render for column mood (OID 99999) text_input(len=6)"
+        "public.t at 0x3000: shadow oracle rejected typoutput render for column mood (OID 99999) text_input x1 len=6"
     );
 
     let proto = Change {

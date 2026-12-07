@@ -138,7 +138,7 @@ fn row_type_mismatch_fails_closed() {
     assert!(!err.contains(secret), "{err}");
     assert_eq!(
         err,
-        "DB.T at 0x8: column id (OID 1700) Text does not match NUMBER(38,10)"
+        "DB.T at 0x8: column id (OID 1700) Text(len=22) does not match NUMBER(38,10)"
     );
 
     let big = "987654321098765432109876543210.1234567890";
