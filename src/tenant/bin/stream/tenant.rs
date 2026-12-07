@@ -230,7 +230,9 @@ impl SessionShared {
                  to the single-tenant layout",
                 decl.id
             );
-            if cfg.snowflake.is_none() {
+            if let Some(runtime) = cfg.snowflake.get() {
+                runtime.set_tenant(decl.id.clone());
+            } else {
                 walshadow::ch_ddl::ensure_boot_database(cfg)
                     .await
                     .with_context(|| {

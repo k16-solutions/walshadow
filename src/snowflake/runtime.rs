@@ -165,6 +165,10 @@ impl SnowflakeRuntime {
         self.http.update_config(next.http_config()?)
     }
 
+    pub fn set_tenant(&self, tenant: String) {
+        self.http.set_tenant(tenant);
+    }
+
     pub async fn preflight(&self) -> Result<()> {
         self.http
             .execute_sql_once(&format!(
@@ -1500,6 +1504,7 @@ mod tests {
             landed: Default::default(),
             last_cleanup: Default::default(),
         };
+        runtime.set_tenant("test".into());
         let batch = DurableBatch {
             id: "batch1".into(),
             channel: "c".into(),

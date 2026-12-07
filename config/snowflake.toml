@@ -48,7 +48,7 @@ token_file = "/run/secrets/walshadow/snowflake-oauth-token"
 # method = "jwt"
 # account = "ORG-ACCOUNT"
 # private_key_file = "/run/secrets/walshadow/snowflake-key.p8"
-# public_key_fingerprint = "SHA256:..."
+# public_key_fingerprint = "SHA256:..." # optional; derived from the key
 
 [snowflake.state]
 # Durable, local, private storage; retain across daemon restarts.
