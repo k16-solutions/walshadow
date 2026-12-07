@@ -10,13 +10,15 @@
 #
 # PG_MAJOR must equal the source cluster's major: the shadow is a physical
 # clone, and a basebackup cannot span majors. Build for another source with
-# `--build-arg PG_MAJOR=17`.
+# `--build-arg PG_MAJOR=17`. Each supported major is a digest-pinned `pg-N`
+# stage below.
 
 ARG PG_MAJOR=18
 
 FROM postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d AS pg-16
 FROM postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73 AS pg-17
 FROM postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71 AS pg-18
+FROM postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f AS pg-19
 
 FROM rust:1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS rust-builder
 # build-base: gcc 15 + musl-dev + make. lz4/zstd headers for clickhouse-c-rs;

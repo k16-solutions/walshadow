@@ -2,6 +2,8 @@ version: 2
 updates:
   - package-ecosystem: "docker"
     directory: "/docker"
+    exclude-paths:
+      - "docker/Dockerfile.bench"
     schedule:
       interval: "weekly"
     ignore:
@@ -12,3 +14,5 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    allow:
+      - dependency-name: "docker/github-builder*"
