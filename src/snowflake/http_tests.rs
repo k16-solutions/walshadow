@@ -811,22 +811,6 @@ async fn token_rechecks_credential_dir_before_reading() {
     let err = format!("{:#}", dir_target.token().await.unwrap_err());
     assert!(err.contains("not a regular file"), "{err}");
 
-    let rel_path = make_client(
-        AuthConfig::OAuthTokenFile {
-            path: PathBuf::from("relative.tok"),
-        },
-        allowed.clone(),
-    );
-    assert!(rel_path.token().await.is_err());
-
-    let rel_dir = make_client(
-        AuthConfig::OAuthTokenFile {
-            path: inside_tok.clone(),
-        },
-        PathBuf::from("relative/dir"),
-    );
-    assert!(rel_dir.token().await.is_err());
-
     let missing_dir = make_client(
         AuthConfig::OAuthTokenFile {
             path: root.path().join("no-dir").join("tok"),
@@ -842,4 +826,191 @@ async fn token_rechecks_credential_dir_before_reading() {
         inside_tok.clone(),
     );
     assert!(file_as_dir.token().await.is_err());
+}
+
+#[tokio::test]
+async fn credential_dir_with_symlinked_parent_and_dotdot_matches_load_and_read() {
+    let root = tempfile::tempdir().unwrap();
+    let real_parent = root.path().join("real").join("sub");
+    let real_secrets = root.path().join("real").join("secrets");
+    let decoy_secrets = root.path().join("secrets");
+    for dir in [&real_parent, &real_secrets, &decoy_secrets] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&real_parent, &link).unwrap();
+    let configured_dir = link.join("..").join("secrets");
+
+    let real_tok = real_secrets.join("ok.tok");
+    let via_configured_tok = configured_dir.join("ok.tok");
+    let late_tok = configured_dir.join("late.tok");
+    let decoy_tok = decoy_secrets.join("decoy.tok");
+    std::fs::write(&real_tok, "real-token\n").unwrap();
+    std::fs::write(&decoy_tok, "DECOY_SECRET_VALUE\n").unwrap();
+
+    assert_eq!(
+        resolve_credential_dir_lexical(&configured_dir).unwrap(),
+        std::fs::canonicalize(&real_secrets).unwrap()
+    );
+    validate_credential_path_lexical(&real_tok, &configured_dir).unwrap();
+    validate_credential_path_lexical(&via_configured_tok, &configured_dir).unwrap();
+    validate_credential_path_lexical(&late_tok, &configured_dir).unwrap();
+    assert!(validate_credential_path_lexical(&decoy_tok, &configured_dir).is_err());
+
+    let make_client = |path: PathBuf| {
+        SnowflakeHttp::for_test(HttpConfig {
+            account_url: Url::parse("http://127.0.0.1:1/").unwrap(),
+            auth: AuthConfig::OAuthTokenFile { path },
+            user_agent: "walshadow/test".into(),
+            database: Some("DB".into()),
+            schema: Some("PUBLIC".into()),
+            warehouse: Some("WH".into()),
+            role: None,
+            statement_timeout: Duration::from_secs(5),
+            sql_async: false,
+            credential_dir: Some(configured_dir.clone()),
+            allowed_host_suffixes: Vec::new(),
+        })
+        .unwrap()
+    };
+
+    assert_eq!(
+        make_client(real_tok).token().await.unwrap(),
+        ("real-token".to_owned(), "OAUTH")
+    );
+    assert_eq!(
+        make_client(via_configured_tok).token().await.unwrap(),
+        ("real-token".to_owned(), "OAUTH")
+    );
+    let err = format!(
+        "{:#}",
+        make_client(decoy_tok.clone()).token().await.unwrap_err()
+    );
+    assert!(err.contains(&decoy_tok.display().to_string()), "{err}");
+    assert!(!err.contains("DECOY_SECRET_VALUE"), "{err}");
+}
+
+#[tokio::test]
+async fn token_read_and_parse_errors_name_configured_path_without_leaking_contents() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let allowed = root.path().join("secrets");
+    std::fs::create_dir_all(&allowed).unwrap();
+
+    let make_client = |auth: AuthConfig, credential_dir: Option<PathBuf>| {
+        SnowflakeHttp::for_test(HttpConfig {
+            account_url: Url::parse("http://127.0.0.1:1/").unwrap(),
+            auth,
+            user_agent: "walshadow/test".into(),
+            database: Some("DB".into()),
+            schema: Some("PUBLIC".into()),
+            warehouse: Some("WH".into()),
+            role: None,
+            statement_timeout: Duration::from_secs(5),
+            sql_async: false,
+            credential_dir,
+            allowed_host_suffixes: Vec::new(),
+        })
+        .unwrap()
+    };
+
+    let bad_utf8_oauth = allowed.join("non-utf8.tok");
+    std::fs::write(&bad_utf8_oauth, b"\xff\xfeOAUTH_RAW_BYTES").unwrap();
+    let err = format!(
+        "{:#}",
+        make_client(
+            AuthConfig::OAuthTokenFile {
+                path: bad_utf8_oauth.clone(),
+            },
+            Some(allowed.clone()),
+        )
+        .token()
+        .await
+        .unwrap_err()
+    );
+    assert!(err.contains(&bad_utf8_oauth.display().to_string()), "{err}");
+    assert!(!err.contains("OAUTH_RAW_BYTES"), "{err}");
+
+    let bad_oauth = allowed.join("whitespace.tok");
+    std::fs::write(&bad_oauth, "SECRET_OAUTH_TOKEN with space\n").unwrap();
+    let err = format!(
+        "{:#}",
+        make_client(
+            AuthConfig::OAuthTokenFile {
+                path: bad_oauth.clone(),
+            },
+            Some(allowed.clone()),
+        )
+        .token()
+        .await
+        .unwrap_err()
+    );
+    assert!(err.contains(&bad_oauth.display().to_string()), "{err}");
+    assert!(!err.contains("SECRET_OAUTH_TOKEN"), "{err}");
+
+    let bad_pem = allowed.join("bad-key.p8");
+    std::fs::write(&bad_pem, "SECRET_RSA_PEM_BODY_DO_NOT_LEAK").unwrap();
+    let err = format!(
+        "{:#}",
+        make_client(
+            AuthConfig::JwtKeyFile {
+                account: "ACCT".into(),
+                user: "USER".into(),
+                private_key_path: bad_pem.clone(),
+                public_key_fingerprint: "SHA256:abc".into(),
+            },
+            Some(allowed.clone()),
+        )
+        .token()
+        .await
+        .unwrap_err()
+    );
+    assert!(err.contains(&bad_pem.display().to_string()), "{err}");
+    assert!(!err.contains("SECRET_RSA_PEM_BODY_DO_NOT_LEAK"), "{err}");
+
+    let missing_key = allowed.join("missing-key.p8");
+    let err = format!(
+        "{:#}",
+        make_client(
+            AuthConfig::JwtKeyFile {
+                account: "ACCT".into(),
+                user: "USER".into(),
+                private_key_path: missing_key.clone(),
+                public_key_fingerprint: "SHA256:abc".into(),
+            },
+            None,
+        )
+        .token()
+        .await
+        .unwrap_err()
+    );
+    assert!(err.contains(&missing_key.display().to_string()), "{err}");
+
+    let unreadable = allowed.join("unreadable.cred");
+    std::fs::write(&unreadable, "UNREADABLE_SECRET_DATA").unwrap();
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&unreadable).is_err() {
+        for auth in [
+            AuthConfig::OAuthTokenFile {
+                path: unreadable.clone(),
+            },
+            AuthConfig::JwtKeyFile {
+                account: "ACCT".into(),
+                user: "USER".into(),
+                private_key_path: unreadable.clone(),
+                public_key_fingerprint: "SHA256:abc".into(),
+            },
+        ] {
+            let err = format!(
+                "{:#}",
+                make_client(auth, Some(allowed.clone()))
+                    .token()
+                    .await
+                    .unwrap_err()
+            );
+            assert!(err.contains(&unreadable.display().to_string()), "{err}");
+            assert!(!err.contains("UNREADABLE_SECRET_DATA"), "{err}");
+        }
+    }
 }

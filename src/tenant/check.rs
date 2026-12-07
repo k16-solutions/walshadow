@@ -316,8 +316,8 @@ name = "{database}.INTERNAL.LOAD_STAGE"
         assert!(validate(&root(&tenant_suffix_in_sf)).is_err());
     }
 
-    #[tokio::test]
-    async fn credential_dir_checks_shape_at_load_and_target_at_read() {
+    #[test]
+    fn credential_dir_checks_shape_at_load() {
         let dir = tempfile::tempdir().unwrap();
         let allowed = dir.path().join("secrets");
         let outside = dir.path().join("outside");
@@ -355,36 +355,6 @@ name = "{database}.INTERNAL.LOAD_STAGE"
             tenants.get("gone").unwrap().desired,
             crate::tenant::Desired::Detached
         );
-        let read_tenant = |id: &str| {
-            let id = id.to_owned();
-            let decl = tenants.get(&id).unwrap();
-            let sf = crate::snowflake::config::DestinationConfig::from_table(
-                &decl.effective_table(&multi),
-            )
-            .unwrap()
-            .snowflake
-            .unwrap();
-            let http =
-                crate::snowflake::http::SnowflakeHttp::new(sf.http_config().unwrap()).unwrap();
-            async move {
-                http.token_for_test()
-                    .await
-                    .with_context(|| format!("tenant {id}"))
-            }
-        };
-        assert_eq!(
-            read_tenant("acme").await.unwrap(),
-            ("ok-token".to_owned(), "OAUTH")
-        );
-        let err = format!("{:#}", read_tenant("late").await.unwrap_err());
-        assert!(err.contains("tenant late"), "{err}");
-        assert!(err.contains(&missing.display().to_string()), "{err}");
-
-        std::os::unix::fs::symlink(&bad, &missing).unwrap();
-        let err = format!("{:#}", read_tenant("late").await.unwrap_err());
-        assert!(err.contains("tenant late"), "{err}");
-        assert!(err.contains(&missing.display().to_string()), "{err}");
-        assert!(!err.contains("FORBIDDEN_SECRET_DATA"), "{err}");
 
         let traversal = allowed.join("..").join("outside").join("other.tok");
         for escaped in [bad.as_path(), traversal.as_path()] {

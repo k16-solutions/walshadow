@@ -184,11 +184,6 @@ impl SnowflakeHttp {
         *self.config.write().unwrap() = std::sync::Arc::new(next);
     }
 
-    #[cfg(test)]
-    pub(crate) async fn token_for_test(&self) -> Result<(String, &'static str)> {
-        self.token().await
-    }
-
     async fn token(&self) -> Result<(String, &'static str)> {
         let config = self.cfg();
         match &config.auth {
@@ -197,11 +192,14 @@ impl SnowflakeHttp {
                     resolve_credential_path(path, config.credential_dir.as_deref()).await?;
                 let token = tokio::fs::read_to_string(&read_path)
                     .await
-                    .context("read Snowflake OAuth token file")?;
+                    .with_context(|| {
+                        format!("read Snowflake OAuth token file {}", path.display())
+                    })?;
                 let token = token.trim();
                 ensure!(
                     !token.is_empty() && !token.chars().any(char::is_whitespace),
-                    "invalid Snowflake OAuth token file"
+                    "invalid Snowflake OAuth token file {}",
+                    path.display()
                 );
                 Ok((token.to_owned(), "OAUTH"))
             }
@@ -226,11 +224,15 @@ impl SnowflakeHttp {
                 let read_path =
                     resolve_credential_path(private_key_path, config.credential_dir.as_deref())
                         .await?;
-                let key = tokio::fs::read(&read_path)
-                    .await
-                    .context("read Snowflake private key")?;
-                let key =
-                    EncodingKey::from_rsa_pem(&key).context("parse Snowflake RSA private key")?;
+                let key = tokio::fs::read(&read_path).await.with_context(|| {
+                    format!("read Snowflake private key {}", private_key_path.display())
+                })?;
+                let key = EncodingKey::from_rsa_pem(&key).with_context(|| {
+                    format!(
+                        "parse Snowflake RSA private key {}",
+                        private_key_path.display()
+                    )
+                })?;
                 let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 let identity = format!("{}.{}", account.to_uppercase(), user.to_uppercase());
                 let claims = JwtClaims {
@@ -1056,57 +1058,71 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+fn canonicalize_existing_prefix(
+    path: &Path,
+    label: &Path,
+    require_dir: bool,
+) -> Result<Option<PathBuf>> {
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    loop {
+        match std::fs::canonicalize(cursor) {
+            Ok(mut canonical) => {
+                ensure!(
+                    (!require_dir && tail.is_empty()) || canonical.is_dir(),
+                    "[snowflake_policy] credential_dir {} is not a directory",
+                    label.display()
+                );
+                for comp in tail.into_iter().rev() {
+                    canonical.push(comp);
+                }
+                return Ok(Some(canonical));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Ok(None);
+                };
+                tail.push(name.to_os_string());
+                cursor = cursor.parent().expect("non-root path has parent");
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("{} cannot be resolved", label.display()));
+            }
+        }
+    }
+}
+
+fn resolve_path_for_policy(path: &Path, require_dir: bool) -> Result<PathBuf> {
+    if let Some(resolved) = canonicalize_existing_prefix(path, path, require_dir)? {
+        return Ok(resolved);
+    }
+    let normalized = normalize_lexical(path);
+    Ok(
+        canonicalize_existing_prefix(&normalized, path, require_dir)?
+            .expect("normalized absolute path resolves from root"),
+    )
+}
+
 pub(super) fn resolve_credential_dir_lexical(dir: &Path) -> Result<PathBuf> {
     ensure!(
         dir.is_absolute(),
         "[snowflake_policy] credential_dir {} must be an absolute path",
         dir.display()
     );
-    let normalized = normalize_lexical(dir);
-    let mut tail = Vec::new();
-    let mut cursor = normalized.as_path();
-    loop {
-        match std::fs::canonicalize(cursor) {
-            Ok(mut canonical) => {
-                ensure!(
-                    canonical.is_dir(),
-                    "[snowflake_policy] credential_dir {} is not a directory",
-                    dir.display()
-                );
-                for comp in tail.into_iter().rev() {
-                    canonical.push(comp);
-                }
-                return Ok(canonical);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && cursor.file_name().is_some() => {
-                tail.push(cursor.file_name().unwrap().to_os_string());
-                cursor = cursor.parent().unwrap();
-            }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "[snowflake_policy] credential_dir {} cannot be resolved",
-                        dir.display()
-                    )
-                });
-            }
-        }
-    }
+    resolve_path_for_policy(dir, true)
 }
 
 pub(super) fn validate_credential_path_lexical(path: &Path, credential_dir: &Path) -> Result<()> {
     let canonical_dir = resolve_credential_dir_lexical(credential_dir)?;
-    let normalized_dir = normalize_lexical(credential_dir);
     ensure!(
         path.is_absolute(),
         "Snowflake credential path {} must be an absolute path under {}",
         path.display(),
         credential_dir.display()
     );
-    let normalized = normalize_lexical(path);
-    let inside = |base: &Path| normalized.starts_with(base) && normalized != base;
+    let resolved = resolve_path_for_policy(path, false)?;
     ensure!(
-        inside(&canonical_dir) || inside(&normalized_dir),
+        resolved.starts_with(&canonical_dir) && resolved != canonical_dir,
         "Snowflake credential path {} resolves outside allowed credential_dir {}",
         path.display(),
         credential_dir.display()
@@ -1118,11 +1134,6 @@ async fn resolve_credential_path(path: &Path, credential_dir: Option<&Path>) -> 
     let Some(dir) = credential_dir else {
         return Ok(path.to_path_buf());
     };
-    ensure!(
-        dir.is_absolute(),
-        "[snowflake_policy] credential_dir {} must be an absolute path",
-        dir.display()
-    );
     let canonical_dir = tokio::fs::canonicalize(dir).await.with_context(|| {
         format!(
             "[snowflake_policy] credential_dir {} cannot be resolved",
@@ -1132,12 +1143,6 @@ async fn resolve_credential_path(path: &Path, credential_dir: Option<&Path>) -> 
     ensure!(
         tokio::fs::metadata(&canonical_dir).await?.is_dir(),
         "[snowflake_policy] credential_dir {} is not a directory",
-        dir.display()
-    );
-    ensure!(
-        path.is_absolute(),
-        "Snowflake credential path {} must be an absolute path under {}",
-        path.display(),
         dir.display()
     );
     let canonical = tokio::fs::canonicalize(path).await.with_context(|| {

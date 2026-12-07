@@ -119,8 +119,9 @@ Keep Snowflake credentials out of TOML. Choose one of:
 `snowflakecomputing.com` or `snowflakecomputing.cn` by default, rejecting bare
 suffixes and IP literals. Standard PrivateLink hosts
 (`<account>.<region>.privatelink.snowflakecomputing.com`) are already allowed by
-default; add `allowed_host_suffixes` only for custom DNS or proxies, and
-Snowpipe Streaming ingest-host discovery enforces the same suffixes.
+default; add `allowed_host_suffixes` only for custom DNS or proxies; Snowpipe
+Streaming ingest-host discovery requires the ingest host to sit under the same
+suffix that `account_url` matched.
 `[snowflake_policy]` can be set only from operator config files and the control
 socket (which is operator-trusted, like the files), never from tenant specs
 (`[tenant.<id>]`, `ctl tenant`) or SQL registry rows:
