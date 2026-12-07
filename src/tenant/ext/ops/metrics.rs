@@ -2,6 +2,7 @@
 //! `tenant` child module. See FORK.md.
 
 use super::*;
+use crate::tenant::reason::DetachReason;
 
 /// One tenant's view: where it stands and how far it trails the pump
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -18,6 +19,11 @@ pub struct TenantMetrics {
     pub xacts_active: u64,
     pub rows_emitted: u64,
     pub backfill_copy_rows: u64,
+    pub detach_reason: Option<DetachReason>,
+    pub detach_detail: Option<String>,
+    pub detached_at: Option<u64>,
+    pub next_retry_at: Option<u64>,
+    pub evictions: [u64; DetachReason::EVICTION_COUNT],
 }
 
 pub(super) fn encode_tenants(
@@ -92,6 +98,33 @@ pub(super) fn encode_tenants(
         rows.encode_family(&[("tenant", t.id.as_str())])?
             .encode_counter::<NoLabelSet, _, u64>(&t.rows_emitted, None)?;
     }
+    let mut detach_reason = declare(
+        enc,
+        "walshadow_tenant_detach_reason",
+        "1 for a detached tenant's reason class, 0 otherwise.",
+        MetricType::Gauge,
+    )?;
+    for t in tenants {
+        for reason in DetachReason::ALL {
+            let active = u64::from(t.phase == "detached" && t.detach_reason == Some(reason));
+            detach_reason
+                .encode_family(&[("tenant", t.id.as_str()), ("reason", reason.label())])?
+                .encode_gauge(&active)?;
+        }
+    }
+    let mut evictions = declare(
+        enc,
+        "walshadow_tenant_evictions_total",
+        "Tenant evictions by reason class.",
+        MetricType::Counter,
+    )?;
+    for t in tenants {
+        for (reason, count) in DetachReason::EVICTIONS.into_iter().zip(t.evictions) {
+            evictions
+                .encode_family(&[("tenant", t.id.as_str()), ("reason", reason.label())])?
+                .encode_counter::<NoLabelSet, _, u64>(&count, None)?;
+        }
+    }
     Ok(())
 }
 
@@ -115,6 +148,8 @@ mod tests {
                     id: "globex".into(),
                     dbname: "globex_db".into(),
                     phase: "detached",
+                    detach_reason: Some(DetachReason::Lag),
+                    evictions: [1, 2, 3, 4, 5],
                     ..Default::default()
                 },
             ],
@@ -126,5 +161,25 @@ mod tests {
         assert!(out.contains("walshadow_tenant_lag_bytes{tenant=\"acme\"} 7"));
         assert!(out.contains("walshadow_tenant_rows_emitted_total{tenant=\"acme\"} 3"));
         assert!(out.contains("phase=\"detached\""));
+        assert!(out.contains("walshadow_tenant_detach_reason{tenant=\"globex\",reason=\"lag\"} 1"));
+        assert!(
+            out.contains("walshadow_tenant_detach_reason{tenant=\"globex\",reason=\"stall\"} 0")
+        );
+        assert!(out.contains("walshadow_tenant_detach_reason{tenant=\"acme\",reason=\"lag\"} 0"));
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"stall\"} 1")
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"lag\"} 2")
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"error\"} 3")
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"open\"} 4")
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"attach\"} 5")
+        );
     }
 }

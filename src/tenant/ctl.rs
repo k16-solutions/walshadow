@@ -21,7 +21,8 @@ use toml::{Table, Value};
 
 use crate::control::{SharedCtx, ok, ok_toml};
 use crate::tenant::{
-    Registry, TenantDecl, TenantsConfig, decls_from_rows, registry_ddl, validate_id,
+    Registry, TenantDecl, TenantsConfig, decls_from_rows, format_utc_secs, registry_ddl,
+    validate_id,
 };
 
 /// Fragment the config registry keeps for tenant `id`
@@ -97,6 +98,20 @@ async fn list(ctx: &SharedCtx) -> Result<String> {
                         .into(),
                 );
                 row.insert("rows_emitted".into(), (t.rows_emitted as i64).into());
+                if t.phase == "detached" {
+                    if let Some(reason) = t.detach_reason {
+                        row.insert("detach_reason".into(), reason.label().into());
+                    }
+                    if let Some(detail) = &t.detach_detail {
+                        row.insert("detach_detail".into(), detail.clone().into());
+                    }
+                    if let Some(at) = t.detached_at {
+                        row.insert("detached_at".into(), format_utc_secs(at).into());
+                    }
+                    if let Some(at) = t.next_retry_at {
+                        row.insert("next_retry_at".into(), format_utc_secs(at).into());
+                    }
+                }
             }
             None => {
                 row.insert("phase".into(), "pending".into());
@@ -238,6 +253,9 @@ async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<String> {
             mirror_registry(&ctx.ch_config, &root, &schema).await?;
         }
     }
+    if next.desired == crate::tenant::Desired::Active {
+        ctx.reloader.request_tenant_attach(&id);
+    }
     ctx.reloader.reload().await?;
     Ok(ok())
 }
@@ -334,4 +352,144 @@ fn single_tenant(body: &Table) -> Result<(String, Table)> {
         .as_table()
         .with_context(|| format!("[tenant.{id}] must be a table"))?;
     Ok((id.clone(), t.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::sync::Mutex;
+
+    use super::*;
+    use crate::control::{DEFAULT_FRAGMENT, Reloader, fragment_path};
+    use crate::metrics::{MetricsRegistry, TenantMetrics};
+    use crate::tenant::DetachReason;
+
+    async fn ctx_with_config(dir: &Path, config: &str) -> SharedCtx {
+        let ch_config = dir.join("ch-config.toml");
+        tokio::fs::write(&ch_config, config).await.unwrap();
+        SharedCtx {
+            fragment: fragment_path(&ch_config, DEFAULT_FRAGMENT).unwrap(),
+            ch_config,
+            cli_base: Table::new(),
+            metrics: MetricsRegistry::new(),
+            reloader: Arc::new(Reloader::default()),
+            frag_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    #[tokio::test]
+    async fn list_includes_detach_reason_time_and_next_retry_for_every_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = String::from("[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\n");
+        let mut live = Vec::new();
+        for (i, reason) in DetachReason::ALL.into_iter().enumerate() {
+            let id = format!("t_{}", reason.label());
+            cfg.push_str(&format!(
+                "[tenant.{id}]\ndbname = '{id}_db'\n[tenant.{id}.ch]\nhost = 'ch'\ndatabase = '{id}'\n"
+            ));
+            let mut evictions = [0; DetachReason::EVICTION_COUNT];
+            if let Some(idx) = reason.eviction_index() {
+                evictions[idx] = 1;
+            }
+            live.push(TenantMetrics {
+                id,
+                dbname: format!("t_{}_db", reason.label()),
+                phase: "detached",
+                detach_reason: Some(reason),
+                detach_detail: Some(format!("cause {}", reason.label())),
+                detached_at: Some(1_700_000_000 + i as u64),
+                next_retry_at: reason.is_eviction().then_some(1_700_000_060 + i as u64),
+                evictions,
+                ..Default::default()
+            });
+        }
+        cfg.push_str(
+            "[tenant.healthy]\ndbname = 'healthy_db'\n[tenant.healthy.ch]\nhost = 'ch'\ndatabase = 'healthy'\n",
+        );
+        live.push(TenantMetrics {
+            id: "healthy".into(),
+            dbname: "healthy_db".into(),
+            phase: "active",
+            ack_lsn: 0x10,
+            ..Default::default()
+        });
+
+        let ctx = ctx_with_config(dir.path(), &cfg).await;
+        ctx.metrics.update(|s| s.tenants = live).await;
+
+        let reply = ctx.tenants().await.unwrap();
+        let payload = reply.strip_prefix("OK\n").unwrap();
+        let parsed: Table = payload.parse().unwrap();
+        let rows = parsed["tenants"].as_array().unwrap();
+        for (i, reason) in DetachReason::ALL.into_iter().enumerate() {
+            let id = format!("t_{}", reason.label());
+            let row = rows
+                .iter()
+                .filter_map(Value::as_table)
+                .find(|t| t["id"].as_str() == Some(id.as_str()))
+                .unwrap();
+            assert_eq!(row["phase"].as_str(), Some("detached"));
+            assert_eq!(row["detach_reason"].as_str(), Some(reason.label()));
+            assert_eq!(
+                row["detach_detail"].as_str(),
+                Some(format!("cause {}", reason.label()).as_str())
+            );
+            assert_eq!(
+                row["detached_at"].as_str(),
+                Some(format_utc_secs(1_700_000_000 + i as u64).as_str())
+            );
+            assert_eq!(
+                row.get("next_retry_at").and_then(Value::as_str),
+                reason
+                    .is_eviction()
+                    .then(|| format_utc_secs(1_700_000_060 + i as u64))
+                    .as_deref()
+            );
+        }
+        let healthy = rows
+            .iter()
+            .filter_map(Value::as_table)
+            .find(|t| t["id"].as_str() == Some("healthy"))
+            .unwrap();
+        assert!(healthy.get("detach_reason").is_none());
+        assert!(healthy.get("detached_at").is_none());
+
+        let rendered = crate::ops::ctl::render("tenants", payload);
+        for reason in DetachReason::ALL {
+            assert!(
+                rendered.contains(&format!("{}: cause {}", reason.label(), reason.label())),
+                "{rendered}"
+            );
+        }
+        assert!(rendered.contains("2023-11-14T22:13:20Z"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn tenant_state_attach_signals_force_attach_and_detach_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_with_config(
+            dir.path(),
+            "[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\n\
+             [tenant.acme]\ndbname = 'acme_db'\n[tenant.acme.ch]\nhost = 'ch'\ndatabase = 'acme'\n",
+        )
+        .await;
+
+        let mut detach_body = Table::new();
+        detach_body.insert("id".into(), "acme".into());
+        detach_body.insert("state".into(), "detached".into());
+        ctx.tenant_state(&detach_body).await.unwrap();
+        assert!(ctx.reloader.take_reconcile());
+        assert!(ctx.reloader.take_tenant_attaches().is_empty());
+
+        let mut attach_body = Table::new();
+        attach_body.insert("id".into(), "acme".into());
+        attach_body.insert("state".into(), "active".into());
+        ctx.tenant_state(&attach_body).await.unwrap();
+        assert!(ctx.reloader.take_reconcile());
+        assert_eq!(
+            ctx.reloader.take_tenant_attaches(),
+            std::collections::BTreeSet::from(["acme".to_string()])
+        );
+    }
 }

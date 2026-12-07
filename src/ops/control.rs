@@ -38,6 +38,7 @@ pub struct Reloader {
     resolvers: Mutex<Vec<Arc<crate::config::ConfigResolver>>>,
     tenants: Mutex<std::collections::BTreeMap<String, Arc<crate::config::ConfigResolver>>>,
     reconcile: std::sync::atomic::AtomicBool,
+    force_attach: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Reloader {
@@ -79,6 +80,17 @@ impl Reloader {
     pub fn take_reconcile(&self) -> bool {
         self.reconcile
             .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn request_tenant_attach(&self, id: &str) {
+        self.force_attach
+            .lock()
+            .expect("force_attach lock")
+            .insert(id.to_string());
+    }
+
+    pub fn take_tenant_attaches(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut *self.force_attach.lock().expect("force_attach lock"))
     }
 
     /// Live reconfigure: re-read the merged config + republish. No restart.

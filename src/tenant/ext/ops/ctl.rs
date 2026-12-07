@@ -106,7 +106,7 @@ impl TenantCommand {
 
 pub(super) fn render_tenants(root: &Table) -> Option<String> {
     let rows = root.get("tenants")?.as_array()?;
-    let cells: Vec<[String; 6]> = rows
+    let cells: Vec<[String; 8]> = rows
         .iter()
         .filter_map(Value::as_table)
         .map(|t| {
@@ -115,6 +115,17 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
                     .and_then(Value::as_integer)
                     .map_or(String::new(), |n| n.to_string())
             };
+            let reason = match (
+                t.get("detach_reason").and_then(Value::as_str),
+                t.get("detach_detail").and_then(Value::as_str),
+            ) {
+                (Some(class), Some(detail)) if !detail.is_empty() => {
+                    format!("{class}: {}", detail.replace(['\r', '\n'], " "))
+                }
+                (Some(class), _) => class.to_string(),
+                (None, Some(detail)) => detail.replace(['\r', '\n'], " "),
+                (None, None) => String::new(),
+            };
             [
                 str_of(t, "id"),
                 str_of(t, "dbname"),
@@ -122,6 +133,8 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
                 str_of(t, "phase"),
                 num("lag_bytes"),
                 str_of(t, "ack_lsn"),
+                str_of(t, "detached_at"),
+                reason,
             ]
         })
         .collect();
@@ -132,6 +145,8 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
         "PHASE",
         "LAG_BYTES",
         "ACK_LSN",
+        "DETACHED_AT",
+        "REASON",
     ];
     let mut widths = header.map(str::len);
     for row in &cells {
@@ -139,7 +154,7 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
             *w = (*w).max(c.len());
         }
     }
-    let line = |cols: [&str; 6]| {
+    let line = |cols: [&str; 8]| {
         cols.iter()
             .zip(widths)
             .map(|(c, w)| format!("{c:<w$}"))
@@ -153,4 +168,34 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
         out.push(line(row.each_ref().map(String::as_str)));
     }
     Some(out.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_tenants_shows_detach_time_and_reason_variants() {
+        let payload = "\
+            [[tenants]]\n\
+            id = 'a'\ndbname = 'a_db'\ndesired = 'active'\nphase = 'active'\nlag_bytes = 0\nack_lsn = '0/10'\n\
+            [[tenants]]\n\
+            id = 'b'\ndbname = 'b_db'\ndesired = 'active'\nphase = 'detached'\nlag_bytes = 0\nack_lsn = '0/0'\n\
+            detach_reason = 'lag'\ndetach_detail = \"line1\\nline2\"\ndetached_at = '2023-11-14T22:13:20Z'\n\
+            [[tenants]]\n\
+            id = 'c'\ndbname = 'c_db'\ndesired = 'detached'\nphase = 'detached'\nlag_bytes = 0\nack_lsn = '0/0'\n\
+            detach_reason = 'operator'\n\
+            [[tenants]]\n\
+            id = 'd'\ndbname = 'd_db'\ndesired = 'active'\nphase = 'detached'\nlag_bytes = 0\nack_lsn = '0/0'\n\
+            detach_detail = 'legacy detail'\n";
+        let out = render("tenants", payload);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5, "{out}");
+        assert!(lines[0].contains("DETACHED_AT") && lines[0].contains("REASON"));
+        assert!(lines[1].ends_with("0/10"), "{}", lines[1]);
+        assert!(lines[2].contains("2023-11-14T22:13:20Z"), "{}", lines[2]);
+        assert!(lines[2].ends_with("lag: line1 line2"), "{}", lines[2]);
+        assert!(lines[3].ends_with("operator"), "{}", lines[3]);
+        assert!(lines[4].ends_with("legacy detail"), "{}", lines[4]);
+    }
 }
