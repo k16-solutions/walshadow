@@ -69,6 +69,7 @@ pub struct SnowflakeHttp {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct KeyFileStamp {
+    dev: u64,
     mtime: i64,
     mtime_nsec: i64,
     ino: u64,
@@ -79,6 +80,7 @@ impl KeyFileStamp {
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         Self {
+            dev: meta.dev(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
             ino: meta.ino(),
@@ -696,9 +698,9 @@ impl SnowflakeHttp {
 
     /// Ingest host and scoped token, cached until near expiry or key change
     async fn ingest_credentials(&self) -> Result<(String, String)> {
+        let mut cached = self.cache.ingest.lock().await;
         let config = self.cfg();
         let (auth_token, _) = self.token().await?;
-        let mut cached = self.cache.ingest.lock().await;
         if let Some(entry) = cached.as_ref()
             && entry.minted.elapsed() < CREDENTIAL_LIFETIME
             && std::sync::Arc::ptr_eq(&entry.config, &config)
@@ -1061,16 +1063,12 @@ fn parse_rsa_key_and_fingerprint(pem_bytes: &[u8]) -> Result<(EncodingKey, Strin
 
 async fn http_status_error(response: reqwest::Response, label: Option<&str>) -> HttpStatusError {
     let status = response.status();
-    let body = if status == StatusCode::UNAUTHORIZED {
-        Value::Null
-    } else {
-        response
-            .bytes()
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .unwrap_or(Value::Null)
-    };
+    let body = response
+        .bytes()
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or(Value::Null);
     let code = body.get("code").and_then(Value::as_str).map(str::to_owned);
     let message = label.map_or_else(
         || format!("Snowflake HTTP {status}: {}", safe_error(&body)),

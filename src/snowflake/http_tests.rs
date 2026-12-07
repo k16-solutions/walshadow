@@ -1051,7 +1051,10 @@ async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() {
     seed_stale_credentials(&client, &key_path).await;
     client.execute_sql_once("SELECT 2").await.unwrap();
 
-    assert!(client.execute_sql_once("SELECT 3").await.is_err());
+    let err = client.execute_sql_once("SELECT 3").await.unwrap_err();
+    let status_err = err.downcast_ref::<HttpStatusError>().unwrap();
+    assert_eq!(status_err.status, StatusCode::BAD_REQUEST);
+    assert_eq!(status_err.code.as_deref(), Some("3901440"));
 
     let requests = task.await.unwrap();
     assert_eq!(requests.len(), 5);
@@ -1118,7 +1121,12 @@ async fn sql_persistent_401_retries_once_and_fails() {
     ])
     .await;
     let client = jwt_client(url, key_path, None);
-    assert!(client.execute_sql_once("SELECT 1").await.is_err());
+    let err = client
+        .execute_sql_once("SELECT 1")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("HTTP 401 Unauthorized: 390144"), "{err}");
     assert!(client.execute_sql_once("SELECT 2").await.is_err());
     assert_eq!(task.await.unwrap().len(), 5);
 }
@@ -1349,4 +1357,163 @@ async fn scoped_token_jwt_error_retries_with_fresh_jwt_and_stops_on_persistent_f
         format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
     );
     assert_eq!(bearer_token(&requests[3]), "fresh-scoped");
+}
+
+#[tokio::test]
+async fn queued_ingest_observes_key_rotation_after_in_flight_exchange() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key.p8");
+    std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (at_exchange_tx, at_exchange_rx) = tokio::sync::oneshot::channel();
+    let (release_exchange_tx, release_exchange_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut at_exchange_tx = Some(at_exchange_tx);
+        let mut release_exchange_rx = Some(release_exchange_rx);
+        let mut oauth_calls = 0usize;
+        let mut requests = Vec::new();
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            let body = if req.starts_with("GET /v2/streaming/hostname") {
+                "127.0.0.1"
+            } else if req.starts_with("POST /oauth/token") {
+                oauth_calls += 1;
+                if oauth_calls == 1 {
+                    at_exchange_tx.take().unwrap().send(()).unwrap();
+                    release_exchange_rx.take().unwrap().await.unwrap();
+                    "scoped-from-key-1"
+                } else {
+                    "scoped-from-key-2"
+                }
+            } else {
+                CHANNEL_STATUS_OK
+            };
+            requests.push(req);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+
+    let client = jwt_client(url, key_path.clone(), None);
+    let channel = test_channel();
+    let first = tokio::spawn({
+        let client = client.clone();
+        let channel = channel.clone();
+        async move { client.channel_status(&channel).await }
+    });
+    at_exchange_rx.await.unwrap();
+
+    let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
+    let second = tokio::spawn({
+        let client = client.clone();
+        let channel = channel.clone();
+        async move {
+            second_started_tx.send(()).unwrap();
+            client.channel_status(&channel).await
+        }
+    });
+    second_started_rx.await.unwrap();
+    tokio::task::yield_now().await;
+
+    let staged = dir.path().join("key.p8.next");
+    std::fs::write(&staged, KEY_2_PKCS8).unwrap();
+    std::fs::rename(&staged, &key_path).unwrap();
+    release_exchange_tx.send(()).unwrap();
+
+    let (first_res, second_res) = tokio::join!(first, second);
+    first_res.unwrap().unwrap();
+    second_res.unwrap().unwrap();
+
+    let requests = task.await.unwrap();
+    let host_reqs: Vec<&String> = requests
+        .iter()
+        .filter(|req| req.starts_with("GET /v2/streaming/hostname"))
+        .collect();
+    let oauth_reqs: Vec<&String> = requests
+        .iter()
+        .filter(|req| req.starts_with("POST /oauth/token"))
+        .collect();
+    let mut status_tokens: Vec<String> = requests
+        .iter()
+        .filter(|req| req.starts_with("POST /v2/streaming/databases/"))
+        .map(|req| bearer_token(req))
+        .collect();
+    status_tokens.sort();
+
+    assert_eq!(host_reqs.len(), 2);
+    assert_eq!(oauth_reqs.len(), 2);
+    assert_eq!(
+        verify_jwt(&bearer_token(host_reqs[0]), KEY_1_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
+    );
+    assert_eq!(
+        verify_jwt(&bearer_token(host_reqs[1]), KEY_2_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_2_FP}")
+    );
+    assert_eq!(
+        verify_jwt(&bearer_token(oauth_reqs[0]), KEY_1_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
+    );
+    assert_eq!(
+        verify_jwt(&bearer_token(oauth_reqs[1]), KEY_2_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_2_FP}")
+    );
+    assert_eq!(
+        status_tokens,
+        vec!["scoped-from-key-1", "scoped-from-key-2"]
+    );
+}
+
+#[tokio::test]
+async fn oauth_token_file_rewrite_re_exchanges_ingest_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token");
+    std::fs::write(&token_path, "oauth-one\n").unwrap();
+
+    let (url, task) = server(vec![
+        (200, "127.0.0.1"),
+        (200, "scoped-one"),
+        (200, CHANNEL_STATUS_OK),
+        (200, "127.0.0.1"),
+        (200, "scoped-two"),
+        (200, CHANNEL_STATUS_OK),
+    ])
+    .await;
+    let client = SnowflakeHttp::for_test(HttpConfig {
+        account_url: url,
+        auth: AuthConfig::OAuthTokenFile {
+            path: token_path.clone(),
+        },
+        user_agent: "walshadow/test".into(),
+        database: Some("DB".into()),
+        schema: Some("PUBLIC".into()),
+        warehouse: Some("WH".into()),
+        role: None,
+        statement_timeout: std::time::Duration::from_secs(60),
+        sql_async: false,
+    })
+    .unwrap();
+    let channel = test_channel();
+
+    client.channel_status(&channel).await.unwrap();
+    let staged = dir.path().join("token.next");
+    std::fs::write(&staged, "oauth-two\n").unwrap();
+    std::fs::rename(&staged, &token_path).unwrap();
+    client.channel_status(&channel).await.unwrap();
+
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(bearer_token(&requests[0]), "oauth-one");
+    assert_eq!(bearer_token(&requests[1]), "oauth-one");
+    assert_eq!(bearer_token(&requests[2]), "scoped-one");
+    assert_eq!(bearer_token(&requests[3]), "oauth-two");
+    assert_eq!(bearer_token(&requests[4]), "oauth-two");
+    assert_eq!(bearer_token(&requests[5]), "scoped-two");
 }

@@ -111,6 +111,8 @@ Keep Snowflake credentials out of TOML. Choose one of:
 
 - `method = "oauth"` with `token_file` pointing to a file atomically replaced
   by an external OAuth refresh process. The transport reads it for each request.
+  When the file contents change, streaming ingest re-discovers the ingest host
+  and exchanges a new scoped token.
 - `method = "jwt"` with `account` and `private_key_file` (an unencrypted PKCS#8
   or PKCS#1 RSA PEM key readable only by the daemon). The transport derives the
   `SHA256:` public-key fingerprint from the key and signs a short-lived JWT,
