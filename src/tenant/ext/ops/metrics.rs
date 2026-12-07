@@ -18,7 +18,7 @@ pub struct TenantMetrics {
     pub xacts_active: u64,
     pub rows_emitted: u64,
     pub backfill_copy_rows: u64,
-    /// Highest acknowledged commit `xact_time` (PG epoch µs); `None` until a timed commit is acknowledged
+    /// Highest acknowledged commit `xact_time` (PG epoch µs); `None` until a commit is acknowledged
     pub ack_commit_ts: Option<i64>,
     pub replication_latency: HistogramSnapshot,
 }
@@ -88,7 +88,7 @@ pub(super) fn encode_tenants(
     gauge_series(
         enc,
         "walshadow_tenant_ack_commit_timestamp_seconds",
-        "Highest source commit time in Unix seconds acknowledged by the tenant (high-water mark). Holds its value while the tenant is idle; absent until a timed commit is acknowledged, and restarting the daemon clears it until the next timed commit is acknowledged.",
+        "Highest source commit time in Unix seconds acknowledged by the tenant (high-water mark). Holds its value while the tenant is idle; absent until a commit is acknowledged, and restarting the daemon clears it until the next commit is acknowledged.",
         "tenant",
         tenants.iter().filter_map(|t| {
             t.ack_commit_ts

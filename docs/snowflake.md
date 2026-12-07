@@ -220,7 +220,9 @@ In the single-database Snowflake layout, `walshadow_replication_latency_seconds`
 and `walshadow_commit_timestamp_seconds{at="ack"}` measure commit-to-acknowledgment
 latency and freshness as on ClickHouse. With `ack_after = "outbox"`, acknowledgment
 happens on local outbox fsync, so those metrics measure commit to outbox durability
-rather than commit to Snowflake apply and stay fresh during a Snowflake outage.
+rather than commit to Snowflake apply; they can keep advancing during a Snowflake
+outage while the outbox accepts batches, and acknowledgments stall once the outbox
+reaches `state.max_bytes`.
 
 Snowflake plans each committed transaction in memory before it ships. Its WAL
 records and resolved TOAST values must fit the memory budget's admission share:

@@ -1664,6 +1664,7 @@ pub(crate) async fn metrics_view(
             let safe = b.resume_safe_lsn(t.emitter_ack.get()).get();
             (b.stats().xacts_active, safe)
         };
+        let ack_commit_ts = t.ack_probe.borrow().ack_commit_ts;
         let (rows_emitted, backfill_copy_rows, replication_latency) = t
             .emitter_stats
             .as_ref()
@@ -1674,7 +1675,6 @@ pub(crate) async fn metrics_view(
                     s.replication_latency.snapshot(1e6),
                 )
             });
-        let ack_commit_ts = t.ack_probe.borrow().ack_commit_ts;
         let queue_depth = router
             .tenants()
             .iter()

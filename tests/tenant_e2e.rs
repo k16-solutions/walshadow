@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use walshadow::shadow::{Shadow, ShadowConfig};
@@ -77,7 +77,8 @@ impl Harness {
             let c = connect(h_source, db).await?;
             c.batch_execute(&format!(
                 "CREATE SCHEMA app;\n\
-                 CREATE TABLE app.orders (id bigint PRIMARY KEY, note text NOT NULL);\n\
+                 CREATE TABLE app.orders (id bigint PRIMARY KEY, note text NOT NULL) \
+                 WITH (autovacuum_enabled = false);\n\
                  INSERT INTO app.orders SELECT g, '{db}-seed-' || g FROM generate_series(1, 50) g;\n"
             ))
             .await?;
@@ -449,6 +450,10 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     // Live changes stay in their own tenant
     let a = connect(&h.source, "app_a").await.unwrap();
     let b = connect(&h.source, "app_b").await.unwrap();
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     a.batch_execute(
         "INSERT INTO app.orders SELECT g, 'app_a-live-' || g FROM generate_series(51, 80) g;\n\
          DELETE FROM app.orders WHERE id <= 10;\n",
@@ -508,23 +513,35 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
                     "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
                 )
                 .is_some()
+                    && fx::parse_metric(
+                        m,
+                        "walshadow_tenant_replication_latency_seconds_count{tenant=\"a\"}",
+                    )
+                    .is_some_and(|n| n > 0)
             },
-            "tenant a ack_commit_timestamp_seconds",
+            "tenant a ack_commit_timestamp_seconds and replication_latency_seconds_count",
             t,
         )
         .await
         .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     assert!(
         metrics.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1"),
         "{metrics}"
     );
+    let ts = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
+    )
+    .unwrap();
     assert!(
-        fx::parse_metric(
-            &metrics,
-            "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
-        )
-        .is_some_and(|ts| ts > 0),
-        "{metrics}"
+        (before - 1..=now + 1).contains(&ts),
+        "ts={ts} outside {}..={}\n{metrics}",
+        before - 1,
+        now + 1
     );
     assert!(
         fx::parse_metric(
