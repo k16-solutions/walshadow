@@ -23,9 +23,8 @@ Keep existing commit hold and durable descriptor promotion
 ## Required constraints
 
 Negotiate capability, PostgreSQL major, protocol, and custom ID before rewriting
-Never send custom records to an unprepared shadow. External shadows require
-explicit opt-in. Preserve record length, body, alignment, and following LSNs,
-and recompute CRC
+Send custom records only to a managed shadow that confirmed support. Preserve
+record length, body, alignment, and following LSNs. Recompute CRC
 
 Keep original record classification recoverable when reading filtered archives
 A custom record without required provenance must not disappear as an unknown
@@ -35,13 +34,14 @@ An unarmed callback during crash or archive replay must return without waiting
 Active waits need bounded timeouts and cancellation on session loss. Stale
 sessions must never release or capture another boundary
 
-Do not publish successor decoder work before pending coverage or explicit
-degradation is installed. Resume floor cannot pass unresolved work. Bound armed
-records, ahead WAL, decoder queues, and archive staging independently
+Record the descriptors read at the boundary or the missed read for each
+affected table before publishing later records to the decoder. Keep the
+resume floor behind unresolved work. Bound armed records, ahead WAL,
+decoder queues, and archive staging independently.
 
 If negotiation or arming fails before rewrite, use existing byte hold. If
-failure happens after publication, preserve current rejection/degradation
-behavior without guessing catalog state or leaving startup stuck
+publication already happened and capture fails, record the missed read for
+each affected table and release the startup process.
 
 Retained custom WAL creates a module dependency across restarts, even after
 feature is disabled. Keep module preloaded until those records age out; add
@@ -78,34 +78,33 @@ record end plus matching shared slot before and after scan. Preserve completed
 replay-pointer checks for ordinary scans, another rmgr may be executing outside
 interpose. Validate behavior against each supported PostgreSQL major
 
-Use bounded capture lane: arm and publish bytes, await matching arrival, scan,
-assemble descriptor through existing assembler, install pending coverage or
-degradation, release callback, then publish successor decoder records. Promote
-pending entries durably at commit and discard on abort, no per-command fsync
-requirement. Timeout may release redo but cannot authorize a stale catalog scan
+Use a bounded capture lane. Arm and publish bytes, wait for matching
+arrival, scan the catalog, and reuse the existing descriptor assembler.
+Record the result, release the callback, then publish later decoder
+records. Defer building and syncing descriptor history to commit.
+Discard provisional reads and misses on abort. A timeout may release
+redo. Require a matching replay position for any catalog scan.
 
 Filtered archive may run ahead of pending capture only under descriptor recovery
-rules. When combined with [shadow TOAST](shadow_toast.md), archive publication
-also obeys reclamation gate. Include both gates in [wait-dependency audit](coordination.md)
+rules. Include archive publication in [wait-dependency audit](coordination.md)
 
 ## Implementation sequence
 
-1. Measure current holds; evaluate direct bridge replay-position reads as smaller
-   latency improvement while retaining successor-byte withholding
+1. Measure command-boundary hold frequency and cost.
 2. Prove protocol, shared ring, callback placement, timeout, and unarmed replay
    with synthetic records before filter can rewrite live traffic
 3. Add pre-wire arm, original-classification manifest, archive interpretation,
    and byte-hold fallback, disabled by default
 4. Add bounded capture lane and successor publication gate, preserving commit
    promotion and spill/restart floor
-5. Run cross-major fault matrix before opt-in rollout, compare hold cost and
-   degradation rate against current path
+5. Run cross-major fault matrix before opt-in rollout. Compare hold cost
+   and rate of missed reads against current path.
 
 ## Completion
 
-Measure boundary frequency and stall cost first. Prove callback placement with
-same-transaction DDL/DML and catalog reads. Inject daemon, worker, socket, and
-postmaster failure before and after arm, receipt, capture, and release
+Prove callback placement with same-transaction DDL/DML and catalog reads.
+Inject daemon, worker, socket, and postmaster failure before and after arm,
+receipt, capture, and release
 
 Test ring exhaustion, stale sessions, timeout, archive replay, missing module,
 and restart with retained custom records. Keep fallback available per boundary

@@ -1,7 +1,8 @@
 //! Direct base-backup source. Wraps wal-rus's
 //! `pg::replication::base_backup::run_base_backup` to drive walshadow's
-//! [`BackupSource`] trait. Tablespace symlinks ride inside the data-dir
-//! archive in PG protocol order, surfacing as `FileKind::Symlink`.
+//! [`BackupSource`] trait. `TABLESPACE_MAP` keeps tablespace symlinks out of
+//! the data-dir archive; each tablespace archive lands under
+//! `pg_tblspc/<oid>/`, matching the object-store layout.
 //!
 //! Single-pass: seed the page-walk
 //! [`CatalogMap`](crate::backfill::backup_page_walk::CatalogMap) from source PG
@@ -110,11 +111,18 @@ impl BackupSource for DirectSource {
                         oid = meta.oid,
                         "archive open",
                     );
+                    let tablespace;
+                    let target = if meta.is_data_dir() {
+                        &target
+                    } else {
+                        tablespace = target.for_tablespace(meta.oid);
+                        &tablespace
+                    };
                     // A leg that ends before the stop signal has failed; don't
                     // copy the rest of the cluster to learn that at the end
                     match leg.as_mut() {
                         Some(handle) => tokio::select! {
-                            res = drive_archive(body, &target) => res?,
+                            res = drive_archive(body, target) => res?,
                             res = handle => {
                                 let err = match res {
                                     Ok(Ok(_)) => anyhow::anyhow!("returned before the backup finished"),
@@ -124,7 +132,7 @@ impl BackupSource for DirectSource {
                                 return Err(err.context("DirectSource: backup-window WAL leg ended early"));
                             }
                         },
-                        None => drive_archive(body, &target).await?,
+                        None => drive_archive(body, target).await?,
                     }
                 }
                 BackupEvent::Finish(e) => {

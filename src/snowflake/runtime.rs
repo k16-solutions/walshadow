@@ -2,6 +2,7 @@
 //! verified, transactional current-state apply receipt exists in Snowflake.
 use super::{
     http::{ChannelRef, SnowflakeHttp},
+    slot::RuntimeSlot,
     sql::{TableSqlPlan, quote_ident, quote_qualified_ident},
     stage::{self, StageWriter},
     state::{DurableBatch, StateIdentity, StateStore},
@@ -21,6 +22,7 @@ use uuid::Uuid;
 mod lifecycle;
 mod merge_queue;
 mod pending;
+use merge_queue::SnapshotTarget;
 mod publication;
 mod schema_changes;
 
@@ -32,12 +34,6 @@ struct Payload {
     snapshot: Option<SnapshotTarget>,
     #[serde(default)]
     pending_generation: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SnapshotTarget {
-    operation_id: String,
-    generation_id: u64,
 }
 
 pub struct SnowflakeRuntime {
@@ -74,6 +70,21 @@ impl std::fmt::Debug for SnowflakeRuntime {
         f.debug_struct("SnowflakeRuntime")
             .field("source_identity", &self.source_identity)
             .finish_non_exhaustive()
+    }
+}
+
+impl RuntimeSlot {
+    pub fn of(runtime: Arc<SnowflakeRuntime>) -> Self {
+        Self(Some(runtime))
+    }
+
+    pub fn get(&self) -> Option<Arc<SnowflakeRuntime>> {
+        let runtime = self.0.clone()?;
+        Some(
+            runtime
+                .downcast()
+                .expect("only RuntimeSlot::of fills a slot"),
+        )
     }
 }
 

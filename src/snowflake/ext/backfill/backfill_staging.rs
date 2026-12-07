@@ -5,10 +5,10 @@
 use super::*;
 
 use crate::config::ResolvedConfig;
-use crate::emit::ch_emitter::EmitterConfig;
 use crate::emit::route::RouteSnapshot;
+use crate::emitter_config::EmitterConfig;
+use crate::mapping::InitialLoadMode;
 use crate::mapping::MappingSnapshot;
-use crate::runtime_config::InitialLoadMode;
 use crate::schema::RelDescriptor;
 use crate::snowflake::runtime::SnowflakeRuntime;
 use crate::snowflake::state::GenerationPhase;
@@ -169,8 +169,8 @@ pub async fn prepare_snowflake_with_kind(
 }
 
 impl StagingSession {
-    pub fn snowflake_runtime(&self) -> Option<&Arc<SnowflakeRuntime>> {
-        self.dest.base().snowflake.as_ref()
+    pub fn snowflake_runtime(&self) -> Option<Arc<SnowflakeRuntime>> {
+        self.dest.base().snowflake.get()
     }
 }
 
@@ -189,8 +189,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 1,
             rel_name: rel.clone(),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             replident: crate::schema::ReplIdent::Nothing,
             attributes: vec![],
         };

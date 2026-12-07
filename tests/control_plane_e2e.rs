@@ -934,6 +934,87 @@ async fn live_table_opt_in_auto_creates_on_reload() {
     }
 }
 
+/// A selection waiting for its table takes later edits to its row, and a
+/// reload resolves a table renamed into its name
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parked_opt_in_follows_reloads() {
+    if !gated() {
+        return;
+    }
+    let mut h = Harness::up(&fx::Ports::alloc())
+        .await
+        .expect("bring up harness");
+
+    let result = async {
+        let exists = |table: &str| {
+            h.ch_get(&format!("EXISTS TABLE demo.{table}"))
+                .unwrap_or_default()
+                == "1"
+        };
+        let tick = |email: &str| {
+            h.psql(&format!(
+                "UPDATE demo.users SET email = '{email}' WHERE id = 1"
+            ))
+        };
+        h.ctl_body(
+            &["apply"],
+            "[table.demo.later]\nreplicate = true\ntarget_table = \"first\"",
+        )?;
+        h.ctl(&["reload"])?;
+        tick("parked@x")?;
+        h.wait_ch(USER_EMAIL, "parked@x", Duration::from_secs(15))
+            .await?;
+        h.ctl_body(
+            &["apply"],
+            "[table.demo.later]\nreplicate = true\ntarget_table = \"second\"",
+        )?;
+        h.ctl(&["reload"])?;
+        tick("edited@x")?;
+        h.wait_ch(USER_EMAIL, "edited@x", Duration::from_secs(15))
+            .await?;
+        h.psql("CREATE TABLE demo.later (id bigint PRIMARY KEY)")?;
+        h.psql("INSERT INTO demo.later VALUES (1)")?;
+        h.wait_ch(
+            "SELECT count() FROM demo.second FINAL WHERE _is_deleted = 0",
+            "1",
+            Duration::from_secs(15),
+        )
+        .await
+        .context("edited row did not decide destination")?;
+        anyhow::ensure!(!exists("first"), "stale parked row created demo.first");
+
+        // Rename emits no schema event, so a later republish resolves it
+        h.ctl_body(
+            &["apply"],
+            "[table.demo.moved]\nreplicate = true\ninitial_load = \"copy\"",
+        )?;
+        h.ctl(&["reload"])?;
+        h.psql(
+            "CREATE TABLE demo.staging (id bigint PRIMARY KEY);\
+             INSERT INTO demo.staging VALUES (7);\
+             ALTER TABLE demo.staging RENAME TO moved",
+        )?;
+        h.ctl(&["reload"])?;
+        tick("reloaded@x")?;
+        h.wait_ch(
+            "SELECT count() FROM demo.demo_moved FINAL WHERE _is_deleted = 0 AND id = 7",
+            "1",
+            Duration::from_secs(20),
+        )
+        .await
+        .context("reload did not opt in renamed table with its rows")?;
+
+        anyhow::ensure!(h.alive(), "daemon exited");
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    let stderr = h.teardown();
+    if let Err(e) = result {
+        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
+    }
+}
+
 /// Rotating the ClickHouse password: the credential the inserter re-dials
 /// with has to come from live config, not from the one it booted on
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -989,10 +1070,15 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
             &["apply"],
             "[ch]\npassword = \"wrong\"\ncompression = \"lz4\"\nretry_max_attempts = 0\n",
         )?;
-        h.psql("UPDATE demo.users SET email = 'wrong@x' WHERE id = 1")?;
+        // A fresh row, since id 1's TOASTed name would fail the mirror fetch
+        // in the decoder before the inserter dials
+        h.psql("INSERT INTO demo.users VALUES (2, 'bob', 'wrong@x')")?;
         h.wait_log("Authentication failed", Duration::from_secs(30))
             .await
             .context("a rejected password never reached a re-dial")?;
+        h.wait_log("decode+insert pipeline failed", Duration::from_secs(30))
+            .await
+            .context("exhausted dial retries never stopped the daemon")?;
 
         Ok::<(), anyhow::Error>(())
     }
@@ -1253,18 +1339,8 @@ async fn resume_overrides_rebaseline_a_lost_descriptor_log() {
             "lost descriptor log not refused"
         );
 
-        // Pre-oid mirror name, which boot renames under the followed database
-        h.ch_get("CREATE TABLE demo.pg_toast_99999 (x UInt8) ENGINE = Memory")?;
         h.args.push("--ignore-cursor".into());
         h.restart(Duration::from_secs(60)).await?;
-        let renamed = h.ch_get(
-            "SELECT groupArray(name) FROM system.tables \
-             WHERE database = 'demo' AND name LIKE 'pg\\_toast\\_%'",
-        )?;
-        ensure!(
-            renamed == "['pg_toast_5_99999']",
-            "legacy mirror not renamed: {renamed}"
-        );
         h.psql("UPDATE demo.users SET email = 'after-rebaseline@x' WHERE id = 1")?;
         h.wait_ch(USER_EMAIL, "after-rebaseline@x", Duration::from_secs(15))
             .await?;
@@ -1775,12 +1851,12 @@ async fn pause_publishes_frozen_frontier_lsns() {
             "consumed {consumed:X} above received {received:X}",
         );
         assert_eq!(
-            h.metric("walshadow_pause_consumed_lsn")?,
+            h.metric("walshadow_position_lsn{at=\"pause_consumed\"}")?,
             consumed,
             "metric disagrees with ctl status",
         );
         assert_eq!(
-            h.metric("walshadow_pause_received_lsn")?,
+            h.metric("walshadow_position_lsn{at=\"pause_received\"}")?,
             received,
             "metric disagrees with ctl status",
         );
@@ -2459,7 +2535,7 @@ async fn restart_after_switchover_resumes_on_both_sides_of_the_fork() {
         .await
         .context("pump never crossed the fork")?;
         // Captured now: the counters are per-process, so a restart zeroes them
-        let switch_lsn = h.metric("walshadow_timeline_switch_lsn")?;
+        let switch_lsn = h.metric("walshadow_position_lsn{at=\"timeline_switch\"}")?;
         assert!(switch_lsn > 0, "crossing reported no fork LSN");
         // The shadow must be past the fork too, else the first restart is not
         // exercising the window
@@ -2504,7 +2580,7 @@ async fn restart_after_switchover_resumes_on_both_sides_of_the_fork() {
         // Survives the restart because it comes off the source's history chain,
         // not off a per-process counter
         assert_eq!(
-            h.metric("walshadow_timeline_switch_lsn")?,
+            h.metric("walshadow_position_lsn{at=\"timeline_switch\"}")?,
             switch_lsn,
             "fork LSN did not come back from the timeline history",
         );
@@ -3743,6 +3819,99 @@ async fn check_ddl_crash(point: Point, applied_columns: u64) {
     let stderr = h.teardown();
     if let Err(e) = result {
         panic!("{point:?}: {e:#}\n--- daemon stderr ---\n{stderr}");
+    }
+}
+
+/// Crash after main destination accepted an INSERT, before its tee did or
+/// its ack: restart replays rows to both, and `_lsn` dedup keeps each exact
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn insert_crash_between_destinations_before_ack() {
+    use std::os::unix::process::ExitStatusExt;
+    use walshadow::manifest::Manifest;
+
+    if !gated() {
+        return;
+    }
+    let mut h = Harness::up(&fx::Ports::alloc())
+        .await
+        .expect("bring up harness");
+    let result = async {
+        h.wait_ready(Duration::from_secs(60)).await?;
+        h.ctl_body(
+            &["apply"],
+            "[table.demo.crash_t]\nreplicate = true\ntee = [{ table = \"crash_copy\" }]",
+        )?;
+        h.ctl(&["reload"])?;
+        h.psql(
+            "CREATE TABLE demo.crash_t (id bigint PRIMARY KEY, v text); \
+             INSERT INTO demo.crash_t VALUES (1, 'before')",
+        )?;
+        let rows =
+            |table: &str| format!("SELECT id, v FROM demo.{table} FINAL ORDER BY id FORMAT TSV");
+        for table in ["demo_crash_t", "crash_copy"] {
+            h.wait_ch(&rows(table), "1\tbefore", Duration::from_secs(60))
+                .await?;
+        }
+        let arm = h.stderr_path.with_extension("arm");
+        fs::write(&arm, format!("{:?}", Point::AfterInsert))?;
+        // Catalog change arms capture; next INSERT after it crashes
+        h.psql("ALTER TABLE demo.crash_t ADD COLUMN a bigint")?;
+        h.psql("INSERT INTO demo.crash_t VALUES (2, 'after', 8)")?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while h.alive() {
+            ensure!(Instant::now() < deadline, "crash point never fired");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let status = h.child.take().context("daemon missing")?.wait()?;
+        ensure!(
+            status.signal() == Some(libc::SIGKILL),
+            "unexpected exit: {status}"
+        );
+        let landed = |h: &Harness, table: &str| -> Result<String> {
+            h.ch_get(&format!("SELECT count() FROM demo.{table} WHERE id = 2"))
+        };
+        ensure!(
+            landed(&h, "demo_crash_t")? == "1",
+            "main INSERT did not land"
+        );
+        ensure!(
+            landed(&h, "crash_copy")? == "0",
+            "tee INSERT ran before crash"
+        );
+        let spill = h.tmp.path().join("spill");
+        let manifest: Manifest = toml::from_str(&fs::read_to_string(spill.join("manifest.toml"))?)?;
+        let landed_lsn: u64 = h
+            .ch_get("SELECT max(_lsn) FROM demo.demo_crash_t WHERE id = 2")?
+            .parse()?;
+        ensure!(
+            manifest.lsn.emitter_ack.get() < landed_lsn,
+            "ack reached manifest before crash"
+        );
+        // Merges would collapse replayed duplicate
+        for table in ["demo_crash_t", "crash_copy"] {
+            h.ch_get(&format!("SYSTEM STOP MERGES demo.{table}"))?;
+        }
+        fs::remove_file(arm)?;
+        h.start_daemon(Duration::from_secs(120)).await?;
+        h.psql("INSERT INTO demo.crash_t VALUES (3, 'live', 9)")?;
+        for table in ["demo_crash_t", "crash_copy"] {
+            h.wait_ch(
+                &format!("SELECT id, v, a FROM demo.{table} FINAL ORDER BY id FORMAT TSV"),
+                "1\tbefore\t\\N\n2\tafter\t8\n3\tlive\t9",
+                Duration::from_secs(60),
+            )
+            .await?;
+        }
+        ensure!(
+            (landed(&h, "demo_crash_t")?, landed(&h, "crash_copy")?) == ("2".into(), "1".into()),
+            "restart did not replay unacknowledged INSERT to every destination"
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    let stderr = h.teardown();
+    if let Err(e) = result {
+        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
     }
 }
 

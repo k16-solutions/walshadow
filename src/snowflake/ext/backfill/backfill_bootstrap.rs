@@ -7,7 +7,7 @@ use super::*;
 use crate::backfill::backfill_staging::{self, SnowflakeSnapshotPlan, SnowflakeSnapshotRel};
 use crate::backfill::backfill_types::BackupRequest;
 use crate::config::ResolvedConfig;
-use crate::emit::ch_emitter::EmitterConfig;
+use crate::emitter_config::EmitterConfig;
 use crate::mapping::MappingHandle;
 use crate::snowflake::runtime::SnowflakeRuntime;
 use crate::snowflake::state::GenerationPhase;
@@ -33,7 +33,7 @@ pub async fn prepare_greenfield_snapshots(
     let reqs: Vec<BackupRequest> = catalog
         .descriptors()
         .filter(|desc| {
-            !catalog.is_toast(desc.rfn.db_node, desc.rfn.rel_node)
+            !catalog.is_toast(desc.rfn)
                 && routes.contains_key(&desc.rel_name)
                 && !skip_initial.contains(&desc.rel_name)
         })

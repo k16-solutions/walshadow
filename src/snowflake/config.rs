@@ -173,7 +173,7 @@ fn statement_timeout() -> u64 {
 /// connection. ClickHouse-only routing (explicit column mappings, named
 /// instances, tees, partition `route`) has no Snowflake meaning, so refuse it
 /// rather than ignore it. Partitions replicate each to its own table
-pub fn check_snowflake_routing(cfg: &crate::ch_emitter::EmitterConfig) -> Result<()> {
+pub fn check_snowflake_routing(cfg: &crate::emitter_config::EmitterConfig) -> Result<()> {
     ensure!(
         cfg.column_entries.is_empty() && cfg.tables.is_empty(),
         "Snowflake explicit column mappings are not supported; use source-shaped tables"
@@ -181,6 +181,11 @@ pub fn check_snowflake_routing(cfg: &crate::ch_emitter::EmitterConfig) -> Result
     ensure!(
         cfg.instances.is_empty(),
         "`[ch.instances]` needs a ClickHouse destination"
+    );
+    ensure!(
+        !cfg.toast.uses_local(),
+        "`[toast]` local store needs a ClickHouse destination; Snowflake keeps TOAST \
+         history in its state directory"
     );
     for (rel, _, rule) in &cfg.table_entries {
         ensure!(

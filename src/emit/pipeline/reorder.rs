@@ -18,6 +18,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use walrus::pg::walparser::RmId;
@@ -27,13 +28,12 @@ use crate::backfill::visibility_pending::{self, SharedPendingLedger};
 use crate::catalog::pending::PendingCatalog;
 #[cfg(feature = "test-support")]
 use crate::crash_test;
-use crate::decode::heap_decoder::{DecodedHeap, DescribedHeap, Predecoded};
 use crate::decode::visibility::{PgXactView, SealedPatch, read_pg_xact};
 use crate::emit::ch_ddl::{DdlApplicator, Stamp};
-use crate::emit::ch_emitter::EmitterStats;
+use crate::emit::stats::EmitterStats;
 use crate::record::{Record, RecordSink, SinkError};
 use crate::schema::{RelDescriptor, RelName, SchemaEvent, TableKey};
-use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::{HashMap, HashSet, HashSetExt};
 use tracing::Instrument;
 
 use crate::decode::wal_xact::{
@@ -48,19 +48,30 @@ use crate::xact::xact_buffer::{
 use crate::backfill::opt_in::Backfiller;
 use crate::config::{ConfigResolver, ResolvedConfig};
 use crate::emit::pipeline::ack::{AckHandle, BufferedRowSender, Publish, SeqAlloc};
-use crate::emit::pipeline::batcher::{BatcherMsg, RowChunk};
-use crate::emit::pipeline::decode;
-use crate::emit::pipeline::plan_spool::{PlanItem, PlanPath, PlanTable, PlannedHeap, SealedPlan};
+use crate::emit::pipeline::batcher::{BatcherMsg, PlacedSegment};
+use crate::emit::pipeline::encode::{self, Encoders, PendingSegment};
+use crate::emit::pipeline::fatal::Fatal;
+use crate::emit::pipeline::plan_spool::{
+    EncoderCache, PlanItem, PlanPath, SealedPlan, Segment, SegmentBody,
+};
 use crate::emit::pipeline::planner::{PlanRouteView, Planner, drain_reason};
-use crate::emit::pipeline::{DbDdl, Fatal};
-use crate::emit::route::{RouteSnapshot, RowPolicy, route_via};
-use crate::mapping::{MappingSnapshot, TableMapping};
+use crate::emit::route::{RouteSnapshot, route_via};
+use crate::mapping::{MappingSnapshot, RowPolicy, TableMapping};
 use crate::pos::{Floor, Monotone, Pos};
 use crate::runtime_config::{ConfigEvent, TableRow};
 use crate::source_db::{SourceDb, SourceDbs};
 use crate::toast::ToastResolver;
 use crate::toast::toast_retire::{RetireEntry, RetireLedger};
 use tokio_postgres::types::Oid;
+
+/// CH-side wiring of one database applying DDL
+pub struct DbDdl {
+    pub applicator: DdlApplicator,
+    /// COPY or backup-sourced backfill of `initial_load` opt-ins
+    pub backfiller: Arc<dyn Backfiller>,
+    /// Live config the opt-in diff and route freeze read
+    pub resolver: Arc<ConfigResolver>,
+}
 
 /// One followed database's state. Every transaction writes one database, so
 /// a commit selects one of these and keeps it for the whole drain
@@ -77,115 +88,78 @@ struct ChScope {
     resolver: Arc<ConfigResolver>,
     /// Live-reload receiver; see [`ReorderSink::maybe_apply_reload`]
     reload_rx: watch::Receiver<Arc<ResolvedConfig>>,
+    /// Includes opt-ins parked until their `CREATE TABLE` arrives
     applied_opt_ins: HashSet<RelName>,
-    /// Opt-ins whose descriptor the shadow catalog can't resolve yet — a table
-    /// created just before `ctl tables select` races the CREATE's replay into
-    /// the shadow. Retried each commit until it resolves, then created +
-    /// backfilled (moves to `applied_opt_ins`).
-    pending_opt_ins: HashMap<RelName, TableRow>,
 }
 
 impl ChScope {
-    /// Republished config to diff or opt-ins to retry
     fn reload_due(&self) -> bool {
-        !self.pending_opt_ins.is_empty() || self.reload_rx.has_changed().unwrap_or(false)
+        self.reload_rx.has_changed().unwrap_or(false)
     }
 
     async fn apply_reload(&mut self, source: &SourceDb, commit_lsn: u64) -> Result<(), SinkError> {
         // On a republish, re-diff `table_opt_ins`: opt-outs drain now, new
-        // opt-ins queue as pending, dropped intents leave the queue.
-        if self.reload_rx.has_changed().unwrap_or(false) {
-            let desired: Vec<(RelName, TableRow)> = {
-                let log = source.desc_log.clone();
-                let applied = &self.applied_opt_ins;
-                let config_schema = self.applicator.config().runtime_config_schema.clone();
-                let snap = self.reload_rx.borrow_and_update();
-                // Keep prior pattern opt-ins in desired set
-                let scoped = snap.rules.pattern_scoped(
-                    || log.user_rel_names_at(commit_lsn, config_schema.as_deref()),
-                    |rel| snap.tables.contains_key(rel) && !applied.contains(rel),
-                );
-                snap.table_opt_ins
-                    .iter()
-                    .map(|(rel, row)| (rel.clone(), row.clone()))
-                    .chain(scoped)
-                    .collect()
-            };
-            let desired_in: HashSet<RelName> = desired
-                .iter()
-                .filter(|(_, row)| row.replicate == Some(true))
-                .map(|(rel, _)| rel.clone())
-                .collect();
-            let stale: Vec<RelName> = self
-                .applied_opt_ins
-                .iter()
-                .filter(|rel| !desired_in.contains(*rel))
-                .cloned()
-                .collect();
-            for rel in stale {
-                self.resolver.exclude_table(&rel).await;
-                self.backfiller.note_opt_out(&rel).await;
-                self.applied_opt_ins.remove(&rel);
-            }
-            self.pending_opt_ins
-                .retain(|rel, _| desired_in.contains(rel));
-            for (rel, row) in desired {
-                if row.replicate == Some(true) && !self.applied_opt_ins.contains(&rel) {
-                    self.pending_opt_ins.insert(rel, row);
-                }
-            }
-            tracing::info!(
-                target: "walshadow::config",
-                pending = self.pending_opt_ins.len(),
-                applied = self.applied_opt_ins.len(),
-                "reload diff applied",
+        // opt-ins apply or park as forward declarations
+        let desired: Vec<(RelName, TableRow)> = {
+            let log = source.desc_log.clone();
+            let applied = &self.applied_opt_ins;
+            let config_schema = self.applicator.config().runtime_config_schema.clone();
+            let snap = self.reload_rx.borrow_and_update();
+            // Keep prior pattern opt-ins in desired set
+            let scoped = snap.rules.pattern_scoped(
+                || log.user_rel_names_at(commit_lsn, config_schema.as_deref()),
+                |rel| snap.tables.contains_key(rel) && !applied.contains(rel),
             );
-        }
-        // Each commit, apply any pending opt-in the shadow catalog can now
-        // resolve — a table created just before `select` races the CREATE's
-        // replay, so retry until the descriptor lands, then create + backfill.
-        if self.pending_opt_ins.is_empty() {
-            return Ok(());
-        }
-        let candidates: Vec<(RelName, TableRow)> = self
-            .pending_opt_ins
+            snap.table_opt_ins
+                .iter()
+                .map(|(rel, row)| (rel.clone(), row.clone()))
+                .chain(scoped)
+                .collect()
+        };
+        let desired_in: HashSet<RelName> = desired
             .iter()
-            .map(|(rel, row)| (rel.clone(), row.clone()))
+            .filter(|(_, row)| row.replicate == Some(true))
+            .map(|(rel, _)| rel.clone())
             .collect();
+        let stale: Vec<RelName> = self
+            .applied_opt_ins
+            .iter()
+            .filter(|rel| !desired_in.contains(*rel))
+            .cloned()
+            .collect();
+        for rel in stale {
+            self.resolver.exclude_table(&rel).await;
+            self.backfiller.note_opt_out(&rel).await;
+            self.applied_opt_ins.remove(&rel);
+        }
         let mut deferred = crate::backfill::opt_in::DeferredBackfills::default();
-        for (rel, row) in candidates {
-            let known = source
-                .catalog
-                .lock()
+        for (rel, row) in desired {
+            // Retry parked opt-ins so row edits apply and renamed-in tables resolve
+            if row.replicate == Some(true)
+                && (self.resolver.take_pending_decl(&rel).await.is_some()
+                    || !self.applied_opt_ins.contains(&rel))
+            {
+                crate::backfill::opt_in::apply_table_opt_in_deferred(
+                    &self.resolver,
+                    &mut self.applicator,
+                    &source.catalog,
+                    &self.backfiller,
+                    &rel,
+                    &row,
+                    commit_lsn,
+                    &mut deferred,
+                )
                 .await
-                .descriptor_by_name(&rel)
-                .await
-                .map_err(SinkError::ctx("opt-in descriptor lookup"))?
-                .is_some();
-            if !known {
-                tracing::debug!(
-                    target: "walshadow::config",
-                    qname = %rel,
-                    "opt-in retry: descriptor unknown",
-                );
-                continue;
+                .map_err(SinkError::ctx("reload opt-in"))?;
+                self.applied_opt_ins.insert(rel);
             }
-            crate::backfill::opt_in::apply_table_opt_in_deferred(
-                &self.resolver,
-                &mut self.applicator,
-                &source.catalog,
-                &self.backfiller,
-                &rel,
-                &row,
-                commit_lsn,
-                &mut deferred,
-            )
-            .await
-            .map_err(SinkError::ctx("reload opt-in"))?;
-            self.pending_opt_ins.remove(&rel);
-            self.applied_opt_ins.insert(rel);
         }
         deferred.start(&self.backfiller).await;
+        tracing::info!(
+            target: "walshadow::config",
+            applied = self.applied_opt_ins.len(),
+            "reload diff applied",
+        );
         Ok(())
     }
 
@@ -363,16 +337,62 @@ struct Outbox {
     /// with [`Self::staged`]
     seqs: SeqAlloc,
     /// Placed rows not yet on the batcher channel, shipped per worker batch
-    /// so small commits share one channel hop and wakeup
-    staged: Vec<RowChunk>,
+    /// so small commits share one channel hop and wakeup. Encoded and
+    /// pending segments never stage together, keeping seq order
+    staged: Vec<PlacedSegment>,
+    /// Pending segments, shipped as one encode job
+    pending: Vec<PendingSegment>,
+    /// Admission of `pending`, riding their job
+    pending_permit: Option<crate::budget::MemoryPermit>,
+    encoders: Encoders,
+    stats: Arc<EmitterStats>,
     staged_rows: usize,
     staged_bytes: usize,
     /// Global resident-payload pool; slice and chunk generation admission
     /// acquired here, riding rows to insert ack. `None` = unmetered (tests)
     budget: Option<crate::budget::MemoryBudget>,
+    /// k16 fork: the tail reads pending records itself (Snowflake)
+    snowflake: bool,
 }
 
 impl Outbox {
+    /// Stage `segment` under `seq`, first shipping staged segments of the
+    /// other kind so the batcher sees seqs in order
+    async fn stage(
+        &mut self,
+        seq: u64,
+        segment: Segment,
+        permit: Option<crate::budget::MemoryPermit>,
+    ) -> Result<(), SinkError> {
+        let other = match segment.body {
+            SegmentBody::Pending(_) => !self.staged.is_empty(),
+            SegmentBody::Encoded(_) => !self.pending.is_empty(),
+        };
+        if other {
+            Box::pin(self.flush_pending()).await?;
+        }
+        match segment.body {
+            SegmentBody::Pending(records) => {
+                self.pending.push(PendingSegment {
+                    seq,
+                    rows: segment.rows,
+                    records,
+                });
+                if let Some(p) = permit {
+                    crate::budget::absorb_into(&mut self.pending_permit, p);
+                }
+            }
+            SegmentBody::Encoded(chunks) => self.staged.push(PlacedSegment {
+                seq,
+                chunks,
+                permit: permit.map(Arc::new),
+            }),
+        }
+        self.staged_rows += segment.rows as usize;
+        self.staged_bytes += segment.bytes;
+        Ok(())
+    }
+
     /// Admission permit for `bytes`. Staged rows hold permits only shipping
     /// releases, so ship before waiting on the pool
     async fn admit(
@@ -385,21 +405,36 @@ impl Outbox {
         if let Some(p) = budget.try_admit(bytes) {
             return Ok(Some(p));
         }
-        self.flush_pending().await?;
-        tokio::select! {
-            biased;
-            msg = self.fatal.wait() => Err(SinkError::Other(msg)),
-            p = budget.admit(bytes) => Ok(Some(p)),
-        }
+        // Boxed: waiting is rare, inline it would bloat every commit future
+        Box::pin(async {
+            self.flush_pending().await?;
+            let waiting = Instant::now();
+            let admitted = tokio::select! {
+                biased;
+                msg = self.fatal.wait() => Err(SinkError::Other(msg)),
+                p = budget.admit(bytes) => Ok(Some(p)),
+            };
+            self.blocked(waiting);
+            admitted
+        })
+        .await
+    }
+
+    fn blocked(&self, since: Instant) {
+        self.stats
+            .queue_blocked_out_nanos
+            .fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
     /// Batcher exits only past a fatal or after this sink drops its sender
     async fn send(&mut self, msg: BatcherMsg) -> Result<(), SinkError> {
+        let waiting = Instant::now();
         let sent = tokio::select! {
             biased;
             msg = self.fatal.wait() => return Err(SinkError::Other(msg)),
             r = self.msg_tx.send(msg) => r,
         };
+        self.blocked(waiting);
         sent.map_err(|_| SinkError::Other("batcher channel closed".into()))
     }
 }
@@ -410,13 +445,27 @@ impl BufferedRowSender for Outbox {
     }
 
     async fn send_rows(&mut self) -> Result<(), SinkError> {
-        if self.staged.is_empty() {
+        let msg = if !self.pending.is_empty() && self.snowflake {
+            // k16 fork: Snowflake reads the records' source bytes
+            BatcherMsg::Pending(
+                std::mem::take(&mut self.pending),
+                self.pending_permit.take(),
+            )
+        } else if !self.pending.is_empty() {
+            BatcherMsg::Encoded(encode::spawn(
+                std::mem::take(&mut self.pending),
+                self.pending_permit.take(),
+                self.encoders.clone(),
+                self.stats.clone(),
+            ))
+        } else if !self.staged.is_empty() {
+            BatcherMsg::Segments(std::mem::take(&mut self.staged))
+        } else {
             return Ok(());
-        }
-        let chunks = std::mem::take(&mut self.staged);
+        };
         self.staged_rows = 0;
         self.staged_bytes = 0;
-        self.send(BatcherMsg::Chunks(chunks)).await
+        self.send(msg).await
     }
 }
 
@@ -478,7 +527,6 @@ impl ReorderSink {
                         resolver: ddl.resolver,
                         reload_rx,
                         applied_opt_ins: HashSet::new(),
-                        pending_opt_ins: HashMap::new(),
                     }
                 });
                 let scope = DbScope { db: db.clone(), ch };
@@ -498,9 +546,14 @@ impl ReorderSink {
                 fatal,
                 seqs,
                 staged: Vec::new(),
+                pending: Vec::new(),
+                pending_permit: None,
+                encoders: Encoders::default(),
+                stats: stats.clone(),
                 staged_rows: 0,
                 staged_bytes: 0,
                 budget,
+                snowflake: dest.current().snowflake.is_some(),
             },
             stats,
             resolver,
@@ -520,7 +573,7 @@ impl ReorderSink {
         })
     }
 
-    /// Resolver shared with predecode for TOAST read-ahead
+    /// Resolver shared with prescan for TOAST read-ahead
     pub fn planning_resolver(&self) -> ToastResolver {
         self.resolver.clone()
     }
@@ -566,11 +619,14 @@ impl ReorderSink {
         self.out.flush_pending().await?;
         let (tx, rx) = oneshot::channel();
         self.out.send(BatcherMsg::FlushAll(tx)).await?;
-        tokio::select! {
+        let waiting = Instant::now();
+        let flushed = tokio::select! {
             biased;
             msg = self.out.fatal.wait() => Err(SinkError::Other(msg)),
             r = rx => r.map_err(|_| SinkError::Other("batcher dropped flush ack".into())),
-        }
+        };
+        self.out.blocked(waiting);
+        flushed
     }
 
     // Barrier waits prefer concurrent fatal over successful completion
@@ -579,11 +635,14 @@ impl ReorderSink {
     async fn wait_all_durable(&mut self) -> Result<(), SinkError> {
         self.out.flush_pending().await?;
         let through = self.out.seqs.next();
-        tokio::select! {
+        let waiting = Instant::now();
+        let durable = tokio::select! {
             biased;
             msg = self.out.fatal.wait() => Err(SinkError::Other(msg)),
             r = self.ack.wait_through(through) => r.map_err(SinkError::ctx(format_args!("durability barrier through {through}"))),
-        }
+        };
+        self.out.blocked(waiting);
+        durable
     }
 
     /// Fence before applying a DDL event / TRUNCATE so it orders strictly
@@ -609,7 +668,7 @@ impl ReorderSink {
         // Validate partitions against root destinations after creating roots
         descs.sort_by_key(|d| d.ancestors.len());
         for desc in descs {
-            if desc.kind == 't' {
+            if desc.kind == b't' {
                 continue;
             }
             let Some(DbScope {
@@ -650,18 +709,22 @@ impl ReorderSink {
         if !self.resolver.stores_chunks() || self.retires.is_empty() {
             return Ok(());
         }
-        let cut = self.resume_floor.get();
-        for entry in self.retires.due(cut) {
-            self.resolver
-                .retire_mirror_at(entry.db_oid, entry.toast_relid, entry.commit_lsn.get())
-                .await
-                .map_err(SinkError::ctx("toast mirror retire"))?;
-            self.retires
-                .remove(entry)
-                .await
-                .map_err(SinkError::ctx("toast retire ledger"))?;
-        }
-        Ok(())
+        // Boxed: rare, and deep enough to bloat every commit future
+        Box::pin(async {
+            let cut = self.resume_floor.get();
+            for entry in self.retires.due(cut) {
+                self.resolver
+                    .retire_mirror_at(entry.db_oid, entry.toast_relid, entry.commit_lsn.get())
+                    .await
+                    .map_err(SinkError::ctx("toast mirror retire"))?;
+                self.retires
+                    .remove(entry)
+                    .await
+                    .map_err(SinkError::ctx("toast retire ledger"))?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Settle pending rows on commit or abort, including subtransactions
@@ -706,11 +769,11 @@ impl ReorderSink {
         &mut self,
         shadow_data_dir: &std::path::Path,
     ) -> Result<(), SinkError> {
-        if let Some(runtime) = &self.dest.current().snowflake {
+        if let Some(runtime) = self.dest.current().snowflake.get() {
             self.pending_rows
                 .lock()
                 .await
-                .reconcile_snowflake(runtime)
+                .reconcile_snowflake(&runtime)
                 .await
                 .map_err(SinkError::Other)?;
         }
@@ -819,8 +882,7 @@ impl ReorderSink {
         &mut self,
         _: Fenced,
         rel: &RelDescriptor,
-        heap: &DecodedHeap,
-        commit_ts: i64,
+        at: Stamp,
     ) -> Result<(), SinkError> {
         let Some(DbScope { ch: Some(ch), .. }) = self.scopes.get_mut(&rel.rfn.db_node) else {
             return Ok(());
@@ -828,11 +890,6 @@ impl ReorderSink {
         // Attached at truncate fan-out (record time = pre-capture Present),
         // so the rotation's drain-time Retired answer no longer needs a
         // predecessor walk here
-        let at = Stamp {
-            lsn: heap.source_lsn,
-            xid: heap.xid,
-            commit_ts,
-        };
         ch.applicator
             .truncate(rel, at)
             .await
@@ -842,7 +899,7 @@ impl ReorderSink {
         // the descriptor carries the owner's toast oid
         if self.resolver.stores_chunks() && rel.toast_oid != 0 {
             self.resolver
-                .truncate_mirror_at(rel.rfn.db_node, rel.toast_oid, heap.source_lsn)
+                .truncate_mirror_at(rel.rfn.db_node, rel.toast_oid, at.lsn)
                 .await
                 .map_err(SinkError::ctx("toast mirror truncate"))?;
         }
@@ -872,51 +929,52 @@ impl ReorderSink {
         Ok(())
     }
 
-    /// Place accumulated planned heaps as one seq under a fresh admission
-    /// permit; values detoasted at planning. `publish` marks the commit's
-    /// final data segment so its seq carries the LSN publication (no
-    /// trailing marker needed)
-    ///
-    /// Takes `&mut self` so the borrow across awaits is `&mut Self` (Send):
-    /// owned `DdlApplicator` is Send but not Sync
-    async fn dispatch_planned(
+    /// Place one planned segment as one seq under a fresh admission permit;
+    /// values detoasted and encoded at planning. `publish` marks the
+    /// commit's final data segment so its seq carries the LSN publication
+    /// (no trailing marker needed)
+    async fn dispatch_segment(
         &mut self,
-        tables: &[PlanTable],
-        pending: &mut Vec<PlannedHeap>,
-        pending_bytes: &mut usize,
-        commit_ts: i64,
-        commit_lsn: u64,
+        mut segment: Segment,
+        at: Stamp,
         publish: Publish,
     ) -> Result<(), SinkError> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let heaps = std::mem::take(pending);
-        let bytes = std::mem::take(pending_bytes);
-        let permit = self.out.admit(bytes).await?.map(Arc::new);
-        let seq = self.out.seqs.open(commit_lsn, publish);
+        segment.stamp_commit_lsn(at.lsn);
+        let permit = self.out.admit(segment.bytes).await?;
+        let seq = self.out.seqs.open(at.lsn, Some(at.commit_ts), publish);
         self.stats.queue_jobs_out.fetch_add(1, Ordering::Relaxed);
-        let chunk_rows = self.dest.current().decode_chunk_rows;
-        let rows = decode::place_rows(
-            &mut self.out.staged,
-            &self.stats,
-            chunk_rows,
-            self.dest.current().snowflake.is_some(),
-            seq.seq(),
-            commit_ts,
-            commit_lsn,
-            tables,
-            heaps,
-            permit,
-        );
+        self.stats.decode_jobs_in.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .decode_rows_out
+            .fetch_add(segment.rows, Ordering::Relaxed);
+        let rows = segment.rows;
+        self.out.stage(seq.seq(), segment, permit).await?;
         let out = &mut self.out;
         out.seqs.place(seq, rows);
-        out.staged_rows += rows as usize;
-        out.staged_bytes += bytes;
-        if out.staged_rows >= chunk_rows || out.staged_bytes >= decode::DECODE_CHUNK_BYTES {
-            out.flush_pending().await?;
+        if out.staged_rows >= self.dest.current().decode_chunk_rows
+            || out.staged_bytes >= crate::emit::pipeline::batcher::DECODE_CHUNK_BYTES
+        {
+            // Boxed: once per many commits, inline it would bloat each
+            Box::pin(out.flush_pending()).await?;
         }
         Ok(())
+    }
+
+    /// Put plan mirror rows up to a control or truncate and dispatch the held
+    /// segment, then fence so the step applies after both
+    async fn settle_before(
+        &mut self,
+        row_batches: &[ToastRowBatch],
+        cursor: &mut usize,
+        upto: usize,
+        pending: &mut Option<Segment>,
+        at: Stamp,
+    ) -> Result<Fenced, SinkError> {
+        self.put_plan_rows(row_batches, cursor, upto).await?;
+        if let Some(segment) = pending.take() {
+            self.dispatch_segment(segment, at, Publish::Partial).await?;
+        }
+        self.barrier_fence().await
     }
 
     /// Replay one sealed plan through the existing barrier ordering. Routes
@@ -939,65 +997,56 @@ impl ReorderSink {
             commit_ts,
         };
         let mut rd = plan.replay().map_err(SinkError::ctx("plan replay"))?;
-        let mut pending: Vec<PlannedHeap> = Vec::new();
-        let mut pending_bytes = 0usize;
+        self.stats
+            .deletes_discarded
+            .fetch_add(rd.deletes_discarded, Ordering::Relaxed);
+        // Segment held until the next step shows whether it is final
+        let mut pending: Option<Segment> = None;
         let mut rows_cursor = 0usize;
         let total_rows: usize = rd.row_batches.iter().map(|rb| rb.len()).sum();
         let mut rows_total = 0u64;
         while let Some(item) = rd.next_item().map_err(SinkError::ctx("plan replay"))? {
             match item {
-                PlanItem::Control(c) => {
+                PlanItem::Control { event, row_idx } => {
                     Box::pin(async {
-                        self.put_plan_rows(&rd.row_batches, &mut rows_cursor, c.row_idx)
+                        let fenced = self
+                            .settle_before(
+                                &rd.row_batches,
+                                &mut rows_cursor,
+                                row_idx,
+                                &mut pending,
+                                at,
+                            )
                             .await?;
-                        self.dispatch_planned(
-                            &rd.tables,
-                            &mut pending,
-                            &mut pending_bytes,
-                            commit_ts,
-                            commit_lsn,
-                            Publish::Partial,
-                        )
-                        .await?;
-                        let fenced = self.barrier_fence().await?;
-                        self.apply_drain_entry(fenced, db, &c.event, at).await
+                        self.apply_drain_entry(fenced, db, &event, at).await
                     })
                     .await?;
                 }
-                PlanItem::Truncate { heap: h, upto } => {
+                PlanItem::Truncate { truncate: t, upto } => {
                     Box::pin(async {
-                        self.put_plan_rows(&rd.row_batches, &mut rows_cursor, upto)
+                        let fenced = self
+                            .settle_before(
+                                &rd.row_batches,
+                                &mut rows_cursor,
+                                upto,
+                                &mut pending,
+                                at,
+                            )
                             .await?;
-                        self.dispatch_planned(
-                            &rd.tables,
-                            &mut pending,
-                            &mut pending_bytes,
+                        let rel = &rd.tables[t.table as usize].descriptor;
+                        let at = Stamp {
+                            lsn: t.source_lsn,
+                            xid: t.xid,
                             commit_ts,
-                            commit_lsn,
-                            Publish::Partial,
-                        )
-                        .await?;
-                        let fenced = self.barrier_fence().await?;
-                        let rel = &rd.tables[h.table as usize].descriptor;
-                        self.apply_truncate(fenced, rel, &h.decoded, commit_ts)
-                            .await
+                        };
+                        self.apply_truncate(fenced, rel, at).await
                     })
                     .await?;
                 }
-                PlanItem::Heap(h) => {
-                    rows_total += 1;
-                    pending_bytes += h.bytes;
-                    pending.push(h);
-                    if pending.len() >= self.batch_rows || pending_bytes >= self.batch_bytes {
-                        self.dispatch_planned(
-                            &rd.tables,
-                            &mut pending,
-                            &mut pending_bytes,
-                            commit_ts,
-                            commit_lsn,
-                            Publish::Partial,
-                        )
-                        .await?;
+                PlanItem::Segment(segment) => {
+                    rows_total += segment.rows;
+                    if let Some(prev) = pending.replace(segment) {
+                        self.dispatch_segment(prev, at, Publish::Partial).await?;
                     }
                 }
             }
@@ -1005,16 +1054,10 @@ impl ReorderSink {
         if rows_cursor < total_rows {
             Box::pin(self.put_plan_rows(&rd.row_batches, &mut rows_cursor, total_rows)).await?;
         }
-        let published = !pending.is_empty();
-        self.dispatch_planned(
-            &rd.tables,
-            &mut pending,
-            &mut pending_bytes,
-            commit_ts,
-            commit_lsn,
-            Publish::Commit,
-        )
-        .await?;
+        let published = pending.is_some();
+        if let Some(segment) = pending {
+            self.dispatch_segment(segment, at, Publish::Commit).await?;
+        }
         Ok((rows_total, published))
     }
 
@@ -1051,7 +1094,6 @@ impl ReorderSink {
         let stash = crate::xact::xact_buffer::resolve_stash(
             &self.buffer,
             &stash_log,
-            &self.pending,
             xid,
             &payload.subxacts,
             record.next_lsn,
@@ -1103,9 +1145,9 @@ impl ReorderSink {
         }
 
         // Plan the whole transaction side-effect-free, then execute the
-        // sealed plan: every input-derived failure surfaces before the first
-        // side effect. A planning error abandons the plan file (writer drop
-        // unlinks) and the transaction emits nothing.
+        // sealed plan. A planning error abandons the plan file before
+        // applying any steps. Deferred encoding errors stop the pipeline
+        // before acknowledging the failed sequence.
         let commit_ts = drain.commit_ts;
         let commit_lsn = drain.commit_lsn;
         // Apply any pending live-reload opt-in/opt-out diff before this commit's
@@ -1155,8 +1197,20 @@ impl ReorderSink {
                 let (batch_rows, batch_bytes) = (self.batch_rows, self.batch_bytes);
                 let out = &mut self.out;
                 let stats = self.stats.clone();
-                let mut planner =
-                    Planner::create(plan_path, self.plan_disk_max, &mut view, &resolver);
+                let mut planner = Planner::create(
+                    plan_path,
+                    self.plan_disk_max,
+                    (batch_rows, batch_bytes),
+                    commit_ts,
+                    &mut view,
+                    &resolver,
+                )
+                .with_commit_lsn(commit_lsn)
+                .keep_resident(out.snowflake.then(|| {
+                    out.budget
+                        .as_ref()
+                        .map_or(u64::MAX, |b| b.admission_max() as u64)
+                }));
                 loop {
                     let Some(batch) = drain
                         .next_batch_admitting(batch_rows, batch_bytes, async |bytes| {
@@ -1230,7 +1284,7 @@ impl ReorderSink {
             // rows=0 marker: publishes commit_lsn once every earlier partial
             // segment is durable. Covers empty / read-only commits and plans
             // whose tail is a control or truncate.
-            self.out.seqs.mark(commit_lsn);
+            self.out.seqs.mark(commit_lsn, Some(commit_ts));
         }
         Ok(())
     }
@@ -1243,7 +1297,7 @@ impl ReorderSink {
         // ABORT PREPARED: buffered state keys off the prepared xid
         let xid = payload.twophase_xid.unwrap_or(xid);
         self.note_pending(xid, &payload.subxacts, false).await?;
-        let seq = self.out.seqs.open(record.source_lsn, Publish::Commit);
+        let seq = self.out.seqs.open(record.source_lsn, None, Publish::Commit);
         {
             let mut buf = self.buffer.lock().await;
             buf.abort(xid, Pos::new(record.source_lsn), &payload.subxacts)
@@ -1318,6 +1372,7 @@ fn bump_plan_failure(stats: &EmitterStats, reason: &'static str) {
         "detoast" => &stats.plan_failures_detoast,
         "partial_update" => &stats.plan_failures_partial_update,
         "view" => &stats.plan_failures_view,
+        "encode" => &stats.plan_failures_encode,
         _ => &stats.plan_failures_drain,
     };
     counter.fetch_add(1, Ordering::Relaxed);
@@ -1384,6 +1439,8 @@ pub struct RouteMaps {
     memo: HashMap<RelName, (Arc<RelDescriptor>, Option<Arc<RouteSnapshot>>)>,
     /// Routes by owning relation
     owned: HashMap<RelName, Option<Arc<RouteSnapshot>>>,
+    /// Compiled against `memo` routes, cleared with them
+    encoders: EncoderCache,
 }
 
 impl RouteMaps {
@@ -1391,6 +1448,7 @@ impl RouteMaps {
         self.overlay.clear();
         self.memo.clear();
         self.owned.clear();
+        self.encoders.clear();
     }
 }
 
@@ -1438,22 +1496,28 @@ impl ReorderRouteView<'_> {
 }
 
 impl PlanRouteView for ReorderRouteView<'_> {
-    fn route_for(&mut self, heap: &DescribedHeap) -> Option<Arc<RouteSnapshot>> {
-        let rel_name = &heap.descriptor.rel_name;
+    fn route_for(&mut self, rel: &Arc<RelDescriptor>) -> Option<Arc<RouteSnapshot>> {
+        let rel_name = &rel.rel_name;
         if let Some((desc, r)) = self.maps.memo.get(rel_name)
-            && Arc::ptr_eq(desc, &heap.descriptor)
+            && Arc::ptr_eq(desc, rel)
         {
             r.clone()
         } else {
             let rules = self.config.as_ref().map(|rc| rc.rules.clone());
-            let route = route_via(&heap.descriptor, rules.as_deref(), |owner| {
-                self.owned_route(owner)
-            });
+            let route = route_via(rel, rules.as_deref(), |owner| self.owned_route(owner));
             self.maps
                 .memo
-                .insert(rel_name.clone(), (heap.descriptor.clone(), route.clone()));
+                .insert(rel_name.clone(), (rel.clone(), route.clone()));
             route
         }
+    }
+
+    fn take_encoders(&mut self) -> EncoderCache {
+        std::mem::take(&mut self.maps.encoders)
+    }
+
+    fn keep_encoders(&mut self, encoders: EncoderCache) {
+        self.maps.encoders = encoders;
     }
 
     fn unmapped(&mut self, rel: &RelDescriptor, heaps: u64) {
@@ -1492,30 +1556,6 @@ impl PlanRouteView for ReorderRouteView<'_> {
     }
 }
 
-impl ReorderSink {
-    async fn handle(&mut self, record: &Record<'_>) -> Result<(), SinkError> {
-        if !Self::wants(record) {
-            return Ok(());
-        }
-        let info = record.parsed.header.info;
-        let op = info & XLOG_XACT_OPMASK;
-        let xid = record.parsed.header.xact_id;
-        match op {
-            XLOG_XACT_COMMIT | XLOG_XACT_COMMIT_PREPARED => self.on_commit(xid, info, record).await,
-            XLOG_XACT_ABORT | XLOG_XACT_ABORT_PREPARED => self.on_abort(xid, info, record).await,
-            XLOG_XACT_ASSIGNMENT => {
-                // Malformed one assigns nothing
-                let (xtop, subs) =
-                    parse_xact_assignment(&record.parsed.main_data).unwrap_or_default();
-                self.subxact_tracker.lock().await.assign(xtop, &subs);
-                Ok(())
-            }
-            // PREPARE allocates no seq; COMMIT_PREPARED drains it later
-            _ => Ok(()),
-        }
-    }
-}
-
 impl RecordSink for ReorderSink {
     fn wants(record: &Record<'_>) -> bool {
         record.parsed.header.resource_manager_id == RmId::Xact as u8
@@ -1537,20 +1577,34 @@ impl RecordSink for ReorderSink {
         &'a mut self,
         record: &'a Record<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
-        Box::pin(async move {
-            self.handle(record).await?;
-            self.out.flush_pending().await
-        })
+        self.on_records(std::slice::from_ref(record))
     }
 
     fn on_records<'a>(
         &'a mut self,
         batch: &'a [Record<'a>],
-        _pre: &'a mut [Option<Predecoded>],
     ) -> Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
         Box::pin(async move {
+            // Dispatch inline: a per-record helper future would copy the
+            // commit future once more per commit
             for record in batch.iter().filter(|r| Self::wants(r)) {
-                self.handle(record).await?;
+                let info = record.parsed.header.info;
+                let xid = record.parsed.header.xact_id;
+                match info & XLOG_XACT_OPMASK {
+                    XLOG_XACT_COMMIT | XLOG_XACT_COMMIT_PREPARED => {
+                        self.on_commit(xid, info, record).await?;
+                    }
+                    XLOG_XACT_ABORT | XLOG_XACT_ABORT_PREPARED => {
+                        self.on_abort(xid, info, record).await?;
+                    }
+                    XLOG_XACT_ASSIGNMENT => {
+                        let (xtop, subs) =
+                            parse_xact_assignment(&record.parsed.main_data).unwrap_or_default();
+                        self.subxact_tracker.lock().await.assign(xtop, &subs);
+                    }
+                    // PREPARE allocates no seq; COMMIT_PREPARED drains it later
+                    _ => {}
+                }
             }
             self.out.flush_pending().await
         })
@@ -1585,7 +1639,6 @@ impl RecordSink for ReorderSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::heap_decoder::{DecodedHeap, HeapOp};
     use crate::emit::pipeline::tail::{self, TailParts};
     use crate::mapping::TableTarget;
     use crate::xact::xact_buffer::raw_fixtures::int4_descriptor;
@@ -1599,21 +1652,10 @@ mod tests {
         }
     }
 
-    fn heap_of(rel: &RelName) -> DescribedHeap {
+    fn rel_of(rel: &RelName) -> Arc<RelDescriptor> {
         let mut desc = (*int4_descriptor(16400)).clone();
         desc.rel_name = rel.clone();
-        DescribedHeap {
-            decoded: DecodedHeap {
-                rfn: desc.rfn,
-                xid: 1,
-                source_lsn: 0x100,
-                op: HeapOp::Insert,
-                new: None,
-                old: None,
-            },
-            descriptor: Arc::new(desc),
-            descriptor_valid_from: 0x40,
-        }
+        Arc::new(desc)
     }
 
     #[tokio::test]
@@ -1634,8 +1676,8 @@ mod tests {
             stats,
             RouteMaps::default(),
         );
-        assert!(view.route_for(&heap_of(&planned)).is_some());
-        assert!(view.route_for(&heap_of(&added)).is_none());
+        assert!(view.route_for(&rel_of(&planned)).is_some());
+        assert!(view.route_for(&rel_of(&added)).is_none());
 
         handle
             .publish(Arc::new(HashMap::from_iter([(
@@ -1645,11 +1687,11 @@ mod tests {
             .await;
 
         assert!(
-            view.route_for(&heap_of(&planned)).is_some(),
+            view.route_for(&rel_of(&planned)).is_some(),
             "republish can't unroute rows already planned"
         );
         assert!(
-            view.route_for(&heap_of(&added)).is_none(),
+            view.route_for(&rel_of(&added)).is_none(),
             "republish can't route rows this transaction planned unmapped"
         );
     }
@@ -1717,7 +1759,7 @@ mod tests {
             crate::mapping::mapping_handle(HashMap::from_iter([(rel.clone(), mapping_for(&rel))]));
         let snapshot = handle.snapshot();
         let stats = Arc::new(EmitterStats::default());
-        let heap = heap_of(&rel);
+        let heap = rel_of(&rel);
         let memoized = |view: &ReorderRouteView, desc: &Arc<RelDescriptor>| {
             view.maps
                 .memo
@@ -1749,20 +1791,16 @@ mod tests {
             Arc::ptr_eq(&first, &view.route_for(&heap).unwrap()),
             "next commit reuses the carried route"
         );
-        assert!(memoized(&view, &heap.descriptor));
+        assert!(memoized(&view, &heap));
 
-        let mut altered = heap.clone();
-        altered.descriptor = Arc::new((*heap.descriptor).clone());
+        let altered = Arc::new((*heap).clone());
         view.route_for(&altered).expect("mapped");
-        assert!(
-            memoized(&view, &altered.descriptor),
-            "new descriptor version rebuilds"
-        );
+        assert!(memoized(&view, &altered), "new descriptor version rebuilds");
 
         // Catalog event folded mid-plan drops the memo even without an
         // applicator to predict its mapping
         view.apply(&DrainEntry::Catalog(SchemaEvent::Dropped {
-            oid: altered.descriptor.oid,
+            oid: altered.oid,
             rel_name: rel.clone(),
             partition: None,
         }))
@@ -1777,7 +1815,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            memoized(&view, &altered.descriptor),
+            memoized(&view, &altered),
             "non-catalog entries keep the memo"
         );
     }
@@ -1789,11 +1827,74 @@ mod tests {
             fatal: fatal.clone(),
             seqs: ack.seqs(0).buffer_events(),
             staged: Vec::new(),
+            pending: Vec::new(),
+            pending_permit: None,
+            encoders: Encoders::default(),
+            stats: Arc::default(),
             staged_rows: 0,
             staged_bytes: 0,
             budget: Some(budget.clone()),
+            snowflake: false,
         };
         (out, tail)
+    }
+
+    /// Encoded and pending segments ship in staging order, each run of one
+    /// kind as one message
+    #[tokio::test]
+    async fn staged_kinds_ship_in_seq_order() {
+        use crate::emit::pipeline::plan_spool::PendingRows;
+        let fatal = Fatal::new();
+        let (ack, _collector) =
+            crate::emit::pipeline::ack::spawn(Arc::new(Monotone::default()), fatal.clone());
+        let (msg_tx, mut msg_rx) = mpsc::channel(8);
+        let mut out = Outbox {
+            msg_tx,
+            fatal,
+            seqs: ack.seqs(0).buffer_events(),
+            staged: Vec::new(),
+            pending: Vec::new(),
+            pending_permit: None,
+            encoders: Encoders::default(),
+            stats: Arc::default(),
+            staged_rows: 0,
+            staged_bytes: 0,
+            budget: None,
+            snowflake: false,
+        };
+        let segment = |body| Segment {
+            body,
+            rows: 0,
+            bytes: 0,
+        };
+        let encoded = || segment(SegmentBody::Encoded(Vec::new()));
+        let pending = || segment(SegmentBody::Pending(PendingRows::default()));
+        for (seq, s) in [
+            (1, encoded()),
+            (2, encoded()),
+            (3, pending()),
+            (4, pending()),
+            (5, encoded()),
+        ] {
+            out.stage(seq, s, None).await.unwrap();
+        }
+        out.flush_pending().await.unwrap();
+        let mut shipped = Vec::new();
+        while let Ok(msg) = msg_rx.try_recv() {
+            shipped.push(match msg {
+                BatcherMsg::Segments(s) => {
+                    format!("{:?}", s.iter().map(|s| s.seq).collect::<Vec<_>>())
+                }
+                BatcherMsg::Encoded(job) => {
+                    job.await.unwrap().unwrap();
+                    "job".into()
+                }
+                BatcherMsg::Load(_) | BatcherMsg::FlushAll(_) | BatcherMsg::Pending(..) => {
+                    unreachable!()
+                }
+            });
+        }
+        assert_eq!(shipped, ["[1, 2]", "job", "[5]"]);
     }
 
     /// Pool short only by permits riding staged rows: admission ships them
@@ -1804,9 +1905,10 @@ mod tests {
         let fatal = Fatal::new();
         let (mut out, _tail) = outbox(&budget, &fatal);
         let staged = budget.try_admit(768 << 10).unwrap();
-        out.staged.push(RowChunk {
+        out.staged.push(PlacedSegment {
+            seq: 0,
+            chunks: Vec::new(),
             permit: Some(Arc::new(staged)),
-            ..Default::default()
         });
         let permit = tokio::time::timeout(Duration::from_secs(5), out.admit(512 << 10))
             .await
@@ -1872,6 +1974,7 @@ mod tests {
             ("detoast", &stats.plan_failures_detoast),
             ("partial_update", &stats.plan_failures_partial_update),
             ("view", &stats.plan_failures_view),
+            ("encode", &stats.plan_failures_encode),
             ("unknown", &stats.plan_failures_drain),
         ];
         for (reason, counter) in counters {

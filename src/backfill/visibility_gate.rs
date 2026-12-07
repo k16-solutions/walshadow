@@ -15,9 +15,10 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, BackfillTuple, CatalogMap};
+use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap};
 use crate::backfill::bootstrap_marker::SpooledRecords;
 use crate::backfill::spool::{DEFERRED_SPOOL_MEM_MAX, DeferredSpool};
+use crate::backfill::tuple::BackfillTuple;
 use crate::backfill::visibility_pending::{PendingManifest, PendingSpool};
 use crate::backfill::walk_barrier::{WALK_CHECKPOINT_PERIOD, WalkBarrier};
 use crate::config::ResolvedConfig;
@@ -25,13 +26,14 @@ use crate::decode::visibility::{
     HEAP_XMAX_IS_MULTI, PgXactView, SealedPatch, Visibility, deferred_xids, read_pg_multixact,
     read_pg_xact, tuple_visibility,
 };
-use crate::emit::ch_emitter::EmitterStats;
 use crate::emit::pipeline::ack::AckHandle;
 use crate::emit::pipeline::batcher::BatcherMsg;
+use crate::emit::pipeline::bootstrap;
 use crate::emit::pipeline::bootstrap::{BootstrapDrainOutcome, WindowCoverage};
+use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::tail::OwnedTail;
-use crate::emit::pipeline::{Fatal, bootstrap};
 use crate::emit::route::freeze_routes;
+use crate::emit::stats::EmitterStats;
 use crate::mapping::MappingSnapshot;
 use crate::schema::RelName;
 use crate::ticker::Ticker;
@@ -78,7 +80,7 @@ pub async fn stream_phase(
         }
         let mut pass = Vec::with_capacity(slab.len());
         for t in slab {
-            if catalog.is_toast(t.rfn.db_node, t.rfn.rel_node) {
+            if catalog.is_toast(t.rfn) {
                 if tuple_visibility(t.xid, t.xmax, t.infomask, None) == Visibility::Skip {
                     stats.chunks_gated += 1;
                     counters.gate_chunks_gated.fetch_add(1, Ordering::Relaxed);
@@ -160,6 +162,7 @@ pub async fn resolve_phase(
     tx: &mpsc::Sender<Vec<BackfillTuple>>,
     mut pending_spool: Option<&mut PendingSpool>,
     stats: &mut GateStats,
+    counters: &EmitterStats,
 ) -> Result<(), String> {
     let mut out = SlabTx::new(tx);
     let mut replay = deferred
@@ -172,17 +175,25 @@ pub async fn resolve_phase(
         .await
         .map_err(|e| format!("visibility gate: deferred spool replay: {e}"))?
     {
+        counters.gate_rechecked.fetch_add(1, Ordering::Relaxed);
         match tuple_visibility(t.xid, t.xmax, t.infomask, Some(view)) {
             Visibility::Emit => {
                 if t.infomask & HEAP_XMAX_IS_MULTI != 0 {
                     stats.multixact_emitted += 1;
+                    counters
+                        .gate_multixact_emitted
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 stats.emitted += 1;
+                counters.gate_emitted.fetch_add(1, Ordering::Relaxed);
                 if !out.push(t).await {
                     break;
                 }
             }
-            Visibility::Skip => stats.gated += 1,
+            Visibility::Skip => {
+                stats.gated += 1;
+                counters.gate_gated.fetch_add(1, Ordering::Relaxed);
+            }
             Visibility::Defer => {
                 let pending = deferred_xids(t.xid, t.xmax, t.infomask, view);
                 let retained = match pending_spool.as_mut() {
@@ -191,8 +202,10 @@ pub async fn resolve_phase(
                 };
                 if retained {
                     stats.pending += 1;
+                    counters.gate_pending.fetch_add(1, Ordering::Relaxed);
                 } else {
                     stats.gated += 1;
+                    counters.gate_gated.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Visibility::Unresolvable => {
@@ -322,7 +335,6 @@ impl GreenfieldSink {
                     None => DeferredSpool::new(spool, DEFERRED_SPOOL_MEM_MAX),
                 }),
                 self.skip_initial.clone(),
-                self.dest.current().snowflake.is_some(),
                 None,
             ));
             senders.push(tx);
@@ -344,9 +356,7 @@ impl GreenfieldSink {
             let stats = self.stats.clone();
             let resolver = self.resolver.clone();
             let config = self.config.clone();
-            let emitter = self.dest.current();
-            let row_policy = emitter.row_policy();
-            let neutral_values = emitter.snowflake.is_some();
+            let row_policy = self.dest.current().row_policy();
             let coverage = coverage.clone();
             async move {
                 bootstrap::drain_deferred(
@@ -360,7 +370,6 @@ impl GreenfieldSink {
                     &row_policy,
                     Some(&config),
                     lane.first_seq,
-                    neutral_values,
                     None,
                     coverage.as_deref(),
                 )
@@ -445,7 +454,11 @@ pub async fn resolve_greenfield(
         coverage,
     } = gate;
     let scratch_dir = sink.scratch_dir.clone();
-    if deferred.iter().map(DeferredSpool::records).sum::<u64>() == 0 {
+    let to_recheck = deferred.iter().map(DeferredSpool::records).sum::<u64>();
+    sink.stats
+        .gate_recheck_total
+        .store(to_recheck, Ordering::Relaxed);
+    if to_recheck == 0 {
         return Ok((gate_stats, Vec::new()));
     }
     let accum = read_pg_xact(data_dir).await?;
@@ -486,6 +499,7 @@ pub async fn resolve_greenfield(
             &txs[0],
             Some(&mut pending_spool),
             &mut gate_stats,
+            &sink.stats,
         )
         .await;
         if resolved.is_err() {
@@ -548,13 +562,13 @@ mod tests {
     };
     use crate::backfill::backup_source::testing::expect_tap;
     use crate::backfill::backup_source::{BackupSink, FileMeta, StartInfo};
-    use crate::backfill::spool::DEFERRED_SPOOL_MEM_MAX;
-    use crate::backfill::spool::SpoolMark;
+    use crate::backfill::spool::{DEFERRED_SPOOL_MEM_MAX, SpoolMark};
+    use crate::backfill::tuple::TupleData;
+    use crate::decode::datum::{Datum, build};
     use crate::decode::visibility::{
         HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI, HEAP_XMAX_LOCK_ONLY,
-        HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID,
+        HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID, PgMultiXactAccum, PgXactAccum,
     };
-    use crate::decode::visibility::{PgMultiXactAccum, PgXactAccum};
     use foldhash::HashSetExt;
     use std::path::PathBuf;
     use walrus::pg::walparser::RelFileNode;
@@ -577,7 +591,8 @@ mod tests {
             page_lsn: 0,
             blkno: 0,
             offnum: 0,
-            columns: Vec::new(),
+            data: TupleData::Heap(Box::default()),
+            pending: None,
         }
     }
 
@@ -788,7 +803,7 @@ mod tests {
         };
         let (ack, ack_task) = crate::emit::pipeline::ack::spawn(
             Arc::new(Default::default()),
-            crate::emit::pipeline::Fatal::new(),
+            crate::emit::pipeline::fatal::Fatal::new(),
         );
         let (msg_tx, _msg_rx) = mpsc::channel(1);
         let (mut txs, mut lanes) = sink
@@ -823,7 +838,6 @@ mod tests {
     /// route to two tails at once, each resuming its own seq space
     #[tokio::test]
     async fn deferred_lanes_replay_on_their_own_tails() {
-        use crate::decode::heap_decoder::ColumnValue;
         use crate::mapping::{ColumnMapping, TableMapping, TableTarget};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -856,7 +870,7 @@ mod tests {
         };
 
         let row = |id| BackfillTuple {
-            columns: vec![Some(ColumnValue::Int4(id))],
+            data: TupleData::from_cells(&[Some(build::int4(id))]),
             ..tuple(100, 0, HEAP_XMIN_COMMITTED)
         };
         let mut tails = Vec::new();
@@ -864,7 +878,7 @@ mod tests {
         for (i, first_seq) in [3u64, 7].into_iter().enumerate() {
             let (ack, ack_task) = crate::emit::pipeline::ack::spawn(
                 Arc::new(Default::default()),
-                crate::emit::pipeline::Fatal::new(),
+                crate::emit::pipeline::fatal::Fatal::new(),
             );
             let (msg_tx, msg_rx) = mpsc::channel(16);
             lanes.push(DeferredLane {
@@ -887,8 +901,10 @@ mod tests {
         for (want_seq, (ack, ack_task, mut msg_rx)) in [3u64, 7].into_iter().zip(tails) {
             let mut seqs = Vec::new();
             while let Some(msg) = msg_rx.recv().await {
-                let BatcherMsg::Rows(c) = msg else { panic!() };
-                seqs.extend(c.rows.iter().map(|r| r.seq));
+                let BatcherMsg::Load(slab) = msg else {
+                    panic!()
+                };
+                seqs.extend(slab.rows.iter().map(|r| r.seq));
             }
             assert_eq!(seqs, vec![want_seq; 2], "rows rode their own lane's tail");
             drop(ack);
@@ -962,7 +978,7 @@ mod tests {
     /// them for chunk-store resolution
     #[tokio::test]
     async fn mapped_external_values_stream_untouched() {
-        use crate::decode::heap_decoder::{ColumnValue, ToastPointer};
+        use crate::decode::datum::ToastPointer;
         use crate::mapping::{ColumnMapping, TableMapping, TableTarget};
         use crate::schema::RelName;
 
@@ -974,11 +990,11 @@ mod tests {
         body.type_oid = crate::schema::TEXTOID;
         body.type_len = -1;
         // SET STORAGE PLAIN leaves existing external values untouched
-        body.type_storage = 'p';
+        body.type_storage = b'p';
         d.attributes.push(body);
         let mut catalog = CatalogMap::new();
         catalog.insert(desc.clone());
-        let external = ColumnValue::ExternalToast(ToastPointer {
+        let external = Datum::External(ToastPointer {
             va_rawsize: 8004,
             va_extinfo: 8000,
             va_valueid: 100,
@@ -1005,13 +1021,20 @@ mod tests {
                 tees: Vec::new(),
             };
             let row = |value, infomask| BackfillTuple {
-                columns: vec![Some(ColumnValue::Int4(1)), Some(value)],
+                data: TupleData::from_cells(&[Some(build::int4(1)), Some(value)]),
                 ..tuple(100, 0, infomask)
+            };
+            let has_mapped_external = |t: &BackfillTuple| {
+                let cells = t.cells(&desc).unwrap();
+                mapping
+                    .columns
+                    .iter()
+                    .any(|c| matches!(cells[c.src_attnum as usize - 1], Some(Datum::External(_))))
             };
             let (stats, passed) = run_stream_phase(
                 &catalog,
                 vec![
-                    row(ColumnValue::Text("inline".into()), HEAP_XMIN_COMMITTED),
+                    row(build::text("inline"), HEAP_XMIN_COMMITTED),
                     row(external.clone(), HEAP_XMIN_INVALID),
                     row(external.clone(), HEAP_XMIN_COMMITTED),
                 ],
@@ -1019,8 +1042,8 @@ mod tests {
             .await;
             assert_eq!(stats.gated, 1);
             assert_eq!(passed.len(), 2);
-            assert!(!passed[0].has_mapped_external(&mapping));
-            assert_eq!(passed[1].has_mapped_external(&mapping), body_mapped);
+            assert!(!has_mapped_external(&passed[0]));
+            assert_eq!(has_mapped_external(&passed[1]), body_mapped);
         }
     }
 
@@ -1090,9 +1113,16 @@ mod tests {
             if spool.records() == 0 {
                 continue;
             }
-            resolve_phase(spool, &view, &tx, None, &mut stats)
-                .await
-                .unwrap();
+            resolve_phase(
+                spool,
+                &view,
+                &tx,
+                None,
+                &mut stats,
+                &EmitterStats::default(),
+            )
+            .await
+            .unwrap();
         }
         drop(tx);
 
@@ -1140,9 +1170,16 @@ mod tests {
             tuple(100, 0, HEAP_XMIN_COMMITTED | HEAP_XMAX_INVALID),
         ])
         .await;
-        resolve_phase(spool, &view, &tx, Some(&mut pending_spool), &mut stats)
-            .await
-            .unwrap();
+        resolve_phase(
+            spool,
+            &view,
+            &tx,
+            Some(&mut pending_spool),
+            &mut stats,
+            &EmitterStats::default(),
+        )
+        .await
+        .unwrap();
         drop(tx);
 
         let visible = rx.recv().await.expect("visible rows");
@@ -1165,9 +1202,16 @@ mod tests {
         let (tx, _rx) = mpsc::channel(8);
         let mut stats = GateStats::default();
         let spool = spool_at("no-pending", vec![tuple(100, 0, 0)]).await;
-        resolve_phase(spool, &view, &tx, None, &mut stats)
-            .await
-            .unwrap();
+        resolve_phase(
+            spool,
+            &view,
+            &tx,
+            None,
+            &mut stats,
+            &EmitterStats::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(stats.pending, 0);
         assert_eq!(stats.gated, 1);
     }
@@ -1195,11 +1239,17 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let mut stats = GateStats::default();
         let spool = spool_at("lock-only", vec![locked()]).await;
-        resolve_phase(spool, &view, &tx, None, &mut stats)
+        let counters = EmitterStats::default();
+        resolve_phase(spool, &view, &tx, None, &mut stats, &counters)
             .await
             .unwrap();
         drop(tx);
         assert_eq!((stats.emitted, stats.multixact_emitted), (1, 1));
+        let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        assert_eq!(
+            (ld(&counters.gate_rechecked), ld(&counters.gate_emitted)),
+            (1, 1)
+        );
         assert_eq!(rx.recv().await.map(|slab| slab.len()), Some(1));
     }
 
@@ -1218,9 +1268,16 @@ mod tests {
         )])
         .await;
 
-        let err = resolve_phase(spool, &view, &tx, None, &mut stats)
-            .await
-            .unwrap_err();
+        let err = resolve_phase(
+            spool,
+            &view,
+            &tx,
+            None,
+            &mut stats,
+            &EmitterStats::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("pg_multixact"), "{err}");
         assert_eq!(stats.emitted, 0);
     }
@@ -1336,9 +1393,16 @@ mod tests {
         let patch = SealedPatch::default();
         let view = PgXactView::new(&accum, &patch);
         let (tx, _rx) = mpsc::channel(1);
-        resolve_phase(spool, &view, &tx, None, &mut GateStats::default())
-            .await
-            .unwrap_err()
+        resolve_phase(
+            spool,
+            &view,
+            &tx,
+            None,
+            &mut GateStats::default(),
+            &EmitterStats::default(),
+        )
+        .await
+        .unwrap_err()
     }
 
     /// File-backed spool of one visible tuple
@@ -1406,9 +1470,16 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         let mut stats = GateStats::default();
-        resolve_phase(spool, &view, &tx, None, &mut stats)
-            .await
-            .unwrap();
+        resolve_phase(
+            spool,
+            &view,
+            &tx,
+            None,
+            &mut stats,
+            &EmitterStats::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(stats.emitted, GATE_SLAB_ROWS as u64);
     }
 
@@ -1453,7 +1524,7 @@ mod tests {
         };
         let (ack, ack_task) = crate::emit::pipeline::ack::spawn(
             Arc::new(Default::default()),
-            crate::emit::pipeline::Fatal::new(),
+            crate::emit::pipeline::fatal::Fatal::new(),
         );
         let (msg_tx, _msg_rx) = mpsc::channel(1);
 

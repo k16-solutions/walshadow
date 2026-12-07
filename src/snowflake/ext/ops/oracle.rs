@@ -4,110 +4,60 @@
 
 use super::*;
 
-use crate::decode::heap_decoder::{CommittedTuple, DecodedTuple};
-use crate::schema::RelDescriptor;
-
 impl Oracle {
-    /// Render only unresolved source values through the shadow's typoutput.
-    /// The existing ClickHouse Native path remains independent.
-    pub async fn render_text_columns(
+    /// Render source values through the shadow's typoutput, as `(type oid,
+    /// typmod, cell)` in order. Cells are on-disk bodies, typinput text or
+    /// COPY `typsend` bytes; requests split at the bridge's frame cap. The
+    /// ClickHouse Native path stays independent
+    pub async fn render_text_cells(
         &self,
-        tuple: &mut CommittedTuple,
-        desc: &RelDescriptor,
-    ) -> Result<usize, OracleError> {
-        let mut cells = Vec::new();
-        collect_pending(&tuple.decoded.new, false, desc, &mut cells)?;
-        collect_pending(&tuple.decoded.old, true, desc, &mut cells)?;
-        if cells.is_empty() {
-            return Ok(0);
-        }
-        let size = 4usize
-            + cells
-                .iter()
-                .map(|(_, _, oid, typmod, cell)| {
-                    let _ = (oid, typmod);
-                    4 + 4 + cell.wire_bytes()
-                })
-                .sum::<usize>();
-        if size + 5 > MAX_REQUEST_BYTES {
-            return Err(OracleError::Bridge(BridgeError::RequestTooLarge {
-                len: size + 5,
-                cap: MAX_REQUEST_BYTES,
-            }));
-        }
-        let mut frame = request_frame(size);
-        frame.extend_from_slice(&(cells.len() as u32).to_be_bytes());
-        for (_, _, oid, typmod, cell) in &cells {
-            frame.extend_from_slice(&oid.to_be_bytes());
-            frame.extend_from_slice(&typmod.to_be_bytes());
-            match cell {
-                OracleCell::DiskRaw(bytes) => {
-                    frame.push(CELL_DISK_RAW);
-                    put_lenstr(&mut frame, bytes);
+        db: Oid,
+        cells: &[(u32, i32, &OracleCell)],
+    ) -> Result<Vec<String>, OracleError> {
+        let mut out = Vec::with_capacity(cells.len());
+        let mut start = 0;
+        while start < cells.len() {
+            let mut size = 4usize;
+            let mut end = start;
+            while end < cells.len() {
+                let next = 4 + 4 + cells[end].2.wire_bytes();
+                if end > start && size + next + 5 > MAX_REQUEST_BYTES {
+                    break;
                 }
-                OracleCell::TextInput(bytes) => {
-                    frame.push(CELL_TEXT);
-                    put_lenstr(&mut frame, bytes);
-                }
-                _ => {
-                    return Err(OracleError::Response(
-                        "render_text received non-source cell".into(),
-                    ));
-                }
+                size += next;
+                end += 1;
             }
-        }
-        let response = self.bridge(desc.rfn.db_node)?.render_text(frame).await?;
-        let rendered = decode_text_response(&response, cells.len())?;
-        let count = rendered.len();
-        for ((old, idx, _, _, _), text) in cells.into_iter().zip(rendered) {
-            let image = if old {
-                tuple.decoded.old.as_mut()
-            } else {
-                tuple.decoded.new.as_mut()
+            if size + 5 > MAX_REQUEST_BYTES {
+                return Err(OracleError::Bridge(BridgeError::RequestTooLarge {
+                    len: size + 5,
+                    cap: MAX_REQUEST_BYTES,
+                }));
             }
-            .ok_or_else(|| OracleError::Response("tuple image vanished".into()))?;
-            image.columns[idx] = Some(ColumnValue::Text(text));
+            let batch = &cells[start..end];
+            let mut frame = request_frame(size);
+            frame.extend_from_slice(&(batch.len() as u32).to_be_bytes());
+            for (oid, typmod, cell) in batch {
+                frame.extend_from_slice(&oid.to_be_bytes());
+                frame.extend_from_slice(&typmod.to_be_bytes());
+                let (tag, body) = match cell {
+                    OracleCell::DiskRaw(b) => (CELL_DISK_RAW, b),
+                    OracleCell::TextInput(b) => (CELL_TEXT, b),
+                    OracleCell::BinaryInput(b) => (CELL_BINARY, b),
+                    OracleCell::Default | OracleCell::Literal(_) => {
+                        return Err(OracleError::Response(
+                            "render_text received non-source cell".into(),
+                        ));
+                    }
+                };
+                frame.push(tag);
+                put_lenstr(&mut frame, body);
+            }
+            let response = self.bridge(db)?.render_text(frame).await?;
+            out.extend(decode_text_response(&response, batch.len())?);
+            start = end;
         }
-        Ok(count)
+        Ok(out)
     }
-}
-
-fn collect_pending(
-    image: &Option<DecodedTuple>,
-    old: bool,
-    desc: &RelDescriptor,
-    out: &mut Vec<(bool, usize, u32, i32, OracleCell)>,
-) -> Result<(), OracleError> {
-    let Some(image) = image else {
-        return Ok(());
-    };
-    for attr in &desc.attributes {
-        if attr.dropped {
-            continue;
-        }
-        let idx = usize::try_from(attr.attnum - 1)
-            .map_err(|_| OracleError::Response(format!("bad attnum {}", attr.attnum)))?;
-        let Some(Some(value)) = image.columns.get(idx) else {
-            continue;
-        };
-        let (oid, cell) = match value {
-            ColumnValue::PgPending { type_oid, raw } => {
-                (*type_oid, OracleCell::DiskRaw(raw.clone()))
-            }
-            ColumnValue::PgPendingText { type_oid, text } => {
-                (*type_oid, OracleCell::TextInput(text.as_bytes().to_vec()))
-            }
-            _ => continue,
-        };
-        if oid != attr.type_oid {
-            return Err(OracleError::Response(format!(
-                "column {} value OID {} differs from descriptor OID {}",
-                attr.name, oid, attr.type_oid
-            )));
-        }
-        out.push((old, idx, oid, attr.typmod, cell));
-    }
-    Ok(())
 }
 
 fn decode_text_response(frame: &[u8], expected: usize) -> Result<Vec<String>, OracleError> {

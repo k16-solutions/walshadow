@@ -21,8 +21,8 @@ use walrus::pg::walparser::{
 use crate::decode::heap_decoder::{XLOG_HEAP_INPLACE, XLOG_HEAP_OPMASK};
 use crate::decode::wal_xact::{
     XLOG_XACT_ABORT, XLOG_XACT_ABORT_PREPARED, XLOG_XACT_ASSIGNMENT, XLOG_XACT_COMMIT,
-    XLOG_XACT_COMMIT_PREPARED, XLOG_XACT_INVALIDATIONS, XLOG_XACT_OPMASK, XactPayloadError,
-    parse_xact_assignment, parse_xact_invalidations, parse_xact_payload,
+    XLOG_XACT_COMMIT_PREPARED, XLOG_XACT_INVALIDATIONS, XLOG_XACT_OPMASK, XLOG_XACT_PREPARE,
+    XactPayloadError, parse_xact_assignment, parse_xact_invalidations, parse_xact_payload,
 };
 use tokio_postgres::Client;
 
@@ -35,6 +35,7 @@ use crate::filter::main_data;
 use crate::filter::shadow_relations::ShadowRelations;
 use crate::record::{AffectedOid, BoundaryInfo, BoundaryKind, Route, rmgr_label};
 use crate::schema::FIRST_NORMAL_OBJECT_ID;
+use crate::toast::horizon_pin::HorizonPin;
 use crate::toast::xid_ceiling::{XidCeiling, follows};
 use foldhash::{HashMap, HashSet, HashSetExt};
 
@@ -48,6 +49,8 @@ pub struct FilterStats {
     pub kept_user: u64,
     pub kept_special: u64,
     pub kept_empty: u64,
+    /// Newest commit record `xact_time` (PG epoch µs) routed
+    pub last_commit_ts: Option<i64>,
 }
 
 impl FilterStats {
@@ -86,10 +89,53 @@ pub struct Verdict {
     /// the stream: decoder must not decode with live descriptors, hold raw
     /// until commit-time capture publishes the final layout
     pub defer_catalog_decode: bool,
+    pub touch: Touch,
     /// Database a commit or abort record names in its `xl_xact_dbinfo`,
     /// which `wal_level = logical` always writes. Routes the transaction's
     /// end to the tenant that buffered its rows
     pub xact_db: Option<u32>,
+}
+
+/// What one record means for skipping a command-boundary catalog read
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Touch {
+    #[default]
+    None,
+    /// Row data on a user relation of a followed database
+    Row(RelFileNode),
+    /// New storage, rollback, prepare or truncate. Which descriptor later
+    /// rows need is unclear, so keep the read
+    Unclear,
+}
+
+/// One transaction tree's row writes since its current command first wrote
+/// the catalog. `CREATE TABLE AS` and rewrites write rows before their
+/// command boundary, and those rows take the descriptor read there
+#[derive(Debug, Default)]
+struct CommandWindow {
+    /// A boundary of this tree was seen, so all its later WAL is in view
+    after_boundary: bool,
+    /// Current command wrote the catalog
+    open: bool,
+    rows: Vec<RelFileNode>,
+    unclear: bool,
+}
+
+impl CommandWindow {
+    fn absorb(&mut self, other: Self) {
+        self.after_boundary |= other.after_boundary;
+        self.open |= other.open;
+        self.unclear |= other.unclear;
+        for rfn in other.rows {
+            self.note_row(rfn);
+        }
+    }
+
+    fn note_row(&mut self, rfn: RelFileNode) {
+        if !self.rows.contains(&rfn) {
+            self.rows.push(rfn);
+        }
+    }
 }
 
 /// What one `Xact` rmgr record did to the dirty tree
@@ -146,6 +192,8 @@ pub struct Filter {
     /// `XLOG_XACT_INVALIDATIONS` set, plus subxid → top links; drained at
     /// commit / abort
     dirty: DirtyTree,
+    /// Command windows by dirty tree root
+    commands: HashMap<u32, CommandWindow>,
     /// Transactions that wrote only statistics
     stats_writers: HashSet<u32>,
     /// First xid known to be fully visible to this run
@@ -159,6 +207,8 @@ pub struct Filter {
     /// Xid ceilings the shadow TOAST store reads. Absent for offline
     /// filters, which serve no reads
     xid_ceiling: Option<Arc<XidCeiling>>,
+    /// Source xmin held for shadow TOAST reads, absent when not pinning
+    horizon_pin: Option<HorizonPin>,
     skip_stats: Option<Arc<DecoderStats>>,
     header_routing: bool,
 }
@@ -169,6 +219,7 @@ impl Filter {
             tracker: CatalogTracker::new(),
             stats: FilterStats::default(),
             dirty: DirtyTree::default(),
+            commands: HashMap::default(),
             stats_writers: HashSet::new(),
             observed_from_xid: None,
             smgr_markers: Arc::new(Mutex::new(SmgrMarkers::default())),
@@ -176,6 +227,7 @@ impl Filter {
             creating_dbs: HashMap::default(),
             shadow_rels: None,
             xid_ceiling: None,
+            horizon_pin: None,
             skip_stats: None,
             header_routing: false,
         }
@@ -224,6 +276,15 @@ impl Filter {
         self.xid_ceiling = Some(ceiling);
     }
 
+    /// Sample running xacts into source horizon pin
+    pub fn set_horizon_pin(&mut self, pin: HorizonPin) {
+        self.horizon_pin = Some(pin);
+    }
+
+    pub fn horizon_pin_mut(&mut self) -> Option<&mut HorizonPin> {
+        self.horizon_pin.as_mut()
+    }
+
     /// Scope descriptor-capture input to the followed database. Live
     /// streams set this before the first record
     pub fn set_target_db(&mut self, db_oid: u32) {
@@ -253,7 +314,7 @@ impl Filter {
     /// Route `rels` and relations created at or after `from_lsn` to both paths
     ///
     /// `rels` lists files shadow already holds at `from_lsn`
-    pub fn keep_user_rels(&mut self, rels: HashSet<(u32, u32)>, from_lsn: u64) {
+    pub fn keep_user_rels(&mut self, rels: HashSet<RelFileNode>, from_lsn: u64) {
         self.shadow_rels = Some(ShadowRelations::new(rels, from_lsn));
     }
 
@@ -262,17 +323,15 @@ impl Filter {
         self.shadow_rels.as_ref()
     }
 
-    fn keeps_user_rel(&self, db: u32, rel: u32, lsn: u64) -> bool {
-        self.shadow_rels
-            .as_ref()
-            .is_some_and(|s| s.keeps((db, rel), lsn))
+    fn keeps_user_rel(&self, rel: RelFileNode, lsn: u64) -> bool {
+        self.shadow_rels.as_ref().is_some_and(|s| s.keeps(rel, lsn))
     }
 
     fn user_rel_to_shadow(&self, record: &XLogRecord, lsn: u64) -> bool {
-        record.blocks.iter().any(|b| {
-            let r = b.header.location.rel;
-            self.keeps_user_rel(r.db_node, r.rel_node, lsn)
-        })
+        record
+            .blocks
+            .iter()
+            .any(|b| self.keeps_user_rel(b.header.location.rel, lsn))
     }
 
     pub async fn persist_shadow_rels(&mut self, dir: &Path) -> anyhow::Result<()> {
@@ -310,15 +369,7 @@ impl Filter {
 
     /// Seed observation state from source snapshot
     pub async fn seed_observed_from_source(&mut self, client: &Client) -> Result<u32, SeedError> {
-        let row = client
-            .query_one(
-                "SELECT (pg_snapshot_xmax(pg_current_snapshot())::text::numeric \
-                 % 4294967296)::bigint",
-                &[],
-            )
-            .await?;
-        let next_xid: i64 = row.get(0);
-        let next_xid = next_xid as u32;
+        let next_xid = crate::pg::next_xid(client).await?.0 as u32;
         self.observe_from_xid(next_xid);
         Ok(next_xid)
     }
@@ -366,10 +417,10 @@ impl Filter {
             }
             Class::Empty => match main_data::relation_for_empty(record) {
                 Some(rel) => {
-                    if self.tracker.is_catalog(rel.db_node, rel.rel_node) {
-                        let opaque = self.tracker.is_opaque_catalog(rel.db_node, rel.rel_node);
+                    if self.tracker.is_catalog(rel) {
+                        let opaque = self.tracker.is_opaque_catalog(rel);
                         (Route::ToShadow, (!opaque).then_some(rel.db_node))
-                    } else if self.keeps_user_rel(rel.db_node, rel.rel_node, source_lsn) {
+                    } else if self.keeps_user_rel(rel, source_lsn) {
                         (Route::ToBoth, None)
                     } else {
                         (Route::ToDecoder, None)
@@ -391,21 +442,35 @@ impl Filter {
             if let Some(rels) = &mut self.shadow_rels
                 && (self.targets.is_empty() || self.targets.contains(&rfn.db_node))
             {
-                rels.admit((rfn.db_node, rfn.rel_node), source_lsn);
+                rels.admit(rfn, source_lsn);
             }
         }
         // Running-xacts records provide observation points during streaming
         if record.header.resource_manager_id == RmId::Standby as u8
             && record.header.info & 0xF0 == main_data::XLOG_RUNNING_XACTS
-            && let Some(next_xid) = main_data::parse_running_xacts_next_xid(&record.main_data)
+            && let Some(running) = main_data::parse_running_xacts(&record.main_data)
         {
-            self.observe_from_xid(next_xid);
+            self.observe_from_xid(running.next_xid);
+            if let Some(pin) = &mut self.horizon_pin {
+                pin.observe(source_lsn, running.next_xid, running.oldest_running_xid);
+            }
         }
         let xid = record.header.xact_id;
         if xid != 0
             && let Some(db) = created_database(record)
         {
             self.creating_dbs.insert(xid, db);
+        }
+        if let Some(copy) = moved_database(record)
+            && let Some(rels) = &mut self.shadow_rels
+            && (self.targets.is_empty() || self.targets.contains(&copy.db_id))
+        {
+            rels.learn_database_move(
+                copy.db_id,
+                copy.src_tablespace_id,
+                copy.tablespace_id,
+                source_lsn,
+            );
         }
         if let Some(ceiling) = &self.xid_ceiling {
             ceiling.observe(source_lsn, xid);
@@ -437,11 +502,15 @@ impl Filter {
             }
             if record.blocks.iter().any(|b| {
                 let r = b.header.location.rel;
-                self.tracker.is_capture_all_catalog(r.db_node, r.rel_node)
+                self.tracker.is_capture_all_catalog(r)
             }) {
                 dirty.unenumerated = true;
             }
+            let root = self.dirty.root(xid);
+            self.commands.entry(root).or_default().open = true;
         }
+        let touch = self.touch(record, route);
+        self.note_touch(touch);
         let defer_catalog_decode = route == Route::ToDecoder && self.dirty.is_dirty(xid);
         let end = self.observe_xact_end(record, source_lsn, page_magic)?;
         self.stats
@@ -454,8 +523,88 @@ impl Filter {
             boundary: end.boundary,
             aborted_tree: end.aborted_tree,
             defer_catalog_decode,
+            touch,
             xact_db: end.xact_db,
         })
+    }
+
+    fn touch(&self, record: &XLogRecord, route: Route) -> Touch {
+        use crate::decode::heap_decoder::{
+            XLOG_HEAP_DELETE, XLOG_HEAP_HOT_UPDATE, XLOG_HEAP_INPLACE, XLOG_HEAP_INSERT,
+            XLOG_HEAP_TRUNCATE, XLOG_HEAP_UPDATE, XLOG_HEAP2_MULTI_INSERT,
+        };
+        let rm = record.header.resource_manager_id;
+        let op = record.header.info & XLOG_HEAP_OPMASK;
+        let block = record.blocks.first().map(|b| b.header.location.rel);
+        let target = block.is_some_and(|r| self.is_target_db(r.db_node));
+        if rm == RmId::Smgr as u8 && record.header.info & 0xF0 == main_data::XLOG_SMGR_CREATE {
+            let created = main_data::parse_xl_smgr_create(&record.main_data);
+            return if created.is_none_or(|(rfn, _)| self.is_target_db(rfn.db_node)) {
+                Touch::Unclear
+            } else {
+                Touch::None
+            };
+        }
+        if rm == RmId::Xact as u8 {
+            let op = record.header.info & XLOG_XACT_OPMASK;
+            return if matches!(
+                op,
+                XLOG_XACT_ABORT | XLOG_XACT_ABORT_PREPARED | XLOG_XACT_PREPARE
+            ) {
+                Touch::Unclear
+            } else {
+                Touch::None
+            };
+        }
+        if rm == RmId::Heap as u8 && op == XLOG_HEAP_TRUNCATE {
+            return Touch::Unclear;
+        }
+        if route == Route::ToShadow || !target {
+            return Touch::None;
+        }
+        let row = if rm == RmId::Heap as u8 {
+            if op == XLOG_HEAP_INPLACE {
+                return Touch::Unclear;
+            }
+            matches!(
+                op,
+                XLOG_HEAP_INSERT | XLOG_HEAP_DELETE | XLOG_HEAP_UPDATE | XLOG_HEAP_HOT_UPDATE
+            )
+        } else {
+            rm == RmId::Heap2 as u8 && op == XLOG_HEAP2_MULTI_INSERT
+        };
+        match block {
+            Some(rfn) if row => Touch::Row(rfn),
+            _ => Touch::None,
+        }
+    }
+
+    /// Feed every open command window, whichever transaction wrote the row
+    fn note_touch(&mut self, touch: Touch) {
+        let open = self.commands.values_mut().filter(|w| w.open);
+        match touch {
+            Touch::None => {}
+            Touch::Row(rfn) => open.for_each(|w| w.note_row(rfn)),
+            Touch::Unclear => open.for_each(|w| w.unclear = true),
+        }
+    }
+
+    /// Close the command a boundary ends and start watching the next one.
+    /// Return rows the command wrote, `None` when they are unknown
+    fn close_command(&mut self, root: u32, writer: u32) -> Option<Vec<RelFileNode>> {
+        let mut window = self.commands.remove(&root).unwrap_or_default();
+        if let Some(other) = self.commands.remove(&writer) {
+            window.absorb(other);
+        }
+        let known = window.after_boundary || self.fully_observed(root);
+        self.commands.insert(
+            root,
+            CommandWindow {
+                after_boundary: true,
+                ..Default::default()
+            },
+        );
+        (known && !window.unclear).then_some(window.rows)
     }
 
     /// Header-only stand-in for a record [`decide_record`](Self::decide_record)
@@ -490,13 +639,10 @@ impl Filter {
         }
         let mut blocks = 0;
         let record = header_walk::walk(header, bytes, page_magic, |rel| {
-            let (db, rel) = (rel.db_node, rel.rel_node);
             blocks += 1;
-            rel != 0
-                && !self.tracker.is_catalog(db, rel)
-                && !self.tracker.is_opaque_catalog(db, rel)
-                && !self.tracker.reads_image(db, rel)
-                && !self.keeps_user_rel(db, rel, source_lsn)
+            rel.rel_node != 0
+                && !self.tracker.is_catalog(rel)
+                && !self.keeps_user_rel(rel, source_lsn)
         })?;
         (blocks > 0).then_some(record)
     }
@@ -562,12 +708,18 @@ impl Filter {
         }
         let payload = parse_xact_payload(info, &record.main_data, page_magic)?;
         let xact_db = payload.db_id;
+        if is_commit {
+            self.stats.last_commit_ts = self.stats.last_commit_ts.max(Some(payload.xact_time));
+        }
         let header_xid = record.header.xact_id;
         self.creating_dbs.remove(&header_xid);
         let (merged, members) =
             self.dirty
                 .drain_tree(header_xid, payload.twophase_xid, &payload.subxacts);
         let root = payload.twophase_xid.unwrap_or(header_xid);
+        for xid in members.iter().chain([&header_xid, &root]) {
+            self.commands.remove(xid);
+        }
         let stats_only = self.stats_only_tree(root, &members, merged.is_some());
         // Remove statistics markers for all transaction members
         self.forget_stats_writers(&members);
@@ -628,6 +780,15 @@ impl Filter {
         {
             capture_all = true;
         }
+        // `ALTER DATABASE SET TABLESPACE` publishes through its pg_database
+        // row, written from a session in another database. Default-placed
+        // relations change tablespace with no pg_class write naming them
+        let move_db = self
+            .targets
+            .iter()
+            .copied()
+            .find(|db| payload.force_sync && payload.invals.changes_database(*db));
+        capture_all |= move_db.is_some();
         let dirty_hit = merged.is_some();
         // Statistics-only transactions do not need invalidation recapture
         let stats_only = stats_only && !capture_all;
@@ -650,6 +811,7 @@ impl Filter {
         // Zero requests catalog capture for every configured database
         let db_oid = merged
             .db
+            .or(move_db)
             .or(payload.db_id.filter(|db| self.is_target_db(*db)))
             .unwrap_or(0);
         for oid in inval_oids {
@@ -674,6 +836,8 @@ impl Filter {
                 kind: BoundaryKind::Commit,
                 members,
                 stats_only,
+                preceding_rows: None,
+                following_rows: None,
             })),
             aborted_tree: None,
             xact_db,
@@ -688,10 +852,9 @@ impl Filter {
     /// entry with nothing to capture would hold publication at commit for
     /// nothing.
     ///
-    /// Same set bounds record: a relation absent from it did not change shape
-    /// at this command, so scan stays scoped to named relations. A capture-all
-    /// set still bounds nothing, capture degrades xact rather than scan whole
-    /// catalog per command
+    /// Invalidation messages name every relation whose layout changed.
+    /// On a cache flush or namespace change, also refresh names for
+    /// relations already read in this transaction.
     fn observe_xact_invals(
         &mut self,
         record: &XLogRecord,
@@ -751,6 +914,7 @@ impl Filter {
             touches.dedup_by_key(|a| a.oid);
             touches
         };
+        let preceding_rows = self.close_command(root, xid);
         Ok(Some(Arc::new(BoundaryInfo {
             drain_xid: root,
             tree_first_touch,
@@ -760,6 +924,8 @@ impl Filter {
             kind: BoundaryKind::Command { writer_xid: xid },
             members: Vec::new(),
             stats_only: false,
+            preceding_rows,
+            following_rows: None,
         })))
     }
 
@@ -771,12 +937,12 @@ impl Filter {
         if !self.is_target_db(rel.db_node) {
             return false;
         }
-        if self.tracker.is_opaque_catalog(rel.db_node, rel.rel_node) {
+        if self.tracker.is_opaque_catalog(rel) {
             return true;
         }
         record.header.resource_manager_id == RmId::Heap as u8
             && record.header.info & XLOG_HEAP_OPMASK == XLOG_HEAP_INPLACE
-            && self.tracker.is_catalog(rel.db_node, rel.rel_node)
+            && self.tracker.is_catalog(rel)
     }
 
     /// Return true when transaction history is fully observed
@@ -803,7 +969,7 @@ impl Filter {
     fn descriptor_touch_db(&self, record: &XLogRecord) -> Option<u32> {
         let db = catalog_write_db(record)?;
         let rel = record.blocks.first()?.header.location.rel;
-        (!self.tracker.is_opaque_catalog(rel.db_node, rel.rel_node)).then_some(db)
+        (!self.tracker.is_opaque_catalog(rel)).then_some(db)
     }
 
     /// Check whether record belongs to a configured database
@@ -836,15 +1002,23 @@ fn created_database(record: &XLogRecord) -> Option<u32> {
         return None;
     }
     let op = record.header.info & 0xF0;
-    if op != XLOG_DBASE_CREATE_FILE_COPY && op != XLOG_DBASE_CREATE_WAL_LOG {
+    if op != main_data::XLOG_DBASE_CREATE_FILE_COPY && op != main_data::XLOG_DBASE_CREATE_WAL_LOG {
         return None;
     }
     let db = record.main_data.get(..4)?;
     Some(u32::from_le_bytes(db.try_into().ok()?))
 }
 
-const XLOG_DBASE_CREATE_FILE_COPY: u8 = 0x00;
-const XLOG_DBASE_CREATE_WAL_LOG: u8 = 0x10;
+/// `ALTER DATABASE SET TABLESPACE` copy, a database copied onto itself
+fn moved_database(record: &XLogRecord) -> Option<main_data::DbaseFileCopy> {
+    if record.header.resource_manager_id != RmId::Dbase as u8
+        || record.header.info & 0xF0 != main_data::XLOG_DBASE_CREATE_FILE_COPY
+    {
+        return None;
+    }
+    let copy = main_data::parse_xl_dbase_create_file_copy(&record.main_data)?;
+    (copy.src_db_id == copy.db_id).then_some(copy)
+}
 
 fn is_index_rmgr(rm: u8) -> bool {
     [
@@ -861,10 +1035,9 @@ fn is_index_rmgr(rm: u8) -> bool {
 }
 
 fn any_block_is_catalog(tracker: &CatalogTracker, blocks: &[XLogRecordBlock]) -> bool {
-    blocks.iter().any(|b| {
-        let r = b.header.location.rel;
-        tracker.is_catalog(r.db_node, r.rel_node)
-    })
+    blocks
+        .iter()
+        .any(|b| tracker.is_catalog(b.header.location.rel))
 }
 
 /// Catalog pages take physical writes from any backend — opportunistic
@@ -905,6 +1078,7 @@ fn catalog_mutation(record: &XLogRecord) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::catalog_tracker::test_rfn;
     use walrus::pg::walparser::{
         BlockLocation, RelFileNode, RmId, XLogRecordBlockHeader, XLogRecordHeader,
     };
@@ -933,7 +1107,7 @@ mod tests {
         assert_eq!(f.decide(&user), Route::ToDecoder, "off by default");
         assert!(f.shadow_rels().is_none());
 
-        f.keep_user_rels([(TARGET_DB, 16500)].into_iter().collect(), 0);
+        f.keep_user_rels([test_rfn(TARGET_DB, 16500)].into_iter().collect(), 0);
         assert_eq!(f.decide(&user), Route::ToBoth);
         // Listed relations only, keyed by database
         assert_eq!(
@@ -1007,7 +1181,7 @@ mod tests {
     async fn resume_uses_durable_routes_and_creation_lsn() {
         let tmp = tempfile::tempdir().unwrap();
         let mut bootstrap = target_filter();
-        bootstrap.keep_user_rels([(TARGET_DB, 17000)].into_iter().collect(), 100);
+        bootstrap.keep_user_rels([test_rfn(TARGET_DB, 17000)].into_iter().collect(), 100);
         bootstrap.persist_shadow_rels(tmp.path()).await.unwrap();
         bootstrap
             .decide_record(&smgr_create(TARGET_DB, 24000, 0), 120, 0xD116)
@@ -1035,14 +1209,24 @@ mod tests {
         resumed
             .decide_record(&smgr_create(TARGET_DB, 16456, 0), 99, 0xD116)
             .unwrap();
-        assert!(!resumed.shadow_rels().unwrap().contains(&(TARGET_DB, 16456)));
+        assert!(
+            !resumed
+                .shadow_rels()
+                .unwrap()
+                .contains(&test_rfn(TARGET_DB, 16456))
+        );
         resumed
             .decide_record(&smgr_create(TARGET_DB, 25000, 0), 130, 0xD116)
             .unwrap();
         resumed.flush_shadow_rels().await.unwrap();
         let mut again = target_filter();
         again.load_shadow_rels(tmp.path()).await.unwrap();
-        assert!(again.shadow_rels().unwrap().contains(&(TARGET_DB, 25000)));
+        assert!(
+            again
+                .shadow_rels()
+                .unwrap()
+                .contains(&test_rfn(TARGET_DB, 25000))
+        );
     }
 
     /// Keep `ToBoth` records unchanged so shadow receives original bytes
@@ -1075,7 +1259,7 @@ mod tests {
         md.push(0);
         r.main_data = md.into();
         assert_eq!(f.decide(&r), Route::ToDecoder);
-        f.keep_user_rels([(TARGET_DB, 16500)].into_iter().collect(), 0);
+        f.keep_user_rels([test_rfn(TARGET_DB, 16500)].into_iter().collect(), 0);
         assert_eq!(f.decide(&r), Route::ToBoth);
     }
 
@@ -1091,11 +1275,7 @@ mod tests {
                 .map(|&(db, rel)| XLogRecordBlock {
                     header: XLogRecordBlockHeader {
                         location: BlockLocation {
-                            rel: RelFileNode {
-                                spc_node: 1663,
-                                db_node: db,
-                                rel_node: rel,
-                            },
+                            rel: test_rfn(db, rel),
                             block_no: 0,
                         },
                         ..Default::default()
@@ -1169,7 +1349,7 @@ mod tests {
     fn tracker_promotes_user_to_catalog_post_relmap() {
         let mut f = target_filter();
         // Learned mapping: catalog on db 5 rewritten to filenode 50000.
-        f.tracker.add(5, 50000);
+        f.tracker.add(test_rfn(5, 50000));
         let r = rec(RmId::Heap, &[(5, 50000)]);
         assert_eq!(f.decide(&r), Route::ToShadow);
     }
@@ -1312,6 +1492,26 @@ mod tests {
             .decide_record(&xact_end(XLOG_XACT_COMMIT, 7, &[], None), 0, 0xD116)
             .unwrap();
         assert!(v.boundary.is_none(), "dirty mark consumed once");
+    }
+
+    #[test]
+    fn last_commit_ts_tracks_newest_commit_only() {
+        let at = |op, xid, ts: i64| {
+            let mut r = xact_end(op, xid, &[], None);
+            r.main_data.to_mut()[..8].copy_from_slice(&ts.to_le_bytes());
+            r
+        };
+        let mut f = target_filter();
+        assert_eq!(f.stats().last_commit_ts, None);
+        f.decide_record(&at(XLOG_XACT_ABORT, 6, 100), 0, 0xD116)
+            .unwrap();
+        assert_eq!(f.stats().last_commit_ts, None);
+        f.decide_record(&at(XLOG_XACT_COMMIT, 7, 300), 0, 0xD116)
+            .unwrap();
+        // Backends stamp xact_time before inserting WAL, so commits can land out of order
+        f.decide_record(&at(XLOG_XACT_COMMIT, 8, 200), 0, 0xD116)
+            .unwrap();
+        assert_eq!(f.stats().last_commit_ts, Some(300));
     }
 
     #[test]
@@ -1526,7 +1726,7 @@ mod tests {
     #[test]
     fn tracker_promoted_user_record_dirties() {
         let mut f = target_filter();
-        f.tracker.add(5, 50000); // rotated mapped catalog above 16384
+        f.tracker.add(test_rfn(5, 50000)); // rotated mapped catalog above 16384
         f.decide_record(&rec_with_xid(RmId::Heap, &[(5, 50000)], 7), 0, 0xD116)
             .unwrap();
         let v = f
@@ -1572,6 +1772,16 @@ mod tests {
         r.header.info = main_data::XLOG_RUNNING_XACTS;
         r.main_data = std::borrow::Cow::Owned(md);
         r
+    }
+
+    #[test]
+    fn running_xacts_feed_horizon_pin() {
+        let mut f = target_filter();
+        f.set_horizon_pin(HorizonPin::seed(900, 500, None, None));
+        let mut r = running_xacts_rec(800);
+        r.main_data.to_mut()[16..20].copy_from_slice(&650u32.to_le_bytes());
+        f.decide_record(&r, 10, 0xD116).unwrap();
+        assert_eq!(f.horizon_pin_mut().unwrap().advance(10), 650);
     }
 
     /// Build an in-place pg_class statistics write
@@ -2053,6 +2263,183 @@ mod tests {
         r
     }
 
+    fn rfn(db: u32, rel: u32) -> RelFileNode {
+        RelFileNode {
+            spc_node: 1663,
+            db_node: db,
+            rel_node: rel,
+        }
+    }
+
+    fn with_info(mut r: XLogRecord<'static>, info: u8) -> XLogRecord<'static> {
+        r.header.info = info;
+        r
+    }
+
+    #[test]
+    fn touch_names_rows_and_unclear_records() {
+        use crate::decode::heap_decoder::{
+            XLOG_HEAP_DELETE, XLOG_HEAP_LOCK, XLOG_HEAP_TRUNCATE, XLOG_HEAP2_MULTI_INSERT,
+        };
+        let mut f = target_filter();
+        let mut touch = |r: XLogRecord<'static>| f.decide_record(&r, 10, 0xD116).unwrap().touch;
+        let user = (TARGET_DB, 16500);
+        assert_eq!(
+            touch(rec(RmId::Heap, &[user])),
+            Touch::Row(rfn(TARGET_DB, 16500))
+        );
+        assert_eq!(
+            touch(with_info(rec(RmId::Heap, &[user]), XLOG_HEAP_DELETE)),
+            Touch::Row(rfn(TARGET_DB, 16500))
+        );
+        assert_eq!(
+            touch(with_info(
+                rec(RmId::Heap2, &[user]),
+                XLOG_HEAP2_MULTI_INSERT
+            )),
+            Touch::Row(rfn(TARGET_DB, 16500))
+        );
+        assert_eq!(
+            touch(rec(RmId::Heap2, &[user])),
+            Touch::None,
+            "page maintenance"
+        );
+        assert_eq!(
+            touch(with_info(rec(RmId::Heap, &[user]), XLOG_HEAP_LOCK)),
+            Touch::None
+        );
+        assert_eq!(touch(rec(RmId::Btree, &[user])), Touch::None);
+        assert_eq!(touch(rec(RmId::Heap, &[(FOREIGN_DB, 16500)])), Touch::None);
+        assert_eq!(
+            touch(rec(RmId::Heap, &[(TARGET_DB, 1259)])),
+            Touch::None,
+            "catalog rows"
+        );
+        assert_eq!(touch(rec(RmId::Heap, &[])), Touch::None);
+        assert_eq!(
+            touch(with_info(rec(RmId::Heap, &[user]), XLOG_HEAP_INPLACE)),
+            Touch::Unclear
+        );
+        assert_eq!(
+            touch(with_info(rec(RmId::Heap, &[]), XLOG_HEAP_TRUNCATE)),
+            Touch::Unclear
+        );
+        assert_eq!(touch(smgr_create(TARGET_DB, 24000, 0)), Touch::Unclear);
+        assert_eq!(touch(smgr_create(FOREIGN_DB, 24000, 0)), Touch::None);
+        assert_eq!(
+            touch(with_info(rec(RmId::Smgr, &[]), main_data::XLOG_SMGR_CREATE)),
+            Touch::Unclear,
+            "unparsed creation"
+        );
+        assert_eq!(
+            touch(xact_end(XLOG_XACT_ABORT, 9, &[], None)),
+            Touch::Unclear
+        );
+        assert_eq!(
+            touch(with_info(
+                rec_with_xid(RmId::Xact, &[], 9),
+                XLOG_XACT_PREPARE
+            )),
+            Touch::Unclear
+        );
+        assert_eq!(touch(xact_end(XLOG_XACT_COMMIT, 9, &[], None)), Touch::None);
+    }
+
+    fn preceding(f: &mut Filter, xid: u32, lsn: u64) -> Option<Vec<RelFileNode>> {
+        f.decide_record(&xact_invals_rec(xid, &[(-2, 5, 16400)]), lsn, 0xD116)
+            .unwrap()
+            .boundary
+            .expect("command boundary")
+            .preceding_rows
+            .clone()
+    }
+
+    #[test]
+    fn command_rows_start_at_its_catalog_write() {
+        let mut f = target_filter();
+        f.observe_from_xid(5);
+        let catalog = |xid| rec_with_xid(RmId::Heap, &[(TARGET_DB, 1259)], xid);
+        let row = |xid, rel| rec_with_xid(RmId::Heap, &[(TARGET_DB, rel)], xid);
+        f.decide_record(&catalog(7), 100, 0xD116).unwrap();
+        f.decide_record(&row(7, 16500), 110, 0xD116).unwrap();
+        f.decide_record(&row(8, 16501), 120, 0xD116).unwrap();
+        f.decide_record(&row(8, 16501), 125, 0xD116).unwrap();
+        assert_eq!(
+            preceding(&mut f, 7, 130),
+            Some(vec![rfn(TARGET_DB, 16500), rfn(TARGET_DB, 16501)]),
+            "rows from any transaction after the command's catalog write",
+        );
+        f.decide_record(&row(7, 16502), 140, 0xD116).unwrap();
+        assert_eq!(
+            preceding(&mut f, 7, 150),
+            Some(Vec::new()),
+            "rows before the next command's catalog write use the last read",
+        );
+        f.decide_record(&catalog(7), 160, 0xD116).unwrap();
+        f.decide_record(&smgr_create(TARGET_DB, 24000, 0), 170, 0xD116)
+            .unwrap();
+        assert_eq!(preceding(&mut f, 7, 180), None, "new storage");
+        f.decide_record(&xact_end(XLOG_XACT_COMMIT, 7, &[], None), 190, 0xD116)
+            .unwrap();
+        assert!(f.commands.is_empty(), "commit drops its windows");
+    }
+
+    #[test]
+    fn command_rows_before_view_are_unknown() {
+        let mut f = target_filter();
+        f.decide_record(
+            &rec_with_xid(RmId::Heap, &[(TARGET_DB, 1259)], 7),
+            100,
+            0xD116,
+        )
+        .unwrap();
+        assert_eq!(
+            preceding(&mut f, 7, 110),
+            None,
+            "transaction may predate the stream"
+        );
+        assert_eq!(
+            preceding(&mut f, 7, 120),
+            Some(Vec::new()),
+            "after a boundary all of the next command is in view",
+        );
+        f.decide_record(&xact_end(XLOG_XACT_ABORT, 7, &[], None), 130, 0xD116)
+            .unwrap();
+        assert!(f.commands.is_empty(), "abort drops its windows");
+    }
+
+    /// A subtransaction linked after its catalog write keeps the window it
+    /// opened under its own key
+    #[test]
+    fn command_rows_follow_a_late_link() {
+        let mut f = target_filter();
+        f.observe_from_xid(5);
+        f.decide_record(
+            &rec_with_xid(RmId::Heap, &[(TARGET_DB, 1259)], 101),
+            100,
+            0xD116,
+        )
+        .unwrap();
+        f.decide_record(
+            &rec_with_xid(RmId::Heap, &[(TARGET_DB, 16500)], 101),
+            110,
+            0xD116,
+        )
+        .unwrap();
+        f.decide_record(&xact_assignment(100, &[101]), 120, 0xD116)
+            .unwrap();
+        f.decide_record(
+            &rec_with_xid(RmId::Heap, &[(TARGET_DB, 16500)], 100),
+            125,
+            0xD116,
+        )
+        .unwrap();
+        assert_eq!(
+            preceding(&mut f, 101, 130),
+            Some(vec![rfn(TARGET_DB, 16500)])
+        );
+    }
+
     #[test]
     fn smgr_create_records_pump_marker() {
         let mut f = target_filter();
@@ -2191,7 +2578,7 @@ mod tests {
             let v = f.decide_record(&r, 100, 0xD116).unwrap();
             assert_eq!(v.route, Route::ToShadow, "shadow replays every relmap");
             assert!(
-                f.tracker().is_catalog(db, filenode),
+                f.tracker().is_catalog(test_rfn(db, filenode)),
                 "filenode tracking stays cluster-wide"
             );
             let v = f
@@ -2231,11 +2618,107 @@ mod tests {
 
     fn dbase_create(db: u32, xid: u32) -> XLogRecord<'static> {
         let mut r = rec_with_xid(RmId::Dbase, &[], xid);
-        r.header.info = XLOG_DBASE_CREATE_WAL_LOG;
+        r.header.info = main_data::XLOG_DBASE_CREATE_WAL_LOG;
         let mut md = db.to_le_bytes().to_vec();
         md.extend_from_slice(&1663u32.to_le_bytes());
         r.main_data = std::borrow::Cow::Owned(md);
         r
+    }
+
+    /// `XLOG_DBASE_CREATE_FILE_COPY` of `db` onto itself, xid-less as
+    /// `movedb` logs it before its pg_database write
+    fn dbase_move(db: u32, from: u32, to: u32) -> XLogRecord<'static> {
+        let mut r = rec_with_xid(RmId::Dbase, &[], 0);
+        r.header.info = main_data::XLOG_DBASE_CREATE_FILE_COPY;
+        let md = [db, to, db, from]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        r.main_data = std::borrow::Cow::Owned(md);
+        r
+    }
+
+    /// Commit changing `db`'s pg_database row, `force_sync` as `movedb`
+    /// commits. DATABASEOID is syscache 21 on PG 16-19
+    fn database_commit(xid: u32, db: u32, force_sync: bool) -> XLogRecord<'static> {
+        use crate::decode::wal_xact::{
+            XACT_COMPLETION_FORCE_SYNC_COMMIT, XACT_XINFO_HAS_INVALS, murmurhash32,
+        };
+        let mut r = xact_end_full(
+            XLOG_XACT_COMMIT,
+            xid,
+            &[],
+            &[(21, 0, murmurhash32(db))],
+            None,
+        );
+        if force_sync {
+            let xinfo = XACT_XINFO_HAS_INVALS | XACT_COMPLETION_FORCE_SYNC_COMMIT;
+            r.main_data.to_mut()[8..12].copy_from_slice(&xinfo.to_le_bytes());
+        }
+        r
+    }
+
+    /// Session in another database moves followed one. Commit alone names
+    /// it, so a restart past the copy record still recaptures
+    #[test]
+    fn database_move_recaptures_moved_database_at_commit() {
+        let mut f = target_filter();
+        let v = f
+            .decide_record(&database_commit(7, TARGET_DB, false), 107, 0xD116)
+            .unwrap();
+        assert!(v.boundary.is_none(), "rename or owner change");
+        let v = f
+            .decide_record(&database_commit(8, FOREIGN_DB, true), 120, 0xD116)
+            .unwrap();
+        assert!(v.boundary.is_none(), "another database moved");
+        let v = f
+            .decide_record(&database_commit(9, TARGET_DB, true), 140, 0xD116)
+            .unwrap();
+        let b = v.boundary.expect("move boundary");
+        assert!(b.capture_all, "moved relations carry no pg_class write");
+        assert_eq!(b.db_oid, TARGET_DB);
+        assert_eq!(b.tree_first_touch, 140);
+    }
+
+    /// Moved relations keep their filenode under the new tablespace
+    #[test]
+    fn database_move_retargets_shadow_relations() {
+        let mut f = target_filter();
+        f.keep_user_rels([test_rfn(TARGET_DB, 16500)].into_iter().collect(), 50);
+        let moved = |spc_node| {
+            let mut r = rec(RmId::Heap, &[(TARGET_DB, 16500)]);
+            r.blocks[0].header.location.rel.spc_node = spc_node;
+            r
+        };
+        f.decide_record(&dbase_move(TARGET_DB, 1663, 16385), 100, 0xD116)
+            .unwrap();
+        f.decide_record(&dbase_move(FOREIGN_DB, 1663, 16386), 100, 0xD116)
+            .unwrap();
+        let route = |f: &mut Filter, spc_node, lsn| {
+            f.decide_record(&moved(spc_node), lsn, 0xD116)
+                .unwrap()
+                .route
+        };
+        assert_eq!(route(&mut f, 16385, 90), Route::ToDecoder);
+        assert_eq!(route(&mut f, 16385, 110), Route::ToBoth);
+        assert_eq!(route(&mut f, 1663, 110), Route::ToBoth, "move can abort");
+        assert_eq!(route(&mut f, 16386, 110), Route::ToDecoder);
+    }
+
+    #[test]
+    fn foreign_database_move_or_create_is_no_target_dirt() {
+        let mut f = target_filter();
+        let mut create = dbase_move(FOREIGN_DB, 1663, 1663);
+        create.main_data.to_mut()[8..12].copy_from_slice(&1u32.to_le_bytes());
+        for r in [dbase_move(FOREIGN_DB, 1663, 16385), create] {
+            f.decide_record(&r, 100, 0xD116).unwrap();
+        }
+        f.decide_record(&rec_with_xid(RmId::Heap, &[(0, 1262)], 9), 110, 0xD116)
+            .unwrap();
+        let v = f
+            .decide_record(&xact_end(XLOG_XACT_COMMIT, 9, &[], None), 120, 0xD116)
+            .unwrap();
+        assert!(v.boundary.is_none());
     }
 
     /// `XLOG_DBASE_DROP` names a database too, but creates none
