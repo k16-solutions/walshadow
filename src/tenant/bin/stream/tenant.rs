@@ -214,6 +214,7 @@ impl SessionShared {
             &effective,
             self.sysid_num,
             &decl.dbname,
+            &decl.id,
             Some((tenants.decoder_pool_size, tenants.inserter_pool_size)),
         )
         .await

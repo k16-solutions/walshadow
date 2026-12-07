@@ -49,6 +49,7 @@ impl SnowflakeRuntime {
             .execute_sql(
                 &plan.create_storage_sql,
                 request_id(operation_id, "prepare-storage"),
+                self.table_tag(&schema, StatementKind::Ddl),
             )
             .await?;
         Ok(record)
@@ -448,7 +449,7 @@ impl SnowflakeRuntime {
         }
         let plan = self.generation_sql_plan(&schema, record.generation_id)?;
         ensure!(
-            self.storage_exists(&plan).await?,
+            self.storage_exists(&schema, &plan).await?,
             "snapshot generation storage is missing"
         );
         let active = self.active_generation(&schema)?;
@@ -484,7 +485,11 @@ impl SnowflakeRuntime {
             }
             .map_err(anyhow::Error::msg)?;
             self.http
-                .execute_sql(&sql, request_id(operation_id, "replay-live"))
+                .execute_sql(
+                    &sql,
+                    request_id(operation_id, "replay-live"),
+                    self.table_tag(&schema, StatementKind::Merge),
+                )
                 .await?;
             self.switch_view(operation_id, &schema, &plan).await?;
         }
@@ -535,7 +540,7 @@ impl SnowflakeRuntime {
                     if self.view_comment(schema, &plan).await?.as_deref() == Some(&plan.view_marker)
                     {
                         ensure!(
-                            self.storage_exists(&plan).await?,
+                            self.storage_exists(schema, &plan).await?,
                             "published generation storage missing"
                         );
                         self.finish_publication(schema, operation_id, active, &record, &plan)?;
@@ -709,6 +714,7 @@ impl SnowflakeRuntime {
             .execute_sql(
                 &plan.view_switch_sql,
                 request_id(operation_id, "switch-view"),
+                self.table_tag(schema, StatementKind::Ddl),
             )
             .await
         {
@@ -766,11 +772,14 @@ impl SnowflakeRuntime {
     ) -> Result<Option<String>> {
         let result = self
             .http
-            .execute_sql_once(&format!(
-                "SHOW VIEWS LIKE {} IN SCHEMA {}",
-                super::super::sql::quote_literal(&schema.table),
-                super::super::sql::quote_ident(&schema.database).map_err(anyhow::Error::msg)?
-            ))
+            .execute_sql_once(
+                &format!(
+                    "SHOW VIEWS LIKE {} IN SCHEMA {}",
+                    super::super::sql::quote_literal(&schema.table),
+                    super::super::sql::quote_ident(&schema.database).map_err(anyhow::Error::msg)?
+                ),
+                self.table_tag(schema, StatementKind::Verify),
+            )
             .await?;
         let names = result_column(&result.row_type, "name")?;
         let comments = result_column(&result.row_type, "comment")?;
@@ -789,8 +798,18 @@ impl SnowflakeRuntime {
         Ok(found)
     }
 
-    pub(super) async fn storage_exists(&self, plan: &GenerationSqlPlan) -> Result<bool> {
-        let result = self.http.execute_sql_once(&plan.show_storage_sql).await?;
+    pub(super) async fn storage_exists(
+        &self,
+        schema: &TableSchema,
+        plan: &GenerationSqlPlan,
+    ) -> Result<bool> {
+        let result = self
+            .http
+            .execute_sql_once(
+                &plan.show_storage_sql,
+                self.table_tag(schema, StatementKind::Verify),
+            )
+            .await?;
         let names = result_column(&result.row_type, "name")?;
         let expected = plan
             .storage_table
@@ -882,6 +901,7 @@ mod tests {
             config,
             state,
             source_identity: "1".into(),
+            tenant: "acme".into(),
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),

@@ -522,6 +522,7 @@ pub(crate) async fn build_emitter_config(
     merged: &toml::Table,
     sysid: u64,
     dbname: &str,
+    tenant: &str,
     pools: Option<(usize, usize)>,
 ) -> Result<Option<EmitterConfig>> {
     use anyhow::Context;
@@ -547,7 +548,8 @@ pub(crate) async fn build_emitter_config(
         cfg.byte_budget = snowflake.batch_bytes;
         cfg.flush_timeout = std::time::Duration::from_millis(snowflake.flush_interval_ms);
         cfg.snowflake = walshadow::snowflake::slot::RuntimeSlot::of(
-            walshadow::snowflake::runtime::SnowflakeRuntime::open(snowflake, sysid, dbname).await?,
+            walshadow::snowflake::runtime::SnowflakeRuntime::open(snowflake, sysid, dbname, tenant)
+                .await?,
         );
     }
     Ok(Some(finish_ch_config(cfg, args)?))

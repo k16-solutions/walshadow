@@ -225,6 +225,23 @@ Snowflake can't read, so a larger transaction stops the daemon with an error
 naming `resident_payload_max`. Raise it, with memory to match, if your source
 commits transactions that large.
 
+### Query tags
+
+Every SQL API request sets `parameters.QUERY_TAG` to a compact JSON object for
+`QUERY_HISTORY` cost attribution:
+
+```json
+{"tenant":"acme","table":"public.orders","kind":"merge"}
+```
+
+- `tenant` is the configured tenant id (`default` in the single-database layout).
+- `table` is `<target_schema>.<table>`, omitted on statements not tied to one
+  table (preflight, shared schema and receipts DDL, receipts pruning). Long
+  table names are truncated on a UTF-8 boundary to stay within Snowflake's
+  2000-character limit.
+- `kind` is one of `merge`, `copy`, `ddl`, `receipt`, `verify` or `cleanup`.
+  Row values never appear in the tag.
+
 ## Verification and qualification
 
 Local checks exercise protocol responses and deterministic Parquet without live

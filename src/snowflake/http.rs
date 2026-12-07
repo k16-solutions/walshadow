@@ -17,6 +17,80 @@ const MAX_ATTEMPTS: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Refresh cached credentials this long before they would expire
 const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(45 * 60);
+/// Snowflake caps `QUERY_TAG` at 2000 characters
+pub const MAX_QUERY_TAG_BYTES: usize = 2000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementKind {
+    Merge,
+    Copy,
+    Ddl,
+    Receipt,
+    Verify,
+    Cleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryTag<'a> {
+    pub tenant: &'a str,
+    pub table: Option<(&'a str, &'a str)>,
+    pub kind: StatementKind,
+}
+
+impl<'a> QueryTag<'a> {
+    pub const fn new(
+        tenant: &'a str,
+        table: Option<(&'a str, &'a str)>,
+        kind: StatementKind,
+    ) -> Self {
+        Self {
+            tenant,
+            table,
+            kind,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        let Some((namespace, name)) = self.table else {
+            return serialize_query_tag(self.tenant, None, self.kind);
+        };
+        let full = format!("{namespace}.{name}");
+        let encoded = serialize_query_tag(self.tenant, Some(&full), self.kind);
+        if encoded.len() <= MAX_QUERY_TAG_BYTES {
+            return encoded;
+        }
+        let boundaries: Vec<usize> = full.char_indices().map(|(i, _)| i).collect();
+        let (mut lo, mut hi) = (0, boundaries.len() - 1);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if serialize_query_tag(self.tenant, Some(&full[..boundaries[mid]]), self.kind).len()
+                <= MAX_QUERY_TAG_BYTES
+            {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        serialize_query_tag(self.tenant, Some(&full[..boundaries[lo]]), self.kind)
+    }
+}
+
+fn serialize_query_tag(tenant: &str, table: Option<&str>, kind: StatementKind) -> String {
+    #[derive(Serialize)]
+    struct WireTag<'a> {
+        tenant: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        table: Option<&'a str>,
+        kind: StatementKind,
+    }
+    serde_json::to_string(&WireTag {
+        tenant,
+        table,
+        kind,
+    })
+    .expect("serializable query tag")
+}
 
 #[derive(Clone)]
 pub enum AuthConfig {
@@ -310,15 +384,20 @@ impl SnowflakeHttp {
     }
 
     /// The UUID must be durable across process restarts and retries of this SQL statement.
-    pub async fn execute_sql(&self, sql: &str, request_id: Uuid) -> Result<SqlResult> {
-        self.execute_single(sql, request_id, false).await
+    pub async fn execute_sql(
+        &self,
+        sql: &str,
+        request_id: Uuid,
+        tag: QueryTag<'_>,
+    ) -> Result<SqlResult> {
+        self.execute_single(sql, request_id, false, tag).await
     }
 
     /// A statement no restart resubmits: a read, or DDL that is idempotent
     /// by itself. Its request id is new, so the first attempt skips the
     /// statement-history match Snowflake runs for `retry=true`
-    pub async fn execute_sql_once(&self, sql: &str) -> Result<SqlResult> {
-        self.execute_single(sql, Uuid::new_v4(), true).await
+    pub async fn execute_sql_once(&self, sql: &str, tag: QueryTag<'_>) -> Result<SqlResult> {
+        self.execute_single(sql, Uuid::new_v4(), true, tag).await
     }
 
     async fn execute_single(
@@ -326,8 +405,11 @@ impl SnowflakeHttp {
         sql: &str,
         request_id: Uuid,
         one_shot: bool,
+        tag: QueryTag<'_>,
     ) -> Result<SqlResult> {
-        let (handle, body, token, kind) = self.submit_sql(sql, None, request_id, one_shot).await?;
+        let (handle, body, token, kind) = self
+            .submit_sql(sql, None, request_id, one_shot, tag)
+            .await?;
         ensure!(
             body.get("statementHandles").is_none(),
             "multi-statement response requires execute_sql_multi"
@@ -342,6 +424,7 @@ impl SnowflakeHttp {
         &self,
         statements: &[String],
         request_id: Uuid,
+        tag: QueryTag<'_>,
     ) -> Result<Vec<SqlResult>> {
         ensure!(
             statements.len() >= 2 && statements.iter().all(|s| !s.trim().is_empty()),
@@ -349,7 +432,7 @@ impl SnowflakeHttp {
         );
         let sql = statements.join(";\n");
         let (handle, body, token, kind) = self
-            .submit_sql(&sql, Some(statements.len()), request_id, false)
+            .submit_sql(&sql, Some(statements.len()), request_id, false, tag)
             .await?;
         let handles = body
             .get("statementHandles")
@@ -395,8 +478,10 @@ impl SnowflakeHttp {
         count: Option<usize>,
         request_id: Uuid,
         one_shot: bool,
+        tag: QueryTag<'_>,
     ) -> Result<(String, Value, String, &'static str)> {
         ensure!(!sql.trim().is_empty(), "empty Snowflake SQL");
+        let query_tag = tag.encode();
         let request_id = self.sql_request_id(request_id);
         let (token, kind) = self.token().await?;
         let mut response = None;
@@ -425,10 +510,23 @@ impl SnowflakeHttp {
             if !one_shot || attempt > 0 {
                 url.query_pairs_mut().append_pair("retry", "true");
             }
-            let mut body = json!({"statement":sql,"timeout":0,"database":config.database,"schema":config.schema,"warehouse":config.warehouse,"role":config.role});
+            let mut parameters = serde_json::Map::new();
+            parameters.insert("QUERY_TAG".into(), Value::String(query_tag.clone()));
             if let Some(count) = count {
-                body["parameters"] = json!({"MULTI_STATEMENT_COUNT":count.to_string()});
+                parameters.insert(
+                    "MULTI_STATEMENT_COUNT".into(),
+                    Value::String(count.to_string()),
+                );
             }
+            let body = json!({
+                "statement": sql,
+                "timeout": 0,
+                "database": config.database,
+                "schema": config.schema,
+                "warehouse": config.warehouse,
+                "role": config.role,
+                "parameters": parameters,
+            });
             match self
                 .send(Method::POST, url, Some(body), Some(&token), Some(kind))
                 .await
