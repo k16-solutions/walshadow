@@ -14,6 +14,23 @@ pub enum DestinationKind {
     Snowflake,
 }
 
+impl DestinationKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClickHouse => "clickhouse",
+            Self::Snowflake => "snowflake",
+        }
+    }
+
+    pub const fn from_snowflake(is_snowflake: bool) -> Self {
+        if is_snowflake {
+            Self::Snowflake
+        } else {
+            Self::ClickHouse
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DestinationConfig {
     pub kind: DestinationKind,

@@ -675,6 +675,9 @@ pub(crate) async fn open_tenant(
         .emitter
         .as_ref()
         .and_then(|c| c.snowflake.get());
+    emitter_stats
+        .destination_snowflake
+        .store(snowflake.is_some(), Ordering::Relaxed);
     let pcfg = if db_conns[primary].emitter.is_some() {
         // Cluster-wide knobs come off the primary's copy: every database
         // parsed the same `[ch]`, `[memory]` and `[stream]` document

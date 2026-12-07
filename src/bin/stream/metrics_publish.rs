@@ -584,8 +584,12 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
     let mut buffer_bytes = base.buffer_bytes;
     buffer_bytes[Buffer::InsertOutput.index()] = emitter(|s| &s.output_resident_bytes);
     buffer_bytes[Buffer::BatcherOpen.index()] = emitter(|s| &s.batcher_open_bytes);
+    let emitter_destination = v
+        .emitter
+        .map_or(base.emitter_destination, EmitterStats::destination);
     MetricsSnapshot {
         buffer_bytes,
+        emitter_destination,
         bootstrap_deferred_bytes: emitter(|s| &s.bootstrap_deferred_bytes),
         bootstrap_deferred_spool_bytes: emitter(|s| &s.bootstrap_deferred_spool_bytes),
         bootstrap_deferred_replay_bytes: emitter(|s| &s.bootstrap_deferred_replay_bytes),

@@ -323,6 +323,11 @@ snapshot! {
         /// only once a commit has been seen
         emitter_ack_commit_timestamp_seconds: Option<i64>,
         source_last_commit_timestamp_seconds: Option<i64>,
+        emitter_rows_total: u64,
+        emitter_blocks_total: u64,
+        emitter_xacts_total: u64,
+        emitter_unsupported_relations: u64,
+        emitter_destination: crate::snowflake::config::DestinationKind,
     }
 
     gauge xact_active: u64 = "Active transactions buffered in memory or on spill.",
@@ -352,9 +357,9 @@ snapshot! {
     gauge bootstrap_deferred_replay_bytes: u64 =
         "Total encoded file bytes in active deferred TOAST replays, excluding spool headers.",
     gauge bootstrap_deferred_replayed_bytes: u64 =
-        "Encoded file bytes processed by active deferred TOAST replays; excludes prefetched batches and does not imply ClickHouse acknowledgement.",
+        "Encoded file bytes processed by active deferred TOAST replays; excludes prefetched batches and does not imply destination acknowledgement.",
     counter pending_rows_total: u64 =
-        "Undecided backup rows written to ClickHouse pending tables.",
+        "Undecided backup rows written to pending storage.",
     counter pending_tables_total: u64 = "Pending tables created for undecided backup rows.",
     counter pending_tables_dropped_total: u64 =
         "Pending tables dropped after all transaction outcomes were resolved.",
@@ -406,15 +411,15 @@ snapshot! {
     counter decoder_skipped_no_block_total: u64 =
         "Heap records skipped for carrying no block reference.",
     counter toast_chunks_stored_total: u64 =
-        "TOAST chunk rows persisted to the CH store; the bootstrap's TOAST-phase progress signal.",
+        "TOAST chunk rows persisted to the chunk store; the bootstrap's TOAST-phase progress signal.",
     counter toast_chunk_puts_total: u64 =
         "Chunk-store INSERTs issued. Against the seconds counter this gives per-part commit latency, which caps a TOAST-heavy restore.",
     counter toast_chunk_put_seconds: f64 =
         "Cumulative wall-clock inside chunk-store INSERTs. Divided by toast_chunk_puts_total this is per-part commit latency.",
     counter toast_tombstones_stored_total: u64 =
-        "TOAST delete tombstone rows persisted to the CH store.",
+        "TOAST delete tombstone rows persisted to the chunk store.",
     counter toast_values_fetched_total: u64 =
-        "Values reassembled out of the CH store rather than the in-xact buffer: pre-window re-emits and the bootstrap's deferred referrers.",
+        "Values reassembled out of the chunk store rather than the in-xact buffer: pre-window re-emits and the bootstrap's deferred referrers.",
     counter toast_value_fetch_batches_total: u64 =
         "Store fetch round trips. Against toast_values_fetched_total this is values per query, the deferred-resolution batching factor.",
     counter toast_value_fetch_seconds: f64 =
@@ -426,7 +431,7 @@ snapshot! {
     histogram toast_values_per_fetch: HistogramSnapshot =
         "Values requested per chunk-store fetch round trip; the distribution behind the batching factor toast_values_fetched_total / toast_value_fetch_batches_total.",
     histogram replication_latency_seconds: HistogramSnapshot =
-        "Seconds from a transaction's commit on the source to ClickHouse confirming it, one observation per confirmed commit: 1ms doubling to 131s. The commit time is the source's clock and the confirmation time is this host's, so clock skew between them shifts every sample. Commits delivered during an archive catch-up are counted at their true, large delay. Initial loads and table backfills are not counted.",
+        "Seconds from a transaction's commit on the source to the destination confirming it, one observation per confirmed commit: 1ms doubling to 131s. The commit time is the source's clock and the confirmation time is this host's, so clock skew between them shifts every sample. Commits delivered during an archive catch-up are counted at their true, large delay. Initial loads and table backfills are not counted.",
     counter toast_image_rows_mirrored_total: u64 =
         "Chunk rows mirrored from restored page images during a backup window; non-zero means the backup copied TOAST pages mid-write.",
     counter toast_values_filled_superseded_total: u64 =
@@ -480,11 +485,6 @@ snapshot! {
     counter backfill_backup_bytes_total: u64 = "Backup body bytes handed to table backfill page walks, excluding skipped files. Cumulative across passes.",
     counter backfill_copy_rows_total: u64 = "Rows decoded from source COPY for table backfills.",
     counter backfill_copy_bytes_total: u64 = "Field payload bytes decoded from source COPY, excluding binary framing.",
-    counter emitter_rows_total: u64 = "Rows the CH emitter has handed to send_data.",
-    counter emitter_blocks_total: u64 = "Native blocks the CH emitter has written.",
-    counter emitter_xacts_total: u64 = "Xacts the CH emitter has drained.",
-    counter emitter_unsupported_relations: u64 =
-        "Tuples skipped because the source relation has no mapping in --ch-config.",
     counter emitter_deletes_discarded: u64 =
         "DELETE rows dropped because is_deleted = false leaves no marker column.",
     counter emitter_retries_attempted_total: u64 =
@@ -544,7 +544,7 @@ snapshot! {
     gauge archive_restore_active: u64 =
         "1 while consuming prefetched archive WAL through the normal pump.",
     gauge source_mode: [u64; SourceMode::COUNT] ["mode" = SourceMode::LABELS] =
-        "1 for what the daemon is doing, 0 for the rest: initial_load while the bootstrap builds ClickHouse from a backup, then the pump's state: streaming from the source, catching up from the archive, reconnecting (the first connect at start included), crossing timelines (waiting at the switch included), or paused by an operator. paused outranks archive and crossing.",
+        "1 for what the daemon is doing, 0 for the rest: initial_load while the bootstrap builds the destination from a backup, then the pump's state: streaming from the source, catching up from the archive, reconnecting (the first connect at start included), crossing timelines (waiting at the switch included), or paused by an operator. paused outranks archive and crossing.",
     counter source_endpoint_swaps_total: u64 =
         "Source feeds swapped onto a reloaded `[source]` endpoint or slot.",
     counter source_endpoint_swap_failures_total: u64 =
@@ -931,6 +931,7 @@ impl Collector for SnapshotCollector {
 fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
     encode_fields(snap, enc)?;
     tenant::encode_tenants(&snap.tenants, enc)?;
+    snowflake::encode_emitter(snap, enc)?;
 
     counter_pairs(
         enc,
@@ -1012,7 +1013,7 @@ fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> f
     counter_pairs(
         enc,
         "walshadow_worker_seconds_total",
-        "Wall time of each serial worker by state: busy is doing its own work, idle is waiting for input, blocked_in is waiting on a result it already requested (the queue's decode job, the pump's catalog boundary hold), blocked_out is waiting to hand work downstream or for downstream memory budget. For pump and queue the states are disjoint and sum to about 1 s/s; busy near 1 s/s names the bottleneck. Time is credited when a span ends, so a stall longer than the scrape interval reads 0 and then one burst. The oracle resolver pool between batcher and inserter has no row: batcher blocked_out with idle inserters points at it. batcher is summed over every running tail (one live, more during a bootstrap or backfill). inserter is summed over the pool and its busy includes the ClickHouse round trip, failed attempts included. backup_tap and backup_walk run once per backup part in parallel, and backup_tap busy includes its wait on backup_walk.",
+        "Wall time of each serial worker by state: busy is doing its own work, idle is waiting for input, blocked_in is waiting on a result it already requested (the queue's decode job, the pump's catalog boundary hold), blocked_out is waiting to hand work downstream or for downstream memory budget. For pump and queue the states are disjoint and sum to about 1 s/s; busy near 1 s/s names the bottleneck. Time is credited when a span ends, so a stall longer than the scrape interval reads 0 and then one burst. The oracle resolver pool between batcher and inserter has no row: batcher blocked_out with idle inserters points at it. batcher is summed over every running tail (one live, more during a bootstrap or backfill). inserter is summed over the pool and its busy includes the destination round trip, failed attempts included. backup_tap and backup_walk run once per backup part in parallel, and backup_tap busy includes its wait on backup_walk.",
         ["worker", "state"],
         worker_rows,
     )?;
@@ -1051,7 +1052,7 @@ fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> f
     gauge_series(
         enc,
         "walshadow_position_lsn",
-        "WAL byte positions, all published in one status tick so any two subtract without scrape skew. source_head is the newest server_wal_end heard on the source socket (present only while walshadow_source_mode is streaming: archive catch-up, reconnects, pauses and timeline crossings leave it out, and so does a fresh connection until its first message; after a pause or crossing on the same connection it holds the previous head until the next message); received the source head floored at the filter dispatch frontier; filter the last dispatched filtered byte; decoder_commit the highest commit drained; ack the ClickHouse watermark; shadow_replay the shadow Postgres replay position; floor the durable resume floor. pause_consumed and pause_received are the frontiers frozen by a pause, promotion_target_replay and promotion_target_receive the target's positions read while paused, timeline_switch the fork of the last crossing, catalog_boundary_stalled the replay target of a catalog boundary the shadow has not reached. A member is absent while its position is unknown (0).",
+        "WAL byte positions, all published in one status tick so any two subtract without scrape skew. source_head is the newest server_wal_end heard on the source socket (present only while walshadow_source_mode is streaming: archive catch-up, reconnects, pauses and timeline crossings leave it out, and so does a fresh connection until its first message; after a pause or crossing on the same connection it holds the previous head until the next message); received the source head floored at the filter dispatch frontier; filter the last dispatched filtered byte; decoder_commit the highest commit drained; ack the destination watermark; shadow_replay the shadow Postgres replay position; floor the durable resume floor. pause_consumed and pause_received are the frontiers frozen by a pause, promotion_target_replay and promotion_target_receive the target's positions read while paused, timeline_switch the fork of the last crossing, catalog_boundary_stalled the replay target of a catalog boundary the shadow has not reached. A member is absent while its position is unknown (0).",
         "at",
         known_positions,
     )?;
@@ -1069,7 +1070,7 @@ fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> f
     gauge_series(
         enc,
         "walshadow_commit_timestamp_seconds",
-        "Commit time in Unix seconds of the newest transaction at each point: source is the newest commit record the pump has read off the source, ack the newest transaction ClickHouse has acked. source minus ack is how far ClickHouse is behind what the pump has read, correct on an idle source but blind to WAL the pump has yet to read; time() minus ack covers that too and also counts source idleness. A member is absent until its first commit.",
+        "Commit time in Unix seconds of the newest transaction at each point: source is the newest commit record the pump has read off the source, ack the newest transaction the destination has acked. source minus ack is how far the destination is behind what the pump has read, correct on an idle source but blind to WAL the pump has yet to read; time() minus ack covers that too and also counts source idleness. A member is absent until its first commit.",
         "at",
         known_clocks,
     )?;
@@ -2022,7 +2023,9 @@ mod tests {
     }
 }
 
-// k16 fork: per-tenant series (see FORK.md)
+// k16 fork: per-tenant series and destination-labelled emitter series (see FORK.md)
 #[path = "../tenant/ext/ops/metrics.rs"]
 mod tenant;
 pub use tenant::TenantMetrics;
+#[path = "../snowflake/ext/ops/metrics.rs"]
+mod snowflake;

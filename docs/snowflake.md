@@ -208,7 +208,12 @@ after the durable outcome and Snowflake apply receipt are known.
 The first start performs Snowflake preflight and replays pending durable batches.
 Do not run a second daemon against the same slot, Snowflake tables, or state
 directory. Monitor process errors, source-to-destination freshness, queue size,
-Named Channel rejected-row counts, and S3/COPY failures. A streaming offset alone
+Named Channel rejected-row counts, and S3/COPY failures. Shared emitter metrics
+(`walshadow_emitter_rows_total`, `walshadow_emitter_blocks_total`,
+`walshadow_emitter_xacts_total`, and
+`walshadow_emitter_unsupported_relations_total`) carry
+`destination="snowflake"` (or `destination="clickhouse"` on ClickHouse
+deployments). A streaming offset alone
 does not prove a complete batch; the daemon checks the landing batch and an
 apply receipt before acknowledging source progress. Stop and investigate any
 rejected row or unsupported schema transition. Keep the S3 prefix and local

@@ -31,6 +31,10 @@ pub(super) fn snowflake_tail(
     oracle: &Option<Arc<Oracle>>,
 ) -> Option<(mpsc::Sender<BatcherMsg>, AckHandle, TailParts)> {
     let emitter = dest.current();
+    stats.destination_snowflake.store(
+        emitter.snowflake.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let runtime = emitter.snowflake.get()?;
     Some(spawn_snowflake_tail(
         &emitter,
