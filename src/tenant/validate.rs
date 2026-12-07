@@ -23,16 +23,18 @@ pub struct Cli {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
-    pub file: PathBuf,
+    pub file: Option<PathBuf>,
     pub key: Option<String>,
     pub message: String,
 }
 
 impl std::fmt::Display for ValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.key {
-            Some(key) => write!(f, "{}: {key}: {}", self.file.display(), self.message),
-            None => write!(f, "{}: {}", self.file.display(), self.message),
+        match (&self.file, &self.key) {
+            (Some(file), Some(key)) => write!(f, "{}: {key}: {}", file.display(), self.message),
+            (Some(file), None) => write!(f, "{}: {}", file.display(), self.message),
+            (None, Some(key)) => write!(f, "{key}: {}", self.message),
+            (None, None) => f.write_str(&self.message),
         }
     }
 }
@@ -49,113 +51,141 @@ impl ValidationReport {
     }
 }
 
+struct SourceEntry {
+    file: PathBuf,
+    is_table: bool,
+}
+
+#[derive(Default)]
 struct KeySources {
-    root: PathBuf,
-    files: BTreeMap<Vec<String>, PathBuf>,
+    files: BTreeMap<Vec<String>, SourceEntry>,
 }
 
 impl KeySources {
     fn record(&mut self, table: &Table, prefix: &mut Vec<String>, file: &Path) {
         for (k, v) in table {
             prefix.push(k.clone());
-            self.files.insert(prefix.clone(), file.to_path_buf());
             if let toml::Value::Table(sub) = v {
+                if !self.files.get(prefix).is_some_and(|e| e.is_table) {
+                    self.files.insert(
+                        prefix.clone(),
+                        SourceEntry {
+                            file: file.to_path_buf(),
+                            is_table: true,
+                        },
+                    );
+                }
                 self.record(sub, prefix, file);
+            } else {
+                self.files
+                    .retain(|key, _| !(key.len() > prefix.len() && key.starts_with(prefix)));
+                self.files.insert(
+                    prefix.clone(),
+                    SourceEntry {
+                        file: file.to_path_buf(),
+                        is_table: false,
+                    },
+                );
             }
             prefix.pop();
         }
     }
 
-    fn file_for(&self, key: &str) -> PathBuf {
+    fn file_for(&self, key: &str) -> Option<PathBuf> {
         let parts: Vec<String> = key.split('.').map(str::to_owned).collect();
         for len in (1..=parts.len()).rev() {
-            if let Some(file) = self.files.get(&parts[..len]) {
-                return file.clone();
+            if let Some(entry) = self.files.get(&parts[..len]) {
+                return Some(entry.file.clone());
             }
         }
-        self.root.clone()
+        None
     }
 
-    fn error(&self, key: Option<String>, message: String) -> ValidationError {
-        let file = key
-            .as_deref()
-            .map_or_else(|| self.root.clone(), |k| self.file_for(k));
-        ValidationError { file, key, message }
+    fn error_from(&self, err: &anyhow::Error) -> ValidationError {
+        let key = crate::tenant::check::extract_error_key(err);
+        let file = key.as_deref().and_then(|k| self.file_for(k));
+        ValidationError {
+            file,
+            key,
+            message: format!("{err:#}"),
+        }
     }
 }
 
-fn load_error(fallback: &Path, raw: &str) -> ValidationError {
-    let rest = raw.strip_prefix("config: ").unwrap_or(raw);
-    if let Some((verb, after)) = rest
-        .strip_prefix("parse ")
-        .map(|s| ("parse", s))
-        .or_else(|| rest.strip_prefix("read ").map(|s| ("read", s)))
-        && let Some((file, msg)) = after.split_once(": ")
-    {
-        return ValidationError {
-            file: PathBuf::from(file),
-            key: None,
-            message: format!("{verb}: {msg}"),
-        };
-    }
-    ValidationError {
-        file: fallback.to_path_buf(),
-        key: None,
-        message: rest.to_owned(),
-    }
+fn line_col(text: &str, offset: usize) -> (usize, usize) {
+    let clamped = text.floor_char_boundary(offset.min(text.len()));
+    let prefix = &text[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix
+        .rsplit_once('\n')
+        .map_or(prefix, |(_, tail)| tail)
+        .chars()
+        .count()
+        + 1;
+    (line, col)
 }
 
-async fn collect_sources(path: &Path) -> (KeySources, Vec<PathBuf>) {
-    let mut files = vec![path.to_path_buf()];
+fn format_parse_error(text: &str, err: &toml::de::Error) -> String {
+    let msg = err.message().trim().replace('\n', " ");
+    let Some(span) = err.span() else {
+        return format!("parse: {msg}");
+    };
+    let (line, col) = line_col(text, span.start);
+    format!("parse (line {line}, column {col}): {msg}")
+}
+
+pub async fn validate_config(path: &Path) -> ValidationReport {
+    let mut files = vec![(path.to_path_buf(), true)];
     let dir = path.with_extension("d");
+    let mut frags = Vec::new();
     if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
-        let mut frags = Vec::new();
         while let Ok(Some(ent)) = rd.next_entry().await {
             let p = ent.path();
             if p.extension().and_then(|e| e.to_str()) == Some("toml") {
                 frags.push(p);
             }
         }
-        frags.sort();
-        files.extend(frags);
     }
-    let mut sources = KeySources {
-        root: path.to_path_buf(),
-        files: BTreeMap::new(),
-    };
-    let mut prefix = Vec::new();
-    for file in &files {
-        if let Ok(text) = tokio::fs::read_to_string(file).await
-            && let Ok(table) = toml::from_str::<Table>(&text)
-        {
-            sources.record(&table, &mut prefix, file);
-        }
-    }
-    (sources, files)
-}
+    frags.sort();
+    files.extend(frags.into_iter().map(|p| (p, false)));
 
-pub async fn validate_config(path: &Path) -> ValidationReport {
-    if let Err(e) = tokio::fs::metadata(path).await {
-        return ValidationReport {
-            errors: vec![ValidationError {
-                file: path.to_path_buf(),
+    let mut root = Table::new();
+    let mut sources = KeySources::default();
+    let mut loaded_files = Vec::new();
+    let mut errors = Vec::new();
+    let mut prefix = Vec::new();
+
+    for (file_path, allow_missing) in files {
+        match tokio::fs::read_to_string(&file_path).await {
+            Ok(text) => match toml::from_str::<Table>(&text) {
+                Ok(table) => {
+                    sources.record(&table, &mut prefix, &file_path);
+                    crate::emitter_config::merge_tables(&mut root, table);
+                    loaded_files.push(file_path);
+                }
+                Err(e) => errors.push(ValidationError {
+                    file: Some(file_path),
+                    key: None,
+                    message: format_parse_error(&text, &e),
+                }),
+            },
+            Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errors.push(ValidationError {
+                file: Some(file_path),
                 key: None,
                 message: format!("read: {e}"),
-            }],
+            }),
+        }
+    }
+
+    if !errors.is_empty() {
+        return ValidationReport {
+            errors,
             notes: Vec::new(),
         };
     }
-    let merged = match crate::emitter_config::load_merged(path).await {
-        Ok(merged) => merged,
-        Err(e) => {
-            return ValidationReport {
-                errors: vec![load_error(path, &e.to_string())],
-                notes: Vec::new(),
-            };
-        }
-    };
-    let (sources, loaded_files) = collect_sources(path).await;
-    validate_merged(&merged, &sources, &loaded_files, path)
+
+    validate_merged(&root, &sources, &loaded_files, path)
 }
 
 fn validate_merged(
@@ -164,122 +194,33 @@ fn validate_merged(
     loaded_files: &[PathBuf],
     config_path: &Path,
 ) -> ValidationReport {
-    let mut errors = Vec::new();
+    let (registry, check_errors) = crate::tenant::check::validate_all(merged);
+    let mut errors: Vec<ValidationError> =
+        check_errors.iter().map(|e| sources.error_from(e)).collect();
     let mut notes = Vec::new();
 
-    if let Err(e) = crate::tenant::reject_database_sections(merged) {
-        errors.push(sources.error(Some("database".into()), e.to_string()));
-    }
-
-    if !merged.contains_key("tenants") && !merged.contains_key("tenant") {
-        for (key, msg) in crate::tenant::check::destination_errors(merged, false) {
-            errors.push(sources.error(key, msg));
-        }
-        return ValidationReport { errors, notes };
-    }
-
-    for section in crate::tenant::TENANT_SECTIONS {
-        if merged.contains_key(*section) {
-            errors.push(sources.error(
-                Some((*section).into()),
-                format!(
-                    "[{section}] belongs inside a [tenant.<id>] table once tenants are configured"
-                ),
-            ));
-        }
-    }
-
-    let header = match crate::tenant::parse_tenants_header(merged) {
-        Ok(h) => {
-            if let crate::tenant::Registry::Sql { schema, .. } = &h.registry {
-                let mirror = crate::tenant::ctl::registry_mirror_path(config_path);
-                let note = if loaded_files.iter().any(|f| f == &mirror) {
-                    format!(
-                        "tenants.registry = \"sql\": validated mirrored {}; live rows in \
-                         {schema}.tenant were not checked without a database connection",
-                        mirror.display()
-                    )
-                } else {
-                    format!(
-                        "tenants.registry = \"sql\": no mirrored {} present; live rows in \
-                         {schema}.tenant were not checked without a database connection",
-                        mirror.display()
-                    )
-                };
-                notes.push(note);
-            }
-            Some(h)
-        }
-        Err((key, e)) => {
-            errors.push(sources.error(Some(key), format!("{e:#}")));
-            None
-        }
-    };
-
-    let mut cluster = merged.clone();
-    cluster.remove("tenant");
-    cluster.remove("tenants");
-    cluster.remove("database");
-    for section in crate::tenant::TENANT_SECTIONS {
-        cluster.remove(*section);
-    }
-    let cluster_ok = match crate::emitter_config::EmitterConfig::from_table(&cluster) {
-        Ok(_) => true,
-        Err(e) => {
-            let msg = e.to_string();
-            let key = crate::tenant::check::emitter_error_key(&msg);
-            errors.push(sources.error(key, msg));
-            false
-        }
-    };
-
-    let base_for_tenants = if cluster_ok { cluster } else { Table::new() };
-    let mut valid_decls = Vec::new();
-    let mut declared_count = 0usize;
-    if let Some(tenants_val) = merged.get("tenant") {
-        if let Some(tenants) = tenants_val.as_table() {
-            declared_count = tenants.len();
-            for (id, val) in tenants {
-                let Some(body) = val.as_table() else {
-                    errors.push(sources.error(
-                        Some(format!("tenant.{id}")),
-                        format!("[tenant.{id}] must be a table"),
-                    ));
-                    continue;
-                };
-                match crate::tenant::TenantDecl::parse_keyed(id, body) {
-                    Ok(decl) => {
-                        let eff = decl.effective_table(&base_for_tenants);
-                        for (subkey, msg) in crate::tenant::check::destination_errors(&eff, true) {
-                            let key = subkey.map_or_else(
-                                || format!("tenant.{id}"),
-                                |k| format!("tenant.{id}.{k}"),
-                            );
-                            errors.push(sources.error(Some(key), msg));
-                        }
-                        valid_decls.push(decl);
-                    }
-                    Err((key, e)) => {
-                        errors.push(sources.error(Some(key), format!("{e:#}")));
-                    }
-                }
-            }
+    if let Some(crate::tenant::Registry::Sql { schema, .. }) = registry {
+        let mirror = crate::tenant::ctl::registry_mirror_path(config_path);
+        let note = if loaded_files.iter().any(|f| f == &mirror) {
+            format!(
+                "tenants.registry = \"sql\": validated mirrored {}; live rows in \
+                 {schema}.tenant were not checked without a database connection",
+                mirror.display()
+            )
         } else {
-            errors.push(sources.error(
-                Some("tenant".into()),
-                "[tenant] must hold [tenant.<id>] tables".into(),
-            ));
-        }
+            format!(
+                "tenants.registry = \"sql\": no mirrored {} present; live rows in \
+                 {schema}.tenant were not checked without a database connection",
+                mirror.display()
+            )
+        };
+        notes.push(note);
     }
 
-    let capacity = header.as_ref().map_or(usize::MAX, |h| h.capacity);
-    for (key, msg) in crate::tenant::check_decls(&valid_decls, declared_count, capacity) {
-        errors.push(sources.error(Some(key), msg));
-    }
-    for (key, msg) in
-        crate::tenant::check::distinct_destination_errors(&base_for_tenants, &valid_decls)
+    if errors.is_empty()
+        && let Err(e) = crate::tenant::check::validate(merged)
     {
-        errors.push(sources.error(Some(key), msg));
+        errors.push(sources.error_from(&e));
     }
 
     ValidationReport { errors, notes }
@@ -358,6 +299,48 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         )
     }
 
+    fn check_layers(layers: &[(&str, &str)]) -> ValidationReport {
+        let mut merged = Table::new();
+        let mut sources = KeySources::default();
+        let mut loaded = Vec::new();
+        let mut prefix = Vec::new();
+        for (name, body) in layers {
+            let path = PathBuf::from(name);
+            let table: Table = toml::from_str(body).unwrap_or_else(|e| panic!("{name}: {e}"));
+            sources.record(&table, &mut prefix, &path);
+            crate::emitter_config::merge_tables(&mut merged, table);
+            loaded.push(path);
+        }
+        let config_path = loaded
+            .first()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("walshadow.toml"));
+        let report = validate_merged(&merged, &sources, &loaded, &config_path);
+        assert_eq!(
+            crate::tenant::check::validate(&merged).is_err(),
+            !report.is_ok(),
+            "boot parity mismatch: {report:?}"
+        );
+        report
+    }
+
+    fn check_toml(body: &str) -> ValidationReport {
+        check_layers(&[("walshadow.toml", body)])
+    }
+
+    async fn check_file_parity(path: &Path) -> ValidationReport {
+        let report = validate_config(path).await;
+        if let Ok(merged) = crate::emitter_config::load_merged(path).await {
+            assert_eq!(
+                crate::tenant::check::validate(&merged).is_err(),
+                !report.is_ok(),
+                "boot parity mismatch for {}: {report:?}",
+                path.display()
+            );
+        }
+        report
+    }
+
     #[test]
     fn cli_accepts_config_and_ch_config_alias() {
         let a =
@@ -366,6 +349,46 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         let b = Cli::try_parse_from(["walshadow-stream validate", "--ch-config", "/etc/ch.toml"])
             .unwrap();
         assert_eq!(b.config, PathBuf::from("/etc/ch.toml"));
+    }
+
+    #[test]
+    fn validation_error_display_handles_all_file_and_key_combinations() {
+        assert_eq!(
+            ValidationError {
+                file: Some(PathBuf::from("/a.toml")),
+                key: Some("k".into()),
+                message: "m".into(),
+            }
+            .to_string(),
+            "/a.toml: k: m"
+        );
+        assert_eq!(
+            ValidationError {
+                file: Some(PathBuf::from("/a.toml")),
+                key: None,
+                message: "m".into(),
+            }
+            .to_string(),
+            "/a.toml: m"
+        );
+        assert_eq!(
+            ValidationError {
+                file: None,
+                key: Some("k".into()),
+                message: "m".into(),
+            }
+            .to_string(),
+            "k: m"
+        );
+        assert_eq!(
+            ValidationError {
+                file: None,
+                key: None,
+                message: "m".into(),
+            }
+            .to_string(),
+            "m"
+        );
     }
 
     #[tokio::test]
@@ -378,7 +401,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
             if path.extension().and_then(|e| e.to_str()) != Some("toml") {
                 continue;
             }
-            let report = validate_config(&path).await;
+            let report = check_file_parity(&path).await;
             assert!(
                 report.is_ok(),
                 "{} failed validation: {:?}",
@@ -391,44 +414,81 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
     }
 
     #[tokio::test]
-    async fn missing_unreadable_and_malformed_files_report_file_path() {
+    async fn missing_base_unreadable_and_malformed_files_match_boot_and_omit_secrets() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing.toml");
-        let report = validate_config(&missing).await;
-        assert!(!report.is_ok());
-        assert_eq!(report.errors[0].file, missing);
-        assert!(report.errors[0].key.is_none());
-        assert!(report.errors[0].to_string().contains("missing.toml"));
+        let missing = dir.path().join("walshadow.toml");
+        assert!(check_file_parity(&missing).await.is_ok());
 
-        let base = dir.path().join("walshadow.toml");
-        tokio::fs::create_dir(&base).await.unwrap();
-        let report = validate_config(&base).await;
-        assert_eq!(report.errors[0].file, base);
-        assert!(report.errors[0].message.starts_with("read: "));
-        tokio::fs::remove_dir(&base).await.unwrap();
-
-        tokio::fs::write(&base, "[source]\nhost = \"pg\"\n")
-            .await
-            .unwrap();
         let confd = dir.path().join("walshadow.d");
         tokio::fs::create_dir(&confd).await.unwrap();
         tokio::fs::write(confd.join("README"), "ignored non-toml")
             .await
             .unwrap();
-        let bad_frag = confd.join("10-broken.toml");
-        tokio::fs::write(&bad_frag, "[source\n").await.unwrap();
-        let report = validate_config(&base).await;
-        assert_eq!(report.errors.len(), 1);
-        assert_eq!(report.errors[0].file, bad_frag);
-        assert!(report.errors[0].message.starts_with("parse: "));
+        tokio::fs::write(
+            confd.join("10-ch.toml"),
+            "[source]\nhost = \"pg\"\ndbname = \"app\"\n[ch]\nhost = \"ch\"\n",
+        )
+        .await
+        .unwrap();
+        assert!(check_file_parity(&missing).await.is_ok());
 
-        let fallback = load_error(&base, "unexpected error");
-        assert_eq!(fallback.file, base);
-        assert_eq!(fallback.message, "unexpected error");
+        let bad_base = dir.path().join("bad-base.toml");
+        tokio::fs::create_dir(&bad_base).await.unwrap();
+        let bad_confd = dir.path().join("bad-base.d");
+        tokio::fs::create_dir(&bad_confd).await.unwrap();
+        let unreadable_frag = bad_confd.join("10-dir.toml");
+        tokio::fs::create_dir(&unreadable_frag).await.unwrap();
+        let secret = "SUPER_SECRET_SENTINEL_9942";
+        let bad_frag_a = bad_confd.join("20-secret.toml");
+        tokio::fs::write(
+            &bad_frag_a,
+            format!("[source]\nhost = \"pg\"\npassword = \"{secret}\n"),
+        )
+        .await
+        .unwrap();
+        let bad_frag_b = bad_confd.join("30-unquoted.toml");
+        tokio::fs::write(&bad_frag_b, format!("[source]\npassword = {secret}\n"))
+            .await
+            .unwrap();
+
+        let report = validate_config(&bad_base).await;
+        assert_eq!(report.errors.len(), 4, "{:?}", report.errors);
+        assert_eq!(report.errors[0].file.as_deref(), Some(bad_base.as_path()));
+        assert!(report.errors[0].message.starts_with("read: "));
+        assert_eq!(
+            report.errors[1].file.as_deref(),
+            Some(unreadable_frag.as_path())
+        );
+        assert!(report.errors[1].message.starts_with("read: "));
+        for (idx, path, line) in [(2, &bad_frag_a, 3), (3, &bad_frag_b, 2)] {
+            let err = &report.errors[idx];
+            assert_eq!(err.file.as_deref(), Some(path.as_path()));
+            assert!(err.key.is_none());
+            assert!(
+                err.message
+                    .contains(&format!("parse (line {line}, column ")),
+                "{}",
+                err.message
+            );
+            let rendered = err.to_string();
+            assert!(!rendered.contains(secret), "secret leaked: {rendered}");
+        }
+
+        let bad_base_parse = dir.path().join("parse-base.toml");
+        tokio::fs::write(&bad_base_parse, format!("[source]\npassword = {secret}\n"))
+            .await
+            .unwrap();
+        let report = validate_config(&bad_base_parse).await;
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(
+            report.errors[0].file.as_deref(),
+            Some(bad_base_parse.as_path())
+        );
+        assert!(!report.errors[0].to_string().contains(secret));
     }
 
     #[tokio::test]
-    async fn broken_fragment_names_file_and_key_in_single_database_layout() {
+    async fn broken_fragments_name_file_and_key_in_filesystem_merge() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("walshadow.toml");
         let confd = dir.path().join("walshadow.d");
@@ -436,7 +496,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         tokio::fs::write(
             &base,
             format!(
-                "[source]\nhost = \"pg\"\ndbname = \"app\"\n{}",
+                "[source]\nhost = \"pg\"\n{}",
                 snowflake_body("REPLICA", "/var/lib/ws/sf", "app", "")
             ),
         )
@@ -445,7 +505,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         tokio::fs::write(confd.join("README.txt"), "not toml")
             .await
             .unwrap();
-        assert!(validate_config(&base).await.is_ok());
+        assert!(check_file_parity(&base).await.is_ok());
 
         let bad_source = confd.join("10-source.toml");
         tokio::fs::write(&bad_source, "[source]\nsslmode = \"bogus\"\n")
@@ -463,242 +523,225 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         .await
         .unwrap();
 
-        let report = validate_config(&base).await;
+        let report = check_file_parity(&base).await;
         assert_eq!(report.errors.len(), 3, "{:?}", report.errors);
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == bad_db && e.key.as_deref() == Some("database") })
+        assert!(report.errors.iter().any(|e| {
+            e.file.as_deref() == Some(bad_db.as_path()) && e.key.as_deref() == Some("database")
+        }));
+        assert!(report.errors.iter().any(|e| {
+            e.file.as_deref() == Some(bad_sf.as_path())
+                && e.key.as_deref() == Some("snowflake.account_url")
+        }));
+        assert!(report.errors.iter().any(|e| {
+            e.file.as_deref() == Some(bad_source.as_path())
+                && e.key.as_deref() == Some("source.sslmode")
+        }));
+    }
+
+    #[test]
+    fn key_sources_preserves_first_table_owner_prunes_descendants_and_omits_unmatched_file() {
+        let base_sf = "[destination]\nkind = \"snowflake\"\n[snowflake]\naccount_url = \"https://acme.snowflakecomputing.com\"\n";
+        let sibling_override = "[snowflake]\nbatch_rows = 100\n";
+        let report = check_layers(&[("base.toml", base_sf), ("20-tune.toml", sibling_override)]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(
+            report.errors[0].file.as_deref(),
+            Some(Path::new("base.toml"))
         );
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == bad_sf && e.key.as_deref() == Some("snowflake.account_url") })
+        assert_eq!(report.errors[0].key.as_deref(), Some("snowflake.user"));
+
+        let mut sources = KeySources::default();
+        let mut prefix = Vec::new();
+        let t1: Table =
+            toml::from_str("[tenant.a]\ndbname = \"a\"\n[tenant.a.ch]\nhost = \"ch\"\n").unwrap();
+        sources.record(&t1, &mut prefix, Path::new("60-a.toml"));
+        let t2: Table = toml::from_str("tenant.a = 123\n").unwrap();
+        sources.record(&t2, &mut prefix, Path::new("70-break.toml"));
+        assert_eq!(
+            sources.file_for("tenant.a"),
+            Some(PathBuf::from("70-break.toml"))
         );
+        assert_eq!(
+            sources.file_for("tenant.a.ch.host"),
+            Some(PathBuf::from("70-break.toml"))
+        );
+        let t3: Table = toml::from_str("[tenant.a]\ndbname = \"restored\"\n").unwrap();
+        sources.record(&t3, &mut prefix, Path::new("80-restore.toml"));
+        assert_eq!(
+            sources.file_for("tenant.a"),
+            Some(PathBuf::from("80-restore.toml"))
+        );
+        assert_eq!(sources.file_for("nonexistent.key"), None);
+
+        let over_default_cap = (0..65)
+            .map(|i| format!("[tenant.t{i}]\ndbname = \"db_{i}\"\n"))
+            .collect::<String>();
+        let cap_report = check_toml(&over_default_cap);
+        assert_eq!(cap_report.errors.len(), 1, "{:?}", cap_report.errors);
+        assert_eq!(
+            cap_report.errors[0].key.as_deref(),
+            Some("tenants.capacity")
+        );
+        assert_eq!(cap_report.errors[0].file, None);
         assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == bad_source && e.key.as_deref() == Some("source.sslmode") })
+            cap_report.errors[0]
+                .to_string()
+                .starts_with("tenants.capacity: ")
         );
     }
 
-    #[tokio::test]
-    async fn multi_tenant_validates_every_bad_tenant_independently_with_file_and_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("walshadow.toml");
-        let confd = dir.path().join("walshadow.d");
-        tokio::fs::create_dir(&confd).await.unwrap();
-        tokio::fs::write(
-            &base,
-            "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\ncapacity = 2\n",
-        )
-        .await
-        .unwrap();
+    #[test]
+    fn object_store_bootstrap_requires_backup_section_in_both_layouts() {
+        let single_missing = "[source]\nhost = \"pg\"\n[bootstrap]\nmode = \"object_store\"\n";
+        let report = check_layers(&[
+            ("base.toml", "[source]\nhost = \"pg\"\n"),
+            ("10-boot.toml", "[bootstrap]\nmode = \"object_store\"\n"),
+        ]);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert_eq!(
+            report.errors[0].file.as_deref(),
+            Some(Path::new("10-boot.toml"))
+        );
+        assert_eq!(report.errors[0].key.as_deref(), Some("bootstrap.mode"));
+        assert!(report.errors[0].message.contains("[backup]"));
 
-        let frag_a = confd.join("60-tenant-a.toml");
-        tokio::fs::write(
-            &frag_a,
-            snowflake_tenant("a", "A_DB", "")
-                .replace("https://acme-test.snowflakecomputing.com/", "not-a-url"),
-        )
-        .await
-        .unwrap();
-        let frag_b = confd.join("60-tenant-b.toml");
-        tokio::fs::write(&frag_b, "[tenant.b]\n").await.unwrap();
-        let frag_c = confd.join("60-tenant-c.toml");
-        tokio::fs::write(
-            &frag_c,
-            "[tenant.c]\ndbname = \"c_db\"\n[tenant.c.ch]\nhost = \"ch\"\nport = \"bad\"\n",
-        )
-        .await
-        .unwrap();
-        let frag_d = confd.join("60-tenant-d.toml");
-        tokio::fs::write(&frag_d, "tenant.d = 123\n").await.unwrap();
+        let single_ok = format!("{single_missing}[backup]\narchive = \"s3://b\"\n");
+        assert!(check_toml(&single_ok).is_ok());
 
-        let report = validate_config(&base).await;
-        assert!(
-            report.errors.iter().any(|e| {
-                e.file == frag_a && e.key.as_deref() == Some("tenant.a.snowflake.account_url")
-            }),
-            "{:?}",
-            report.errors
+        let multi_missing =
+            "[source]\nhost = \"pg\"\n[tenants]\n[bootstrap]\nmode = \"object_store\"\n";
+        let multi_report = check_toml(multi_missing);
+        assert_eq!(multi_report.errors.len(), 1, "{:?}", multi_report.errors);
+        assert_eq!(
+            multi_report.errors[0].key.as_deref(),
+            Some("bootstrap.mode")
         );
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == frag_b && e.key.as_deref() == Some("tenant.b.dbname") }),
-            "{:?}",
-            report.errors
-        );
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == frag_c && e.key.as_deref() == Some("tenant.c.ch.port") }),
-            "{:?}",
-            report.errors
-        );
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == frag_d && e.key.as_deref() == Some("tenant.d") }),
-            "{:?}",
-            report.errors
-        );
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == base && e.key.as_deref() == Some("tenants.capacity") }),
-            "{:?}",
-            report.errors
-        );
+        let multi_ok = format!("{multi_missing}[backup]\narchive = \"s3://b\"\n");
+        assert!(check_toml(&multi_ok).is_ok());
+        assert!(crate::tenant::check::object_store_backup(None).is_err());
     }
 
-    #[tokio::test]
-    async fn tenant_override_fragment_cross_tenant_collisions_and_cluster_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().join("walshadow.toml");
-        let confd = dir.path().join("walshadow.d");
-        tokio::fs::create_dir(&confd).await.unwrap();
-        tokio::fs::write(
-            &base,
-            "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\ncapacity = 10\n",
-        )
-        .await
-        .unwrap();
-
-        let frag_a = confd.join("60-tenant-a.toml");
-        tokio::fs::write(&frag_a, snowflake_tenant("a", "SHARED", ""))
-            .await
-            .unwrap();
-        let frag_b = confd.join("60-tenant-b.toml");
-        tokio::fs::write(
-            &frag_b,
-            snowflake_tenant("b", "SHARED", "")
-                .replace("dbname = \"b_db\"", "dbname = \"a_db\"")
-                .replace(
-                    "directory = \"/var/lib/walshadow/snowflake/b\"",
-                    "directory = \"/var/lib/walshadow/snowflake/a\"",
-                ),
-        )
-        .await
-        .unwrap();
-        let frag_c = confd.join("60-tenant-c.toml");
-        tokio::fs::write(
-            &frag_c,
-            "[tenant.c]\ndbname = \"c_db\"\n[tenant.c.ch]\nhost = \"ch\"\ndatabase = \"shared\"\n",
-        )
-        .await
-        .unwrap();
-        let frag_d = confd.join("60-tenant-d.toml");
-        tokio::fs::write(
-            &frag_d,
-            "[tenant.d]\ndbname = \"d_db\"\n[tenant.d.ch]\nhost = \"ch\"\ndatabase = \"shared\"\n",
-        )
-        .await
-        .unwrap();
-
-        let report = validate_config(&base).await;
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == frag_b && e.key.as_deref() == Some("tenant.b.dbname") })
-        );
+    #[test]
+    fn multi_tenant_validates_independently_and_checks_collisions_and_overrides() {
+        let frag_a = snowflake_tenant("a", "A_DB", "")
+            .replace("https://acme-test.snowflakecomputing.com/", "not-a-url");
+        let report = check_layers(&[
+            (
+                "walshadow.toml",
+                "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\ncapacity = 2\n",
+            ),
+            ("60-tenant-a.toml", &frag_a),
+            ("60-tenant-b.toml", "[tenant.b]\n"),
+            (
+                "60-tenant-c.toml",
+                "[tenant.c]\ndbname = \"c_db\"\n[tenant.c.ch]\nhost = \"ch\"\nport = \"bad\"\n",
+            ),
+            ("60-tenant-d.toml", "tenant.d = 123\n"),
+        ]);
         assert!(report.errors.iter().any(|e| {
-            e.file == frag_b && e.key.as_deref() == Some("tenant.b.snowflake.database")
+            e.file.as_deref() == Some(Path::new("60-tenant-a.toml"))
+                && e.key.as_deref() == Some("tenant.a.snowflake.account_url")
+                && !e.message.contains("account_url: ")
         }));
         assert!(report.errors.iter().any(|e| {
-            e.file == frag_b && e.key.as_deref() == Some("tenant.b.snowflake.state.directory")
+            e.file.as_deref() == Some(Path::new("60-tenant-b.toml"))
+                && e.key.as_deref() == Some("tenant.b.dbname")
         }));
-        assert!(
-            report
-                .errors
-                .iter()
-                .any(|e| { e.file == frag_d && e.key.as_deref() == Some("tenant.d.ch") })
-        );
+        assert!(report.errors.iter().any(|e| {
+            e.file.as_deref() == Some(Path::new("60-tenant-c.toml"))
+                && e.key.as_deref() == Some("tenant.c.ch.port")
+        }));
+        assert!(report.errors.iter().any(|e| {
+            e.file.as_deref() == Some(Path::new("60-tenant-d.toml"))
+                && e.key.as_deref() == Some("tenant.d")
+        }));
+        assert!(report.errors.iter().any(|e| {
+            e.file.as_deref() == Some(Path::new("walshadow.toml"))
+                && e.key.as_deref() == Some("tenants.capacity")
+        }));
 
-        let base2 = dir.path().join("bad-cluster.toml");
-        tokio::fs::write(
-            &base2,
+        let sf_a = snowflake_tenant("a", "SHARED", "");
+        let sf_b = snowflake_tenant("b", "SHARED", "")
+            .replace("dbname = \"b_db\"", "dbname = \"a_db\"")
+            .replace(
+                "directory = \"/var/lib/walshadow/snowflake/b\"",
+                "directory = \"/var/lib/walshadow/snowflake/a\"",
+            );
+        let coll = check_layers(&[
+            (
+                "walshadow.toml",
+                "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\ncapacity = 10\n",
+            ),
+            ("60-tenant-a.toml", &sf_a),
+            ("60-tenant-b.toml", &sf_b),
+            (
+                "60-tenant-c.toml",
+                "[tenant.c]\ndbname = \"c_db\"\n[tenant.c.ch]\nhost = \"ch\"\ndatabase = \"shared\"\n",
+            ),
+            (
+                "60-tenant-d.toml",
+                "[tenant.d]\ndbname = \"d_db\"\n[tenant.d.ch]\nhost = \"ch\"\ndatabase = \"shared\"\n",
+            ),
+        ]);
+        for (file, key) in [
+            ("60-tenant-b.toml", "tenant.b.dbname"),
+            ("60-tenant-b.toml", "tenant.b.snowflake.database"),
+            ("60-tenant-b.toml", "tenant.b.snowflake.state.directory"),
+            ("60-tenant-d.toml", "tenant.d.ch"),
+        ] {
+            assert!(
+                coll.errors.iter().any(|e| {
+                    e.file.as_deref() == Some(Path::new(file)) && e.key.as_deref() == Some(key)
+                }),
+                "missing ({file}, {key}) in {:?}",
+                coll.errors
+            );
+        }
+
+        let bad_cluster = check_toml(
             "tenant = 42\n[source]\nsslmode = \"bogus\"\n[ch]\nhost = \"h\"\n\
              [tenants]\nregistry = \"etcd\"\n",
-        )
-        .await
-        .unwrap();
-        let report2 = validate_config(&base2).await;
-        assert!(
-            report2
-                .errors
-                .iter()
-                .any(|e| e.key.as_deref() == Some("ch"))
         );
-        assert!(
-            report2
-                .errors
-                .iter()
-                .any(|e| e.key.as_deref() == Some("tenants.registry"))
-        );
-        assert!(
-            report2
-                .errors
-                .iter()
-                .any(|e| e.key.as_deref() == Some("source.sslmode"))
-        );
-        assert!(
-            report2
-                .errors
-                .iter()
-                .any(|e| e.key.as_deref() == Some("tenant"))
-        );
+        for key in ["ch", "tenants.registry", "source.sslmode", "tenant"] {
+            assert!(
+                bad_cluster
+                    .errors
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(key)),
+                "missing {key} in {:?}",
+                bad_cluster.errors
+            );
+        }
 
-        let base3 = dir.path().join("bad-cluster-with-tenant.toml");
-        tokio::fs::write(
-            &base3,
-            format!(
-                "[source]\nsslmode = \"bogus\"\n[tenants]\n{}",
-                snowflake_tenant("a", "A_DB", "")
-            ),
-        )
-        .await
-        .unwrap();
-        let report3 = validate_config(&base3).await;
-        assert_eq!(report3.errors.len(), 1, "{:?}", report3.errors);
-        assert_eq!(report3.errors[0].key.as_deref(), Some("source.sslmode"));
-
-        let base4 = dir.path().join("override-tenant.toml");
-        let confd4 = dir.path().join("override-tenant.d");
-        tokio::fs::create_dir(&confd4).await.unwrap();
-        tokio::fs::write(
-            &base4,
-            "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\n",
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            confd4.join("60-tenant-acme.toml"),
-            snowflake_tenant("acme", "ACME_DB", ""),
-        )
-        .await
-        .unwrap();
-        let override_frag = confd4.join("70-override.toml");
-        tokio::fs::write(
-            &override_frag,
-            "[tenant.acme.snowflake]\naccount_url = \"http://bad.example.com\"\n",
-        )
-        .await
-        .unwrap();
-        let report4 = validate_config(&base4).await;
-        assert_eq!(report4.errors.len(), 1, "{:?}", report4.errors);
-        assert_eq!(report4.errors[0].file, override_frag);
+        let bad_cluster_with_tenant = check_toml(&format!(
+            "[source]\nsslmode = \"bogus\"\n[tenants]\n{}",
+            snowflake_tenant("a", "A_DB", "")
+        ));
+        assert_eq!(bad_cluster_with_tenant.errors.len(), 1);
         assert_eq!(
-            report4.errors[0].key.as_deref(),
+            bad_cluster_with_tenant.errors[0].key.as_deref(),
+            Some("source.sslmode")
+        );
+
+        let acme = snowflake_tenant("acme", "ACME_DB", "");
+        let override_rep = check_layers(&[
+            (
+                "walshadow.toml",
+                "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\n",
+            ),
+            ("60-tenant-acme.toml", &acme),
+            (
+                "70-override.toml",
+                "[tenant.acme.snowflake]\naccount_url = \"http://bad.example.com\"\n",
+            ),
+        ]);
+        assert_eq!(override_rep.errors.len(), 1);
+        assert_eq!(
+            override_rep.errors[0].file.as_deref(),
+            Some(Path::new("70-override.toml"))
+        );
+        assert_eq!(
+            override_rep.errors[0].key.as_deref(),
             Some("tenant.acme.snowflake.account_url")
         );
     }
@@ -756,240 +799,303 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         );
     }
 
-    #[tokio::test]
-    async fn keyed_validation_covers_snowflake_tenant_and_emitter_error_keys() {
-        let dir = tempfile::tempdir().unwrap();
-        let check_one = |name: &str, body: String| {
-            let p = dir.path().join(name);
-            async move {
-                tokio::fs::write(&p, body).await.unwrap();
-                validate_config(&p).await
-            }
+    #[test]
+    fn in_memory_cases_cover_all_error_keys_with_boot_parity() {
+        let jwt = |account: &str, key_file: &str, fp: &str| {
+            snowflake_body("DB", "/s", "p", "").replace(
+                "method = \"oauth\"\ntoken_file = \"/run/secrets/snowflake\"",
+                &format!(
+                    "method = \"jwt\"\naccount = \"{account}\"\n\
+                     private_key_file = \"{key_file}\"\npublic_key_fingerprint = \"{fp}\""
+                ),
+            )
         };
 
         let cases: Vec<(&str, String, Option<&str>)> = vec![
             (
-                "dest-bad.toml",
+                "single-db-database-section",
+                "[source]\nhost = \"pg\"\n[database.other.table.public.t]\nreplicate = true\n"
+                    .into(),
+                Some("database"),
+            ),
+            (
+                "dest-bad",
                 "[destination]\nkind = \"s3\"\n".into(),
                 Some("destination.kind"),
             ),
             (
-                "dest-nontable.toml",
+                "dest-nontable",
                 "destination = 1\n".into(),
                 Some("destination"),
             ),
             (
-                "sf-without-dest.toml",
+                "sf-without-dest",
                 "[snowflake]\naccount_url = \"https://a.snowflakecomputing.com\"\n".into(),
                 Some("snowflake"),
             ),
             (
-                "sf-and-ch.toml",
+                "sf-and-ch",
                 "[destination]\nkind = \"snowflake\"\n[ch]\nhost = \"h\"\n".into(),
                 Some("ch"),
             ),
             (
-                "sf-missing-section.toml",
+                "sf-missing-section",
                 "[destination]\nkind = \"snowflake\"\n".into(),
                 Some("destination.kind"),
             ),
             (
-                "sf-missing-field.toml",
+                "sf-missing-field",
                 "[destination]\nkind = \"snowflake\"\n[snowflake]\naccount_url = \"https://a\"\n"
                     .into(),
                 Some("snowflake.user"),
             ),
             (
-                "sf-unknown-nested.toml",
-                snowflake_body("DB", "/s", "p", "")
-                    .replace("token_file = \"/run/secrets/snowflake\"", "token_file = \"/run/secrets/snowflake\"\nbogus = 1"),
+                "sf-unknown-nested",
+                snowflake_body("DB", "/s", "p", "").replace(
+                    "token_file = \"/run/secrets/snowflake\"",
+                    "token_file = \"/run/secrets/snowflake\"\nbogus = 1",
+                ),
                 Some("snowflake.auth.bogus"),
             ),
             (
-                "sf-nontable.toml",
+                "sf-nontable",
                 "snowflake = 1\n[destination]\nkind = \"snowflake\"\n".into(),
                 Some("snowflake"),
             ),
             (
-                "sf-empty-user.toml",
+                "sf-empty-user",
                 snowflake_body("DB", "/s", "p", "").replace("user = \"REPLICATOR\"", "user = \"\""),
                 Some("snowflake.user"),
             ),
             (
-                "sf-empty-state-dir.toml",
+                "sf-empty-state-dir",
                 snowflake_body("DB", "", "p", ""),
                 Some("snowflake.state.directory"),
             ),
             (
-                "sf-zero-state-max.toml",
-                snowflake_body("DB", "/s", "p", "").replace("max_bytes = 10737418240", "max_bytes = 0"),
+                "sf-zero-state-max",
+                snowflake_body("DB", "/s", "p", "")
+                    .replace("max_bytes = 10737418240", "max_bytes = 0"),
                 Some("snowflake.state.max_bytes"),
             ),
             (
-                "sf-channels.toml",
-                snowflake_body("DB", "/s", "p", "").replace("database = \"DB\"", "database = \"DB\"\nchannels_per_table = 0"),
+                "sf-channels",
+                snowflake_body("DB", "/s", "p", "").replace(
+                    "database = \"DB\"",
+                    "database = \"DB\"\nchannels_per_table = 0",
+                ),
                 Some("snowflake.channels_per_table"),
             ),
             (
-                "sf-meta-conc.toml",
-                snowflake_body("DB", "/s", "p", "").replace("database = \"DB\"", "database = \"DB\"\nmetadata_concurrency = 0"),
+                "sf-meta-conc",
+                snowflake_body("DB", "/s", "p", "").replace(
+                    "database = \"DB\"",
+                    "database = \"DB\"\nmetadata_concurrency = 0",
+                ),
                 Some("snowflake.metadata_concurrency"),
             ),
             (
-                "sf-merge-conc.toml",
-                snowflake_body("DB", "/s", "p", "").replace("database = \"DB\"", "database = \"DB\"\nmerge_concurrency = 0"),
+                "sf-merge-conc",
+                snowflake_body("DB", "/s", "p", "").replace(
+                    "database = \"DB\"",
+                    "database = \"DB\"\nmerge_concurrency = 0",
+                ),
                 Some("snowflake.merge_concurrency"),
             ),
             (
-                "sf-timeout.toml",
-                snowflake_body("DB", "/s", "p", "").replace("database = \"DB\"", "database = \"DB\"\nstatement_timeout_secs = 10"),
+                "sf-timeout",
+                snowflake_body("DB", "/s", "p", "").replace(
+                    "database = \"DB\"",
+                    "database = \"DB\"\nstatement_timeout_secs = 10",
+                ),
                 Some("snowflake.statement_timeout_secs"),
             ),
             (
-                "sf-zero-budget.toml",
-                snowflake_body("DB", "/s", "p", "").replace("database = \"DB\"", "database = \"DB\"\nbatch_rows = 0"),
+                "sf-zero-budget",
+                snowflake_body("DB", "/s", "p", "")
+                    .replace("database = \"DB\"", "database = \"DB\"\nbatch_rows = 0"),
                 Some("snowflake.batch_rows"),
             ),
             (
-                "sf-empty-bucket.toml",
-                snowflake_body("DB", "/s", "p", "").replace("bucket = \"replication\"", "bucket = \"\""),
+                "sf-empty-bucket",
+                snowflake_body("DB", "/s", "p", "")
+                    .replace("bucket = \"replication\"", "bucket = \"\""),
                 Some("snowflake.stage.bucket"),
             ),
             (
-                "sf-bad-stage-ident.toml",
-                snowflake_body("DB", "/s", "p", "").replace("DB.WALSHADOW_INTERNAL.LOAD_STAGE", "ONLY_ONE"),
+                "sf-bad-stage-ident",
+                snowflake_body("DB", "/s", "p", "")
+                    .replace("DB.WALSHADOW_INTERNAL.LOAD_STAGE", "ONLY_ONE"),
                 Some("snowflake.stage.name"),
             ),
             (
-                "sf-bad-prefix.toml",
+                "sf-bad-prefix",
                 snowflake_body("DB", "/s", "/bad", ""),
                 Some("snowflake.stage.prefix"),
             ),
             (
-                "sf-empty-prefix.toml",
+                "sf-empty-prefix",
                 snowflake_body("DB", "/s", "", ""),
                 Some("snowflake.stage.prefix"),
             ),
             (
-                "sf-bad-schema-map.toml",
-                snowflake_body("DB", "/s", "p", "[snowflake.schema_mapping]\npublic = \"WALSHADOW_INTERNAL\"\n"),
+                "sf-bad-schema-map",
+                snowflake_body(
+                    "DB",
+                    "/s",
+                    "p",
+                    "[snowflake.schema_mapping]\npublic = \"WALSHADOW_INTERNAL\"\n",
+                ),
+                Some("snowflake.schema_mapping.public"),
+            ),
+            (
+                "sf-empty-schema-map-key",
+                snowflake_body(
+                    "DB",
+                    "/s",
+                    "p",
+                    "[snowflake.schema_mapping]\n\"\" = \"APP\"\n",
+                ),
                 Some("snowflake.schema_mapping"),
             ),
             (
-                "sf-bad-oauth.toml",
-                snowflake_body("DB", "/s", "p", "").replace("token_file = \"/run/secrets/snowflake\"", "token_file = \"\""),
+                "sf-bad-oauth",
+                snowflake_body("DB", "/s", "p", "").replace(
+                    "token_file = \"/run/secrets/snowflake\"",
+                    "token_file = \"\"",
+                ),
                 Some("snowflake.auth.token_file"),
             ),
             (
-                "sf-bad-jwt.toml",
-                snowflake_body("DB", "/s", "p", "")
-                    .replace("method = \"oauth\"\ntoken_file = \"/run/secrets/snowflake\"", "method = \"jwt\"\naccount = \"A\"\nprivate_key_file = \"/k\"\npublic_key_fingerprint = \"bad\""),
-                Some("snowflake.auth"),
+                "sf-bad-jwt-account",
+                jwt("", "/k", "SHA256:AAAA"),
+                Some("snowflake.auth.account"),
             ),
             (
-                "sf-routing-cols.toml",
+                "sf-bad-jwt-key",
+                jwt("A", "", "SHA256:AAAA"),
+                Some("snowflake.auth.private_key_file"),
+            ),
+            (
+                "sf-bad-jwt-fp",
+                jwt("A", "/k", "bad"),
+                Some("snowflake.auth.public_key_fingerprint"),
+            ),
+            (
+                "sf-routing-pinned-cols",
                 snowflake_body(
                     "DB",
                     "/s",
                     "p",
                     "[table.public.t]\ncolumns = [{ attnum = 1, target = \"id\", type = \"Int32\" }]\n",
                 ),
-                Some("table"),
+                Some("table.public.t.columns"),
             ),
             (
-                "sf-routing-route.toml",
+                "sf-routing-named-cols",
+                snowflake_body(
+                    "DB",
+                    "/s",
+                    "p",
+                    "[table.public.t]\ncolumns = [{ name = \"id\", target = \"id2\" }]\n",
+                ),
+                Some("table.public.t.columns"),
+            ),
+            (
+                "sf-routing-route",
                 snowflake_body("DB", "/s", "p", "[table.public.t]\nroute = \"self\"\n"),
                 Some("table.public.t.route"),
             ),
             (
-                "sf-routing-tee.toml",
-                snowflake_body("DB", "/s", "p", "[table.public.t]\ntee = [{ table = \"t2\" }]\n"),
+                "sf-routing-tee",
+                snowflake_body(
+                    "DB",
+                    "/s",
+                    "p",
+                    "[table.public.t]\ntee = [{ table = \"t2\" }]\n",
+                ),
                 Some("table.public.t.tee"),
             ),
             (
-                "sf-routing-toast.toml",
+                "sf-routing-toast",
                 snowflake_body("DB", "/s", "p", "[toast]\nmode = \"local\"\n"),
                 Some("toast.mode"),
             ),
             (
-                "emitter-backtick.toml",
+                "emitter-backtick",
                 "[toast]\nmode = \"disabled\"\nnew_mode = \"local\"\n".into(),
                 Some("toast.new_mode"),
             ),
             (
-                "emitter-bracket.toml",
+                "emitter-bracket",
                 "[backup]\nregion = \"us-east-1\"\n".into(),
                 Some("backup"),
             ),
             (
-                "emitter-colon.toml",
+                "emitter-colon",
                 "[system_columns]\nlsn = \"\"\n".into(),
                 Some("system_columns.lsn"),
             ),
             (
-                "emitter-none.toml",
+                "emitter-none",
                 "[ch]\nhost = \"h\"\n[table.public.t]\ntarget_instance = \"missing\"\n".into(),
                 None,
             ),
             (
-                "tenants-unknown-field.toml",
+                "tenants-unknown-field",
                 "[tenants]\ncapcity = 1\n".into(),
                 Some("tenants.capcity"),
             ),
+            ("tenants-nontable", "tenants = 1\n".into(), Some("tenants")),
             (
-                "tenants-nontable.toml",
-                "tenants = 1\n".into(),
-                Some("tenants"),
-            ),
-            (
-                "tenant-decl-bad-id.toml",
+                "tenant-decl-bad-id",
                 "[tenant.BAD]\ndbname = \"x\"\n".into(),
                 Some("tenant.BAD"),
             ),
             (
-                "tenant-decl-default.toml",
+                "tenant-decl-default",
                 "[tenant.default]\ndbname = \"x\"\n".into(),
                 Some("tenant.default"),
             ),
             (
-                "tenant-decl-long-db.toml",
+                "tenant-decl-long-db",
                 format!("[tenant.a]\ndbname = \"{}\"\n", "x".repeat(64)),
                 Some("tenant.a.dbname"),
             ),
             (
-                "tenant-decl-state.toml",
+                "tenant-decl-state",
                 "[tenant.a]\ndbname = \"x\"\nstate = \"paused\"\n".into(),
                 Some("tenant.a.state"),
             ),
             (
-                "tenant-decl-lag.toml",
+                "tenant-decl-lag",
                 "[tenant.a]\ndbname = \"x\"\nmax_lag_bytes = 0\n".into(),
                 Some("tenant.a.max_lag_bytes"),
             ),
             (
-                "tenant-decl-load-val.toml",
+                "tenant-decl-load-val",
                 "[tenant.a]\ndbname = \"x\"\ninitial_load = \"bad\"\n".into(),
                 Some("tenant.a.initial_load"),
             ),
             (
-                "tenant-decl-load-type.toml",
+                "tenant-decl-load-type",
                 "[tenant.a]\ndbname = \"x\"\ninitial_load = 5\n".into(),
                 Some("tenant.a.initial_load"),
             ),
             (
-                "tenant-decl-unknown.toml",
+                "tenant-decl-unknown",
                 "[tenant.a]\ndbname = \"x\"\nfoo = 1\n".into(),
                 Some("tenant.a.foo"),
             ),
             (
-                "tenant-local-toast.toml",
+                "tenant-local-toast",
                 "[tenants]\n[tenant.a]\ndbname = \"a\"\n[tenant.a.ch]\nhost = \"h\"\n\
                  [tenant.a.toast]\nmode = \"local\"\n"
                     .into(),
                 Some("tenant.a.toast.mode"),
             ),
             (
-                "tenant-emitter-none-key.toml",
+                "tenant-emitter-none-key",
                 "[tenants]\n[tenant.a]\ndbname = \"a\"\n[tenant.a.ch]\nhost = \"h\"\n\
                  [tenant.a.table.public.t]\ntarget_instance = \"missing\"\n"
                     .into(),
@@ -998,7 +1104,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         ];
 
         for (name, body, expected_key) in cases {
-            let report = check_one(name, body).await;
+            let report = check_toml(&body);
             assert!(!report.is_ok(), "{name} should fail");
             assert_eq!(
                 report.errors[0].key.as_deref(),
@@ -1006,6 +1112,17 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
                 "{name}: {:?}",
                 report.errors
             );
+            if name == "single-db-database-section" {
+                assert_eq!(
+                    report.errors.len(),
+                    1,
+                    "spurious extra error: {:?}",
+                    report.errors
+                );
+            }
+            if expected_key.is_none() {
+                assert_eq!(report.errors[0].file, None, "{name}: {:?}", report.errors);
+            }
         }
 
         let mut cfg = crate::emitter_config::EmitterConfig::default();
@@ -1013,8 +1130,11 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
             "alt".into(),
             crate::emitter_config::InstanceConfig::default(),
         );
-        let (k, _) = crate::snowflake::config::check_snowflake_routing_keyed(&cfg).unwrap_err();
-        assert_eq!(k, "ch.instances");
+        let err = crate::snowflake::config::check_snowflake_routing(&cfg).unwrap_err();
+        assert_eq!(
+            crate::tenant::check::extract_error_key(&err).as_deref(),
+            Some("ch.instances")
+        );
         cfg.instances.clear();
         cfg.table_entries.push((
             crate::schema::RelName::new("public", "orders"),
@@ -1024,21 +1144,10 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
                 ..Default::default()
             },
         ));
-        let (k, _) = crate::snowflake::config::check_snowflake_routing_keyed(&cfg).unwrap_err();
-        assert_eq!(k, "table.public.orders.target_instance");
-
-        let over_default_cap = (0..65)
-            .map(|i| format!("[tenant.t{i}]\ndbname = \"db_{i}\"\n"))
-            .collect::<String>();
-        let cap_report = check_one("over-default-cap.toml", over_default_cap).await;
-        assert_eq!(cap_report.errors.len(), 1);
+        let err = crate::snowflake::config::check_snowflake_routing(&cfg).unwrap_err();
         assert_eq!(
-            cap_report.errors[0].key.as_deref(),
-            Some("tenants.capacity")
-        );
-        assert_eq!(
-            cap_report.errors[0].file,
-            dir.path().join("over-default-cap.toml")
+            crate::tenant::check::extract_error_key(&err).as_deref(),
+            Some("table.public.orders.target_instance")
         );
     }
 }

@@ -403,55 +403,48 @@ pub fn encode_batch(
 }
 
 pub(crate) fn validate_config(config: &StageConfig) -> Result<()> {
-    validate_config_keyed(config).map_err(|(_, e)| e)
-}
-
-pub(crate) fn validate_config_keyed(
-    config: &StageConfig,
-) -> std::result::Result<(), (&'static str, anyhow::Error)> {
-    if config.bucket.is_empty()
-        || !config
-            .bucket
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-    {
-        return Err(("stage.bucket", anyhow::anyhow!("invalid S3 bucket")));
-    }
-    if config.region.is_empty()
-        || !config
-            .region
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        return Err(("stage.region", anyhow::anyhow!("invalid AWS region")));
-    }
-    if config.stage_name.split('.').count() != 3
-        || !config
-            .stage_name
-            .split('.')
-            .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-    {
-        return Err((
-            "stage.name",
-            anyhow::anyhow!("invalid qualified Snowflake stage name"),
-        ));
-    }
-    if !config.prefix.is_empty()
-        && (config.prefix.starts_with('/')
-            || config.prefix.ends_with('/')
-            || !config.prefix.split('/').all(|s| {
-                !s.is_empty()
+    use super::Keyed;
+    ensure!(
+        !config.bucket.is_empty()
+            && config
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'),
+        Keyed::new("snowflake.stage.bucket", "invalid S3 bucket")
+    );
+    ensure!(
+        !config.region.is_empty()
+            && config
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        Keyed::new("snowflake.stage.region", "invalid AWS region")
+    );
+    ensure!(
+        config.stage_name.split('.').count() == 3
+            && config.stage_name.split('.').all(|s| {
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }),
+        Keyed::new(
+            "snowflake.stage.name",
+            "invalid qualified Snowflake stage name"
+        )
+    );
+    ensure!(
+        config.prefix.is_empty()
+            || (!config.prefix.starts_with('/')
+                && !config.prefix.ends_with('/')
+                && config.prefix.split('/').all(|s| !s.is_empty()
                     && s != "."
                     && s != ".."
                     && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            }))
-    {
-        return Err(("stage.prefix", anyhow::anyhow!("unsafe S3 stage prefix")));
-    }
-    if !(1..=HARD_MAX_FILE_BYTES).contains(&config.max_file_bytes) {
-        return Err(("stage", anyhow::anyhow!("invalid staged file size limit")));
-    }
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))),
+        Keyed::new("snowflake.stage.prefix", "unsafe S3 stage prefix")
+    );
+    ensure!(
+        (1..=HARD_MAX_FILE_BYTES).contains(&config.max_file_bytes),
+        Keyed::new("snowflake.stage", "invalid staged file size limit")
+    );
     Ok(())
 }
 

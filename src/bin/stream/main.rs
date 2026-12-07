@@ -89,8 +89,8 @@ fn main() -> Result<()> {
             walshadow::init::run(opts).await
         });
     }
-    if argv.get(1).map(String::as_str) == Some("validate") {
-        return validate::main(argv);
+    if let Some(r) = validate::dispatch(&argv) {
+        return r;
     }
     let args = Args::parse();
     runtime(args.worker_threads)?.block_on(daemon(args))

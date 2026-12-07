@@ -59,9 +59,9 @@ Snowflake TOML directly. Use `--config` (the existing `--ch-config` spelling is
 an alias) to supply the file.
 
 `walshadow-stream validate --config <path>` loads root config, sibling `.d`
-fragments in lexical order, and tenant declarations, running startup checks
-without connecting to PostgreSQL or Snowflake. It prints errors with file and
-key to stderr and exits non-zero on failure.
+fragments in lexical order, and tenant declarations, running the config checks
+boot and reload run without connecting to PostgreSQL or Snowflake. It prints
+errors with file and key to stderr and exits non-zero on failure.
 
 `database` and `internal_schema` take ASCII letters, digits and underscores
 only, because Snowpipe Streaming addresses them by name. The stage bucket,
