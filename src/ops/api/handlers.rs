@@ -3,9 +3,6 @@
 //! cancels one midway, and record their outcome under
 //! `/v1/operations/{request_id}`.
 
-use std::collections::VecDeque;
-use std::sync::{Mutex, PoisonError};
-
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -15,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::routes::Route;
-use super::{ApiState, RequestCtx, error_response};
+use super::state::{ApiState, RequestCtx, error_response};
 use crate::ops::redact::{json_to_toml, redact_toml, toml_to_json};
 use crate::ops::tenant_service::{Mutation, Outcome, Precondition, ServiceError, ServiceResult};
 use crate::tenant::{Desired, TenantDecl, TenantState, TenantsConfig, tenant_dir};
@@ -204,49 +201,6 @@ fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
-/// In-flight and recent mutations, newest last, for clients that timed out
-#[derive(Default)]
-pub struct Operations {
-    recent: Mutex<VecDeque<(String, Value)>>,
-}
-
-const OPERATIONS_KEPT: usize = 1000;
-
-impl Operations {
-    fn set(&self, request_id: &str, value: Value) {
-        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = recent.iter_mut().find(|(id, _)| id == request_id) {
-            slot.1 = value;
-            return;
-        }
-        if recent.len() >= OPERATIONS_KEPT {
-            recent.pop_front();
-        }
-        recent.push_back((request_id.to_string(), value));
-    }
-
-    pub fn get(&self, request_id: &str) -> Option<Value> {
-        self.recent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(id, _)| id == request_id)
-            .map(|(_, v)| v.clone())
-    }
-
-    /// Request ids of `action` operations still running
-    #[cfg(test)]
-    pub fn running(&self, action: &str) -> Vec<String> {
-        self.recent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(_, v)| v["state"] == "running" && v["action"] == action)
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-}
-
 fn outcome_json(out: &Outcome) -> Value {
     json!({
         "request_id": out.request_id,
@@ -385,7 +339,7 @@ async fn openapi_json(State(st): State<ApiState>) -> Response {
 async fn docs_page(State(st): State<ApiState>) -> Response {
     (
         [
-            (header::CONTENT_TYPE, super::openapi::Media::Html.as_str()),
+            (header::CONTENT_TYPE, super::route_doc::Media::Html.as_str()),
             (
                 header::CONTENT_SECURITY_POLICY,
                 super::docs_html::CONTENT_SECURITY_POLICY,
@@ -1350,20 +1304,5 @@ mod tests {
         assert_eq!(scalar, json!({"k": 1}));
         merge_patch(&mut scalar, &json!(5));
         assert_eq!(scalar, json!(5));
-    }
-
-    #[test]
-    fn operations_keep_the_newest() {
-        let ops = Operations::default();
-        for i in 0..(OPERATIONS_KEPT + 5) {
-            ops.set(&format!("r{i}"), json!(i));
-        }
-        assert!(ops.get("r0").is_none());
-        assert_eq!(
-            ops.get(&format!("r{}", OPERATIONS_KEPT + 4)),
-            Some(json!(OPERATIONS_KEPT + 4))
-        );
-        ops.set("r1004", json!("updated"));
-        assert_eq!(ops.get("r1004"), Some(json!("updated")));
     }
 }

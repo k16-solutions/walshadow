@@ -14,27 +14,13 @@
 //! - `tenant-remove`: `id = "…"`
 //! - `tenant-state`: `id = "…"`, `state = "active" | "detached"`
 
-use std::path::{Path, PathBuf};
-
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use toml::{Table, Value};
 
-use crate::control::{ReloadTx, SharedCtx, ok, ok_toml};
+use crate::control::{SharedCtx, ok, ok_toml};
 use crate::ops::audit::Actor;
 use crate::ops::tenant_service::{Mutation, ServiceError, TenantService};
-use crate::tenant::{TenantDecl, TenantsConfig, decls_from_rows, registry_ddl, validate_id};
-
-/// Fragment the config registry keeps for tenant `id`
-pub fn tenant_fragment_path(config: &Path, id: &str) -> PathBuf {
-    config
-        .with_extension("d")
-        .join(format!("60-tenant-{id}.toml"))
-}
-
-/// Mirror of the SQL registry
-pub fn registry_mirror_path(config: &Path) -> PathBuf {
-    config.with_extension("d").join("70-registry.toml")
-}
+use crate::tenant::{TenantDecl, TenantsConfig, validate_id};
 
 async fn merged(ctx: &SharedCtx) -> Result<Table> {
     Ok(crate::emitter_config::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
@@ -229,51 +215,6 @@ pub async fn set_state(ctx: &SharedCtx, body: &Table, actor: &Actor) -> Result<S
         .await
         .map_err(socket_err)?;
     Ok(ok())
-}
-
-/// Rewrite the registry mirror from the rows; returns whether it changed.
-/// The daemon polls this, so rows edited straight in SQL also take effect.
-/// `_tx` proves the reload lock is held: every mirror writer serializes on it
-pub async fn mirror_registry(
-    _tx: &ReloadTx<'_>,
-    config: &Path,
-    root: &Table,
-    schema: &str,
-) -> Result<bool> {
-    let client = crate::control::pg_connect(root, None).await?;
-    client.batch_execute(&registry_ddl(schema)).await?;
-    let s = crate::pg::quote_ident(schema);
-    let rows = client
-        .query(
-            &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
-            &[],
-        )
-        .await
-        .context("read tenant registry")?;
-    let rows: Vec<(String, String, String, String)> = rows
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-        .collect();
-    let decls = decls_from_rows(&rows)?;
-    let mut mirror = Table::new();
-    for decl in &decls {
-        crate::emitter_config::merge_tables(&mut mirror, decl.to_fragment());
-    }
-    let text = format!(
-        "# Mirror of {schema}.tenant, rewritten by walshadow; edit the table, not this file\n{}",
-        toml::to_string(&mirror)?
-    );
-    let path = registry_mirror_path(config);
-    if tokio::fs::read_to_string(&path).await.ok().as_deref() == Some(text.as_str()) {
-        return Ok(false);
-    }
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, text).await?;
-    tokio::fs::rename(&tmp, &path).await?;
-    Ok(true)
 }
 
 fn id_of(body: &Table) -> Result<String> {

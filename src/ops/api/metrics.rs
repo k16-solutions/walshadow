@@ -18,6 +18,10 @@ static AUTH_FAILURES: LazyLock<Mutex<BTreeMap<&'static str, u64>>> =
 static RATE_LIMITED: LazyLock<Mutex<BTreeMap<&'static str, u64>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+/// Audit records the daemon could not write after a mutation ran
+pub static API_AUDIT_WRITE_FAILURES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub fn request(route: &'static str, method: &str, status: u16) {
     let method = match method {
         "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "CONNECT" | "TRACE" => {
@@ -92,7 +96,7 @@ impl Collector for ApiCollector {
             &mut enc,
             "walshadow_api_audit_write_failures",
             "Audit records the daemon could not write after a mutation ran.",
-            crate::ops::metrics::API_AUDIT_WRITE_FAILURES.load(Ordering::Relaxed),
+            API_AUDIT_WRITE_FAILURES.load(Ordering::Relaxed),
         )
     }
 }

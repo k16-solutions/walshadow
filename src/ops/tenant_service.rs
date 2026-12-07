@@ -19,44 +19,13 @@ use hmac::{Hmac, Mac};
 use toml::{Table, Value};
 
 use crate::control::{PublishError, PublishOpts, ReloadCause, ReloadTx, SharedCtx};
-use crate::tenant::ctl::{mirror_registry, tenant_fragment_path};
+use crate::tenant::registry::{mirror_registry, tenant_fragment_path};
 use crate::tenant::{
     Change, Desired, Phase, RebindFence, Registry, Resource, TenantDecl, TenantState,
     TenantsConfig, classify_change, decls_from_rows, registry_ddl, tenant_dir, validate_id,
 };
 
-/// A refusal, shaped for the HTTP API and the control socket alike
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceError {
-    pub status: u16,
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl ServiceError {
-    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        crate::ops::api::errors::check(code, status);
-        Self {
-            status,
-            code,
-            message: crate::ops::redact::redact_text(&message.into()),
-        }
-    }
-
-    fn internal(e: impl std::fmt::Display) -> Self {
-        Self::new(500, "internal", format!("{e:#}"))
-    }
-}
-
-impl std::fmt::Display for ServiceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ServiceError {}
-
-pub type ServiceResult<T> = std::result::Result<T, ServiceError>;
+pub use crate::ops::service_error::{ServiceError, ServiceResult};
 
 /// Opaque ETags: HMAC-SHA256 under a key only the daemon holds, so a
 /// declaration's inline secrets never surface as a guessable hash
@@ -229,7 +198,7 @@ impl TenantService {
                 draft.generation = Some(out.generation);
             }
             if let Err(e) = log.append(draft).await {
-                crate::ops::metrics::API_AUDIT_WRITE_FAILURES
+                crate::ops::api::metrics::API_AUDIT_WRITE_FAILURES
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::error!(
                     target: "walshadow::audit",
@@ -1692,7 +1661,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
         f.register("a").await;
         // The mirror's temp path is a directory, so writing the mirror fails
         // while the config, which reads only `.toml` fragments, still loads
-        let mirror = crate::tenant::ctl::registry_mirror_path(&f.svc.ctx.ch_config);
+        let mirror = crate::tenant::registry::registry_mirror_path(&f.svc.ctx.ch_config);
         std::fs::create_dir(mirror.with_extension("tmp")).unwrap();
         let generation = f.svc.ctx.reloader.current().generation;
         let err = f

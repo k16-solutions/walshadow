@@ -2249,7 +2249,9 @@ pub(crate) fn spawn_registry_poller(
                 let root = walshadow::emitter_config::load_effective(&config, cli_base.clone())
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                if !walshadow::tenant::ctl::mirror_registry(&tx, &config, &root, &schema).await? {
+                if !walshadow::tenant::registry::mirror_registry(&tx, &config, &root, &schema)
+                    .await?
+                {
                     return anyhow::Ok(false);
                 }
                 let published = tx

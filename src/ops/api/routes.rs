@@ -5,7 +5,7 @@
 //! declared scope.
 
 use super::keys::Scope;
-use super::openapi::RouteDoc;
+use super::route_doc::RouteDoc;
 use super::route_docs as d;
 
 /// Rate-limit bucket a route draws from

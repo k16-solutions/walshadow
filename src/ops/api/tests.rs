@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::keys::Scope;
+use super::keys::{KeyStore, Scope};
 use super::rate_limit::Rate;
 use super::routes::{Class, ROUTES};
 use super::*;
@@ -73,7 +73,7 @@ impl Api {
         std::fs::write(&config, BASE).unwrap();
         std::fs::create_dir_all(dir.path().join("ch-config.d")).unwrap();
         std::fs::write(
-            crate::tenant::ctl::tenant_fragment_path(&config, "a"),
+            crate::tenant::registry::tenant_fragment_path(&config, "a"),
             tenant_a(),
         )
         .unwrap();
@@ -218,7 +218,7 @@ impl Api {
     }
 
     fn frag(&self, id: &str) -> String {
-        std::fs::read_to_string(crate::tenant::ctl::tenant_fragment_path(
+        std::fs::read_to_string(crate::tenant::registry::tenant_fragment_path(
             &self.state.ctx.ch_config,
             id,
         ))
@@ -1402,7 +1402,7 @@ async fn expired_delete_and_invalid_restore_leave_the_tenant_unchanged() {
 async fn single_layout_and_missing_audit_have_explicit_responses() {
     let mut api = Api::new(false, generous()).await;
     std::fs::write(&api.state.ctx.ch_config, "[source]\ndbname = 'postgres'\n").unwrap();
-    std::fs::remove_file(crate::tenant::ctl::tenant_fragment_path(
+    std::fs::remove_file(crate::tenant::registry::tenant_fragment_path(
         &api.state.ctx.ch_config,
         "a",
     ))
@@ -1627,7 +1627,7 @@ name = 'DB.INTERNAL.LOAD_STAGE'
         api.dir.path().join("sf").display()
     );
     std::fs::write(
-        crate::tenant::ctl::tenant_fragment_path(&api.state.ctx.ch_config, "a"),
+        crate::tenant::registry::tenant_fragment_path(&api.state.ctx.ch_config, "a"),
         body,
     )
     .unwrap();
@@ -1883,7 +1883,7 @@ async fn rollback_conflict_and_storage_failure_audit_their_actual_outcomes() {
         .ctx
         .reloader
         .set_tenant_resolver("a", Some(resolver.clone()));
-    let path = crate::tenant::ctl::tenant_fragment_path(&api.state.ctx.ch_config, "a");
+    let path = crate::tenant::registry::tenant_fragment_path(&api.state.ctx.ch_config, "a");
     let original = api.frag("a");
     resolver.refuse_reloads(Some(Arc::new(|| {})));
     for (want, outcome) in [

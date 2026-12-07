@@ -15,6 +15,7 @@ pub mod preflight;
 pub mod redact;
 pub mod reload;
 pub mod retention;
+pub mod service_error;
 pub mod stages;
 pub mod tenant_service;
 pub mod trace;

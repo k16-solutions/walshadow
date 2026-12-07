@@ -3,10 +3,10 @@
 //! one. Errors are the route's own `(code, status)` pairs; the guard's are
 //! added for every route
 
-use super::openapi::{Body, In, Kind, Media, Param, Reply, RouteDoc, component};
+use super::route_doc::{Body, In, Kind, Media, Param, Reply, RouteDoc, component};
 use super::schema;
 
-const fn ok(description: &'static str, schema: super::openapi::SchemaFn) -> Reply {
+const fn ok(description: &'static str, schema: super::route_doc::SchemaFn) -> Reply {
     Reply {
         status: 200,
         description,

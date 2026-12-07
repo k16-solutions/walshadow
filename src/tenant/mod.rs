@@ -26,6 +26,7 @@
 
 pub mod check;
 pub mod ctl;
+pub mod registry;
 pub mod router;
 
 use std::collections::BTreeMap;

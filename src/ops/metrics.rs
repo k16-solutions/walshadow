@@ -945,9 +945,6 @@ where
     Ok(())
 }
 
-/// Audit records the daemon could not write after a mutation ran
-pub static API_AUDIT_WRITE_FAILURES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 /// Snapshot owned for the length of a scrape, so encoding runs without the
 /// registry lock
 #[derive(Debug)]

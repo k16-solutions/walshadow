@@ -246,8 +246,8 @@ pub async fn apply_fragment(
     action: &str,
     origin: Origin,
     edit: impl FnOnce(&mut Table),
-) -> std::result::Result<Vec<String>, crate::ops::tenant_service::ServiceError> {
-    use crate::ops::tenant_service::ServiceError;
+) -> std::result::Result<Vec<String>, crate::ops::service_error::ServiceError> {
+    use crate::ops::service_error::ServiceError;
     let request_id = origin
         .as_ref()
         .map(|o| o.0.clone())
@@ -343,7 +343,7 @@ pub async fn reload_audited(
     ctx: &SharedCtx,
     actor: &crate::ops::audit::Actor,
     origin: Origin,
-) -> std::result::Result<Vec<String>, crate::ops::tenant_service::ServiceError> {
+) -> std::result::Result<Vec<String>, crate::ops::service_error::ServiceError> {
     apply_fragment(ctx, actor, "config.reload", origin, |_| {}).await
 }
 
