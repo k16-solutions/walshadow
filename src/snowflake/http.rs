@@ -5,7 +5,7 @@ use reqwest::{Client, Method, StatusCode, Url, redirect::Policy};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -57,6 +57,7 @@ pub struct HttpConfig {
     /// result, instead of letting Snowflake answer a fast read or idempotent
     /// DDL in the submission itself
     pub sql_async: bool,
+    pub credential_dir: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -186,7 +187,8 @@ impl SnowflakeHttp {
         let config = self.cfg();
         match &config.auth {
             AuthConfig::OAuthTokenFile { path } => {
-                let token = tokio::fs::read_to_string(path)
+                let read_path = resolve_credential_path(path, config.credential_dir.as_deref())?;
+                let token = tokio::fs::read_to_string(&read_path)
                     .await
                     .context("read Snowflake OAuth token file")?;
                 let token = token.trim();
@@ -214,7 +216,9 @@ impl SnowflakeHttp {
                         && public_key_fingerprint.starts_with("SHA256:"),
                     "invalid Snowflake JWT identity"
                 );
-                let key = tokio::fs::read(private_key_path)
+                let read_path =
+                    resolve_credential_path(private_key_path, config.credential_dir.as_deref())?;
+                let key = tokio::fs::read(&read_path)
                     .await
                     .context("read Snowflake private key")?;
                 let key =
@@ -1010,6 +1014,62 @@ fn validate_ingest_host(host: &str, account: &Url) -> Result<()> {
         "Snowflake ingest hostname outside ingest domain"
     );
     Ok(())
+}
+
+pub(super) fn canonical_credential_dir(dir: &Path) -> Result<PathBuf> {
+    ensure!(
+        dir.is_absolute(),
+        "[snowflake_policy] credential_dir {} must be an absolute path",
+        dir.display()
+    );
+    let canonical = std::fs::canonicalize(dir).with_context(|| {
+        format!(
+            "[snowflake_policy] credential_dir {} cannot be resolved",
+            dir.display()
+        )
+    })?;
+    ensure!(
+        canonical.is_dir(),
+        "[snowflake_policy] credential_dir {} is not a directory",
+        dir.display()
+    );
+    Ok(canonical)
+}
+
+pub(super) fn validate_credential_path(path: &Path, credential_dir: &Path) -> Result<PathBuf> {
+    let dir = canonical_credential_dir(credential_dir)?;
+    ensure!(
+        path.is_absolute(),
+        "Snowflake credential path {} must be an absolute path under {}",
+        path.display(),
+        credential_dir.display()
+    );
+    let canonical = std::fs::canonicalize(path).with_context(|| {
+        format!(
+            "Snowflake credential path {} cannot be resolved under {}",
+            path.display(),
+            credential_dir.display()
+        )
+    })?;
+    ensure!(
+        canonical.starts_with(&dir),
+        "Snowflake credential path {} resolves outside allowed credential_dir {}",
+        path.display(),
+        credential_dir.display()
+    );
+    ensure!(
+        !canonical.is_dir(),
+        "Snowflake credential path {} is a directory",
+        path.display()
+    );
+    Ok(canonical)
+}
+
+fn resolve_credential_path(path: &Path, credential_dir: Option<&Path>) -> Result<PathBuf> {
+    let Some(dir) = credential_dir else {
+        return Ok(path.to_path_buf());
+    };
+    validate_credential_path(path, dir)
 }
 
 #[cfg(test)]

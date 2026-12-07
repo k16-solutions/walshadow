@@ -20,7 +20,7 @@ the top level: `[destination]`, `[snowflake]` or `[ch]`, `[stream]`,
 `[table.*]`, `[namespace.*]`, `[runtime_config]`, `[system_columns]`,
 `[toast]`. Cluster-wide sections stay at the top: `[source]` (endpoint,
 credentials, slot and the **admin database** in `dbname`), `[memory]`,
-`[bootstrap]`, `[backup]`.
+`[bootstrap]`, `[backup]`, `[snowflake_policy]`.
 
 ```toml
 [source]

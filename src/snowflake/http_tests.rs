@@ -70,6 +70,7 @@ pub(crate) async fn client(url: Url) -> SnowflakeHttp {
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
+        credential_dir: None,
     })
     .unwrap()
 }
@@ -88,6 +89,7 @@ fn rejects_non_https_and_credential_urls() {
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
+        credential_dir: None,
     };
     assert!(SnowflakeHttp::new(config("http://example.snowflakecomputing.com/")).is_err());
     assert!(SnowflakeHttp::new(config("https://u:p@example.snowflakecomputing.com/")).is_err());
@@ -591,4 +593,62 @@ fn a_held_submission_starts_polling_at_a_slower_step() {
         assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
         assert_eq!(delays[11], Duration::from_secs(10));
     }
+}
+
+#[tokio::test]
+async fn token_rechecks_credential_dir_before_reading() {
+    let root = tempfile::tempdir().unwrap();
+    let allowed = root.path().join("secrets");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let inside_tok = allowed.join("oauth.tok");
+    let outside_secret = outside.join("super-secret.txt");
+    std::fs::write(&inside_tok, "valid-oauth-token\n").unwrap();
+    std::fs::write(&outside_secret, "TOP_SECRET_VALUE_DO_NOT_LEAK\n").unwrap();
+
+    let escaped_link = allowed.join("escaped.tok");
+    std::os::unix::fs::symlink(&outside_secret, &escaped_link).unwrap();
+
+    let make_client = |auth: AuthConfig| {
+        SnowflakeHttp::for_test(HttpConfig {
+            account_url: Url::parse("http://127.0.0.1:1/").unwrap(),
+            auth,
+            user_agent: "walshadow/test".into(),
+            database: Some("DB".into()),
+            schema: Some("PUBLIC".into()),
+            warehouse: Some("WH".into()),
+            role: None,
+            statement_timeout: Duration::from_secs(5),
+            sql_async: false,
+            credential_dir: Some(allowed.clone()),
+        })
+        .unwrap()
+    };
+
+    let ok_client = make_client(AuthConfig::OAuthTokenFile {
+        path: inside_tok.clone(),
+    });
+    assert_eq!(
+        ok_client.token().await.unwrap(),
+        ("valid-oauth-token".to_owned(), "OAUTH")
+    );
+
+    let bad_oauth = make_client(AuthConfig::OAuthTokenFile {
+        path: escaped_link.clone(),
+    });
+    let err = format!("{:#}", bad_oauth.token().await.unwrap_err());
+    assert!(err.contains(&escaped_link.display().to_string()), "{err}");
+    assert!(!err.contains("TOP_SECRET_VALUE_DO_NOT_LEAK"), "{err}");
+
+    let bad_jwt = make_client(AuthConfig::JwtKeyFile {
+        account: "ACCT".into(),
+        user: "USER".into(),
+        private_key_path: escaped_link.clone(),
+        public_key_fingerprint: "SHA256:abc".into(),
+    });
+    let err = format!("{:#}", bad_jwt.token().await.unwrap_err());
+    assert!(err.contains(&escaped_link.display().to_string()), "{err}");
+    assert!(!err.contains("TOP_SECRET_VALUE_DO_NOT_LEAK"), "{err}");
 }
