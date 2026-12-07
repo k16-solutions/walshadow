@@ -31,6 +31,7 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 |------|---------------|
 | `src/snowflake/**`, `src/tenant/**`, `src/standby/**` | The fork's features (see [above](#the-forks-features)) |
 | `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs` | Fork integration tests |
+| `tests/container_entrypoint.rs` | Tests of the fork's `docker/entrypoint.sh` options |
 | `bench/src/snowflake.rs`, `bench/src/qualification.rs`, `bench/src/bin/snowflake_qualify.rs` | Snowflake benchmarks |
 | `charts/walshadow/**`, `.github/workflows/chart.yml` | Helm chart |
 | `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |

@@ -643,7 +643,7 @@ Subcommands `init` and `ctl` run directly without daemon flags.
 |---|---|---|
 | `WALSHADOW_CONFIG` | `/etc/walshadow/ch-config.toml` | Config path passed to `--config` and written by `init`. Wins over `WALSHADOW_CH_CONFIG` |
 | `WALSHADOW_CH_CONFIG` | unset | Alias for `WALSHADOW_CONFIG` |
-| `WALSHADOW_BOOTSTRAP_MODE` | unset | Sets `--bootstrap-mode`: `off`, `direct`, or `object_store`. When unset, the config's `[bootstrap] mode` applies, then `direct`. Use `off` in production so a lost shadow volume fails startup instead of starting a full rebuild |
+| `WALSHADOW_BOOTSTRAP_MODE` | unset | Sets `--bootstrap-mode`: `off`, `direct`, or `object_store`. When unset, the config's `[bootstrap] mode` applies, then `direct`; without a destination the daemon ignores `[bootstrap]`, so set this instead. After the first bootstrap completes, set `off` in production so a lost shadow volume fails startup instead of starting a full rebuild |
 | `WALSHADOW_METRICS_BIND` | `0.0.0.0:9484` | Metrics listener address passed to `--metrics-bind` |
 | `WALSHADOW_SHADOW_DATA` | `/var/lib/walshadow/shadow-data` | Managed shadow data directory |
 | `WALSHADOW_OUT_DIR` | `/var/lib/walshadow/out` | Filtered WAL output directory |
