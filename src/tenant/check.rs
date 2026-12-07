@@ -16,24 +16,6 @@ pub fn validate(root: &Table) -> Result<()> {
     Ok(())
 }
 
-pub fn object_store_backup(
-    cfg: Option<&crate::emitter_config::EmitterConfig>,
-) -> Result<&walrus::config::Settings> {
-    cfg.and_then(|c| c.backup.as_ref()).ok_or_else(|| {
-        anyhow::Error::new(Keyed::new(
-            "bootstrap.mode",
-            "bootstrap: --bootstrap-mode object_store requires a [backup] section in --ch-config",
-        ))
-    })
-}
-
-fn check_bootstrap_prerequisites(cfg: &crate::emitter_config::EmitterConfig) -> Result<()> {
-    if cfg.bootstrap.mode == Some(crate::emitter_config::BootstrapMode::ObjectStore) {
-        object_store_backup(Some(cfg))?;
-    }
-    Ok(())
-}
-
 pub(crate) fn extract_error_key(err: &anyhow::Error) -> Option<String> {
     if let Some(keyed) = err.chain().find_map(|e| e.downcast_ref::<Keyed>()) {
         return Some(keyed.key.clone());
@@ -43,22 +25,11 @@ pub(crate) fn extract_error_key(err: &anyhow::Error) -> Option<String> {
 
 fn emitter_error_key(msg: &str) -> Option<String> {
     let rest = msg.strip_prefix("config: ").unwrap_or(msg);
-    if let Some(key) = serde_key(rest) {
-        return Some(key);
-    }
-    if let Some(after) = rest.strip_prefix('`') {
-        return after.split_once('`').map(|(k, _)| k.to_owned());
-    }
-    if let Some(after) = rest.strip_prefix('[') {
-        return after.split_once(']').map(|(k, _)| k.to_owned());
-    }
-    if let Some((prefix, _)) = rest.split_once(':')
-        && !prefix.is_empty()
-        && !prefix.contains(' ')
-    {
-        return Some(prefix.to_owned());
-    }
-    None
+    serde_key(rest).or_else(|| {
+        rest.strip_prefix('`')
+            .and_then(|after| after.split_once('`'))
+            .map(|(k, _)| k.to_owned())
+    })
 }
 
 fn prefix_tenant_error(id: &str, err: anyhow::Error) -> anyhow::Error {
@@ -96,12 +67,7 @@ pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error
         cluster.remove(*section);
     }
     let cluster_ok = match crate::emitter_config::EmitterConfig::from_table(&cluster) {
-        Ok(cfg) => {
-            if let Err(e) = check_bootstrap_prerequisites(&cfg) {
-                errors.push(e);
-            }
-            true
-        }
+        Ok(_) => true,
         Err(e) => {
             errors.push(anyhow!("{e}"));
             false
@@ -141,17 +107,19 @@ fn check_destination_all(root: &Table, tenant: bool, errors: &mut Vec<anyhow::Er
         }
     };
     if let Some(cfg) = cfg.as_ref() {
-        if !tenant && let Err(e) = check_bootstrap_prerequisites(cfg) {
-            errors.push(e);
-        }
         if dest.as_ref().is_some_and(|d| d.snowflake.is_some()) {
             if let Err(e) = crate::snowflake::config::check_snowflake_routing(cfg) {
                 errors.push(e);
             }
         } else if tenant && cfg.toast.uses_local() {
+            let key = if cfg.toast.mode == crate::emitter_config::ToastMode::Local {
+                "toast.mode"
+            } else {
+                "toast.new_mode"
+            };
             // The session owns a local store's floor, cover and release
             errors.push(anyhow::Error::new(Keyed::new(
-                "toast.mode",
+                key,
                 "the [toast] local store is single-database only",
             )));
         }

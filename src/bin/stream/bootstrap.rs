@@ -260,8 +260,10 @@ pub(crate) async fn run_bootstrap(
             (Box::new(direct), hydrate)
         }
         BootstrapAttempt::ObjectStore(previous) => {
-            let settings =
-                walshadow::tenant::check::object_store_backup(ch_config.as_ref())?.clone();
+            let settings = ch_config
+                    .as_ref()
+                    .and_then(|c| c.backup.clone())
+                    .context("bootstrap: --bootstrap-mode object_store requires a [backup] section in --ch-config")?;
             let storage = settings
                 .build_storage()
                 .context("bootstrap: build archive storage")?;

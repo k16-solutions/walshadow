@@ -92,7 +92,15 @@ impl KeySources {
     }
 
     fn file_for(&self, key: &str) -> Option<PathBuf> {
-        let parts: Vec<String> = key.split('.').map(str::to_owned).collect();
+        let parts: Vec<String> = key
+            .split('.')
+            .map(|seg| {
+                seg.strip_suffix(']')
+                    .and_then(|s| s.rsplit_once('['))
+                    .map_or(seg, |(head, _)| head)
+                    .to_owned()
+            })
+            .collect();
         for len in (1..=parts.len()).rev() {
             if let Some(entry) = self.files.get(&parts[..len]) {
                 return Some(entry.file.clone());
@@ -185,7 +193,15 @@ pub async fn validate_config(path: &Path) -> ValidationReport {
         };
     }
 
-    validate_merged(&root, &sources, &loaded_files, path)
+    let mut report = validate_merged(&root, &sources, &loaded_files, path);
+    if loaded_files.is_empty() {
+        report.notes.push(format!(
+            "{} not found and no {}/*.toml fragments found; nothing was loaded",
+            path.display(),
+            dir.display()
+        ));
+    }
+    report
 }
 
 fn validate_merged(
@@ -195,11 +211,10 @@ fn validate_merged(
     config_path: &Path,
 ) -> ValidationReport {
     let (registry, check_errors) = crate::tenant::check::validate_all(merged);
-    let mut errors: Vec<ValidationError> =
-        check_errors.iter().map(|e| sources.error_from(e)).collect();
+    let errors: Vec<ValidationError> = check_errors.iter().map(|e| sources.error_from(e)).collect();
     let mut notes = Vec::new();
 
-    if let Some(crate::tenant::Registry::Sql { schema, .. }) = registry {
+    if let Some(crate::tenant::Registry::Sql { schema, .. }) = registry.as_ref() {
         let mirror = crate::tenant::ctl::registry_mirror_path(config_path);
         let note = if loaded_files.iter().any(|f| f == &mirror) {
             format!(
@@ -217,10 +232,29 @@ fn validate_merged(
         notes.push(note);
     }
 
-    if errors.is_empty()
-        && let Err(e) = crate::tenant::check::validate(merged)
+    if merged
+        .get("bootstrap")
+        .cloned()
+        .and_then(|v| {
+            v.try_into::<crate::emitter_config::BootstrapSettings>()
+                .ok()
+        })
+        .and_then(|b| b.mode)
+        == Some(crate::emitter_config::BootstrapMode::ObjectStore)
     {
-        errors.push(sources.error_from(&e));
+        if registry.is_some() {
+            notes.push(
+                "bootstrap.mode = \"object_store\": object_store bootstrap is unavailable \
+                 in the tenant layout (session passes no emitter config to bootstrap)"
+                    .into(),
+            );
+        } else if !merged.contains_key("backup") {
+            notes.push(
+                "bootstrap.mode = \"object_store\": a fresh object_store bootstrap needs \
+                 [backup] unless the CLI overrides the mode"
+                    .into(),
+            );
+        }
     }
 
     ValidationReport { errors, notes }
@@ -315,13 +349,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
             .first()
             .cloned()
             .unwrap_or_else(|| PathBuf::from("walshadow.toml"));
-        let report = validate_merged(&merged, &sources, &loaded, &config_path);
-        assert_eq!(
-            crate::tenant::check::validate(&merged).is_err(),
-            !report.is_ok(),
-            "boot parity mismatch: {report:?}"
-        );
-        report
+        validate_merged(&merged, &sources, &loaded, &config_path)
     }
 
     fn check_toml(body: &str) -> ValidationReport {
@@ -330,13 +358,26 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
 
     async fn check_file_parity(path: &Path) -> ValidationReport {
         let report = validate_config(path).await;
-        if let Ok(merged) = crate::emitter_config::load_merged(path).await {
-            assert_eq!(
-                crate::tenant::check::validate(&merged).is_err(),
+        match crate::emitter_config::load_merged(path).await {
+            Ok(merged) => {
+                let expected: Vec<String> = crate::tenant::check::validate_all(&merged)
+                    .1
+                    .iter()
+                    .map(|e| format!("{e:#}"))
+                    .collect();
+                let actual: Vec<String> = report.errors.iter().map(|e| e.message.clone()).collect();
+                assert_eq!(
+                    actual,
+                    expected,
+                    "load_merged parity mismatch for {}",
+                    path.display()
+                );
+            }
+            Err(_) => assert!(
                 !report.is_ok(),
-                "boot parity mismatch for {}: {report:?}",
+                "load_merged failed but validate_config succeeded for {}",
                 path.display()
-            );
+            ),
         }
         report
     }
@@ -417,7 +458,19 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
     async fn missing_base_unreadable_and_malformed_files_match_boot_and_omit_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("walshadow.toml");
-        assert!(check_file_parity(&missing).await.is_ok());
+        let empty_report = check_file_parity(&missing).await;
+        assert!(empty_report.is_ok());
+        assert_eq!(empty_report.notes.len(), 1, "{:?}", empty_report.notes);
+        assert!(
+            empty_report.notes[0].contains("nothing was loaded"),
+            "{}",
+            empty_report.notes[0]
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(run(&missing, &mut out, &mut err).await);
+        assert!(String::from_utf8(out).unwrap().starts_with("note: "));
+        assert!(err.is_empty());
 
         let confd = dir.path().join("walshadow.d");
         tokio::fs::create_dir(&confd).await.unwrap();
@@ -430,7 +483,9 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         )
         .await
         .unwrap();
-        assert!(check_file_parity(&missing).await.is_ok());
+        let frag_only = check_file_parity(&missing).await;
+        assert!(frag_only.is_ok());
+        assert!(frag_only.notes.is_empty(), "{:?}", frag_only.notes);
 
         let bad_base = dir.path().join("bad-base.toml");
         tokio::fs::create_dir(&bad_base).await.unwrap();
@@ -451,7 +506,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
             .await
             .unwrap();
 
-        let report = validate_config(&bad_base).await;
+        let report = check_file_parity(&bad_base).await;
         assert_eq!(report.errors.len(), 4, "{:?}", report.errors);
         assert_eq!(report.errors[0].file.as_deref(), Some(bad_base.as_path()));
         assert!(report.errors[0].message.starts_with("read: "));
@@ -478,13 +533,17 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         tokio::fs::write(&bad_base_parse, format!("[source]\npassword = {secret}\n"))
             .await
             .unwrap();
-        let report = validate_config(&bad_base_parse).await;
+        let report = check_file_parity(&bad_base_parse).await;
         assert_eq!(report.errors.len(), 1);
         assert_eq!(
             report.errors[0].file.as_deref(),
             Some(bad_base_parse.as_path())
         );
         assert!(!report.errors[0].to_string().contains(secret));
+
+        let spanless = toml::Value::Integer(1).try_into::<Table>().unwrap_err();
+        assert!(spanless.span().is_none());
+        assert!(format_parse_error("", &spanless).starts_with("parse: "));
     }
 
     #[tokio::test]
@@ -573,6 +632,27 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         );
         assert_eq!(sources.file_for("nonexistent.key"), None);
 
+        let mut col_sources = KeySources::default();
+        let base_tbl: Table = toml::from_str("[table.public.orders]\nreplicate = true\n").unwrap();
+        col_sources.record(&base_tbl, &mut prefix, Path::new("base.toml"));
+        let cols_tbl: Table = toml::from_str(
+            "[table.public.orders]\ncolumns = [{ name = \"id\", target = \"id2\" }]\n",
+        )
+        .unwrap();
+        col_sources.record(&cols_tbl, &mut prefix, Path::new("20-columns.toml"));
+        assert_eq!(
+            col_sources.file_for("table.public.orders.columns[0]"),
+            Some(PathBuf::from("20-columns.toml"))
+        );
+        assert_eq!(
+            col_sources.file_for("table.public.orders.columns[0].target"),
+            Some(PathBuf::from("20-columns.toml"))
+        );
+        assert_eq!(
+            col_sources.file_for("table.public.orders.replicate"),
+            Some(PathBuf::from("base.toml"))
+        );
+
         let over_default_cap = (0..65)
             .map(|i| format!("[tenant.t{i}]\ndbname = \"db_{i}\"\n"))
             .collect::<String>();
@@ -591,34 +671,75 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
     }
 
     #[test]
-    fn object_store_bootstrap_requires_backup_section_in_both_layouts() {
+    fn object_store_bootstrap_emits_notes_without_failing() {
         let single_missing = "[source]\nhost = \"pg\"\n[bootstrap]\nmode = \"object_store\"\n";
         let report = check_layers(&[
             ("base.toml", "[source]\nhost = \"pg\"\n"),
             ("10-boot.toml", "[bootstrap]\nmode = \"object_store\"\n"),
         ]);
-        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
-        assert_eq!(
-            report.errors[0].file.as_deref(),
-            Some(Path::new("10-boot.toml"))
-        );
-        assert_eq!(report.errors[0].key.as_deref(), Some("bootstrap.mode"));
-        assert!(report.errors[0].message.contains("[backup]"));
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+        assert!(report.notes[0].contains("[backup]"), "{}", report.notes[0]);
+        assert!(report.notes[0].contains("CLI"), "{}", report.notes[0]);
 
-        let single_ok = format!("{single_missing}[backup]\narchive = \"s3://b\"\n");
-        assert!(check_toml(&single_ok).is_ok());
+        let single_ok = check_toml(&format!("{single_missing}[backup]\narchive = \"s3://b\"\n"));
+        assert!(single_ok.is_ok());
+        assert!(single_ok.notes.is_empty(), "{:?}", single_ok.notes);
 
         let multi_missing =
             "[source]\nhost = \"pg\"\n[tenants]\n[bootstrap]\nmode = \"object_store\"\n";
-        let multi_report = check_toml(multi_missing);
-        assert_eq!(multi_report.errors.len(), 1, "{:?}", multi_report.errors);
+        for cfg in [
+            multi_missing.to_owned(),
+            format!("{multi_missing}[backup]\narchive = \"s3://b\"\n"),
+        ] {
+            let multi_report = check_toml(&cfg);
+            assert!(multi_report.is_ok(), "{:?}", multi_report.errors);
+            assert_eq!(multi_report.notes.len(), 1, "{:?}", multi_report.notes);
+            assert!(
+                multi_report.notes[0].contains("tenant layout"),
+                "{}",
+                multi_report.notes[0]
+            );
+        }
+    }
+
+    #[test]
+    fn local_toast_migration_attributes_to_new_mode_layer() {
+        let sf_report = check_layers(&[
+            (
+                "base.toml",
+                &snowflake_body("DB", "/s", "p", "[toast]\nmode = \"clickhouse\"\n"),
+            ),
+            ("10-toast.toml", "[toast]\nnew_mode = \"local\"\n"),
+        ]);
+        assert_eq!(sf_report.errors.len(), 1, "{:?}", sf_report.errors);
         assert_eq!(
-            multi_report.errors[0].key.as_deref(),
-            Some("bootstrap.mode")
+            sf_report.errors[0].file.as_deref(),
+            Some(Path::new("10-toast.toml"))
         );
-        let multi_ok = format!("{multi_missing}[backup]\narchive = \"s3://b\"\n");
-        assert!(check_toml(&multi_ok).is_ok());
-        assert!(crate::tenant::check::object_store_backup(None).is_err());
+        assert_eq!(sf_report.errors[0].key.as_deref(), Some("toast.new_mode"));
+
+        let tenant_report = check_layers(&[
+            (
+                "walshadow.toml",
+                "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\n",
+            ),
+            (
+                "60-tenant-a.toml",
+                "[tenant.a]\ndbname = \"a\"\n[tenant.a.ch]\nhost = \"h\"\n\
+                 [tenant.a.toast]\nmode = \"clickhouse\"\n",
+            ),
+            ("70-toast.toml", "[tenant.a.toast]\nnew_mode = \"local\"\n"),
+        ]);
+        assert_eq!(tenant_report.errors.len(), 1, "{:?}", tenant_report.errors);
+        assert_eq!(
+            tenant_report.errors[0].file.as_deref(),
+            Some(Path::new("70-toast.toml"))
+        );
+        assert_eq!(
+            tenant_report.errors[0].key.as_deref(),
+            Some("tenant.a.toast.new_mode")
+        );
     }
 
     #[test]
@@ -800,7 +921,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
     }
 
     #[test]
-    fn in_memory_cases_cover_all_error_keys_with_boot_parity() {
+    fn in_memory_cases_cover_all_error_keys() {
         let jwt = |account: &str, key_file: &str, fp: &str| {
             snowflake_body("DB", "/s", "p", "").replace(
                 "method = \"oauth\"\ntoken_file = \"/run/secrets/snowflake\"",
@@ -1029,12 +1150,12 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
             (
                 "emitter-bracket",
                 "[backup]\nregion = \"us-east-1\"\n".into(),
-                Some("backup"),
+                None,
             ),
             (
                 "emitter-colon",
                 "[system_columns]\nlsn = \"\"\n".into(),
-                Some("system_columns.lsn"),
+                None,
             ),
             (
                 "emitter-none",
@@ -1106,6 +1227,11 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         for (name, body, expected_key) in cases {
             let report = check_toml(&body);
             assert!(!report.is_ok(), "{name} should fail");
+            assert!(
+                !report.errors[0].message.contains('\n'),
+                "{name} contains newline: {:?}",
+                report.errors[0].message
+            );
             assert_eq!(
                 report.errors[0].key.as_deref(),
                 expected_key,

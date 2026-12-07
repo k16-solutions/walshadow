@@ -443,7 +443,7 @@ pub(crate) fn validate_config(config: &StageConfig) -> Result<()> {
     );
     ensure!(
         (1..=HARD_MAX_FILE_BYTES).contains(&config.max_file_bytes),
-        Keyed::new("snowflake.stage", "invalid staged file size limit")
+        "invalid staged file size limit"
     );
     Ok(())
 }

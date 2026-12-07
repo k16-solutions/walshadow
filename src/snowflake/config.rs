@@ -193,14 +193,18 @@ pub fn check_snowflake_routing(cfg: &crate::emitter_config::EmitterConfig) -> Re
             "`[ch.instances]` needs a ClickHouse destination"
         )
     );
-    ensure!(
-        !cfg.toast.uses_local(),
-        Keyed::new(
-            "toast.mode",
+    if cfg.toast.uses_local() {
+        let key = if cfg.toast.mode == crate::emitter_config::ToastMode::Local {
+            "toast.mode"
+        } else {
+            "toast.new_mode"
+        };
+        bail!(Keyed::new(
+            key,
             "`[toast]` local store needs a ClickHouse destination; Snowflake keeps TOAST \
              history in its state directory",
-        )
-    );
+        ));
+    }
     for (rel, _, rule) in &cfg.table_entries {
         ensure!(
             rule.target_instance.is_none(),

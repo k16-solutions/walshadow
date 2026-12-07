@@ -352,7 +352,7 @@ impl TenantDecl {
                 Keyed::wrap(
                     format!("tenant.{id}.state"),
                     format!("[tenant.{id}] state: active or detached"),
-                    e,
+                    anyhow::Error::msg(crate::toml_de::message(e)),
                 )
             })?,
         };

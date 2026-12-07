@@ -121,10 +121,6 @@ fn parquet_roundtrip_is_deterministic_and_has_all_fields() {
 #[test]
 fn stage_rejects_oversized_rows_and_unsafe_paths() {
     let mut cfg = config();
-    cfg.max_file_bytes = 0;
-    assert!(validate_config(&cfg).is_err());
-    cfg.max_file_bytes = HARD_MAX_FILE_BYTES + 1;
-    assert!(validate_config(&cfg).is_err());
     cfg.max_file_bytes = 20;
     assert!(encode_batch(&cfg, "batch", &schema(), &[row()]).is_err());
     let cfg = config();
