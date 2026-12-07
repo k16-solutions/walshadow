@@ -520,18 +520,25 @@ impl SnowflakeRuntime {
         let new_plan = TableSqlPlan::new(&record.new, &self.config.internal_schema)
             .map_err(anyhow::Error::msg)?;
         let ddl_tag = self.plan_tag(&new_plan, StatementKind::Ddl);
-        for sql in [
-            plan.create_storage_sql.clone(),
-            landing_ddl(self.config.landing_tables, &new_plan).to_owned(),
-            new_plan
-                .create_streaming_pipe_sql(&record.new, &pipe_name(&record.new))
-                .map_err(anyhow::Error::msg)?,
+        for (sql, tag) in [
+            (plan.create_storage_sql.clone(), ddl_tag),
+            (
+                landing_ddl(self.config.landing_tables, &new_plan).to_owned(),
+                ddl_tag,
+            ),
+            (
+                new_plan.create_receipts_sql.clone(),
+                self.tag(StatementKind::Ddl),
+            ),
+            (
+                new_plan
+                    .create_streaming_pipe_sql(&record.new, &pipe_name(&record.new))
+                    .map_err(anyhow::Error::msg)?,
+                ddl_tag,
+            ),
         ] {
-            self.http.execute_sql_once(&sql, ddl_tag).await?;
+            self.http.execute_sql_once(&sql, tag).await?;
         }
-        self.http
-            .execute_sql_once(&new_plan.create_receipts_sql, self.tag(StatementKind::Ddl))
-            .await?;
         let sql = record.projection.merge_sql(
             &old_plan.state_table,
             &plan.storage_table,

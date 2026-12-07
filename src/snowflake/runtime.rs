@@ -40,7 +40,7 @@ pub struct SnowflakeRuntime {
     pub config: SnowflakeConfig,
     pub state: Arc<StateStore>,
     pub source_identity: String,
-    pub tenant: String,
+    tenant: String,
     http: SnowflakeHttp,
     stage: OnceCell<StageWriter>,
     tables: Mutex<HashMap<String, Arc<Mutex<()>>>>,
