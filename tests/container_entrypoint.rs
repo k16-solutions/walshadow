@@ -28,12 +28,11 @@ fn run(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> Vec<String> {
     }
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "{out:?}");
-    let lines = String::from_utf8(out.stdout)
+    String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .map(str::to_owned)
-        .collect();
-    lines
+        .collect()
 }
 
 fn flag<'a>(lines: &'a [String], name: &str) -> Option<&'a str> {
