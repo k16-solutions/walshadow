@@ -107,7 +107,6 @@ pub enum Authentication {
     Jwt {
         account: String,
         private_key_file: PathBuf,
-        #[serde(default)]
         public_key_fingerprint: Option<String>,
     },
     Oauth {
@@ -432,7 +431,6 @@ impl SnowflakeConfig {
             role: Some(self.role.clone()),
             statement_timeout: std::time::Duration::from_secs(self.statement_timeout_secs),
             sql_async: self.sql_async,
-            tenant: None,
         })
     }
 }

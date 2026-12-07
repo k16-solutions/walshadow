@@ -4,6 +4,34 @@ use tokio::{
     net::TcpListener,
 };
 
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        let Some(split) = bytes.windows(4).position(|x| x == b"\r\n\r\n") else {
+            continue;
+        };
+        let header = String::from_utf8_lossy(&bytes[..split]);
+        let length = header
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .and_then(|n| n.parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        if bytes.len() >= split + 4 + length {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
 pub(crate) async fn server(
     responses: Vec<(u16, &'static str)>,
 ) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
@@ -13,31 +41,7 @@ pub(crate) async fn server(
         let mut requests = Vec::new();
         for (status, body) in responses {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut bytes = Vec::new();
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = stream.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                bytes.extend_from_slice(&buf[..n]);
-                let Some(split) = bytes.windows(4).position(|x| x == b"\r\n\r\n") else {
-                    continue;
-                };
-                let header = String::from_utf8_lossy(&bytes[..split]);
-                let length = header
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length: ")
-                            .and_then(|n| n.parse::<usize>().ok())
-                    })
-                    .unwrap_or(0);
-                if bytes.len() >= split + 4 + length {
-                    break;
-                }
-            }
-            requests.push(String::from_utf8_lossy(&bytes).to_string());
+            requests.push(read_http_request(&mut stream).await);
             let reason = match status {
                 200 => "OK",
                 202 => "Accepted",
@@ -70,7 +74,6 @@ pub(crate) async fn client(url: Url) -> SnowflakeHttp {
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
-        tenant: None,
     })
     .unwrap()
 }
@@ -89,7 +92,6 @@ fn rejects_non_https_and_credential_urls() {
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
-        tenant: None,
     };
     assert!(SnowflakeHttp::new(config("http://example.snowflakecomputing.com/")).is_err());
     assert!(SnowflakeHttp::new(config("https://u:p@example.snowflakecomputing.com/")).is_err());
@@ -711,12 +713,7 @@ UQIDAQAB
 -----END PUBLIC KEY-----
 ";
 
-fn jwt_client(
-    url: Url,
-    key_path: PathBuf,
-    fingerprint: Option<&str>,
-    tenant: Option<&str>,
-) -> SnowflakeHttp {
+fn jwt_client(url: Url, key_path: PathBuf, fingerprint: Option<&str>) -> SnowflakeHttp {
     SnowflakeHttp::for_test(HttpConfig {
         account_url: url,
         auth: AuthConfig::JwtKeyFile {
@@ -732,10 +729,20 @@ fn jwt_client(
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
-        tenant: tenant.map(str::to_owned),
     })
     .unwrap()
 }
+
+fn test_channel() -> ChannelRef {
+    ChannelRef {
+        database: "DB".into(),
+        schema: "PUBLIC".into(),
+        pipe: "PIPE".into(),
+        channel: "CH".into(),
+    }
+}
+
+const CHANNEL_STATUS_OK: &str = r#"{"channel_statuses":{"CH":{"channel_status_code":"ACTIVE","rows_inserted":0,"rows_parsed":0,"rows_errors":0}}}"#;
 
 fn bearer_token(request: &str) -> String {
     request
@@ -778,47 +785,43 @@ fn derives_fingerprint_matching_openssl_for_pkcs8_and_pkcs1() {
 }
 
 #[tokio::test]
-async fn jwt_accepts_matching_fingerprint_and_rejects_mismatch_with_tenant_and_both_fingerprints() {
+async fn jwt_accepts_matching_fingerprint_and_rejects_mismatch_with_identity_and_both_fingerprints()
+{
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("key.p8");
     std::fs::write(&key_path, KEY_1_PKCS1).unwrap();
 
     let (url, task) = server(vec![(200, DONE), (200, DONE)]).await;
-    let client = jwt_client(url, key_path.clone(), Some(KEY_1_FP), Some("acme"));
+    let client = jwt_client(url, key_path.clone(), Some(KEY_1_FP));
     client.execute_sql_once("SELECT 1").await.unwrap();
-    // Swapping config with the same key file forces a re-sign under the new config
     let mut next = (*client.cfg()).clone();
-    next.role = Some("NEXT_ROLE".into());
+    if let AuthConfig::JwtKeyFile { user, .. } = &mut next.auth {
+        *user = "rotator".into();
+    }
     client.update_config(next).unwrap();
     client.execute_sql_once("SELECT 2").await.unwrap();
     let requests = task.await.unwrap();
-    let claims = verify_jwt(&bearer_token(&requests[0]), KEY_1_PUB);
+    let first = bearer_token(&requests[0]);
+    let second = bearer_token(&requests[1]);
+    assert_ne!(first, second);
+    let claims = verify_jwt(&first, KEY_1_PUB);
     assert_eq!(claims.sub, "ORG-ACCT.REPLICATOR");
     assert_eq!(claims.iss, format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}"));
-    assert_eq!(
-        verify_jwt(&bearer_token(&requests[1]), KEY_1_PUB).iss,
-        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
-    );
+    let updated = verify_jwt(&second, KEY_1_PUB);
+    assert_eq!(updated.sub, "ORG-ACCT.ROTATOR");
+    assert_eq!(updated.iss, format!("ORG-ACCT.ROTATOR.{KEY_1_FP}"));
 
     let url = Url::parse("http://127.0.0.1:1/").unwrap();
-    let client = jwt_client(url.clone(), key_path.clone(), Some(KEY_2_FP), None);
-    client.set_tenant("acme".into());
-    // Live config reloads without a tenant keep the tenant label
-    let mut next = (*client.cfg()).clone();
-    next.tenant = None;
-    client.update_config(next).unwrap();
+    let client = jwt_client(url.clone(), key_path.clone(), Some(KEY_2_FP));
     let err = client.execute_sql_once("SELECT 1").await.unwrap_err();
     let msg = format!("{err:#}");
-    assert!(msg.contains("acme"), "{msg}");
+    assert!(msg.contains("ORG-ACCT.REPLICATOR"), "{msg}");
     assert!(msg.contains(KEY_2_FP), "{msg}");
     assert!(msg.contains(KEY_1_FP), "{msg}");
     assert!(!msg.contains("PRIVATE KEY"), "{msg}");
     assert!(!msg.contains("MIIEow"), "{msg}");
 
-    let bad_fp = jwt_client(url.clone(), key_path.clone(), Some("MD5:bad"), Some("acme"));
-    assert!(bad_fp.execute_sql_once("SELECT 1").await.is_err());
-
-    let bad_identity = jwt_client(url.clone(), key_path, None, Some("acme"));
+    let bad_identity = jwt_client(url.clone(), key_path, None);
     bad_identity.edit_config(|c| {
         if let AuthConfig::JwtKeyFile { account, .. } = &mut c.auth {
             account.clear();
@@ -826,7 +829,7 @@ async fn jwt_accepts_matching_fingerprint_and_rejects_mismatch_with_tenant_and_b
     });
     assert!(bad_identity.execute_sql_once("SELECT 1").await.is_err());
 
-    let missing = jwt_client(url, dir.path().join("missing.p8"), None, Some("acme"));
+    let missing = jwt_client(url, dir.path().join("missing.p8"), None);
     assert!(missing.execute_sql_once("SELECT 1").await.is_err());
 }
 
@@ -836,26 +839,20 @@ async fn key_file_rename_rotates_jwt_and_drops_cached_ingest_token() {
     let key_path = dir.path().join("key.p8");
     std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
 
-    let status = r#"{"channel_statuses":{"CH":{"channel_status_code":"ACTIVE","rows_inserted":0,"rows_parsed":0,"rows_errors":0}}}"#;
     let (url, task) = server(vec![
         (200, DONE),
         (200, "127.0.0.1"),
         (200, "scoped-one"),
-        (200, status),
-        (200, status),
+        (200, CHANNEL_STATUS_OK),
+        (200, CHANNEL_STATUS_OK),
         (200, DONE),
         (200, "127.0.0.1"),
         (200, "scoped-two"),
-        (200, status),
+        (200, CHANNEL_STATUS_OK),
     ])
     .await;
-    let client = jwt_client(url, key_path.clone(), None, Some("acme"));
-    let channel = ChannelRef {
-        database: "DB".into(),
-        schema: "PUBLIC".into(),
-        pipe: "PIPE".into(),
-        channel: "CH".into(),
-    };
+    let client = jwt_client(url, key_path.clone(), None);
+    let channel = test_channel();
 
     client.execute_sql_once("SELECT 1").await.unwrap();
     client.channel_status(&channel).await.unwrap();
@@ -907,23 +904,17 @@ async fn key_file_symlink_swap_rotates_jwt_and_ingest_token_directly() {
     let key_path = dir.path().join("key.p8");
     symlink(current.join("key.p8"), &key_path).unwrap();
 
-    let status = r#"{"channel_statuses":{"CH":{"channel_status_code":"ACTIVE","rows_inserted":0,"rows_parsed":0,"rows_errors":0}}}"#;
     let (url, task) = server(vec![
         (200, "127.0.0.1"),
         (200, "scoped-v1"),
-        (200, status),
+        (200, CHANNEL_STATUS_OK),
         (200, "127.0.0.1"),
         (200, "scoped-v2"),
-        (200, status),
+        (200, CHANNEL_STATUS_OK),
     ])
     .await;
-    let client = jwt_client(url, key_path, None, Some("acme"));
-    let channel = ChannelRef {
-        database: "DB".into(),
-        schema: "PUBLIC".into(),
-        pipe: "PIPE".into(),
-        channel: "CH".into(),
-    };
+    let client = jwt_client(url, key_path, None);
+    let channel = test_channel();
 
     client.channel_status(&channel).await.unwrap();
 
@@ -952,31 +943,91 @@ async fn key_file_symlink_swap_rotates_jwt_and_ingest_token_directly() {
     assert_eq!(bearer_token(&requests[5]), "scoped-v2");
 }
 
-async fn seed_stale_credentials(client: &SnowflakeHttp, key_path: &std::path::Path) {
+#[tokio::test]
+async fn key_rotation_during_scoped_token_exchange_re_exchanges_on_next_ingest() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key.p8");
+    std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let rotate_dir = dir.path().to_path_buf();
+    let rotate_path = key_path.clone();
+    let task = tokio::spawn(async move {
+        let responses = [
+            "127.0.0.1",
+            "scoped-from-key-1",
+            CHANNEL_STATUS_OK,
+            "127.0.0.1",
+            "scoped-from-key-2",
+            CHANNEL_STATUS_OK,
+        ];
+        let mut requests = Vec::new();
+        for (index, body) in responses.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            requests.push(read_http_request(&mut stream).await);
+            if index == 1 {
+                let staged = rotate_dir.join("key.p8.next");
+                std::fs::write(&staged, KEY_2_PKCS8).unwrap();
+                std::fs::rename(&staged, &rotate_path).unwrap();
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+
+    let client = jwt_client(url, key_path, None);
+    let channel = test_channel();
+    client.channel_status(&channel).await.unwrap();
+    client.channel_status(&channel).await.unwrap();
+
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(
+        verify_jwt(&bearer_token(&requests[1]), KEY_1_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
+    );
+    assert_eq!(bearer_token(&requests[2]), "scoped-from-key-1");
+    assert_eq!(
+        verify_jwt(&bearer_token(&requests[3]), KEY_2_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_2_FP}")
+    );
+    assert_eq!(
+        verify_jwt(&bearer_token(&requests[4]), KEY_2_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_2_FP}")
+    );
+    assert_eq!(bearer_token(&requests[5]), "scoped-from-key-2");
+}
+
+async fn seed_stale_jwt(client: &SnowflakeHttp, key_path: &std::path::Path) {
     let config = client.cfg();
     let stamp = KeyFileStamp::read(key_path).await.unwrap();
-    let jwt_gen = client
-        .cache
-        .jwt_gen
-        .load(std::sync::atomic::Ordering::Acquire);
     *client.cache.jwt.lock().unwrap() = Some(CachedJwt {
         token: "stale-jwt".into(),
         minted: std::time::Instant::now(),
-        config: config.clone(),
+        config,
         stamp,
     });
+}
+
+async fn seed_stale_credentials(client: &SnowflakeHttp, key_path: &std::path::Path) {
+    seed_stale_jwt(client, key_path).await;
+    let config = client.cfg();
     *client.cache.ingest.lock().await = Some(IngestCredentials {
         host: "127.0.0.1".into(),
         token: "stale-scoped".into(),
+        auth_token: "stale-jwt".into(),
         minted: std::time::Instant::now(),
         config,
-        key_stamp: Some(stamp),
-        jwt_gen,
     });
 }
 
 #[tokio::test]
-async fn unauthorized_and_jwt_error_drop_cached_tokens_and_retry_sql() {
+async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("key.p8");
     std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
@@ -986,12 +1037,76 @@ async fn unauthorized_and_jwt_error_drop_cached_tokens_and_retry_sql() {
         (200, DONE),
         (400, r#"{"code":"390144"}"#),
         (200, DONE),
+        (400, r#"{"code":"3901440"}"#),
+    ])
+    .await;
+    let client = jwt_client(url, key_path.clone(), None);
+    let op_id = Uuid::new_v4();
+    let expected_request_id = format!("requestId={}", client.sql_request_id(op_id));
+
+    seed_stale_credentials(&client, &key_path).await;
+    client.execute_sql("SELECT 1", op_id).await.unwrap();
+    assert!(client.cache.ingest.lock().await.is_none());
+
+    seed_stale_credentials(&client, &key_path).await;
+    client.execute_sql_once("SELECT 2").await.unwrap();
+
+    assert!(client.execute_sql_once("SELECT 3").await.is_err());
+
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(bearer_token(&requests[0]), "stale-jwt");
+    assert!(requests[0].contains(&expected_request_id));
+    assert!(requests[0].contains("retry=true"));
+    assert_eq!(
+        verify_jwt(&bearer_token(&requests[1]), KEY_1_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
+    );
+    assert!(requests[1].contains(&expected_request_id));
+    assert!(requests[1].contains("retry=true"));
+    assert_eq!(bearer_token(&requests[2]), "stale-jwt");
+    assert_eq!(
+        verify_jwt(&bearer_token(&requests[3]), KEY_1_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
+    );
+}
+
+#[tokio::test]
+async fn sql_poll_401_drops_stale_jwt_and_retries_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key.p8");
+    std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
+
+    let (url, task) = server(vec![
         (
             202,
             r#"{"statementHandle":"11111111-1111-4111-8111-111111111111"}"#,
         ),
         (401, r#"{"code":"390114"}"#),
         (200, DONE),
+    ])
+    .await;
+    let client = jwt_client(url, key_path.clone(), None);
+    seed_stale_jwt(&client, &key_path).await;
+    client.execute_sql_once("SELECT 1").await.unwrap();
+
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(bearer_token(&requests[0]), "stale-jwt");
+    assert_eq!(bearer_token(&requests[1]), "stale-jwt");
+    assert_eq!(
+        verify_jwt(&bearer_token(&requests[2]), KEY_1_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
+    );
+}
+
+#[tokio::test]
+async fn sql_persistent_401_retries_once_and_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key.p8");
+    std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
+
+    let (url, task) = server(vec![
         (401, r#"{"code":"390144"}"#),
         (401, r#"{"code":"390144"}"#),
         (
@@ -1002,153 +1117,148 @@ async fn unauthorized_and_jwt_error_drop_cached_tokens_and_retry_sql() {
         (401, r#"{"code":"390144"}"#),
     ])
     .await;
-    let client = jwt_client(url, key_path.clone(), None, Some("acme"));
+    let client = jwt_client(url, key_path, None);
+    assert!(client.execute_sql_once("SELECT 1").await.is_err());
+    assert!(client.execute_sql_once("SELECT 2").await.is_err());
+    assert_eq!(task.await.unwrap().len(), 5);
+}
 
-    // 401 on SQL submit drops both cached JWT and cached ingest token
+#[tokio::test]
+async fn truncated_401_body_still_invalidates_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key.p8");
+    std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        let (mut first, _) = listener.accept().await.unwrap();
+        requests.push(read_http_request(&mut first).await);
+        first
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"code\":",
+            )
+            .await
+            .unwrap();
+        drop(first);
+
+        let (mut second, _) = listener.accept().await.unwrap();
+        requests.push(read_http_request(&mut second).await);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{DONE}",
+            DONE.len()
+        );
+        second.write_all(reply.as_bytes()).await.unwrap();
+        requests
+    });
+
+    let client = jwt_client(url, key_path.clone(), None);
     seed_stale_credentials(&client, &key_path).await;
     client.execute_sql_once("SELECT 1").await.unwrap();
     assert!(client.cache.ingest.lock().await.is_none());
 
-    // Snowflake JWT error code (390144) drops cached JWT and retries
-    seed_stale_credentials(&client, &key_path).await;
-    client.execute_sql_once("SELECT 2").await.unwrap();
-
-    // 401 during SQL status poll drops cached JWT and retries with a new one
-    client.execute_sql_once("SELECT 3").await.unwrap();
-
-    // Persistent 401 retries once and fails
-    assert!(client.execute_sql_once("SELECT 4").await.is_err());
-    assert!(client.execute_sql_once("SELECT 5").await.is_err());
-
     let requests = task.await.unwrap();
-    assert_eq!(requests.len(), 12);
+    assert_eq!(requests.len(), 2);
     assert_eq!(bearer_token(&requests[0]), "stale-jwt");
     assert_eq!(
         verify_jwt(&bearer_token(&requests[1]), KEY_1_PUB).iss,
         format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
     );
-    assert_eq!(bearer_token(&requests[2]), "stale-jwt");
-    assert_eq!(
-        verify_jwt(&bearer_token(&requests[3]), KEY_1_PUB).iss,
-        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
-    );
-    assert_eq!(
-        verify_jwt(&bearer_token(&requests[6]), KEY_1_PUB).iss,
-        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
-    );
 }
 
 #[tokio::test]
-async fn unauthorized_and_jwt_error_drop_cached_tokens_and_retry_ingest() {
+async fn ingest_channel_status_401_refreshes_and_fails_on_persistent_401() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("key.p8");
     std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
 
-    let status = r#"{"channel_statuses":{"CH":{"channel_status_code":"ACTIVE","rows_inserted":0,"rows_parsed":0,"rows_errors":0}}}"#;
     let (url, task) = server(vec![
-        // channel_status 401 -> drop JWT + ingest -> discover + oauth + retry
         (401, r#"{"code":"390144"}"#),
         (200, "127.0.0.1"),
         (200, "fresh-scoped-1"),
-        (200, status),
-        // append_ndjson 401 -> drop JWT + ingest -> discover + oauth + retry
+        (200, CHANNEL_STATUS_OK),
         (401, r#"{"code":"390144"}"#),
         (200, "127.0.0.1"),
         (200, "fresh-scoped-2"),
-        (200, r#"{"next_continuation_token":"cont-2"}"#),
-        // discover_ingest_host 401 + scoped_token 400/390114 both retry once
         (401, r#"{"code":"390144"}"#),
-        (200, "127.0.0.1"),
-        (400, r#"{"code":"390114"}"#),
-        (200, "fresh-scoped-3"),
-        (200, status),
-        // Persistent 401 on channel_status (with fresh-scoped-3 cached): 401 -> discover + oauth -> 401 -> Err
-        (401, r#"{"code":"390144"}"#),
-        (200, "127.0.0.1"),
-        (200, "fresh-scoped-4"),
-        (401, r#"{"code":"390144"}"#),
-        // Persistent 401 on append_rows (with stale creds seeded): 401 -> discover + oauth -> 401 (non-JSON) -> Err
-        (401, r#"{"code":"390144"}"#),
-        (200, "127.0.0.1"),
-        (200, "fresh-scoped-5"),
-        (401, "not json"),
-        // Persistent 401 on discover_ingest_host: 401 -> 401 -> Err
-        (401, r#"{"code":"390144"}"#),
-        (401, r#"{"code":"390144"}"#),
-        // Non-auth 500 on discover_ingest_host -> Err immediately
-        (500, "server error"),
-        // Persistent 401 on scoped_token: discover -> 401 -> 401 -> Err
-        (200, "127.0.0.1"),
-        (401, r#"{"code":"390144"}"#),
-        (401, r#"{"code":"390144"}"#),
-        // Non-auth 500 (non-JSON) on scoped_token -> Err without auth retry
-        (200, "127.0.0.1"),
-        (500, "not json"),
-        // Non-auth 400 (non-JSON) on append_rows -> Err without auth retry
-        (400, "not json"),
     ])
     .await;
-    let client = jwt_client(url, key_path.clone(), None, Some("acme"));
-    let channel = ChannelRef {
-        database: "DB".into(),
-        schema: "PUBLIC".into(),
-        pipe: "PIPE".into(),
-        channel: "CH".into(),
-    };
+    let client = jwt_client(url, key_path.clone(), None);
+    let channel = test_channel();
 
     seed_stale_credentials(&client, &key_path).await;
     client.channel_status(&channel).await.unwrap();
+    assert!(client.channel_status(&channel).await.is_err());
+
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 8);
+    assert_eq!(bearer_token(&requests[0]), "stale-scoped");
+    assert_eq!(
+        verify_jwt(&bearer_token(&requests[1]), KEY_1_PUB).iss,
+        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
+    );
+    assert_eq!(bearer_token(&requests[3]), "fresh-scoped-1");
+}
+
+#[tokio::test]
+async fn ingest_append_401_retries_preserving_request_id_offsets_and_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key.p8");
+    std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
+
+    let (url, task) = server(vec![
+        (401, r#"{"code":"390144"}"#),
+        (200, "127.0.0.1"),
+        (200, "fresh-scoped-1"),
+        (200, r#"{"next_continuation_token":"cont-2"}"#),
+        (401, r#"{"code":"390144"}"#),
+        (200, "127.0.0.1"),
+        (200, "fresh-scoped-2"),
+        (401, "not json"),
+        (400, "not json"),
+    ])
+    .await;
+    let client = jwt_client(url, key_path.clone(), None);
+    let channel = test_channel();
+    let request_id = Uuid::new_v4();
 
     seed_stale_credentials(&client, &key_path).await;
     let next = client
         .append_rows(
             &channel,
             "cont-1",
-            "1",
-            "1",
+            "10",
+            "15",
             &[json!({"A":1})],
-            Uuid::new_v4(),
+            request_id,
         )
         .await
         .unwrap();
     assert_eq!(next, "cont-2");
 
-    // Invalidate ingest so discover_ingest_host and scoped_token run with stale JWT
-    seed_stale_credentials(&client, &key_path).await;
-    *client.cache.ingest.lock().await = None;
-    client.channel_status(&channel).await.unwrap();
-
-    // Persistent 401 on channel_status
-    assert!(client.channel_status(&channel).await.is_err());
-    // Persistent 401 on append_rows (second reply is non-JSON to cover jwt_error_body fallback)
     seed_stale_credentials(&client, &key_path).await;
     let err = client
         .append_rows(
             &channel,
             "cont-2",
-            "2",
-            "2",
+            "16",
+            "16",
             &[json!({"A":2})],
             Uuid::new_v4(),
         )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("401"), "{err}");
-    // Persistent 401 and non-auth 500 on discover_ingest_host
-    assert!(client.discover_ingest_host().await.is_err());
-    assert!(client.discover_ingest_host().await.is_err());
-    // Persistent 401 and non-auth 500 on scoped_token
-    assert!(client.channel_status(&channel).await.is_err());
-    assert!(client.channel_status(&channel).await.is_err());
-    // Non-auth 400 on append_rows
+
     seed_stale_credentials(&client, &key_path).await;
     assert!(
         client
             .append_rows(
                 &channel,
                 "cont-2",
-                "2",
-                "2",
+                "16",
+                "16",
                 &[json!({"A":2})],
                 Uuid::new_v4(),
             )
@@ -1157,27 +1267,86 @@ async fn unauthorized_and_jwt_error_drop_cached_tokens_and_retry_ingest() {
     );
 
     let requests = task.await.unwrap();
-    assert_eq!(requests.len(), 30);
+    assert_eq!(requests.len(), 9);
     assert_eq!(bearer_token(&requests[0]), "stale-scoped");
     assert_eq!(
         verify_jwt(&bearer_token(&requests[1]), KEY_1_PUB).iss,
         format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
     );
     assert_eq!(bearer_token(&requests[3]), "fresh-scoped-1");
-    assert_eq!(bearer_token(&requests[4]), "stale-scoped");
+    for attempt in [&requests[0], &requests[3]] {
+        assert!(attempt.contains(&format!("requestId={request_id}")));
+        assert!(attempt.contains("continuationToken=cont-1"));
+        assert!(attempt.contains("startOffsetToken=10"));
+        assert!(attempt.contains("endOffsetToken=15"));
+    }
+}
+
+#[tokio::test]
+async fn discover_ingest_host_401_retries_once_and_does_not_retry_500() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key.p8");
+    std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
+
+    let (url, task) = server(vec![
+        (401, r#"{"code":"390144"}"#),
+        (200, "127.0.0.1"),
+        (401, r#"{"code":"390144"}"#),
+        (401, r#"{"code":"390144"}"#),
+        (500, "server error"),
+    ])
+    .await;
+    let client = jwt_client(url, key_path.clone(), None);
+
+    seed_stale_jwt(&client, &key_path).await;
+    assert_eq!(client.discover_ingest_host().await.unwrap(), "127.0.0.1");
+    assert!(client.discover_ingest_host().await.is_err());
+    assert!(client.discover_ingest_host().await.is_err());
+
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(bearer_token(&requests[0]), "stale-jwt");
     assert_eq!(
-        verify_jwt(&bearer_token(&requests[5]), KEY_1_PUB).iss,
+        verify_jwt(&bearer_token(&requests[1]), KEY_1_PUB).iss,
         format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
     );
-    assert_eq!(bearer_token(&requests[7]), "fresh-scoped-2");
-    assert_eq!(bearer_token(&requests[8]), "stale-jwt");
+}
+
+#[tokio::test]
+async fn scoped_token_jwt_error_retries_with_fresh_jwt_and_stops_on_persistent_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("key.p8");
+    std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
+
+    let (url, task) = server(vec![
+        (200, "127.0.0.1"),
+        (400, r#"{"code":"390114"}"#),
+        (200, "fresh-scoped"),
+        (200, CHANNEL_STATUS_OK),
+        (200, "127.0.0.1"),
+        (401, r#"{"code":"390144"}"#),
+        (401, r#"{"code":"390144"}"#),
+        (200, "127.0.0.1"),
+        (500, "not json"),
+    ])
+    .await;
+    let client = jwt_client(url, key_path.clone(), None);
+    let channel = test_channel();
+
+    seed_stale_jwt(&client, &key_path).await;
+    client.channel_status(&channel).await.unwrap();
+
+    *client.cache.ingest.lock().await = None;
+    assert!(client.channel_status(&channel).await.is_err());
+    assert!(client.channel_status(&channel).await.is_err());
+
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 9);
+    assert_eq!(bearer_token(&requests[0]), "stale-jwt");
+    assert_eq!(bearer_token(&requests[1]), "stale-jwt");
     assert_eq!(
-        verify_jwt(&bearer_token(&requests[9]), KEY_1_PUB).iss,
+        verify_jwt(&bearer_token(&requests[2]), KEY_1_PUB).iss,
         format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
     );
-    assert_eq!(
-        verify_jwt(&bearer_token(&requests[11]), KEY_1_PUB).iss,
-        format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
-    );
-    assert_eq!(bearer_token(&requests[12]), "fresh-scoped-3");
+    assert_eq!(bearer_token(&requests[3]), "fresh-scoped");
 }
