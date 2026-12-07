@@ -1047,6 +1047,7 @@ pub(crate) struct Supervisor {
     priming: std::collections::HashMap<String, Priming>,
     /// Attaches waiting on shadow replay, not retried before their instant
     retry_at: std::collections::HashMap<String, Instant>,
+    metrics: walshadow::tenant::metrics::TenantAggregator,
 }
 
 impl Supervisor {
@@ -1475,6 +1476,13 @@ pub(crate) async fn detach(
         stream.filter_mut().remove_target_db(*db);
     }
     let dbname = t.dbname.clone();
+    let db_oids = t.db_oids.clone();
+    let xact_buffer = t.xact_buffer.clone();
+    let budget = t.pipeline.as_ref().map(|p| p.budget.clone());
+    let oracle = t.oracle.clone();
+    let decoder_stats = t.decoder_stats.clone();
+    let emitter_stats = t.emitter_stats.clone();
+    let boundary_hold_stats = t.boundary_hold_stats.clone();
     let sink = routed.map(|r| r.sink);
     if graceful {
         match tokio::time::timeout(drain_limit, t.shutdown(sink)).await {
@@ -1494,6 +1502,27 @@ pub(crate) async fn detach(
     } else {
         drop(sink);
         t.abandon();
+    }
+    let xact_stats = xact_buffer.lock().await.stats().clone();
+    {
+        let db_name = |oid: u32| {
+            if db_oids.contains(&oid) {
+                dbname.clone()
+            } else {
+                String::new()
+            }
+        };
+        supervisor.metrics.retire(
+            &walshadow::tenant::metrics::RetiredTenant {
+                xact_stats: &xact_stats,
+                budget: budget.as_ref(),
+                oracle: oracle.as_ref().map(|o| o.stats.as_ref()),
+                decoder: decoder_stats.as_ref(),
+                emitter: emitter_stats.as_deref(),
+                boundary_hold: boundary_hold_stats.as_ref(),
+            },
+            &db_name,
+        );
     }
     let fallback;
     let decl = match decl {
@@ -1636,24 +1665,41 @@ impl Supervisor {
     }
 }
 
-pub(crate) fn merge_emitter_worker_seconds(
-    into: &mut Vec<(&'static str, walshadow::metrics::WorkerState, f64)>,
-    tenants: &[Tenant],
-) {
-    walshadow::tenant::metrics::merge_emitter_worker_seconds(
-        into,
-        tenants.iter().filter_map(|t| t.emitter_stats.as_deref()),
-    );
+pub(crate) fn single_primary<'a>(
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
+    tenants: &'a [Tenant],
+) -> Option<&'a Tenant> {
+    if tenants_cfg.is_some() {
+        return None;
+    }
+    tenants.first()
 }
 
-pub(crate) async fn apply_metrics(
-    snap: &mut walshadow::metrics::MetricsSnapshot,
+pub(crate) async fn stage_metrics(
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
+    metrics: &walshadow::metrics::MetricsRegistry,
+) -> Option<walshadow::metrics::MetricsRegistry> {
+    if tenants_cfg.is_none() {
+        return None;
+    }
+    let staged = walshadow::metrics::MetricsRegistry::new();
+    staged.set(metrics.snapshot().await).await;
+    Some(staged)
+}
+
+pub(crate) async fn publish_metrics(
+    metrics: &walshadow::metrics::MetricsRegistry,
+    staged: Option<walshadow::metrics::MetricsRegistry>,
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
     tenants: &[Tenant],
-    config: &walshadow::tenant::TenantsConfig,
-    supervisor: &Supervisor,
+    supervisor: &mut Supervisor,
     router: &walshadow::tenant::router::TenantRouter,
     bootstrap_oracle: Option<&walshadow::oracle::OracleStats>,
 ) {
+    let (Some(config), Some(staged)) = (tenants_cfg, staged) else {
+        return;
+    };
+    let mut snap = staged.snapshot().await;
     let head = router.last_record_end();
     let mut entries = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
@@ -1712,7 +1758,10 @@ pub(crate) async fn apply_metrics(
             .map(|t| t.dbname.clone())
             .unwrap_or_default()
     };
-    walshadow::tenant::metrics::apply_tenant_metrics(snap, &entries, bootstrap_oracle, &db_name);
+    supervisor
+        .metrics
+        .apply(&mut snap, &entries, bootstrap_oracle, &db_name);
+    metrics.set(snap).await;
 }
 
 /// Mirror the SQL registry into its config fragment every poll, reloading

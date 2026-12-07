@@ -305,6 +305,27 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+
+    async fn wait_metrics(
+        &self,
+        timeout: Duration,
+        mut ready: impl FnMut(&str) -> bool,
+    ) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let body = fx::http_get(self.metrics_addr, "/metrics")?;
+            if ready(&body) {
+                return Ok(body);
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "metrics never met condition:\n{body}\n{}",
+                    tail(&self.stderr())
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 impl Drop for Harness {
@@ -454,11 +475,36 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     for id in ["a", "b", "c"] {
         assert!(listed.lines().any(|l| l.starts_with(id)), "{listed}");
     }
-    let metrics = fx::http_get(h.metrics_addr, "/metrics").unwrap();
-    assert!(
-        metrics.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1"),
-        "{metrics}"
-    );
+    let metrics = h
+        .wait_metrics(Duration::from_secs(10), |body| {
+            body.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1")
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"a\"}")
+                    .is_some_and(|n| n >= 81)
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"b\"}")
+                    .is_some_and(|n| n >= 60)
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}")
+                    .is_some_and(|n| n >= 51)
+        })
+        .await
+        .unwrap();
+    let rows_a = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"a\"}",
+    )
+    .unwrap();
+    let rows_b = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"b\"}",
+    )
+    .unwrap();
+    let rows_c = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"c\"}",
+    )
+    .unwrap();
+    let rows_total = fx::parse_metric(&metrics, "walshadow_emitter_rows_total").unwrap();
+    assert_ne!(rows_a, rows_c, "{metrics}");
+    assert_eq!(rows_total, rows_a + rows_b + rows_c, "{metrics}");
     // A spec that fails validation is refused and changes nothing
     assert!(
         h.ctl(&["tenant", "add", "bad", "--dbname", "app_a"], "")
@@ -483,6 +529,31 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     h.wait_rows("b", "app_b", 60, Duration::from_secs(1))
         .await
         .unwrap();
+    let after = h
+        .wait_metrics(Duration::from_secs(10), |body| {
+            body.contains(
+                "walshadow_tenant_info{tenant=\"b\",dbname=\"app_b\",phase=\"detached\"} 1",
+            ) && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}")
+                .is_some_and(|n| n > rows_c)
+        })
+        .await
+        .unwrap();
+    let rows_a_after =
+        fx::parse_metric(&after, "walshadow_tenant_rows_emitted_total{tenant=\"a\"}").unwrap();
+    let rows_c_after =
+        fx::parse_metric(&after, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}").unwrap();
+    let rows_total_after = fx::parse_metric(&after, "walshadow_emitter_rows_total").unwrap();
+    assert_ne!(rows_a_after, rows_c_after, "{after}");
+    assert_eq!(
+        rows_total_after,
+        rows_a_after + rows_c_after + rows_b,
+        "{after}"
+    );
+    assert!(rows_total_after > rows_total, "{after}");
+    assert!(
+        !after.contains("walshadow_tenant_xact_bytes_in_memory{tenant=\"b\"}"),
+        "{after}"
+    );
     // A reload with nothing changed reconciles to the same tenant set
     h.sighup().unwrap();
     c.batch_execute("INSERT INTO app.orders VALUES (53, 'app_c-after-reload')")

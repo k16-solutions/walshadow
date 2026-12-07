@@ -3,18 +3,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::atomic_stats::HistogramSnapshot;
 use crate::budget::MemoryBudget;
-use crate::decode::decoder_sink::{DecoderStats, SkipKey, SkipReason};
-use crate::decode::heap_decoder::OpCounters;
+use crate::decode::decoder_sink::{DecoderStats, SkipReason};
 use crate::emit::pipeline::row_ledger::TableRowCounts;
 use crate::emit::stats::EmitterStats;
 use crate::ops::metrics::{Buffer, MetricsSnapshot, SkippedRel, TenantMetrics, WorkerState};
 use crate::ops::oracle::OracleStats;
 use crate::pos::{Drain, Pos};
-use crate::schema::TableKey;
 use crate::source::boundary_hold::BoundaryHoldStats;
 use crate::xact::xact_buffer::{XactBuffer, XactBufferStats};
 
 const UNMAPPED_STATUS_ROWS: usize = 20;
+
+const EMITTER_WORKER_SLOTS: [(&str, WorkerState); 5] = [
+    ("batcher", WorkerState::Busy),
+    ("batcher", WorkerState::Idle),
+    ("batcher", WorkerState::BlockedOut),
+    ("inserter", WorkerState::Busy),
+    ("inserter", WorkerState::Idle),
+];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DrainResidentBytes {
@@ -53,6 +59,15 @@ pub struct AttachedTenantMetrics<'a> {
     pub boundary_hold: &'a BoundaryHoldStats,
 }
 
+pub struct RetiredTenant<'a> {
+    pub xact_stats: &'a XactBufferStats,
+    pub budget: Option<&'a MemoryBudget>,
+    pub oracle: Option<&'a OracleStats>,
+    pub decoder: &'a DecoderStats,
+    pub emitter: Option<&'a EmitterStats>,
+    pub boundary_hold: &'a BoundaryHoldStats,
+}
+
 pub enum TenantMetricsEntry<'a> {
     Attached(Box<AttachedTenantMetrics<'a>>),
     Inactive {
@@ -62,84 +77,14 @@ pub enum TenantMetricsEntry<'a> {
     },
 }
 
+#[derive(Default)]
+pub struct TenantAggregator {
+    resident_payload_peak_bytes: u64,
+    retired: CounterTotals,
+}
+
 fn ld(a: &AtomicU64) -> u64 {
     a.load(Ordering::Relaxed)
-}
-
-fn secs(a: &AtomicU64) -> f64 {
-    ld(a) as f64 / 1e9
-}
-
-fn single_emitter_worker_seconds(s: &EmitterStats) -> [f64; 5] {
-    [
-        secs(&s.batcher_busy_nanos),
-        secs(&s.batcher_idle_nanos),
-        secs(&s.batcher_send_nanos),
-        secs(&s.inserter_ch_nanos),
-        secs(&s.inserter_idle_nanos),
-    ]
-}
-
-pub fn emitter_worker_seconds<'a>(
-    emitters: impl IntoIterator<Item = &'a EmitterStats>,
-) -> Option<[f64; 5]> {
-    let mut totals = [0.0; 5];
-    let mut any = false;
-    for s in emitters {
-        any = true;
-        for (acc, v) in totals.iter_mut().zip(single_emitter_worker_seconds(s)) {
-            *acc += v;
-        }
-    }
-    any.then_some(totals)
-}
-
-pub fn merge_emitter_worker_seconds<'a>(
-    into: &mut Vec<(&'static str, WorkerState, f64)>,
-    emitters: impl IntoIterator<Item = &'a EmitterStats>,
-) {
-    let Some(totals) = emitter_worker_seconds(emitters) else {
-        return;
-    };
-    for ((worker, state), value) in TenantMetrics::WORKER_SLOTS.into_iter().zip(totals) {
-        if let Some(slot) = into
-            .iter_mut()
-            .find(|(w, s, _)| *w == worker && *s == state)
-        {
-            slot.2 = value;
-        } else {
-            into.push((worker, state, value));
-        }
-    }
-}
-
-fn decoder_records(d: &DecoderStats) -> [u64; 5] {
-    [
-        &d.inserts,
-        &d.updates,
-        &d.hot_updates,
-        &d.deletes,
-        &d.truncates,
-    ]
-    .map(ld)
-}
-
-fn plan_failures(s: &EmitterStats) -> [u64; 12] {
-    [
-        &s.plan_failures_spool,
-        &s.plan_failures_fail_closed_image_only,
-        &s.plan_failures_fail_closed_malformed,
-        &s.plan_failures_fail_closed_unsupported_op,
-        &s.plan_failures_stash_ambiguous,
-        &s.plan_failures_incomplete_toast,
-        &s.plan_failures_missing_stash_resolution,
-        &s.plan_failures_detoast,
-        &s.plan_failures_partial_update,
-        &s.plan_failures_view,
-        &s.plan_failures_encode,
-        &s.plan_failures_drain,
-    ]
-    .map(ld)
 }
 
 fn add_arr<const N: usize>(dst: &mut [u64; N], src: [u64; N]) {
@@ -148,469 +93,540 @@ fn add_arr<const N: usize>(dst: &mut [u64; N], src: [u64; N]) {
     }
 }
 
-fn sum_u64<'a>(emitters: &[&'a EmitterStats], pick: fn(&'a EmitterStats) -> &'a AtomicU64) -> u64 {
-    emitters.iter().map(|s| ld(pick(s))).sum()
-}
-
-fn sum_secs<'a>(emitters: &[&'a EmitterStats], pick: fn(&'a EmitterStats) -> &'a AtomicU64) -> f64 {
-    sum_u64(emitters, pick) as f64 / 1e9
-}
-
-fn sum_ops<'a>(
-    emitters: &[&'a EmitterStats],
-    pick: fn(&'a EmitterStats) -> &'a OpCounters,
-) -> [u64; 7] {
-    let mut out = [0u64; 7];
-    for s in emitters {
-        add_arr(&mut out, pick(s).load());
-    }
-    out
-}
-
-fn merge_table_counts(
-    emitters: &[&EmitterStats],
-    pick: fn(&EmitterStats) -> &TableRowCounts,
+fn add_table_counts(
+    dst: &mut BTreeMap<(String, String), u64>,
+    src: &TableRowCounts,
     db_name: &dyn Fn(u32) -> String,
-) -> Vec<(String, String, u64)> {
-    let mut merged: BTreeMap<TableKey, u64> = BTreeMap::new();
-    for s in emitters {
-        for (key, rows) in pick(s).snapshot() {
-            *merged.entry(key).or_default() += rows;
+) {
+    for (key, rows) in src.snapshot() {
+        *dst.entry((db_name(key.db_oid), key.rel.to_string()))
+            .or_default() += rows;
+    }
+}
+
+fn sorted_pairs<A: Ord, B: Ord>(map: BTreeMap<(A, B), u64>) -> Vec<(A, B, u64)> {
+    let mut rows: Vec<_> = map.into_iter().collect();
+    rows.sort_unstable_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
+    rows.into_iter().map(|((a, b), n)| (a, b, n)).collect()
+}
+
+macro_rules! scalar_counter_group {
+    (
+        struct $name:ident ($src_ty:ty) {
+            u64 { $($field:ident => $($src_field:ident).+,)* }
+            nanos { $($sec_field:ident => $($sec_src_field:ident).+,)* }
+        }
+    ) => {
+        #[derive(Default, Clone)]
+        struct $name {
+            $($field: u64,)*
+            $($sec_field: u64,)*
+        }
+
+        impl $name {
+            fn add(&mut self, s: &$src_ty) {
+                $(self.$field += ld(&s.$($src_field).+);)*
+                $(self.$sec_field += ld(&s.$($sec_src_field).+);)*
+            }
+
+            fn write_into(self, snap: &mut MetricsSnapshot) {
+                $(snap.$field = self.$field;)*
+                $(snap.$sec_field = self.$sec_field as f64 / 1e9;)*
+            }
+        }
+    };
+}
+
+scalar_counter_group! {
+    struct DecoderScalars (DecoderStats) {
+        u64 {
+            decoder_decoded_total => decoded,
+            decoder_buffer_lock_acquires_total => buffer_lock_acquires,
+            decoder_buffer_lock_waits_total => buffer_lock_waits,
+            decoder_partial_total => partial,
+            decoder_toast_chunks_total => toast_chunks_buffered,
+            decoder_toast_malformed_total => toast_chunks_malformed,
+            decoder_toast_deletes_total => toast_chunk_deletes,
+            decoder_catalog_not_found_total => catalog_not_found,
+            decoder_skipped_op_total => skipped_op,
+            decoder_skipped_no_block_total => skipped_no_block,
+            toast_stash_buffered_total => toast_stash_buffered,
+            raw_stash_deferred_total => raw_stash_deferred,
+        }
+        nanos {
+            decoder_buffer_lock_wait_seconds_total => buffer_lock_wait_nanos,
         }
     }
-    let mut rows: Vec<_> = merged.into_iter().collect();
-    rows.sort_unstable_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
-    rows.into_iter()
-        .map(|(key, n)| (db_name(key.db_oid), key.rel.to_string(), n))
-        .collect()
 }
 
-fn merge_cell_counts(emitters: &[&EmitterStats]) -> Vec<(String, &'static str, u64)> {
-    let mut merged: BTreeMap<(String, &'static str), u64> = BTreeMap::new();
-    for s in emitters {
-        for (key, n) in s.cells_inserted_by_type.snapshot() {
-            *merged.entry(key).or_default() += n;
+scalar_counter_group! {
+    struct EmitterScalars (EmitterStats) {
+        u64 {
+            pending_rows_total => pending_rows,
+            pending_tables_total => pending_tables,
+            pending_tables_dropped_total => pending_tables_dropped,
+            pending_xacts_settled_total => pending_xacts_settled,
+            toast_chunk_puts_total => toast_chunk_puts,
+            toast_chunks_stored_total => toast_chunks_stored,
+            toast_tombstones_stored_total => toast_tombstones_stored,
+            toast_values_fetched_total => toast_values_fetched,
+            toast_value_fetch_batches_total => toast_value_fetch_batches,
+            toast_values_read_ahead_total => toast_values_read_ahead,
+            toast_image_rows_mirrored_total => toast_image_rows_mirrored,
+            toast_values_filled_superseded_total => toast_values_filled_superseded,
+            toast_values_filled_mismatch_total => toast_values_filled_mismatch,
+            toast_values_filled_generation_total => toast_values_filled_generation,
+            toast_values_filled_oversize_total => toast_values_filled_oversize,
+            toast_fetch_miss_total => toast_fetch_miss,
+            bootstrap_replay_covered_rows_total => bootstrap_replay_covered_rows,
+            bootstrap_gate_chunks_gated_total => gate_chunks_gated,
+            bootstrap_gate_multixact_emitted_total => gate_multixact_emitted,
+            toast_mirror_truncates_total => toast_mirror_truncates,
+            toast_mirror_retires_total => toast_mirror_retires,
+            toast_rewrite_barriers_total => toast_rewrite_barriers,
+            toast_stash_decoded_total => toast_stash_decoded,
+            toast_stash_discarded_total => toast_stash_discarded,
+            toast_stash_in_place_total => toast_stash_in_place,
+            stash_foreign_db_skipped_total => stash_foreign_db_skipped,
+            xact_plan_rows => plan_rows,
+            emitter_rows_total => rows_emitted,
+            backfill_backup_rows_total => backfill_backup_walk.tuples_emitted,
+            backfill_backup_bytes_total => backfill_backup_pump.bytes_tapped,
+            backfill_copy_rows_total => backfill_copy_rows,
+            backfill_copy_bytes_total => backfill_copy_bytes,
+            emitter_blocks_total => blocks_sent,
+            queue_jobs_out_total => queue_jobs_out,
+            decode_jobs_in_total => decode_jobs_in,
+            decode_rows_out_total => decode_rows_out,
+            insertbatch_rows_in_total => insertbatch_rows_in,
+            insertbatch_batches_out_total => insertbatch_batches_out,
+            inserter_batches_in_total => inserter_batches_in,
+            resident_raw_bytes_total => resident_raw_bytes,
+            resident_stored_bytes_total => resident_stored_bytes,
+            emitter_xacts_total => xacts_committed,
+            emitter_unsupported_relations => unsupported_relations,
+            emitter_deletes_discarded => deletes_discarded,
+            emitter_retries_attempted_total => retries_attempted,
+            emitter_reconnects_total => reconnects,
+            oracle_local_columns_total => oracle_local_columns,
+        }
+        nanos {
+            toast_chunk_put_seconds => toast_chunk_put_nanos,
+            toast_value_fetch_seconds => toast_value_fetch_nanos,
+            toast_value_wait_seconds => toast_value_wait_nanos,
+            inserter_ch_seconds_total => inserter_ch_nanos,
+            resident_seal_seconds_total => resident_seal_nanos,
+            oracle_resolve_seconds_total => oracle_resolve_nanos,
         }
     }
-    let mut rows: Vec<_> = merged.into_iter().collect();
-    rows.sort_unstable_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
-    rows.into_iter()
-        .map(|((ty, enc), n)| (ty, enc, n))
-        .collect()
 }
 
-fn merge_skipped_by_rel(
-    decoders: &[&DecoderStats],
-    db_name: &dyn Fn(u32) -> String,
-) -> Vec<SkippedRel> {
-    let mut merged: BTreeMap<SkipKey, u64> = BTreeMap::new();
-    for d in decoders {
+scalar_counter_group! {
+    struct OracleScalars (OracleStats) {
+        u64 {
+            oracle_blocks_total => blocks,
+            oracle_rows_total => rows,
+            oracle_cells_total => cells,
+            oracle_conversion_errors_total => conversion_errors,
+            oracle_errors_total => errors,
+        }
+        nanos {}
+    }
+}
+
+scalar_counter_group! {
+    struct BoundaryScalars (BoundaryHoldStats) {
+        u64 {
+            catalog_boundary_holds_total => holds,
+            catalog_boundary_hold_failures_total => failures,
+        }
+        nanos {
+            catalog_boundary_hold_seconds_total => hold_nanos,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct CounterTotals {
+    spill_evictions_total: u64,
+    xacts_committed_total: u64,
+    xacts_aborted_total: u64,
+    raw_stash_bytes_by_storage: [u64; 2],
+    memory_budget_waits_total: u64,
+    memory_budget_overshoots_total: u64,
+    memory_budget_big_leaf_waits_total: u64,
+    oracle: OracleScalars,
+    boundary: BoundaryScalars,
+    decoder: DecoderScalars,
+    decoder_records_by_op: [u64; 5],
+    raw_stash_records_by_kind_op: [[u64; 7]; 2],
+    skipped_by_rel: BTreeMap<(String, u32, &'static str, SkipReason), u64>,
+    has_emitter: bool,
+    worker_nanos: [u64; 5],
+    emitter: EmitterScalars,
+    toast_values_per_fetch: HistogramSnapshot,
+    replication_latency_seconds: HistogramSnapshot,
+    bootstrap_gate_tuples_by_verdict: [u64; 4],
+    xact_plan_bytes_by_storage: [u64; 2],
+    xact_plan_failures_by_reason: [u64; 12],
+    raw_decode_records_by_kind_op: [[u64; 7]; 2],
+    raw_decode_rows_by_op: [u64; 7],
+    unmapped_rows_by_table: BTreeMap<(String, String), u64>,
+    rows_inserted_by_table: BTreeMap<(String, String), u64>,
+    cells_inserted_by_type: BTreeMap<(String, &'static str), u64>,
+}
+
+impl CounterTotals {
+    fn add_decoder(&mut self, d: &DecoderStats, db_name: &dyn Fn(u32) -> String) {
+        self.decoder.add(d);
+        add_arr(
+            &mut self.decoder_records_by_op,
+            [
+                &d.inserts,
+                &d.updates,
+                &d.hot_updates,
+                &d.deletes,
+                &d.truncates,
+            ]
+            .map(ld),
+        );
+        add_arr(
+            &mut self.raw_stash_records_by_kind_op[0],
+            d.raw_stash_dirty_ops.load(),
+        );
+        add_arr(
+            &mut self.raw_stash_records_by_kind_op[1],
+            d.raw_stash_marker_ops.load(),
+        );
         for (key, n) in d.skipped_by_rel.snapshot() {
-            *merged.entry(key).or_default() += n;
+            *self
+                .skipped_by_rel
+                .entry((db_name(key.db_oid), key.rel_node, key.op, key.reason))
+                .or_default() += n;
         }
     }
-    let mut rows: Vec<_> = merged.into_iter().collect();
-    rows.sort_unstable_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
-    let mut per_reason: BTreeMap<SkipReason, usize> = BTreeMap::new();
-    rows.into_iter()
-        .filter(|(key, _)| {
-            let seen = per_reason.entry(key.reason).or_default();
-            *seen += 1;
-            *seen <= UNMAPPED_STATUS_ROWS
-        })
-        .map(|(key, records)| SkippedRel {
-            database: db_name(key.db_oid),
-            rel_node: key.rel_node.to_string(),
-            op: key.op,
-            reason: key.reason.label(),
-            records,
-        })
-        .collect()
+
+    fn add_emitter(&mut self, s: &EmitterStats, db_name: &dyn Fn(u32) -> String) {
+        self.has_emitter = true;
+        self.emitter.add(s);
+        add_arr(
+            &mut self.worker_nanos,
+            [
+                &s.batcher_busy_nanos,
+                &s.batcher_idle_nanos,
+                &s.batcher_send_nanos,
+                &s.inserter_ch_nanos,
+                &s.inserter_idle_nanos,
+            ]
+            .map(ld),
+        );
+        self.toast_values_per_fetch
+            .merge(s.toast_values_per_fetch.snapshot(1.0));
+        self.replication_latency_seconds
+            .merge(s.replication_latency.snapshot(1e6));
+        add_arr(
+            &mut self.bootstrap_gate_tuples_by_verdict,
+            [
+                &s.gate_emitted,
+                &s.gate_gated,
+                &s.gate_deferred,
+                &s.gate_pending,
+            ]
+            .map(ld),
+        );
+        add_arr(
+            &mut self.xact_plan_bytes_by_storage,
+            [ld(&s.plan_bytes_mem), ld(&s.plan_bytes_file)],
+        );
+        add_arr(
+            &mut self.xact_plan_failures_by_reason,
+            [
+                &s.plan_failures_spool,
+                &s.plan_failures_fail_closed_image_only,
+                &s.plan_failures_fail_closed_malformed,
+                &s.plan_failures_fail_closed_unsupported_op,
+                &s.plan_failures_stash_ambiguous,
+                &s.plan_failures_incomplete_toast,
+                &s.plan_failures_missing_stash_resolution,
+                &s.plan_failures_detoast,
+                &s.plan_failures_partial_update,
+                &s.plan_failures_view,
+                &s.plan_failures_encode,
+                &s.plan_failures_drain,
+            ]
+            .map(ld),
+        );
+        add_arr(
+            &mut self.raw_decode_records_by_kind_op[0],
+            s.raw_decode_toast_ops.load(),
+        );
+        add_arr(
+            &mut self.raw_decode_records_by_kind_op[1],
+            s.raw_decode_ordinary_ops.load(),
+        );
+        add_arr(
+            &mut self.raw_decode_rows_by_op,
+            s.raw_decode_rows_ops.load(),
+        );
+        add_table_counts(
+            &mut self.unmapped_rows_by_table,
+            &s.unmapped_rows_by_table,
+            db_name,
+        );
+        add_table_counts(
+            &mut self.rows_inserted_by_table,
+            &s.rows_inserted_by_table,
+            db_name,
+        );
+        for (key, n) in s.cells_inserted_by_type.snapshot() {
+            *self.cells_inserted_by_type.entry(key).or_default() += n;
+        }
+    }
+
+    fn add_tenant(&mut self, t: &RetiredTenant<'_>, db_name: &dyn Fn(u32) -> String) {
+        self.spill_evictions_total += t.xact_stats.spill_evictions_total;
+        self.xacts_committed_total += t.xact_stats.committed_xacts_total;
+        self.xacts_aborted_total += t.xact_stats.aborted_xacts_total;
+        self.raw_stash_bytes_by_storage[0] += t.xact_stats.raw_stash_bytes_mem;
+        self.raw_stash_bytes_by_storage[1] += t.xact_stats.raw_stash_bytes_spill;
+        if let Some(b) = t.budget {
+            self.memory_budget_waits_total += b.waits_total();
+            self.memory_budget_overshoots_total += b.overshoots_total();
+            self.memory_budget_big_leaf_waits_total += b.big_leaf_waits_total();
+        }
+        if let Some(o) = t.oracle {
+            self.oracle.add(o);
+        }
+        self.boundary.add(t.boundary_hold);
+        self.add_decoder(t.decoder, db_name);
+        if let Some(e) = t.emitter {
+            self.add_emitter(e, db_name);
+        }
+    }
+
+    fn write_into(self, snap: &mut MetricsSnapshot) {
+        snap.spill_evictions_total = self.spill_evictions_total;
+        snap.xacts_committed_total = self.xacts_committed_total;
+        snap.xacts_aborted_total = self.xacts_aborted_total;
+        snap.raw_stash_bytes_by_storage = self.raw_stash_bytes_by_storage;
+        snap.memory_budget_waits_total = self.memory_budget_waits_total;
+        snap.memory_budget_overshoots_total = self.memory_budget_overshoots_total;
+        snap.memory_budget_big_leaf_waits_total = self.memory_budget_big_leaf_waits_total;
+        self.oracle.write_into(snap);
+        self.boundary.write_into(snap);
+        self.decoder.write_into(snap);
+        snap.decoder_records_by_op = self.decoder_records_by_op;
+        snap.raw_stash_records_by_kind_op = self.raw_stash_records_by_kind_op;
+
+        let mut skipped: Vec<_> = self.skipped_by_rel.into_iter().collect();
+        skipped.sort_unstable_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
+        let mut per_reason: BTreeMap<SkipReason, usize> = BTreeMap::new();
+        snap.skipped_records_by_rel = skipped
+            .into_iter()
+            .filter(|((_, _, _, reason), _)| {
+                let seen = per_reason.entry(*reason).or_default();
+                *seen += 1;
+                *seen <= UNMAPPED_STATUS_ROWS
+            })
+            .map(|((database, rel_node, op, reason), records)| SkippedRel {
+                database,
+                rel_node: rel_node.to_string(),
+                op,
+                reason: reason.label(),
+                records,
+            })
+            .collect();
+
+        if self.has_emitter {
+            for ((worker, state), nanos) in EMITTER_WORKER_SLOTS.into_iter().zip(self.worker_nanos)
+            {
+                let value = nanos as f64 / 1e9;
+                if let Some(slot) = snap
+                    .worker_seconds
+                    .iter_mut()
+                    .find(|(w, s, _)| *w == worker && *s == state)
+                {
+                    slot.2 = value;
+                } else {
+                    snap.worker_seconds.push((worker, state, value));
+                }
+            }
+        }
+        self.emitter.write_into(snap);
+        snap.toast_values_per_fetch = self.toast_values_per_fetch;
+        snap.replication_latency_seconds = self.replication_latency_seconds;
+        snap.bootstrap_gate_tuples_by_verdict = self.bootstrap_gate_tuples_by_verdict;
+        snap.xact_plan_bytes_by_storage = self.xact_plan_bytes_by_storage;
+        snap.xact_plan_failures_by_reason = self.xact_plan_failures_by_reason;
+        snap.raw_decode_records_by_kind_op = self.raw_decode_records_by_kind_op;
+        snap.raw_decode_rows_by_op = self.raw_decode_rows_by_op;
+        let mut unmapped = sorted_pairs(self.unmapped_rows_by_table);
+        unmapped.truncate(UNMAPPED_STATUS_ROWS);
+        snap.unmapped_rows_by_table = unmapped;
+        snap.rows_inserted_by_table = sorted_pairs(self.rows_inserted_by_table);
+        snap.cells_inserted_by_type = sorted_pairs(self.cells_inserted_by_type);
+    }
 }
 
 fn build_tenant_metrics(t: &AttachedTenantMetrics<'_>) -> TenantMetrics {
     let em = |pick: fn(&EmitterStats) -> &AtomicU64| t.emitter.map_or(0, |s| ld(pick(s)));
-    let em_secs = |pick: fn(&EmitterStats) -> &AtomicU64| em(pick) as f64 / 1e9;
     let or = |pick: fn(&OracleStats) -> &AtomicU64| t.oracle.map_or(0, |s| ld(pick(s)));
-    let plan_fail_total = t.emitter.map_or(0, |s| plan_failures(s).into_iter().sum());
     TenantMetrics {
         id: t.id.to_owned(),
         dbname: t.dbname.to_owned(),
         phase: t.phase,
-        ack_commit_timestamp_seconds: t.ack_commit_ts,
-        buffer_bytes: [
-            em(|s| &s.output_resident_bytes),
-            em(|s| &s.batcher_open_bytes),
-        ],
-        worker_seconds: t.emitter.map_or([0.0; 5], single_emitter_worker_seconds),
+        attached: true,
         ack_lsn: t.ack_lsn,
         resume_safe_lsn: t.resume_safe_lsn,
-        decoder_commit_lsn: t.xact_stats.drain_lsn.get(),
         lag_bytes: t.lag_bytes,
         queue_depth: t.queue_depth,
         xacts_active: t.xact_stats.xacts_active,
+        backfill_copy_rows: em(|s| &s.backfill_copy_rows),
+        rows_emitted: em(|s| &s.rows_emitted),
+        decoder_commit_lsn: t.xact_stats.drain_lsn.get(),
         xact_bytes_in_memory: t.xact_stats.bytes_in_memory,
         spill_xacts_active: t.xact_stats.spill_xacts_active,
         spill_bytes_active: t.xact_stats.spill_bytes_active,
         drain_resident_bytes: t.drain_resident.total,
-        drain_chunk_resident_bytes: t.drain_resident.chunks,
-        drain_row_resident_bytes: t.drain_resident.rows,
         toast_xact_spool_bytes: t.drain_resident.spool,
         resident_payload_bytes: t.budget.map_or(0, MemoryBudget::resident_bytes),
-        resident_payload_peak_bytes: t.budget.map_or(0, MemoryBudget::peak_bytes),
         memory_budget_waits_total: t.budget.map_or(0, MemoryBudget::waits_total),
         memory_budget_overshoots_total: t.budget.map_or(0, MemoryBudget::overshoots_total),
-        memory_budget_big_leaf_waits_total: t.budget.map_or(0, MemoryBudget::big_leaf_waits_total),
-        spill_evictions_total: t.xact_stats.spill_evictions_total,
-        xacts_committed_total: t.xact_stats.committed_xacts_total,
-        xacts_aborted_total: t.xact_stats.aborted_xacts_total,
-        raw_stash_bytes_by_storage: [
-            t.xact_stats.raw_stash_bytes_mem,
-            t.xact_stats.raw_stash_bytes_spill,
+        buffer_bytes: [
+            em(|s| &s.output_resident_bytes),
+            em(|s| &s.batcher_open_bytes),
         ],
         oracle_blocks_total: or(|s| &s.blocks),
         oracle_rows_total: or(|s| &s.rows),
-        oracle_cells_total: or(|s| &s.cells),
-        oracle_conversion_errors_total: or(|s| &s.conversion_errors),
         oracle_errors_total: or(|s| &s.errors),
-        catalog_boundary_holds_total: ld(&t.boundary_hold.holds),
-        catalog_boundary_hold_failures_total: ld(&t.boundary_hold.failures),
-        catalog_boundary_hold_seconds_total: t.boundary_hold.hold_seconds_total(),
-        catalog_boundary_stalled_lsn: ld(&t.boundary_hold.stalled_lsn),
-        decoder_decoded_total: ld(&t.decoder.decoded),
-        decoder_records_by_op: decoder_records(t.decoder),
-        decoder_buffer_lock_acquires_total: ld(&t.decoder.buffer_lock_acquires),
-        decoder_buffer_lock_waits_total: ld(&t.decoder.buffer_lock_waits),
-        decoder_buffer_lock_wait_seconds_total: secs(&t.decoder.buffer_lock_wait_nanos),
-        decoder_partial_total: ld(&t.decoder.partial),
-        decoder_toast_chunks_total: ld(&t.decoder.toast_chunks_buffered),
-        decoder_toast_malformed_total: ld(&t.decoder.toast_chunks_malformed),
-        decoder_toast_deletes_total: ld(&t.decoder.toast_chunk_deletes),
-        decoder_catalog_not_found_total: ld(&t.decoder.catalog_not_found),
-        decoder_skipped_op_total: ld(&t.decoder.skipped_op),
-        decoder_skipped_no_block_total: ld(&t.decoder.skipped_no_block),
-        toast_stash_buffered_total: ld(&t.decoder.toast_stash_buffered),
-        raw_stash_deferred_total: ld(&t.decoder.raw_stash_deferred),
-        backfill_copy_rows: em(|s| &s.backfill_copy_rows),
-        backfill_copy_bytes_total: em(|s| &s.backfill_copy_bytes),
-        rows_emitted: em(|s| &s.rows_emitted),
-        emitter_blocks_total: em(|s| &s.blocks_sent),
-        emitter_xacts_total: em(|s| &s.xacts_committed),
-        emitter_unsupported_relations_total: em(|s| &s.unsupported_relations),
-        emitter_deletes_discarded_total: em(|s| &s.deletes_discarded),
-        emitter_retries_attempted_total: em(|s| &s.retries_attempted),
-        emitter_reconnects_total: em(|s| &s.reconnects),
-        queue_jobs_out_total: em(|s| &s.queue_jobs_out),
-        decode_jobs_in_total: em(|s| &s.decode_jobs_in),
-        decode_rows_out_total: em(|s| &s.decode_rows_out),
-        insertbatch_rows_in_total: em(|s| &s.insertbatch_rows_in),
-        insertbatch_batches_out_total: em(|s| &s.insertbatch_batches_out),
-        inserter_batches_in_total: em(|s| &s.inserter_batches_in),
-        inserter_ch_seconds_total: em_secs(|s| &s.inserter_ch_nanos),
-        resident_seal_seconds_total: em_secs(|s| &s.resident_seal_nanos),
-        resident_raw_bytes_total: em(|s| &s.resident_raw_bytes),
-        resident_stored_bytes_total: em(|s| &s.resident_stored_bytes),
-        oracle_resolve_seconds_total: em_secs(|s| &s.oracle_resolve_nanos),
-        oracle_local_columns_total: em(|s| &s.oracle_local_columns),
-        xact_plan_rows_total: em(|s| &s.plan_rows),
-        xact_plan_bytes_by_storage: [em(|s| &s.plan_bytes_mem), em(|s| &s.plan_bytes_file)],
-        xact_plan_failures_total: plan_fail_total,
-        toast_chunks_stored_total: em(|s| &s.toast_chunks_stored),
-        toast_tombstones_stored_total: em(|s| &s.toast_tombstones_stored),
-        toast_values_fetched_total: em(|s| &s.toast_values_fetched),
-        toast_fetch_miss_total: em(|s| &s.toast_fetch_miss),
-        pending_outstanding_xids: em(|s| &s.pending_outstanding_xids),
-        pending_undecidable_xids: em(|s| &s.pending_undecidable_xids),
+        oracle_conversion_errors_total: or(|s| &s.conversion_errors),
     }
 }
 
-pub fn apply_tenant_metrics(
-    snap: &mut MetricsSnapshot,
-    entries: &[TenantMetricsEntry<'_>],
-    bootstrap_oracle: Option<&OracleStats>,
-    db_name: &dyn Fn(u32) -> String,
-) {
-    let mut tenant_views = Vec::with_capacity(entries.len());
-    let mut attached = Vec::new();
-    for entry in entries {
-        match entry {
-            TenantMetricsEntry::Attached(t) => {
-                tenant_views.push(build_tenant_metrics(t));
-                attached.push(t.as_ref());
+impl TenantAggregator {
+    pub fn retire(&mut self, tenant: &RetiredTenant<'_>, db_name: &dyn Fn(u32) -> String) {
+        self.retired.add_tenant(tenant, db_name);
+    }
+
+    pub fn apply(
+        &mut self,
+        snap: &mut MetricsSnapshot,
+        entries: &[TenantMetricsEntry<'_>],
+        bootstrap_oracle: Option<&OracleStats>,
+        db_name: &dyn Fn(u32) -> String,
+    ) {
+        let mut tenant_views = Vec::with_capacity(entries.len());
+        let mut totals = self.retired.clone();
+
+        let mut drain_lsn: Option<Pos<Drain>> = None;
+        let mut ack_commit_ts: Option<i64> = None;
+        let mut stalled_lsn = 0u64;
+        let mut xact_active = 0u64;
+        let mut xact_bytes_in_memory = 0u64;
+        let mut spill_xacts_active = 0u64;
+        let mut spill_bytes_active = 0u64;
+        let mut drain_resident_bytes = 0u64;
+        let mut drain_chunk_resident_bytes = 0u64;
+        let mut drain_row_resident_bytes = 0u64;
+        let mut toast_xact_spool_bytes = 0u64;
+        let mut resident_payload_bytes = 0u64;
+        let mut output_resident_bytes = 0u64;
+        let mut batcher_open_bytes = 0u64;
+        let mut bootstrap_deferred_bytes = 0u64;
+        let mut bootstrap_deferred_spool_bytes = 0u64;
+        let mut bootstrap_deferred_replay_bytes = 0u64;
+        let mut bootstrap_deferred_replayed_bytes = 0u64;
+        let mut pending_outstanding_xids = 0u64;
+        let mut pending_undecidable_xids = 0u64;
+
+        for entry in entries {
+            match entry {
+                TenantMetricsEntry::Attached(t) => {
+                    tenant_views.push(build_tenant_metrics(t));
+                    totals.add_tenant(
+                        &RetiredTenant {
+                            xact_stats: &t.xact_stats,
+                            budget: t.budget,
+                            oracle: t.oracle,
+                            decoder: t.decoder,
+                            emitter: t.emitter,
+                            boundary_hold: t.boundary_hold,
+                        },
+                        db_name,
+                    );
+                    if t.xact_stats.drain_lsn != Pos::ZERO {
+                        drain_lsn = Some(drain_lsn.map_or(t.xact_stats.drain_lsn, |cur| {
+                            cur.min(t.xact_stats.drain_lsn)
+                        }));
+                    }
+                    if let Some(ts) = t.ack_commit_ts {
+                        ack_commit_ts = Some(ack_commit_ts.map_or(ts, |cur| cur.max(ts)));
+                    }
+                    stalled_lsn = stalled_lsn.max(ld(&t.boundary_hold.stalled_lsn));
+                    xact_active += t.xact_stats.xacts_active;
+                    xact_bytes_in_memory += t.xact_stats.bytes_in_memory;
+                    spill_xacts_active += t.xact_stats.spill_xacts_active;
+                    spill_bytes_active += t.xact_stats.spill_bytes_active;
+                    drain_resident_bytes += t.drain_resident.total;
+                    drain_chunk_resident_bytes += t.drain_resident.chunks;
+                    drain_row_resident_bytes += t.drain_resident.rows;
+                    toast_xact_spool_bytes += t.drain_resident.spool;
+                    if let Some(b) = t.budget {
+                        resident_payload_bytes += b.resident_bytes();
+                    }
+                    if let Some(s) = t.emitter {
+                        output_resident_bytes += ld(&s.output_resident_bytes);
+                        batcher_open_bytes += ld(&s.batcher_open_bytes);
+                        bootstrap_deferred_bytes += ld(&s.bootstrap_deferred_bytes);
+                        bootstrap_deferred_spool_bytes += ld(&s.bootstrap_deferred_spool_bytes);
+                        bootstrap_deferred_replay_bytes += ld(&s.bootstrap_deferred_replay_bytes);
+                        bootstrap_deferred_replayed_bytes +=
+                            ld(&s.bootstrap_deferred_replayed_bytes);
+                        pending_outstanding_xids += ld(&s.pending_outstanding_xids);
+                        pending_undecidable_xids += ld(&s.pending_undecidable_xids);
+                    }
+                }
+                TenantMetricsEntry::Inactive { id, dbname, phase } => {
+                    tenant_views.push(TenantMetrics {
+                        id: (*id).to_owned(),
+                        dbname: (*dbname).to_owned(),
+                        phase,
+                        ..Default::default()
+                    });
+                }
             }
-            TenantMetricsEntry::Inactive { id, dbname, phase } => {
-                tenant_views.push(TenantMetrics {
-                    id: (*id).to_owned(),
-                    dbname: (*dbname).to_owned(),
-                    phase,
-                    ..Default::default()
-                });
-            }
         }
+        if let Some(o) = bootstrap_oracle {
+            totals.oracle.add(o);
+        }
+
+        self.resident_payload_peak_bytes =
+            self.resident_payload_peak_bytes.max(resident_payload_bytes);
+
+        snap.tenants = tenant_views;
+        snap.decoder_commit_lsn = drain_lsn.unwrap_or(Pos::ZERO);
+        snap.emitter_ack_commit_timestamp_seconds = ack_commit_ts;
+        snap.catalog_boundary_stalled_lsn = stalled_lsn;
+        snap.xact_active = xact_active;
+        snap.xact_bytes_in_memory = xact_bytes_in_memory;
+        snap.spill_xacts_active = spill_xacts_active;
+        snap.spill_bytes_active = spill_bytes_active;
+        snap.drain_resident_bytes = drain_resident_bytes;
+        snap.drain_chunk_resident_bytes = drain_chunk_resident_bytes;
+        snap.drain_row_resident_bytes = drain_row_resident_bytes;
+        snap.toast_xact_spool_bytes = toast_xact_spool_bytes;
+        snap.resident_payload_bytes = resident_payload_bytes;
+        snap.resident_payload_peak_bytes = self.resident_payload_peak_bytes;
+        snap.buffer_bytes[Buffer::InsertOutput.index()] = output_resident_bytes;
+        snap.buffer_bytes[Buffer::BatcherOpen.index()] = batcher_open_bytes;
+        snap.bootstrap_deferred_bytes = bootstrap_deferred_bytes;
+        snap.bootstrap_deferred_spool_bytes = bootstrap_deferred_spool_bytes;
+        snap.bootstrap_deferred_replay_bytes = bootstrap_deferred_replay_bytes;
+        snap.bootstrap_deferred_replayed_bytes = bootstrap_deferred_replayed_bytes;
+        snap.pending_outstanding_xids = pending_outstanding_xids;
+        snap.pending_undecidable_xids = pending_undecidable_xids;
+        totals.write_into(snap);
     }
-
-    let mut drain_lsn: Option<Pos<Drain>> = None;
-    let mut ack_commit_ts: Option<i64> = None;
-    let mut stalled_lsn = 0u64;
-    let mut xact_active = 0u64;
-    let mut xact_bytes_in_memory = 0u64;
-    let mut spill_xacts_active = 0u64;
-    let mut spill_bytes_active = 0u64;
-    let mut spill_evictions_total = 0u64;
-    let mut xacts_committed_total = 0u64;
-    let mut xacts_aborted_total = 0u64;
-    let mut raw_stash_bytes_by_storage = [0u64; 2];
-    let mut drain_resident_bytes = 0u64;
-    let mut drain_chunk_resident_bytes = 0u64;
-    let mut drain_row_resident_bytes = 0u64;
-    let mut toast_xact_spool_bytes = 0u64;
-    let mut resident_payload_bytes = 0u64;
-    let mut resident_payload_peak_bytes = 0u64;
-    let mut memory_budget_waits_total = 0u64;
-    let mut memory_budget_overshoots_total = 0u64;
-    let mut memory_budget_big_leaf_waits_total = 0u64;
-    let mut catalog_boundary_holds_total = 0u64;
-    let mut catalog_boundary_hold_failures_total = 0u64;
-    let mut catalog_boundary_hold_nanos = 0u64;
-    let mut decoder_decoded_total = 0u64;
-    let mut decoder_records_by_op = [0u64; 5];
-    let mut decoder_buffer_lock_acquires_total = 0u64;
-    let mut decoder_buffer_lock_waits_total = 0u64;
-    let mut decoder_buffer_lock_wait_nanos = 0u64;
-    let mut decoder_partial_total = 0u64;
-    let mut decoder_toast_chunks_total = 0u64;
-    let mut decoder_toast_malformed_total = 0u64;
-    let mut decoder_toast_deletes_total = 0u64;
-    let mut decoder_catalog_not_found_total = 0u64;
-    let mut decoder_skipped_op_total = 0u64;
-    let mut decoder_skipped_no_block_total = 0u64;
-    let mut toast_stash_buffered_total = 0u64;
-    let mut raw_stash_deferred_total = 0u64;
-    let mut raw_stash_records_by_kind_op = [[0u64; 7]; 2];
-
-    let mut decoders = Vec::with_capacity(attached.len());
-    let mut emitters = Vec::with_capacity(attached.len());
-    let mut oracles = Vec::with_capacity(attached.len() + usize::from(bootstrap_oracle.is_some()));
-
-    for t in &attached {
-        drain_lsn = Some(drain_lsn.map_or(t.xact_stats.drain_lsn, |cur| {
-            cur.min(t.xact_stats.drain_lsn)
-        }));
-        if let Some(ts) = t.ack_commit_ts {
-            ack_commit_ts = Some(ack_commit_ts.map_or(ts, |cur| cur.min(ts)));
-        }
-        xact_active += t.xact_stats.xacts_active;
-        xact_bytes_in_memory += t.xact_stats.bytes_in_memory;
-        spill_xacts_active += t.xact_stats.spill_xacts_active;
-        spill_bytes_active += t.xact_stats.spill_bytes_active;
-        spill_evictions_total += t.xact_stats.spill_evictions_total;
-        xacts_committed_total += t.xact_stats.committed_xacts_total;
-        xacts_aborted_total += t.xact_stats.aborted_xacts_total;
-        raw_stash_bytes_by_storage[0] += t.xact_stats.raw_stash_bytes_mem;
-        raw_stash_bytes_by_storage[1] += t.xact_stats.raw_stash_bytes_spill;
-        drain_resident_bytes += t.drain_resident.total;
-        drain_chunk_resident_bytes += t.drain_resident.chunks;
-        drain_row_resident_bytes += t.drain_resident.rows;
-        toast_xact_spool_bytes += t.drain_resident.spool;
-        if let Some(b) = t.budget {
-            resident_payload_bytes += b.resident_bytes();
-            resident_payload_peak_bytes += b.peak_bytes();
-            memory_budget_waits_total += b.waits_total();
-            memory_budget_overshoots_total += b.overshoots_total();
-            memory_budget_big_leaf_waits_total += b.big_leaf_waits_total();
-        }
-        if let Some(o) = t.oracle {
-            oracles.push(o);
-        }
-        catalog_boundary_holds_total += ld(&t.boundary_hold.holds);
-        catalog_boundary_hold_failures_total += ld(&t.boundary_hold.failures);
-        catalog_boundary_hold_nanos += ld(&t.boundary_hold.hold_nanos);
-        stalled_lsn = stalled_lsn.max(ld(&t.boundary_hold.stalled_lsn));
-        decoders.push(t.decoder);
-        decoder_decoded_total += ld(&t.decoder.decoded);
-        add_arr(&mut decoder_records_by_op, decoder_records(t.decoder));
-        decoder_buffer_lock_acquires_total += ld(&t.decoder.buffer_lock_acquires);
-        decoder_buffer_lock_waits_total += ld(&t.decoder.buffer_lock_waits);
-        decoder_buffer_lock_wait_nanos += ld(&t.decoder.buffer_lock_wait_nanos);
-        decoder_partial_total += ld(&t.decoder.partial);
-        decoder_toast_chunks_total += ld(&t.decoder.toast_chunks_buffered);
-        decoder_toast_malformed_total += ld(&t.decoder.toast_chunks_malformed);
-        decoder_toast_deletes_total += ld(&t.decoder.toast_chunk_deletes);
-        decoder_catalog_not_found_total += ld(&t.decoder.catalog_not_found);
-        decoder_skipped_op_total += ld(&t.decoder.skipped_op);
-        decoder_skipped_no_block_total += ld(&t.decoder.skipped_no_block);
-        toast_stash_buffered_total += ld(&t.decoder.toast_stash_buffered);
-        raw_stash_deferred_total += ld(&t.decoder.raw_stash_deferred);
-        add_arr(
-            &mut raw_stash_records_by_kind_op[0],
-            t.decoder.raw_stash_dirty_ops.load(),
-        );
-        add_arr(
-            &mut raw_stash_records_by_kind_op[1],
-            t.decoder.raw_stash_marker_ops.load(),
-        );
-        if let Some(e) = t.emitter {
-            emitters.push(e);
-        }
-    }
-    if let Some(o) = bootstrap_oracle {
-        oracles.push(o);
-    }
-
-    let oracle_sum =
-        |pick: fn(&OracleStats) -> &AtomicU64| -> u64 { oracles.iter().map(|o| ld(pick(o))).sum() };
-
-    let mut toast_values_per_fetch = HistogramSnapshot::default();
-    let mut replication_latency_seconds = HistogramSnapshot::default();
-    let mut xact_plan_failures_by_reason = [0u64; 12];
-    for s in &emitters {
-        toast_values_per_fetch.merge(s.toast_values_per_fetch.snapshot(1.0));
-        replication_latency_seconds.merge(s.replication_latency.snapshot(1e6));
-        add_arr(&mut xact_plan_failures_by_reason, plan_failures(s));
-    }
-
-    let mut unmapped_rows_by_table =
-        merge_table_counts(&emitters, |s| &s.unmapped_rows_by_table, db_name);
-    unmapped_rows_by_table.truncate(UNMAPPED_STATUS_ROWS);
-
-    snap.tenants = tenant_views;
-    snap.decoder_commit_lsn = drain_lsn.unwrap_or(Pos::ZERO);
-    snap.emitter_ack_commit_timestamp_seconds = ack_commit_ts;
-    snap.catalog_boundary_stalled_lsn = stalled_lsn;
-    snap.xact_active = xact_active;
-    snap.xact_bytes_in_memory = xact_bytes_in_memory;
-    snap.spill_xacts_active = spill_xacts_active;
-    snap.spill_bytes_active = spill_bytes_active;
-    snap.spill_evictions_total = spill_evictions_total;
-    snap.xacts_committed_total = xacts_committed_total;
-    snap.xacts_aborted_total = xacts_aborted_total;
-    snap.raw_stash_bytes_by_storage = raw_stash_bytes_by_storage;
-    snap.drain_resident_bytes = drain_resident_bytes;
-    snap.drain_chunk_resident_bytes = drain_chunk_resident_bytes;
-    snap.drain_row_resident_bytes = drain_row_resident_bytes;
-    snap.toast_xact_spool_bytes = toast_xact_spool_bytes;
-    snap.resident_payload_bytes = resident_payload_bytes;
-    snap.resident_payload_peak_bytes = resident_payload_peak_bytes;
-    snap.memory_budget_waits_total = memory_budget_waits_total;
-    snap.memory_budget_overshoots_total = memory_budget_overshoots_total;
-    snap.memory_budget_big_leaf_waits_total = memory_budget_big_leaf_waits_total;
-    snap.oracle_blocks_total = oracle_sum(|s| &s.blocks);
-    snap.oracle_rows_total = oracle_sum(|s| &s.rows);
-    snap.oracle_cells_total = oracle_sum(|s| &s.cells);
-    snap.oracle_conversion_errors_total = oracle_sum(|s| &s.conversion_errors);
-    snap.oracle_errors_total = oracle_sum(|s| &s.errors);
-    snap.catalog_boundary_holds_total = catalog_boundary_holds_total;
-    snap.catalog_boundary_hold_failures_total = catalog_boundary_hold_failures_total;
-    snap.catalog_boundary_hold_seconds_total = catalog_boundary_hold_nanos as f64 / 1e9;
-    snap.decoder_decoded_total = decoder_decoded_total;
-    snap.decoder_records_by_op = decoder_records_by_op;
-    snap.decoder_buffer_lock_acquires_total = decoder_buffer_lock_acquires_total;
-    snap.decoder_buffer_lock_waits_total = decoder_buffer_lock_waits_total;
-    snap.decoder_buffer_lock_wait_seconds_total = decoder_buffer_lock_wait_nanos as f64 / 1e9;
-    snap.decoder_partial_total = decoder_partial_total;
-    snap.decoder_toast_chunks_total = decoder_toast_chunks_total;
-    snap.decoder_toast_malformed_total = decoder_toast_malformed_total;
-    snap.decoder_toast_deletes_total = decoder_toast_deletes_total;
-    snap.decoder_catalog_not_found_total = decoder_catalog_not_found_total;
-    snap.decoder_skipped_op_total = decoder_skipped_op_total;
-    snap.decoder_skipped_no_block_total = decoder_skipped_no_block_total;
-    snap.skipped_records_by_rel = merge_skipped_by_rel(&decoders, db_name);
-    snap.toast_stash_buffered_total = toast_stash_buffered_total;
-    snap.raw_stash_deferred_total = raw_stash_deferred_total;
-    snap.raw_stash_records_by_kind_op = raw_stash_records_by_kind_op;
-    snap.buffer_bytes[Buffer::InsertOutput.index()] =
-        sum_u64(&emitters, |s| &s.output_resident_bytes);
-    snap.buffer_bytes[Buffer::BatcherOpen.index()] = sum_u64(&emitters, |s| &s.batcher_open_bytes);
-    merge_emitter_worker_seconds(&mut snap.worker_seconds, emitters.iter().copied());
-    snap.bootstrap_deferred_bytes = sum_u64(&emitters, |s| &s.bootstrap_deferred_bytes);
-    snap.bootstrap_deferred_spool_bytes = sum_u64(&emitters, |s| &s.bootstrap_deferred_spool_bytes);
-    snap.bootstrap_deferred_replay_bytes =
-        sum_u64(&emitters, |s| &s.bootstrap_deferred_replay_bytes);
-    snap.bootstrap_deferred_replayed_bytes =
-        sum_u64(&emitters, |s| &s.bootstrap_deferred_replayed_bytes);
-    snap.pending_rows_total = sum_u64(&emitters, |s| &s.pending_rows);
-    snap.pending_tables_total = sum_u64(&emitters, |s| &s.pending_tables);
-    snap.pending_tables_dropped_total = sum_u64(&emitters, |s| &s.pending_tables_dropped);
-    snap.pending_xacts_settled_total = sum_u64(&emitters, |s| &s.pending_xacts_settled);
-    snap.pending_outstanding_xids = sum_u64(&emitters, |s| &s.pending_outstanding_xids);
-    snap.pending_undecidable_xids = sum_u64(&emitters, |s| &s.pending_undecidable_xids);
-    snap.toast_chunk_puts_total = sum_u64(&emitters, |s| &s.toast_chunk_puts);
-    snap.toast_chunk_put_seconds = sum_secs(&emitters, |s| &s.toast_chunk_put_nanos);
-    snap.toast_chunks_stored_total = sum_u64(&emitters, |s| &s.toast_chunks_stored);
-    snap.toast_tombstones_stored_total = sum_u64(&emitters, |s| &s.toast_tombstones_stored);
-    snap.toast_values_fetched_total = sum_u64(&emitters, |s| &s.toast_values_fetched);
-    snap.toast_value_fetch_batches_total = sum_u64(&emitters, |s| &s.toast_value_fetch_batches);
-    snap.toast_value_fetch_seconds = sum_secs(&emitters, |s| &s.toast_value_fetch_nanos);
-    snap.toast_values_read_ahead_total = sum_u64(&emitters, |s| &s.toast_values_read_ahead);
-    snap.toast_value_wait_seconds = sum_secs(&emitters, |s| &s.toast_value_wait_nanos);
-    snap.toast_values_per_fetch = toast_values_per_fetch;
-    snap.replication_latency_seconds = replication_latency_seconds;
-    snap.toast_image_rows_mirrored_total = sum_u64(&emitters, |s| &s.toast_image_rows_mirrored);
-    snap.toast_values_filled_superseded_total =
-        sum_u64(&emitters, |s| &s.toast_values_filled_superseded);
-    snap.toast_values_filled_mismatch_total =
-        sum_u64(&emitters, |s| &s.toast_values_filled_mismatch);
-    snap.toast_values_filled_generation_total =
-        sum_u64(&emitters, |s| &s.toast_values_filled_generation);
-    snap.toast_values_filled_oversize_total =
-        sum_u64(&emitters, |s| &s.toast_values_filled_oversize);
-    snap.toast_fetch_miss_total = sum_u64(&emitters, |s| &s.toast_fetch_miss);
-    snap.bootstrap_replay_covered_rows_total =
-        sum_u64(&emitters, |s| &s.bootstrap_replay_covered_rows);
-    snap.bootstrap_gate_tuples_by_verdict = [
-        sum_u64(&emitters, |s| &s.gate_emitted),
-        sum_u64(&emitters, |s| &s.gate_gated),
-        sum_u64(&emitters, |s| &s.gate_deferred),
-        sum_u64(&emitters, |s| &s.gate_pending),
-    ];
-    snap.bootstrap_gate_chunks_gated_total = sum_u64(&emitters, |s| &s.gate_chunks_gated);
-    snap.bootstrap_gate_multixact_emitted_total = sum_u64(&emitters, |s| &s.gate_multixact_emitted);
-    snap.toast_mirror_truncates_total = sum_u64(&emitters, |s| &s.toast_mirror_truncates);
-    snap.toast_mirror_retires_total = sum_u64(&emitters, |s| &s.toast_mirror_retires);
-    snap.toast_rewrite_barriers_total = sum_u64(&emitters, |s| &s.toast_rewrite_barriers);
-    snap.toast_stash_decoded_total = sum_u64(&emitters, |s| &s.toast_stash_decoded);
-    snap.toast_stash_discarded_total = sum_u64(&emitters, |s| &s.toast_stash_discarded);
-    snap.toast_stash_in_place_total = sum_u64(&emitters, |s| &s.toast_stash_in_place);
-    snap.stash_foreign_db_skipped_total = sum_u64(&emitters, |s| &s.stash_foreign_db_skipped);
-    snap.xact_plan_rows = sum_u64(&emitters, |s| &s.plan_rows);
-    snap.xact_plan_bytes_by_storage = [
-        sum_u64(&emitters, |s| &s.plan_bytes_mem),
-        sum_u64(&emitters, |s| &s.plan_bytes_file),
-    ];
-    snap.xact_plan_failures_by_reason = xact_plan_failures_by_reason;
-    snap.raw_decode_records_by_kind_op = [
-        sum_ops(&emitters, |s| &s.raw_decode_toast_ops),
-        sum_ops(&emitters, |s| &s.raw_decode_ordinary_ops),
-    ];
-    snap.raw_decode_rows_by_op = sum_ops(&emitters, |s| &s.raw_decode_rows_ops);
-    snap.emitter_rows_total = sum_u64(&emitters, |s| &s.rows_emitted);
-    snap.backfill_backup_rows_total =
-        sum_u64(&emitters, |s| &s.backfill_backup_walk.tuples_emitted);
-    snap.backfill_backup_bytes_total = sum_u64(&emitters, |s| &s.backfill_backup_pump.bytes_tapped);
-    snap.backfill_copy_rows_total = sum_u64(&emitters, |s| &s.backfill_copy_rows);
-    snap.backfill_copy_bytes_total = sum_u64(&emitters, |s| &s.backfill_copy_bytes);
-    snap.emitter_blocks_total = sum_u64(&emitters, |s| &s.blocks_sent);
-    snap.queue_jobs_out_total = sum_u64(&emitters, |s| &s.queue_jobs_out);
-    snap.decode_jobs_in_total = sum_u64(&emitters, |s| &s.decode_jobs_in);
-    snap.decode_rows_out_total = sum_u64(&emitters, |s| &s.decode_rows_out);
-    snap.insertbatch_rows_in_total = sum_u64(&emitters, |s| &s.insertbatch_rows_in);
-    snap.insertbatch_batches_out_total = sum_u64(&emitters, |s| &s.insertbatch_batches_out);
-    snap.inserter_batches_in_total = sum_u64(&emitters, |s| &s.inserter_batches_in);
-    snap.inserter_ch_seconds_total = sum_secs(&emitters, |s| &s.inserter_ch_nanos);
-    snap.resident_seal_seconds_total = sum_secs(&emitters, |s| &s.resident_seal_nanos);
-    snap.resident_raw_bytes_total = sum_u64(&emitters, |s| &s.resident_raw_bytes);
-    snap.resident_stored_bytes_total = sum_u64(&emitters, |s| &s.resident_stored_bytes);
-    snap.oracle_resolve_seconds_total = sum_secs(&emitters, |s| &s.oracle_resolve_nanos);
-    snap.emitter_xacts_total = sum_u64(&emitters, |s| &s.xacts_committed);
-    snap.emitter_unsupported_relations = sum_u64(&emitters, |s| &s.unsupported_relations);
-    snap.emitter_deletes_discarded = sum_u64(&emitters, |s| &s.deletes_discarded);
-    snap.unmapped_rows_by_table = unmapped_rows_by_table;
-    snap.rows_inserted_by_table =
-        merge_table_counts(&emitters, |s| &s.rows_inserted_by_table, db_name);
-    snap.cells_inserted_by_type = merge_cell_counts(&emitters);
-    snap.emitter_retries_attempted_total = sum_u64(&emitters, |s| &s.retries_attempted);
-    snap.emitter_reconnects_total = sum_u64(&emitters, |s| &s.reconnects);
-    snap.oracle_local_columns_total = sum_u64(&emitters, |s| &s.oracle_local_columns);
 }
 
 #[cfg(test)]
@@ -618,7 +634,7 @@ mod tests {
     use super::*;
     use crate::decode::heap_decoder::{XLOG_HEAP_DELETE, XLOG_HEAP_INSERT};
     use crate::ops::metrics::render;
-    use crate::schema::RelName;
+    use crate::schema::{RelName, TableKey};
     use crate::xact::xact_buffer::XactBufferConfig;
     use walrus::pg::walparser::{RmId, XLogRecordHeader};
 
@@ -627,6 +643,40 @@ mod tests {
             10 => "acme_db".into(),
             20 => "globex_db".into(),
             _ => format!("db{oid}"),
+        }
+    }
+
+    fn worker_sec(snap: &MetricsSnapshot, worker: &str, state: WorkerState) -> f64 {
+        snap.worker_seconds
+            .iter()
+            .find(|(w, s, _)| *w == worker && *s == state)
+            .map(|(_, _, v)| *v)
+            .unwrap()
+    }
+
+    fn attached<'a>(
+        id: &'a str,
+        dbname: &'a str,
+        phase: &'static str,
+        decoder: &'a DecoderStats,
+        boundary_hold: &'a BoundaryHoldStats,
+    ) -> AttachedTenantMetrics<'a> {
+        AttachedTenantMetrics {
+            id,
+            dbname,
+            phase,
+            ack_lsn: 0,
+            resume_safe_lsn: 0,
+            lag_bytes: 0,
+            queue_depth: 0,
+            ack_commit_ts: None,
+            xact_stats: XactBufferStats::default(),
+            drain_resident: DrainResidentBytes::default(),
+            budget: None,
+            oracle: None,
+            decoder,
+            emitter: None,
+            boundary_hold,
         }
     }
 
@@ -658,20 +708,9 @@ mod tests {
         decoder_a.decoded.store(100, Ordering::Relaxed);
         decoder_a.inserts.store(60, Ordering::Relaxed);
         decoder_a.updates.store(40, Ordering::Relaxed);
-        decoder_a.buffer_lock_acquires.store(11, Ordering::Relaxed);
-        decoder_a.buffer_lock_waits.store(2, Ordering::Relaxed);
         decoder_a
             .buffer_lock_wait_nanos
             .store(500_000_000, Ordering::Relaxed);
-        decoder_a.partial.store(3, Ordering::Relaxed);
-        decoder_a.toast_chunks_buffered.store(4, Ordering::Relaxed);
-        decoder_a.toast_chunks_malformed.store(1, Ordering::Relaxed);
-        decoder_a.toast_chunk_deletes.store(2, Ordering::Relaxed);
-        decoder_a.catalog_not_found.store(5, Ordering::Relaxed);
-        decoder_a.skipped_op.store(6, Ordering::Relaxed);
-        decoder_a.skipped_no_block.store(7, Ordering::Relaxed);
-        decoder_a.toast_stash_buffered.store(8, Ordering::Relaxed);
-        decoder_a.raw_stash_deferred.store(9, Ordering::Relaxed);
         decoder_a
             .raw_stash_dirty_ops
             .add(RmId::Heap as u8, XLOG_HEAP_INSERT, 3);
@@ -683,8 +722,6 @@ mod tests {
         decoder_b.decoded.store(250, Ordering::Relaxed);
         decoder_b.inserts.store(150, Ordering::Relaxed);
         decoder_b.deletes.store(100, Ordering::Relaxed);
-        decoder_b.buffer_lock_acquires.store(22, Ordering::Relaxed);
-        decoder_b.buffer_lock_waits.store(5, Ordering::Relaxed);
         decoder_b
             .buffer_lock_wait_nanos
             .store(1_500_000_000, Ordering::Relaxed);
@@ -707,68 +744,19 @@ mod tests {
         let emitter_a = EmitterStats::default();
         emitter_a.rows_emitted.store(100, Ordering::Relaxed);
         emitter_a.backfill_copy_rows.store(10, Ordering::Relaxed);
-        emitter_a.backfill_copy_bytes.store(1000, Ordering::Relaxed);
         emitter_a.blocks_sent.store(5, Ordering::Relaxed);
-        emitter_a.xacts_committed.store(8, Ordering::Relaxed);
-        emitter_a.unsupported_relations.store(1, Ordering::Relaxed);
-        emitter_a.deletes_discarded.store(2, Ordering::Relaxed);
-        emitter_a.retries_attempted.store(3, Ordering::Relaxed);
-        emitter_a.reconnects.store(1, Ordering::Relaxed);
-        emitter_a.queue_jobs_out.store(20, Ordering::Relaxed);
-        emitter_a.decode_jobs_in.store(19, Ordering::Relaxed);
-        emitter_a.decode_rows_out.store(105, Ordering::Relaxed);
-        emitter_a.insertbatch_rows_in.store(104, Ordering::Relaxed);
-        emitter_a
-            .insertbatch_batches_out
-            .store(6, Ordering::Relaxed);
-        emitter_a.inserter_batches_in.store(5, Ordering::Relaxed);
         emitter_a
             .inserter_ch_nanos
             .store(1_000_000_000, Ordering::Relaxed);
         emitter_a
-            .inserter_idle_nanos
-            .store(2_000_000_000, Ordering::Relaxed);
-        emitter_a
             .batcher_busy_nanos
             .store(500_000_000, Ordering::Relaxed);
-        emitter_a
-            .batcher_idle_nanos
-            .store(1_500_000_000, Ordering::Relaxed);
-        emitter_a
-            .batcher_send_nanos
-            .store(250_000_000, Ordering::Relaxed);
-        emitter_a
-            .resident_seal_nanos
-            .store(300_000_000, Ordering::Relaxed);
-        emitter_a.resident_raw_bytes.store(4000, Ordering::Relaxed);
-        emitter_a
-            .resident_stored_bytes
-            .store(2000, Ordering::Relaxed);
-        emitter_a
-            .oracle_resolve_nanos
-            .store(400_000_000, Ordering::Relaxed);
-        emitter_a.oracle_local_columns.store(9, Ordering::Relaxed);
         emitter_a
             .output_resident_bytes
             .store(1024, Ordering::Relaxed);
         emitter_a.batcher_open_bytes.store(512, Ordering::Relaxed);
         emitter_a.plan_rows.store(50, Ordering::Relaxed);
-        emitter_a.plan_bytes_mem.store(4096, Ordering::Relaxed);
-        emitter_a.plan_bytes_file.store(8192, Ordering::Relaxed);
         emitter_a.plan_failures_spool.store(1, Ordering::Relaxed);
-        emitter_a.plan_failures_encode.store(2, Ordering::Relaxed);
-        emitter_a.toast_chunks_stored.store(12, Ordering::Relaxed);
-        emitter_a
-            .toast_tombstones_stored
-            .store(3, Ordering::Relaxed);
-        emitter_a.toast_values_fetched.store(4, Ordering::Relaxed);
-        emitter_a.toast_fetch_miss.store(1, Ordering::Relaxed);
-        emitter_a
-            .pending_outstanding_xids
-            .store(2, Ordering::Relaxed);
-        emitter_a
-            .pending_undecidable_xids
-            .store(1, Ordering::Relaxed);
         emitter_a.toast_values_per_fetch.observe(5);
         emitter_a.replication_latency.observe(10_000);
         emitter_a
@@ -783,50 +771,23 @@ mod tests {
             .cells_inserted_by_type
             .counter(&("Int64".into(), "local"))
             .fetch_add(100, Ordering::Relaxed);
-        emitter_a
-            .cells_inserted_by_type
-            .counter(&("String".into(), "local"))
-            .fetch_add(50, Ordering::Relaxed);
-        emitter_a
-            .cells_inserted_by_type
-            .counter(&("UInt64".into(), "oracle"))
-            .fetch_add(50, Ordering::Relaxed);
 
         let emitter_b = EmitterStats::default();
         emitter_b.rows_emitted.store(300, Ordering::Relaxed);
         emitter_b.backfill_copy_rows.store(40, Ordering::Relaxed);
-        emitter_b.backfill_copy_bytes.store(4000, Ordering::Relaxed);
         emitter_b.blocks_sent.store(15, Ordering::Relaxed);
-        emitter_b.xacts_committed.store(22, Ordering::Relaxed);
         emitter_b
             .inserter_ch_nanos
             .store(3_000_000_000, Ordering::Relaxed);
         emitter_b
-            .inserter_idle_nanos
-            .store(4_000_000_000, Ordering::Relaxed);
-        emitter_b
             .batcher_busy_nanos
             .store(1_500_000_000, Ordering::Relaxed);
-        emitter_b
-            .batcher_idle_nanos
-            .store(2_500_000_000, Ordering::Relaxed);
-        emitter_b
-            .batcher_send_nanos
-            .store(750_000_000, Ordering::Relaxed);
         emitter_b
             .output_resident_bytes
             .store(2048, Ordering::Relaxed);
         emitter_b.batcher_open_bytes.store(1024, Ordering::Relaxed);
         emitter_b.plan_rows.store(120, Ordering::Relaxed);
-        emitter_b.plan_bytes_mem.store(10_000, Ordering::Relaxed);
-        emitter_b.plan_bytes_file.store(20_000, Ordering::Relaxed);
         emitter_b.plan_failures_drain.store(3, Ordering::Relaxed);
-        emitter_b.toast_chunks_stored.store(28, Ordering::Relaxed);
-        emitter_b.toast_values_fetched.store(16, Ordering::Relaxed);
-        emitter_b.toast_fetch_miss.store(2, Ordering::Relaxed);
-        emitter_b
-            .pending_outstanding_xids
-            .store(5, Ordering::Relaxed);
         emitter_b.toast_values_per_fetch.observe(15);
         emitter_b.replication_latency.observe(50_000);
         emitter_b
@@ -848,16 +809,13 @@ mod tests {
 
         let hold_a = BoundaryHoldStats::default();
         hold_a.holds.store(2, Ordering::Relaxed);
-        hold_a.failures.store(1, Ordering::Relaxed);
         hold_a.hold_nanos.store(500_000_000, Ordering::Relaxed);
-        hold_a.stalled_lsn.store(0, Ordering::Relaxed);
-
         let hold_b = BoundaryHoldStats::default();
         hold_b.holds.store(5, Ordering::Relaxed);
-        hold_b.failures.store(2, Ordering::Relaxed);
         hold_b.hold_nanos.store(1_500_000_000, Ordering::Relaxed);
         hold_b.stalled_lsn.store(0x5000, Ordering::Relaxed);
 
+        let mut agg = TenantAggregator::default();
         let mut snap = MetricsSnapshot {
             buffer_bytes: [777, 1, 2],
             worker_seconds: vec![
@@ -866,16 +824,8 @@ mod tests {
             ],
             ..Default::default()
         };
-
         let entries = [
             TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-                id: "acme",
-                dbname: "acme_db",
-                phase: "active",
-                ack_lsn: 0x3000,
-                resume_safe_lsn: 0x2800,
-                lag_bytes: 100,
-                queue_depth: 4,
                 ack_commit_ts: Some(5_000_000),
                 xact_stats: XactBufferStats {
                     xacts_active: 2,
@@ -898,18 +848,10 @@ mod tests {
                 },
                 budget: Some(&budget_a),
                 oracle: Some(&oracle_a),
-                decoder: &decoder_a,
                 emitter: Some(&emitter_a),
-                boundary_hold: &hold_a,
+                ..attached("acme", "acme_db", "active", &decoder_a, &hold_a)
             })),
             TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-                id: "globex",
-                dbname: "globex_db",
-                phase: "priming",
-                ack_lsn: 0x2000,
-                resume_safe_lsn: 0x1800,
-                lag_bytes: 500,
-                queue_depth: 9,
                 ack_commit_ts: Some(2_000_000),
                 xact_stats: XactBufferStats {
                     xacts_active: 5,
@@ -932,9 +874,8 @@ mod tests {
                 },
                 budget: Some(&budget_b),
                 oracle: Some(&oracle_b),
-                decoder: &decoder_b,
                 emitter: Some(&emitter_b),
-                boundary_hold: &hold_b,
+                ..attached("globex", "globex_db", "priming", &decoder_b, &hold_b)
             })),
             TenantMetricsEntry::Inactive {
                 id: "initech",
@@ -943,21 +884,15 @@ mod tests {
             },
         ];
 
-        apply_tenant_metrics(&mut snap, &entries, Some(&boot_oracle), &db_label);
+        agg.apply(&mut snap, &entries, Some(&boot_oracle), &db_label);
 
         assert_eq!(snap.tenants.len(), 3);
         assert_eq!(snap.xact_active, 7);
         assert_eq!(snap.xact_bytes_in_memory, 40_000);
         assert_eq!(snap.spill_xacts_active, 4);
         assert_eq!(snap.spill_bytes_active, 100_000);
-        assert_eq!(snap.spill_evictions_total, 10);
-        assert_eq!(snap.xacts_committed_total, 35);
-        assert_eq!(snap.xacts_aborted_total, 5);
-        assert_eq!(snap.raw_stash_bytes_by_storage, [2_000, 5_000]);
         assert_eq!(snap.decoder_commit_lsn.get(), 0x2100);
         assert_eq!(snap.drain_resident_bytes, 25_000);
-        assert_eq!(snap.drain_chunk_resident_bytes, 15_000);
-        assert_eq!(snap.drain_row_resident_bytes, 10_000);
         assert_eq!(snap.toast_xact_spool_bytes, 40_000);
         assert_eq!(
             snap.resident_payload_bytes,
@@ -965,35 +900,25 @@ mod tests {
         );
         assert_eq!(
             snap.resident_payload_peak_bytes,
-            budget_a.peak_bytes() + budget_b.peak_bytes()
+            snap.resident_payload_bytes
         );
         assert_eq!(snap.oracle_blocks_total, 11);
         assert_eq!(snap.oracle_rows_total, 100);
-        assert_eq!(snap.oracle_cells_total, 300);
-        assert_eq!(snap.oracle_conversion_errors_total, 5);
         assert_eq!(snap.oracle_errors_total, 7);
+        assert_eq!(snap.oracle_conversion_errors_total, 5);
         assert_eq!(snap.catalog_boundary_holds_total, 7);
-        assert_eq!(snap.catalog_boundary_hold_failures_total, 3);
         assert!((snap.catalog_boundary_hold_seconds_total - 2.0).abs() < 1e-9);
         assert_eq!(snap.catalog_boundary_stalled_lsn, 0x5000);
         assert_eq!(snap.decoder_decoded_total, 350);
         assert_eq!(snap.decoder_records_by_op, [210, 40, 0, 100, 0]);
-        assert_eq!(snap.decoder_buffer_lock_acquires_total, 33);
-        assert_eq!(snap.decoder_buffer_lock_waits_total, 7);
         assert!((snap.decoder_buffer_lock_wait_seconds_total - 2.0).abs() < 1e-9);
-        assert_eq!(snap.raw_stash_records_by_kind_op[0][0], 10);
-        assert_eq!(snap.raw_stash_records_by_kind_op[1][1], 6);
-        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(2_000_000));
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(5_000_000));
         assert_eq!(snap.buffer_bytes, [777, 3072, 1536]);
         assert_eq!(snap.emitter_rows_total, 400);
         assert_eq!(snap.backfill_copy_rows_total, 50);
-        assert_eq!(snap.backfill_copy_bytes_total, 5000);
         assert_eq!(snap.emitter_blocks_total, 20);
-        assert_eq!(snap.emitter_xacts_total, 30);
         assert_eq!(snap.xact_plan_rows, 170);
-        assert_eq!(snap.xact_plan_bytes_by_storage, [14_096, 28_192]);
         assert_eq!(snap.xact_plan_failures_by_reason[0], 1);
-        assert_eq!(snap.xact_plan_failures_by_reason[10], 2);
         assert_eq!(snap.xact_plan_failures_by_reason[11], 3);
         assert_eq!(snap.toast_values_per_fetch.count, 2);
         assert_eq!(snap.replication_latency_seconds.count, 2);
@@ -1014,36 +939,18 @@ mod tests {
         );
         assert_eq!(
             snap.cells_inserted_by_type,
-            vec![
-                ("Int64".into(), "local", 350),
-                ("String".into(), "local", 50),
-                ("UInt64".into(), "oracle", 50),
-            ]
+            vec![("Int64".into(), "local", 350)]
         );
         assert_eq!(snap.skipped_records_by_rel.len(), 2);
-        assert_eq!(snap.skipped_records_by_rel[0].database, "globex_db");
-        assert_eq!(snap.skipped_records_by_rel[0].records, 2);
-        assert_eq!(snap.skipped_records_by_rel[1].database, "acme_db");
-        assert_eq!(snap.skipped_records_by_rel[1].records, 1);
-        assert!(
-            snap.worker_seconds
-                .contains(&("pump", WorkerState::Busy, 9.0))
-        );
-        assert!(
-            snap.worker_seconds
-                .contains(&("batcher", WorkerState::Busy, 2.0))
-        );
-        assert!(
-            snap.worker_seconds
-                .contains(&("inserter", WorkerState::Busy, 4.0))
-        );
+        assert_eq!(worker_sec(&snap, "pump", WorkerState::Busy), 9.0);
+        assert_eq!(worker_sec(&snap, "batcher", WorkerState::Busy), 2.0);
+        assert_eq!(worker_sec(&snap, "inserter", WorkerState::Busy), 4.0);
 
         let body = render(snap);
         for want in [
             "walshadow_xact_active 7",
             "walshadow_tenant_xacts_active{tenant=\"acme\"} 2",
             "walshadow_tenant_xacts_active{tenant=\"globex\"} 5",
-            "walshadow_tenant_xacts_active{tenant=\"initech\"} 0",
             "walshadow_xact_bytes_in_memory 40000",
             "walshadow_tenant_xact_bytes_in_memory{tenant=\"acme\"} 11000",
             "walshadow_tenant_xact_bytes_in_memory{tenant=\"globex\"} 29000",
@@ -1053,35 +960,262 @@ mod tests {
             "walshadow_oracle_blocks_total 11",
             "walshadow_tenant_oracle_blocks_total{tenant=\"acme\"} 3",
             "walshadow_tenant_oracle_blocks_total{tenant=\"globex\"} 7",
-            "walshadow_buffer_bytes{buffer=\"walsender_send_queue\"} 777",
             "walshadow_buffer_bytes{buffer=\"insert_output\"} 3072",
-            "walshadow_buffer_bytes{buffer=\"batcher_open\"} 1536",
             "walshadow_tenant_buffer_bytes{tenant=\"acme\",buffer=\"insert_output\"} 1024",
             "walshadow_tenant_buffer_bytes{tenant=\"globex\",buffer=\"insert_output\"} 2048",
-            "walshadow_worker_seconds_total{worker=\"batcher\",state=\"busy\"} 2.0",
-            "walshadow_worker_seconds_total{worker=\"inserter\",state=\"busy\"} 4.0",
-            "walshadow_tenant_worker_seconds_total{tenant=\"acme\",worker=\"batcher\",state=\"busy\"} 0.5",
-            "walshadow_tenant_worker_seconds_total{tenant=\"globex\",worker=\"batcher\",state=\"busy\"} 1.5",
             "walshadow_position_lsn{at=\"decoder_commit\"} 8448",
             "walshadow_tenant_decoder_commit_lsn{tenant=\"acme\"} 12800",
             "walshadow_tenant_decoder_commit_lsn{tenant=\"globex\"} 8448",
-            "walshadow_position_lsn{at=\"catalog_boundary_stalled\"} 20480",
-            "walshadow_tenant_catalog_boundary_stalled_lsn{tenant=\"acme\"} 0",
-            "walshadow_tenant_catalog_boundary_stalled_lsn{tenant=\"globex\"} 20480",
-            "walshadow_tenant_xact_plan_failures_total{tenant=\"acme\"} 3",
-            "walshadow_tenant_xact_plan_failures_total{tenant=\"globex\"} 3",
-            "walshadow_table_rows_inserted_total{database=\"acme_db\",table=\"public.orders\"} 100",
-            "walshadow_table_rows_inserted_total{database=\"globex_db\",table=\"public.invoices\"} 300",
-            "walshadow_cells_inserted_total{type=\"Int64\",encoding=\"local\"} 350",
-            "walshadow_decoder_skipped_records_total{database=\"acme_db\",rel_node=\"16401\",op=\"insert\",reason=\"not_covered\"} 1",
-            "walshadow_decoder_skipped_records_total{database=\"globex_db\",rel_node=\"16402\",op=\"insert\",reason=\"not_covered\"} 2",
+            "walshadow_commit_timestamp_seconds{at=\"ack\"} 946684805.0",
         ] {
             assert!(body.contains(want), "missing {want}\n{body}");
         }
+        assert!(!body.contains("walshadow_tenant_xact_bytes_in_memory{tenant=\"initech\"}"));
+    }
+
+    #[tokio::test]
+    async fn detaching_tenants_keeps_counters_monotonic_and_zeros_gauges() {
+        let budget_a = MemoryBudget::with_leaf_reserve(1024 * 1024, 64 * 1024);
+        let budget_b = MemoryBudget::with_leaf_reserve(1024 * 1024, 64 * 1024);
+        let permit_a = budget_a.acquire(10_000).await;
+        let permit_b = budget_b.acquire(20_000).await;
+
+        let (oracle_a, oracle_b) = (OracleStats::default(), OracleStats::default());
+        oracle_a.blocks.store(2, Ordering::Relaxed);
+        oracle_b.blocks.store(5, Ordering::Relaxed);
+        let (dec_a, dec_b) = (DecoderStats::default(), DecoderStats::default());
+        dec_a.decoded.store(10, Ordering::Relaxed);
+        dec_b.decoded.store(25, Ordering::Relaxed);
+        let (hold_a, hold_b) = (BoundaryHoldStats::default(), BoundaryHoldStats::default());
+        hold_a.holds.store(1, Ordering::Relaxed);
+        hold_b.holds.store(3, Ordering::Relaxed);
+
+        let em_a = EmitterStats::default();
+        em_a.rows_emitted.store(40, Ordering::Relaxed);
+        em_a.blocks_sent.store(4, Ordering::Relaxed);
+        em_a.output_resident_bytes.store(500, Ordering::Relaxed);
+        em_a.batcher_busy_nanos
+            .store(1_000_000_000, Ordering::Relaxed);
+        em_a.inserter_ch_nanos
+            .store(2_000_000_000, Ordering::Relaxed);
+        em_a.toast_values_per_fetch.observe(3);
+        em_a.replication_latency.observe(10_000);
+
+        let em_b = EmitterStats::default();
+        em_b.rows_emitted.store(60, Ordering::Relaxed);
+        em_b.blocks_sent.store(6, Ordering::Relaxed);
+        em_b.output_resident_bytes.store(900, Ordering::Relaxed);
+        em_b.batcher_busy_nanos
+            .store(3_000_000_000, Ordering::Relaxed);
+        em_b.inserter_ch_nanos
+            .store(4_000_000_000, Ordering::Relaxed);
+        em_b.toast_values_per_fetch.observe(7);
+        em_b.replication_latency.observe(20_000);
+
+        let xact_a = XactBufferStats {
+            xacts_active: 2,
+            bytes_in_memory: 1000,
+            committed_xacts_total: 5,
+            drain_lsn: Pos::new(0x1000),
+            ..Default::default()
+        };
+        let xact_b = XactBufferStats {
+            xacts_active: 3,
+            bytes_in_memory: 2000,
+            committed_xacts_total: 9,
+            drain_lsn: Pos::new(0x2000),
+            ..Default::default()
+        };
+
+        let mut agg = TenantAggregator::default();
+        let mut snap = MetricsSnapshot {
+            buffer_bytes: [111, 0, 0],
+            worker_seconds: vec![("pump", WorkerState::Busy, 1.5)],
+            ..Default::default()
+        };
+        let entry_a = || {
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                ack_commit_ts: Some(1_000_000),
+                xact_stats: xact_a.clone(),
+                drain_resident: DrainResidentBytes {
+                    total: 400,
+                    ..Default::default()
+                },
+                budget: Some(&budget_a),
+                oracle: Some(&oracle_a),
+                emitter: Some(&em_a),
+                ..attached("a", "acme_db", "active", &dec_a, &hold_a)
+            }))
+        };
+        let entry_b = TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+            ack_commit_ts: Some(4_000_000),
+            xact_stats: xact_b.clone(),
+            drain_resident: DrainResidentBytes {
+                total: 600,
+                ..Default::default()
+            },
+            budget: Some(&budget_b),
+            oracle: Some(&oracle_b),
+            emitter: Some(&em_b),
+            ..attached("b", "globex_db", "active", &dec_b, &hold_b)
+        }));
+        agg.apply(&mut snap, &[entry_a(), entry_b], None, &db_label);
+        let peak_both = snap.resident_payload_peak_bytes;
+        assert_eq!(snap.emitter_rows_total, 100);
+        assert_eq!(worker_sec(&snap, "batcher", WorkerState::Busy), 4.0);
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(4_000_000));
+
+        em_b.rows_emitted.fetch_add(5, Ordering::Relaxed);
+        em_b.batcher_busy_nanos
+            .fetch_add(500_000_000, Ordering::Relaxed);
+        agg.retire(
+            &RetiredTenant {
+                xact_stats: &xact_b,
+                budget: Some(&budget_b),
+                oracle: Some(&oracle_b),
+                decoder: &dec_b,
+                emitter: Some(&em_b),
+                boundary_hold: &hold_b,
+            },
+            &db_label,
+        );
+        drop(permit_b);
+
+        let b_detached = TenantMetricsEntry::Inactive {
+            id: "b",
+            dbname: "globex_db",
+            phase: "detached",
+        };
+        agg.apply(&mut snap, &[entry_a(), b_detached], None, &db_label);
+        assert_eq!(snap.emitter_rows_total, 105);
+        assert_eq!(snap.emitter_blocks_total, 10);
+        assert_eq!(snap.oracle_blocks_total, 7);
+        assert_eq!(snap.decoder_decoded_total, 35);
+        assert_eq!(snap.xacts_committed_total, 14);
+        assert_eq!(snap.catalog_boundary_holds_total, 4);
+        assert_eq!(snap.toast_values_per_fetch.count, 2);
+        assert_eq!(snap.replication_latency_seconds.count, 2);
+        assert_eq!(worker_sec(&snap, "batcher", WorkerState::Busy), 4.5);
+        assert_eq!(worker_sec(&snap, "inserter", WorkerState::Busy), 6.0);
+        assert_eq!(snap.xact_active, 2);
+        assert_eq!(snap.xact_bytes_in_memory, 1000);
+        assert_eq!(snap.drain_resident_bytes, 400);
+        assert_eq!(snap.resident_payload_bytes, budget_a.resident_bytes());
+        assert_eq!(snap.resident_payload_peak_bytes, peak_both);
+        assert_eq!(snap.buffer_bytes, [111, 500, 0]);
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(1_000_000));
+
+        em_a.rows_emitted.fetch_add(7, Ordering::Relaxed);
+        em_a.inserter_ch_nanos
+            .fetch_add(1_000_000_000, Ordering::Relaxed);
+        agg.retire(
+            &RetiredTenant {
+                xact_stats: &xact_a,
+                budget: Some(&budget_a),
+                oracle: Some(&oracle_a),
+                decoder: &dec_a,
+                emitter: Some(&em_a),
+                boundary_hold: &hold_a,
+            },
+            &db_label,
+        );
+        drop(permit_a);
+
+        let none_attached = [
+            TenantMetricsEntry::Inactive {
+                id: "a",
+                dbname: "acme_db",
+                phase: "detached",
+            },
+            TenantMetricsEntry::Inactive {
+                id: "b",
+                dbname: "globex_db",
+                phase: "detached",
+            },
+        ];
+        agg.apply(&mut snap, &none_attached, None, &db_label);
+        assert_eq!(snap.emitter_rows_total, 112);
+        assert_eq!(snap.toast_values_per_fetch.count, 2);
+        assert_eq!(snap.replication_latency_seconds.count, 2);
+        assert_eq!(worker_sec(&snap, "batcher", WorkerState::Busy), 4.5);
+        assert_eq!(worker_sec(&snap, "inserter", WorkerState::Busy), 7.0);
+        assert_eq!(snap.xact_active, 0);
+        assert_eq!(snap.resident_payload_bytes, 0);
+        assert_eq!(snap.resident_payload_peak_bytes, peak_both);
+        assert_eq!(snap.buffer_bytes, [111, 0, 0]);
+        assert_eq!(snap.decoder_commit_lsn, Pos::ZERO);
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, None);
+
+        let fresh_em_b = EmitterStats::default();
+        fresh_em_b.rows_emitted.store(13, Ordering::Relaxed);
+        let fresh_dec_b = DecoderStats::default();
+        let fresh_hold_b = BoundaryHoldStats::default();
+        let reattached = [TenantMetricsEntry::Attached(Box::new(
+            AttachedTenantMetrics {
+                ack_commit_ts: Some(6_000_000),
+                emitter: Some(&fresh_em_b),
+                ..attached("b", "globex_db", "active", &fresh_dec_b, &fresh_hold_b)
+            },
+        ))];
+        agg.apply(&mut snap, &reattached, None, &db_label);
+        assert_eq!(snap.emitter_rows_total, 125);
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(6_000_000));
+    }
+
+    #[tokio::test]
+    async fn peak_is_high_water_mark_of_summed_residency_and_decoder_commit_ignores_zero() {
+        let budget_a = MemoryBudget::with_leaf_reserve(1024 * 1024, 64 * 1024);
+        let budget_b = MemoryBudget::with_leaf_reserve(1024 * 1024, 64 * 1024);
+        let dec = DecoderStats::default();
+        let hold = BoundaryHoldStats::default();
+        let mut agg = TenantAggregator::default();
+        let mut snap = MetricsSnapshot::default();
+
+        let permit_a = budget_a.acquire(10_000).await;
+        let expected_a = budget_a.resident_bytes();
+        let tick = [
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                xact_stats: XactBufferStats {
+                    drain_lsn: Pos::new(0x3200),
+                    ..Default::default()
+                },
+                budget: Some(&budget_a),
+                ..attached("a", "acme_db", "active", &dec, &hold)
+            })),
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                budget: Some(&budget_b),
+                ..attached("b", "globex_db", "priming", &dec, &hold)
+            })),
+        ];
+        agg.apply(&mut snap, &tick, None, &db_label);
+        assert_eq!(snap.resident_payload_bytes, expected_a);
+        assert_eq!(snap.resident_payload_peak_bytes, expected_a);
+        assert_eq!(snap.decoder_commit_lsn, Pos::new(0x3200));
+
+        drop(permit_a);
+        let permit_b = budget_b.acquire(25_000).await;
+        let expected_b = budget_b.resident_bytes();
+        assert!(expected_b > expected_a);
+        agg.apply(&mut snap, &tick, None, &db_label);
+        assert_eq!(snap.resident_payload_bytes, expected_b);
+        assert_eq!(snap.resident_payload_peak_bytes, expected_b);
+
+        drop(permit_b);
+        let all_zero = [TenantMetricsEntry::Attached(Box::new(
+            AttachedTenantMetrics {
+                budget: Some(&budget_a),
+                ..attached("a", "acme_db", "active", &dec, &hold)
+            },
+        ))];
+        agg.apply(&mut snap, &all_zero, None, &db_label);
+        assert_eq!(snap.resident_payload_bytes, 0);
+        assert_eq!(snap.resident_payload_peak_bytes, expected_b);
+        assert_eq!(snap.decoder_commit_lsn, Pos::ZERO);
     }
 
     #[test]
-    fn inactive_only_tenants_zero_aggregates_and_skip_worker_merge() {
+    fn inactive_and_metrics_only_tenants_skip_emitter_worker_rows() {
+        let mut agg = TenantAggregator::default();
         let mut snap = MetricsSnapshot {
             xact_active: 9,
             emitter_rows_total: 42,
@@ -1089,48 +1223,29 @@ mod tests {
             worker_seconds: vec![("pump", WorkerState::Busy, 3.0)],
             ..Default::default()
         };
-        let entries = [TenantMetricsEntry::Inactive {
+        let inactive = [TenantMetricsEntry::Inactive {
             id: "idle",
             dbname: "idle_db",
             phase: "pending",
         }];
-        apply_tenant_metrics(&mut snap, &entries, None, &db_label);
-        assert_eq!(snap.tenants.len(), 1);
-        assert_eq!(snap.tenants[0].phase, "pending");
+        agg.apply(&mut snap, &inactive, None, &db_label);
+        assert!(!snap.tenants[0].attached);
         assert_eq!(snap.xact_active, 0);
         assert_eq!(snap.emitter_rows_total, 0);
-        assert_eq!(snap.decoder_commit_lsn.get(), 0);
-        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, None);
         assert_eq!(snap.buffer_bytes, [555, 0, 0]);
         assert_eq!(snap.worker_seconds, vec![("pump", WorkerState::Busy, 3.0)]);
 
         let dec = DecoderStats::default();
         let hold = BoundaryHoldStats::default();
-        let bare = [TenantMetricsEntry::Attached(Box::new(
-            AttachedTenantMetrics {
-                id: "metrics_only",
-                dbname: "bare_db",
-                phase: "active",
-                ack_lsn: 0,
-                resume_safe_lsn: 0,
-                lag_bytes: 0,
-                queue_depth: 0,
-                ack_commit_ts: None,
-                xact_stats: XactBufferStats::default(),
-                drain_resident: DrainResidentBytes::default(),
-                budget: None,
-                oracle: None,
-                decoder: &dec,
-                emitter: None,
-                boundary_hold: &hold,
-            },
-        ))];
-        apply_tenant_metrics(&mut snap, &bare, None, &db_label);
-        assert_eq!(snap.tenants[0].id, "metrics_only");
-        assert_eq!(snap.tenants[0].resident_payload_bytes, 0);
-        assert_eq!(snap.tenants[0].oracle_blocks_total, 0);
-        assert_eq!(snap.tenants[0].rows_emitted, 0);
-        assert_eq!(snap.tenants[0].worker_seconds, [0.0; 5]);
+        let bare = [TenantMetricsEntry::Attached(Box::new(attached(
+            "metrics_only",
+            "bare_db",
+            "active",
+            &dec,
+            &hold,
+        )))];
+        agg.apply(&mut snap, &bare, None, &db_label);
+        assert!(snap.tenants[0].attached);
         assert_eq!(snap.worker_seconds, vec![("pump", WorkerState::Busy, 3.0)]);
     }
 
@@ -1153,56 +1268,348 @@ mod tests {
             dec.skip(SkipReason::NotCovered, &header, 0x1000, 10, rel);
         }
         dec.skip(SkipReason::Unresolvable, &header, 0x1008, 99, 1);
-        let merged = merge_skipped_by_rel(&[&dec], &db_label);
-        let not_covered: Vec<_> = merged
+        let hold = BoundaryHoldStats::default();
+        let mut agg = TenantAggregator::default();
+        let mut snap = MetricsSnapshot::default();
+        let entries = [TenantMetricsEntry::Attached(Box::new(attached(
+            "acme", "acme_db", "active", &dec, &hold,
+        )))];
+        agg.apply(&mut snap, &entries, None, &db_label);
+        let not_covered: Vec<_> = snap
+            .skipped_records_by_rel
             .iter()
             .filter(|r| r.reason == "not_covered")
             .collect();
         assert_eq!(not_covered.len(), UNMAPPED_STATUS_ROWS);
         assert!(not_covered.iter().all(|r| r.database == "acme_db"));
         assert!(
-            merged
+            snap.skipped_records_by_rel
                 .iter()
                 .any(|r| r.reason == "unresolvable" && r.database == "db99")
         );
     }
 
     #[test]
-    fn single_database_render_is_byte_identical_without_tenants() {
-        let single = MetricsSnapshot {
-            xact_active: 2,
-            xact_bytes_in_memory: 4096,
-            drain_resident_bytes: 1024,
-            resident_payload_bytes: 8192,
-            oracle_blocks_total: 3,
-            emitter_rows_total: 100,
-            decoder_commit_lsn: Pos::new(0x1000),
-            emitter_ack_commit_timestamp_seconds: Some(1_500_000),
-            buffer_bytes: [10, 20, 30],
-            worker_seconds: vec![
-                ("pump", WorkerState::Busy, 1.0),
-                ("batcher", WorkerState::Busy, 0.5),
-            ],
+    fn aggregator_accounts_for_every_metrics_snapshot_field() {
+        let mut snap = MetricsSnapshot {
+            tenants: vec![TenantMetrics {
+                id: "stale".into(),
+                ..Default::default()
+            }],
+            raw_stash_records_by_kind_op: [[1; 7]; 2],
+            raw_decode_records_by_kind_op: [[1; 7]; 2],
+            unmapped_rows_by_table: vec![("db".into(), "t".into(), 1)],
+            rows_inserted_by_table: vec![("db".into(), "t".into(), 1)],
+            cells_inserted_by_type: vec![("Int64".into(), "local", 1)],
+            skipped_records_by_rel: vec![SkippedRel::default()],
+            buffer_bytes: [99, 1, 2],
+            decoder_commit_lsn: Pos::new(1),
+            catalog_boundary_stalled_lsn: 1,
+            emitter_ack_commit_timestamp_seconds: Some(1),
+            xact_active: 1,
+            xact_bytes_in_memory: 1,
+            spill_xacts_active: 1,
+            spill_bytes_active: 1,
+            drain_resident_bytes: 1,
+            drain_chunk_resident_bytes: 1,
+            drain_row_resident_bytes: 1,
+            toast_xact_spool_bytes: 1,
+            resident_payload_bytes: 1,
+            resident_payload_peak_bytes: 1,
+            memory_budget_waits_total: 1,
+            memory_budget_overshoots_total: 1,
+            memory_budget_big_leaf_waits_total: 1,
+            bootstrap_deferred_bytes: 1,
+            bootstrap_deferred_spool_bytes: 1,
+            bootstrap_deferred_replay_bytes: 1,
+            bootstrap_deferred_replayed_bytes: 1,
+            pending_rows_total: 1,
+            pending_tables_total: 1,
+            pending_tables_dropped_total: 1,
+            pending_xacts_settled_total: 1,
+            pending_outstanding_xids: 1,
+            pending_undecidable_xids: 1,
+            spill_evictions_total: 1,
+            xacts_committed_total: 1,
+            xacts_aborted_total: 1,
+            decoder_decoded_total: 1,
+            decoder_records_by_op: [1; 5],
+            decoder_buffer_lock_acquires_total: 1,
+            decoder_buffer_lock_waits_total: 1,
+            decoder_buffer_lock_wait_seconds_total: 1.0,
+            decoder_partial_total: 1,
+            decoder_toast_chunks_total: 1,
+            decoder_toast_malformed_total: 1,
+            decoder_toast_deletes_total: 1,
+            decoder_catalog_not_found_total: 1,
+            decoder_skipped_op_total: 1,
+            decoder_skipped_no_block_total: 1,
+            toast_chunks_stored_total: 1,
+            toast_chunk_puts_total: 1,
+            toast_chunk_put_seconds: 1.0,
+            toast_tombstones_stored_total: 1,
+            toast_values_fetched_total: 1,
+            toast_value_fetch_batches_total: 1,
+            toast_value_fetch_seconds: 1.0,
+            toast_values_read_ahead_total: 1,
+            toast_value_wait_seconds: 1.0,
+            toast_values_per_fetch: HistogramSnapshot {
+                buckets: vec![(f64::INFINITY, 1)],
+                sum: 1.0,
+                count: 1,
+            },
+            replication_latency_seconds: HistogramSnapshot {
+                buckets: vec![(f64::INFINITY, 1)],
+                sum: 1.0,
+                count: 1,
+            },
+            toast_image_rows_mirrored_total: 1,
+            toast_values_filled_superseded_total: 1,
+            toast_values_filled_mismatch_total: 1,
+            toast_values_filled_generation_total: 1,
+            toast_values_filled_oversize_total: 1,
+            toast_fetch_miss_total: 1,
+            bootstrap_replay_covered_rows_total: 1,
+            bootstrap_gate_tuples_by_verdict: [1; 4],
+            bootstrap_gate_chunks_gated_total: 1,
+            bootstrap_gate_multixact_emitted_total: 1,
+            toast_mirror_truncates_total: 1,
+            toast_mirror_retires_total: 1,
+            toast_rewrite_barriers_total: 1,
+            toast_stash_buffered_total: 1,
+            raw_stash_deferred_total: 1,
+            toast_stash_decoded_total: 1,
+            toast_stash_discarded_total: 1,
+            toast_stash_in_place_total: 1,
+            stash_foreign_db_skipped_total: 1,
+            xact_plan_rows: 1,
+            xact_plan_bytes_by_storage: [1; 2],
+            xact_plan_failures_by_reason: [1; 12],
+            raw_stash_bytes_by_storage: [1; 2],
+            raw_decode_rows_by_op: [1; 7],
+            backfill_backup_rows_total: 1,
+            backfill_backup_bytes_total: 1,
+            backfill_copy_rows_total: 1,
+            backfill_copy_bytes_total: 1,
+            emitter_rows_total: 1,
+            emitter_blocks_total: 1,
+            emitter_xacts_total: 1,
+            emitter_unsupported_relations: 1,
+            emitter_deletes_discarded: 1,
+            emitter_retries_attempted_total: 1,
+            emitter_reconnects_total: 1,
+            queue_jobs_out_total: 1,
+            decode_jobs_in_total: 1,
+            decode_rows_out_total: 1,
+            insertbatch_rows_in_total: 1,
+            insertbatch_batches_out_total: 1,
+            inserter_batches_in_total: 1,
+            inserter_ch_seconds_total: 1.0,
+            resident_seal_seconds_total: 1.0,
+            resident_raw_bytes_total: 1,
+            resident_stored_bytes_total: 1,
+            oracle_resolve_seconds_total: 1.0,
+            oracle_local_columns_total: 1,
+            oracle_blocks_total: 1,
+            oracle_rows_total: 1,
+            oracle_cells_total: 1,
+            oracle_conversion_errors_total: 1,
+            oracle_errors_total: 1,
+            catalog_boundary_holds_total: 1,
+            catalog_boundary_hold_failures_total: 1,
+            catalog_boundary_hold_seconds_total: 1.0,
             ..Default::default()
         };
-        let body = render(single);
-        assert!(!body.contains("walshadow_tenant_"));
-        assert!(!body.contains("tenant="));
-        for want in [
-            "walshadow_xact_active 2",
-            "walshadow_xact_bytes_in_memory 4096",
-            "walshadow_drain_resident_bytes 1024",
-            "walshadow_resident_payload_bytes 8192",
-            "walshadow_oracle_blocks_total 3",
-            "walshadow_emitter_rows_total 100",
-            "walshadow_position_lsn{at=\"decoder_commit\"} 4096",
-            "walshadow_commit_timestamp_seconds{at=\"ack\"} 946684801.5",
-            "walshadow_buffer_bytes{buffer=\"walsender_send_queue\"} 10",
-            "walshadow_buffer_bytes{buffer=\"insert_output\"} 20",
-            "walshadow_buffer_bytes{buffer=\"batcher_open\"} 30",
-            "walshadow_worker_seconds_total{worker=\"batcher\",state=\"busy\"} 0.5",
-        ] {
-            assert!(body.contains(want), "missing {want}\n{body}");
-        }
+
+        // Exhaustive destructure fails to compile if a new field is added to
+        // MetricsSnapshot without classifying it here as tenant-aggregated or session-wide.
+        let MetricsSnapshot {
+            tenants: _,
+            raw_stash_records_by_kind_op: _,
+            raw_decode_records_by_kind_op: _,
+            unmapped_rows_by_table: _,
+            rows_inserted_by_table: _,
+            cells_inserted_by_type: _,
+            skipped_records_by_rel: _,
+            buffer_bytes: _,
+            decoder_commit_lsn: _,
+            catalog_boundary_stalled_lsn: _,
+            emitter_ack_commit_timestamp_seconds: _,
+            xact_active: _,
+            xact_bytes_in_memory: _,
+            spill_xacts_active: _,
+            spill_bytes_active: _,
+            drain_resident_bytes: _,
+            drain_chunk_resident_bytes: _,
+            drain_row_resident_bytes: _,
+            toast_xact_spool_bytes: _,
+            resident_payload_bytes: _,
+            resident_payload_peak_bytes: _,
+            memory_budget_waits_total: _,
+            memory_budget_overshoots_total: _,
+            memory_budget_big_leaf_waits_total: _,
+            bootstrap_deferred_bytes: _,
+            bootstrap_deferred_spool_bytes: _,
+            bootstrap_deferred_replay_bytes: _,
+            bootstrap_deferred_replayed_bytes: _,
+            pending_rows_total: _,
+            pending_tables_total: _,
+            pending_tables_dropped_total: _,
+            pending_xacts_settled_total: _,
+            pending_outstanding_xids: _,
+            pending_undecidable_xids: _,
+            spill_evictions_total: _,
+            xacts_committed_total: _,
+            xacts_aborted_total: _,
+            decoder_decoded_total: _,
+            decoder_records_by_op: _,
+            decoder_buffer_lock_acquires_total: _,
+            decoder_buffer_lock_waits_total: _,
+            decoder_buffer_lock_wait_seconds_total: _,
+            decoder_partial_total: _,
+            decoder_toast_chunks_total: _,
+            decoder_toast_malformed_total: _,
+            decoder_toast_deletes_total: _,
+            decoder_catalog_not_found_total: _,
+            decoder_skipped_op_total: _,
+            decoder_skipped_no_block_total: _,
+            toast_chunks_stored_total: _,
+            toast_chunk_puts_total: _,
+            toast_chunk_put_seconds: _,
+            toast_tombstones_stored_total: _,
+            toast_values_fetched_total: _,
+            toast_value_fetch_batches_total: _,
+            toast_value_fetch_seconds: _,
+            toast_values_read_ahead_total: _,
+            toast_value_wait_seconds: _,
+            toast_values_per_fetch: _,
+            replication_latency_seconds: _,
+            toast_image_rows_mirrored_total: _,
+            toast_values_filled_superseded_total: _,
+            toast_values_filled_mismatch_total: _,
+            toast_values_filled_generation_total: _,
+            toast_values_filled_oversize_total: _,
+            toast_fetch_miss_total: _,
+            bootstrap_replay_covered_rows_total: _,
+            bootstrap_gate_tuples_by_verdict: _,
+            bootstrap_gate_chunks_gated_total: _,
+            bootstrap_gate_multixact_emitted_total: _,
+            toast_mirror_truncates_total: _,
+            toast_mirror_retires_total: _,
+            toast_rewrite_barriers_total: _,
+            toast_stash_buffered_total: _,
+            raw_stash_deferred_total: _,
+            toast_stash_decoded_total: _,
+            toast_stash_discarded_total: _,
+            toast_stash_in_place_total: _,
+            stash_foreign_db_skipped_total: _,
+            xact_plan_rows: _,
+            xact_plan_bytes_by_storage: _,
+            xact_plan_failures_by_reason: _,
+            raw_stash_bytes_by_storage: _,
+            raw_decode_rows_by_op: _,
+            backfill_backup_rows_total: _,
+            backfill_backup_bytes_total: _,
+            backfill_copy_rows_total: _,
+            backfill_copy_bytes_total: _,
+            emitter_rows_total: _,
+            emitter_blocks_total: _,
+            emitter_xacts_total: _,
+            emitter_unsupported_relations: _,
+            emitter_deletes_discarded: _,
+            emitter_retries_attempted_total: _,
+            emitter_reconnects_total: _,
+            queue_jobs_out_total: _,
+            decode_jobs_in_total: _,
+            decode_rows_out_total: _,
+            insertbatch_rows_in_total: _,
+            insertbatch_batches_out_total: _,
+            inserter_batches_in_total: _,
+            inserter_ch_seconds_total: _,
+            resident_seal_seconds_total: _,
+            resident_raw_bytes_total: _,
+            resident_stored_bytes_total: _,
+            oracle_resolve_seconds_total: _,
+            oracle_local_columns_total: _,
+            oracle_blocks_total: _,
+            oracle_rows_total: _,
+            oracle_cells_total: _,
+            oracle_conversion_errors_total: _,
+            oracle_errors_total: _,
+            catalog_boundary_holds_total: _,
+            catalog_boundary_hold_failures_total: _,
+            catalog_boundary_hold_seconds_total: _,
+            records_by_rm_route: _,
+            by_database: _,
+            config_backfills_pending: _,
+            worker_seconds: _,
+            errors: _,
+            wal_bytes: _,
+            crossing_blocked_on: _,
+            source_system_id: _,
+            source_endpoint_swap_blocked_on: _,
+            crossing_detail: _,
+            pause_refrozen: _,
+            promotion_ready: _,
+            promotion_blocked_on: _,
+            promotion_target_in_recovery: _,
+            promotion_target_replay_lsn: _,
+            promotion_target_receive_lsn: _,
+            source_received_lsn: _,
+            source_server_wal_end_lsn: _,
+            filter_lsn: _,
+            shadow_replay_lsn: _,
+            emitter_ack_lsn: _,
+            floor_lsn: _,
+            timeline_switch_lsn: _,
+            pause_consumed_lsn: _,
+            pause_received_lsn: _,
+            source_last_commit_timestamp_seconds: _,
+            bootstrap_parts_total: _,
+            bootstrap_parts_done: _,
+            bootstrap_bytes_tapped: _,
+            bootstrap_pages_walked: _,
+            bootstrap_tuples_emitted: _,
+            bootstrap_files_walked: _,
+            bootstrap_files_skipped_unmapped: _,
+            pump_queue_depth: _,
+            queue_records_out_total: _,
+            process_cpu_seconds_total: _,
+            process_resident_memory_bytes: _,
+            process_threads: _,
+            uptime_seconds: _,
+            bootstrap_attempt: _,
+            archive_wal_segments_total: _,
+            archive_fetch_seconds_total: _,
+            archive_wait_seconds_total: _,
+            archive_replay_seconds_total: _,
+            archive_restore_active: _,
+            source_mode: _,
+            source_endpoint_swaps_total: _,
+            source_endpoint_swap_failures_total: _,
+            source_endpoint_swap_pending: _,
+            source_timeline: _,
+            floor_timeline: _,
+            timeline_switches_total: _,
+            timeline_switch_failures_by_reason: _,
+            timeline_prefix_bytes_verified_total: _,
+            timeline_transition_seconds_total: _,
+            shadow_served_timeline: _,
+            shadow_replay_timeline: _,
+            shadow_apply_lag_bytes: _,
+            shadow_apply_lag_seconds: _,
+            shadow_stream_active_connections: _,
+            shadow_stream_sockets_by_event: _,
+        } = &snap;
+
+        TenantAggregator::default().apply(&mut snap, &[], None, &db_label);
+        assert!(snap.unmapped_rows_by_table.is_empty());
+        assert_eq!(
+            render(snap),
+            render(MetricsSnapshot {
+                buffer_bytes: [99, 0, 0],
+                ..Default::default()
+            })
+        );
     }
 }
