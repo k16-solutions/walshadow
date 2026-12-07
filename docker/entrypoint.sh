@@ -37,17 +37,7 @@ chmod 700 "$SHADOW_DATA"
 mkdir -p "$OUT_DIR" "$SPILL_DIR" "$SOCKET_DIR"
 
 # conf.d drop-in dir the control API writes fragments into (base is ro).
-if [ -n "${WALSHADOW_CONFIG:-}" ]; then
-    CONFIG="$WALSHADOW_CONFIG"
-elif [ -n "${WALSHADOW_CH_CONFIG:-}" ]; then
-    CONFIG="$WALSHADOW_CH_CONFIG"
-elif [ -f /etc/walshadow/walshadow.toml ]; then
-    CONFIG=/etc/walshadow/walshadow.toml
-elif [ -f /etc/walshadow/ch-config.toml ]; then
-    CONFIG=/etc/walshadow/ch-config.toml
-else
-    CONFIG=/etc/walshadow/walshadow.toml
-fi
+CONFIG="${WALSHADOW_CONFIG:-${WALSHADOW_CH_CONFIG:-/etc/walshadow/ch-config.toml}}"
 mkdir -p "${CONFIG%.toml}.d"
 
 # Discrete source flags for callers predating WALSHADOW_PG_URL
@@ -82,13 +72,6 @@ if [ -n "${WALSHADOW_DECODER_POOL:-}" ]; then
     esac
 fi
 if [ -n "${WALSHADOW_BOOTSTRAP_MODE:-}" ]; then
-    case "$WALSHADOW_BOOTSTRAP_MODE" in
-        off | direct | object_store) ;;
-        *)
-            echo "walshadow: invalid WALSHADOW_BOOTSTRAP_MODE '$WALSHADOW_BOOTSTRAP_MODE' (expected off, direct, or object_store)" >&2
-            exit 64
-            ;;
-    esac
     case " $* " in
         *" --bootstrap-mode "* | *" --bootstrap-mode="*) ;;
         *) set -- --bootstrap-mode "$WALSHADOW_BOOTSTRAP_MODE" "$@" ;;

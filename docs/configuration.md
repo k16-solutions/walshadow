@@ -65,7 +65,7 @@ database, see [several databases](multi-database.md)
 
 Pass file with `--config` (`--ch-config` is an alias). Loader also merges
 sibling directory formed by replacing `.toml` with `.d`, for example
-`walshadow.d/*.toml`
+`ch-config.d/*.toml`
 
 Invalid values and incompatible mapping fields fail validation instead of
 falling back silently. Unknown keys in `[table.*]` and `[namespace.*]` are
@@ -641,9 +641,9 @@ Subcommands `init` and `ctl` run directly without daemon flags.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `WALSHADOW_CONFIG` | `/etc/walshadow/walshadow.toml` | Config path passed to `--config`. Wins over `WALSHADOW_CH_CONFIG`. When both are unset and `/etc/walshadow/walshadow.toml` is absent, falls back to `/etc/walshadow/ch-config.toml` if present |
+| `WALSHADOW_CONFIG` | `/etc/walshadow/ch-config.toml` | Config path passed to `--config` and written by `init`. Wins over `WALSHADOW_CH_CONFIG` |
 | `WALSHADOW_CH_CONFIG` | unset | Alias for `WALSHADOW_CONFIG` |
-| `WALSHADOW_BOOTSTRAP_MODE` | unset (`direct`) | Sets `--bootstrap-mode`: `off`, `direct`, or `object_store`. When unset, defers to `[bootstrap] mode` in config, then `direct`. Use `off` in production so a lost shadow volume fails startup instead of starting a full rebuild |
+| `WALSHADOW_BOOTSTRAP_MODE` | unset | Sets `--bootstrap-mode`: `off`, `direct`, or `object_store`. When unset, the config's `[bootstrap] mode` applies, then `direct`. Use `off` in production so a lost shadow volume fails startup instead of starting a full rebuild |
 | `WALSHADOW_METRICS_BIND` | `0.0.0.0:9484` | Metrics listener address passed to `--metrics-bind` |
 | `WALSHADOW_SHADOW_DATA` | `/var/lib/walshadow/shadow-data` | Managed shadow data directory |
 | `WALSHADOW_OUT_DIR` | `/var/lib/walshadow/out` | Filtered WAL output directory |
