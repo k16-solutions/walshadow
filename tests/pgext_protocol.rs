@@ -20,6 +20,7 @@ const CELL_DEFAULT: u8 = 0x00;
 const CELL_DISK_RAW: u8 = 0x01;
 const CELL_TEXT: u8 = 0x02;
 const CELL_LITERAL: u8 = 0x03;
+const CELL_BINARY: u8 = 0x04;
 /// `pg_class`, the one catalog id every scan case below uses
 const CAT_CLASS: u8 = 1;
 
@@ -293,6 +294,13 @@ fn render_text_is_type_native_and_rejects_bad_cells() {
     assert_eq!(&body[1..5], &1u32.to_be_bytes());
     assert_eq!(&body[5..9], &2u32.to_be_bytes());
     assert_eq!(&body[9..], b"42");
+
+    // COPY typsend bytes, network order
+    let mut binary = request[..13].to_vec();
+    binary.push(CELL_BINARY);
+    lenstr(&mut binary, &42i32.to_be_bytes());
+    let body = pgext::request(&mut sock, &binary);
+    assert_eq!(&body[5..], b"\0\0\0\x0242");
 
     let mut bad = request.clone();
     bad[13] = CELL_DEFAULT;

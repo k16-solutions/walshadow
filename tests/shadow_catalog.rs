@@ -134,7 +134,7 @@ async fn user_relation_lookup_by_name() {
         .expect("wc.things exists");
     assert_eq!(&*desc.rel_name.name, "things");
     assert_eq!(&*desc.rel_name.namespace, "wc");
-    assert_eq!(desc.kind, 'r');
+    assert_eq!(desc.kind, b'r');
     assert_eq!(desc.attributes.len(), 3, "{:?}", desc.attributes);
     let id_col = &desc.attributes[0];
     assert_eq!(id_col.name, "id");
@@ -158,7 +158,7 @@ async fn user_relation_lookup_by_name() {
         .await
         .expect("toast lookup")
         .expect("jsonb column needs toast");
-    assert_eq!((toast.oid, toast.kind), (desc.toast_oid, 't'));
+    assert_eq!((toast.oid, toast.kind), (desc.toast_oid, b't'));
     let narrow = relation_oid(&shadow, "wc.narrow");
     assert!(
         cat.toast_descriptor_for(narrow)
@@ -322,8 +322,8 @@ async fn dropped_column_keeps_physical_slot() {
     assert_eq!(slot.type_name, "");
     // text physical layout survives the drop: varlena, int-aligned, extended
     assert_eq!(slot.type_len, -1);
-    assert_eq!(slot.type_align, 'i');
-    assert_eq!(slot.type_storage, 'x');
+    assert_eq!(slot.type_align, b'i');
+    assert_eq!(slot.type_storage, b'x');
     assert_eq!(desc.attributes[2].attnum, 3);
     assert!(!desc.attributes[2].dropped);
     assert_ne!(desc.toast_oid, 0, "text column gives wc.evolve a toast rel");
@@ -345,6 +345,82 @@ async fn dropped_column_keeps_physical_slot() {
     assert_eq!(b.toast_oid, desc.toast_oid);
     assert_eq!(b.replident, desc.replident);
     assert_eq!(b.attributes, desc.attributes);
+}
+
+/// Source SQL reads fast defaults through `anyarray_send`, landing the stored
+/// datums shadow reads do; types without a wire codec stay element text
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_sql_fast_defaults_match_shadow_reads() {
+    use walshadow::datum::DatumRef;
+    use walshadow::heap_decoder::resolve;
+    use walshadow::schema::MissingDefault;
+    if !pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let shadow = make_shadow(&tmp, ports::PG_SHADOW_PORT);
+    shadow.initdb().expect("initdb");
+    shadow.write_base_conf().expect("conf");
+    shadow.start().expect("start");
+    let _stop = stop_on_drop(&shadow);
+
+    shadow
+        .apply_schema_dump(
+            "CREATE SCHEMA fd;\n\
+             CREATE TABLE fd.t (id int);\n\
+             INSERT INTO fd.t VALUES (1);\n\
+             ALTER TABLE fd.t ADD n numeric DEFAULT 12.50, ADD s text DEFAULT 'hi', \
+             ADD nm name DEFAULT 'nm', ADD b int8 DEFAULT -3, \
+             ADD ts timestamp DEFAULT '2024-01-02 03:04:05', ADD v tsvector DEFAULT 'x';\n",
+        )
+        .expect("schema dump");
+
+    let db = current_db_oid(&shadow);
+    let filenode = user_relation_filenode(&shadow, "fd.t");
+    let mut cat = open_catalog(&shadow).await;
+    let stored = cat
+        .descriptor_by_name(&RelName::new("fd", "t"))
+        .await
+        .expect("descriptor_by_name")
+        .expect("fd.t exists");
+    assert_eq!((stored.rfn.db_node, stored.rfn.rel_node), (db, filenode));
+
+    let cfg = shadow.config();
+    let conninfo = socket_conninfo(
+        cfg.socket_dir.to_str().unwrap(),
+        cfg.port,
+        "postgres",
+        "postgres",
+    );
+    let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls)
+        .await
+        .expect("sql connect");
+    tokio::spawn(conn);
+    let seeded = walshadow::backfill_bootstrap::seed_catalog_from_source(&client)
+        .await
+        .expect("seed catalog")
+        .get(stored.rfn)
+        .expect("fd.t seeded");
+
+    assert_eq!(seeded.attributes.len(), stored.attributes.len());
+    for (sql, disk) in seeded.attributes.iter().zip(&stored.attributes).skip(1) {
+        let resolved = resolve(sql, DatumRef::Missing);
+        assert!(resolved.is_some(), "{} default missing", sql.name);
+        if sql.name == "v" {
+            assert_eq!(
+                sql.missing_default,
+                Some(MissingDefault::Text("'x'".into()))
+            );
+            continue;
+        }
+        assert!(
+            matches!(sql.missing_default, Some(MissingDefault::Raw(_))),
+            "{}: {:?}",
+            sql.name,
+            sql.missing_default
+        );
+        assert_eq!(resolved, resolve(disk, DatumRef::Missing), "{}", sql.name);
+    }
 }
 
 /// Replica-identity carriage: `RelDescriptor::replident` carries the resolved
@@ -484,18 +560,18 @@ async fn fetch_all_descriptors_covers_eligible_kinds() {
         .iter()
         .find(|d| &*d.rel_name.name == "doc")
         .expect("wc.doc present");
-    assert_eq!(doc.kind, 'r');
+    assert_eq!(doc.kind, b'r');
     assert_ne!(doc.toast_oid, 0);
     assert!(
         descs
             .iter()
-            .any(|d| d.oid == doc.toast_oid && d.kind == 't'),
+            .any(|d| d.oid == doc.toast_oid && d.kind == b't'),
         "owner's toast rel captured alongside it",
     );
     assert!(
         descs
             .iter()
-            .all(|d| matches!(d.kind, 'r' | 'p' | 'm' | 't')),
+            .all(|d| matches!(d.kind, b'r' | b'p' | b'm' | b't')),
         "views/sequences/indexes excluded: {:?}",
         descs
             .iter()

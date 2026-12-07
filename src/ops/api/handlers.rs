@@ -98,7 +98,7 @@ fn internal(ctx: &RequestCtx, e: impl std::fmt::Display) -> ApiError {
 }
 
 async fn root(st: &ApiState, ctx: &RequestCtx) -> std::result::Result<toml::Table, ApiError> {
-    crate::ch_emitter::load_effective(&st.ctx.ch_config, st.ctx.cli_base.clone())
+    crate::emitter_config::load_effective(&st.ctx.ch_config, st.ctx.cli_base.clone())
         .await
         .map_err(|e| internal(ctx, e))
 }
@@ -556,7 +556,7 @@ fn destination_summary(decl: &TenantDecl, root: &toml::Table) -> Value {
                 "database": sf.database,
             }),
             None => {
-                let scopes = crate::ch_emitter::EmitterConfig::from_table(&eff)
+                let scopes = crate::emitter_config::EmitterConfig::from_table(&eff)
                     .map(|cfg| crate::tenant::clickhouse_scopes(&cfg))
                     .unwrap_or_default();
                 json!({

@@ -4,11 +4,12 @@
 
 use super::*;
 
-use crate::emit::ch_emitter::EmitterConfig;
 use crate::emit::route::RouteSnapshot;
+use crate::emitter_config::EmitterConfig;
+use crate::snowflake::changes::backfill_change;
 use crate::snowflake::runtime::SnowflakeRuntime;
 use crate::snowflake::state::GenerationPhase;
-use crate::snowflake::types::{SnowflakeRow, TableSchema};
+use crate::snowflake::types::{Lineage, SnowflakeRow, TableSchema, change_rows};
 use sha2::{Digest, Sha256};
 
 /// Record relations a completed greenfield bootstrap loaded at `s_lsn` as
@@ -324,12 +325,14 @@ async fn drain_snowflake_copy(
     // files than live streaming, and several stay in flight so verified
     // batches of the generation share one grouped MERGE instead of each
     // paying a full round trip before the next seals
-    let row_limit = runtime.config.batch_rows.max(SNAPSHOT_BATCH_ROWS);
-    let byte_limit = runtime.config.batch_bytes.max(SNAPSHOT_BATCH_BYTES);
+    let mut batch = SnapshotBatch {
+        rows: Vec::new(),
+        bytes: 0,
+        row_limit: runtime.config.batch_rows.max(SNAPSHOT_BATCH_ROWS),
+        byte_limit: runtime.config.batch_bytes.max(SNAPSHOT_BATCH_BYTES),
+    };
     let in_flight = runtime.config.channels_per_table.clamp(1, 4);
     let mut deliveries = tokio::task::JoinSet::new();
-    let mut batch = Vec::new();
-    let mut batch_bytes = 0usize;
     let mut ids = Vec::new();
     let send = |batch: Vec<SnowflakeRow>,
                 deliveries: &mut tokio::task::JoinSet<anyhow::Result<String>>| {
@@ -339,36 +342,33 @@ async fn drain_snowflake_copy(
         deliveries
             .spawn(async move { runtime.deliver_snapshot(schema, batch, &operation_id).await });
     };
+    let lineage = Lineage {
+        source_identity: &runtime.source_identity,
+        relation_incarnation: incarnation,
+        load_generation: generation_id,
+    };
     while let Some(slab) = rx.recv().await {
-        for tuple in slab {
-            let mut committed = tuple.into_committed_insert();
-            if let Some(oracle) = &oracle {
-                crate::snowflake::types::render_source_text(oracle, &mut committed, &desc).await?;
+        let changes = slab
+            .iter()
+            .map(|tuple| backfill_change(tuple, &[], &desc, 0))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(anyhow::Error::msg)?;
+        let rows = change_rows(&schema, &desc, &changes, lineage, oracle.as_deref())
+            .await
+            .map_err(anyhow::Error::msg)?;
+        drop(changes);
+        for row in rows {
+            let Some(full) = batch.push(row) else {
+                continue;
+            };
+            while deliveries.len() >= in_flight {
+                ids.push(joined(deliveries.join_next().await)?);
             }
-            batch_bytes = batch_bytes.saturating_add(committed.decoded.approx_bytes());
-            batch.push(
-                SnowflakeRow::from_committed_with_lineage(
-                    &schema,
-                    &committed,
-                    0,
-                    false,
-                    &runtime.source_identity,
-                    incarnation,
-                    generation_id,
-                )
-                .map_err(anyhow::Error::msg)?,
-            );
-            if batch.len() >= row_limit || batch_bytes >= byte_limit {
-                while deliveries.len() >= in_flight {
-                    ids.push(joined(deliveries.join_next().await)?);
-                }
-                send(std::mem::take(&mut batch), &mut deliveries);
-                batch_bytes = 0;
-            }
+            send(full, &mut deliveries);
         }
     }
-    if !batch.is_empty() {
-        send(batch, &mut deliveries);
+    if !batch.rows.is_empty() {
+        send(batch.rows, &mut deliveries);
     }
     while let Some(done) = deliveries.join_next().await {
         ids.push(joined(Some(done))?);
@@ -379,6 +379,29 @@ async fn drain_snowflake_copy(
 /// Snapshot batch floors; live batches keep `[snowflake] batch_rows/bytes`
 const SNAPSHOT_BATCH_ROWS: usize = 200_000;
 const SNAPSHOT_BATCH_BYTES: usize = 32 << 20;
+
+/// Rows of one snapshot batch. Bytes count what the rows stage as, since a
+/// value can render far larger than PostgreSQL stores it (a `numeric` of
+/// `1e100000` is 100,001 digits) and delivery never splits a batch
+struct SnapshotBatch {
+    rows: Vec<SnowflakeRow>,
+    bytes: usize,
+    row_limit: usize,
+    byte_limit: usize,
+}
+
+impl SnapshotBatch {
+    /// Add `row`, returning the batch once it reaches either limit
+    fn push(&mut self, row: SnowflakeRow) -> Option<Vec<SnowflakeRow>> {
+        self.bytes = self.bytes.saturating_add(row.staged_bytes());
+        self.rows.push(row);
+        if self.rows.len() < self.row_limit && self.bytes < self.byte_limit {
+            return None;
+        }
+        self.bytes = 0;
+        Some(std::mem::take(&mut self.rows))
+    }
+}
 
 fn joined(
     done: Option<Result<anyhow::Result<String>, tokio::task::JoinError>>,
@@ -393,7 +416,41 @@ fn joined(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::INT8OID;
     use crate::snowflake::test_support::{attr, desc};
+
+    #[test]
+    fn snapshot_batches_cut_on_staged_bytes() {
+        let row = |digits: usize| SnowflakeRow {
+            values: vec![crate::snowflake::types::SnowflakeValue::Number(
+                "9".repeat(digits),
+            )],
+            key: String::new(),
+            source_identity: String::new(),
+            relation_incarnation: 1,
+            load_generation: 1,
+            commit_lsn: 0,
+            record_lsn: 0,
+            row_ordinal: 0,
+            event_id: String::new(),
+            deleted: false,
+        };
+        let mut batch = SnapshotBatch {
+            rows: Vec::new(),
+            bytes: 0,
+            row_limit: 3,
+            byte_limit: 1 << 20,
+        };
+        // A value that renders past the byte limit seals its batch alone
+        assert!(batch.push(row(10)).is_none());
+        assert_eq!(batch.push(row(1 << 20)).map(|b| b.len()), Some(2));
+        assert_eq!(batch.bytes, 0);
+        // Small rows cut at the row limit
+        assert!(batch.push(row(1)).is_none());
+        assert!(batch.push(row(1)).is_none());
+        assert_eq!(batch.push(row(1)).map(|b| b.len()), Some(3));
+        assert!(batch.rows.is_empty());
+    }
 
     #[test]
     fn snowflake_copy_operation_is_stable_and_source_qualified() {

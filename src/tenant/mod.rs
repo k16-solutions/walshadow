@@ -24,6 +24,7 @@
 //! under `src/tenant/ext/` each extend the upstream module at the same path as
 //! its `tenant` child module; see FORK.md.
 
+pub mod check;
 pub mod ctl;
 pub mod router;
 
@@ -115,7 +116,7 @@ pub struct TenantsConfig {
 pub type ChScopes = std::collections::BTreeSet<(String, String)>;
 
 /// One ClickHouse scope: the endpoint `conn` names and `database` on it
-pub fn ch_scope(conn: &crate::ch_emitter::InstanceConfig, database: &str) -> (String, String) {
+pub fn ch_scope(conn: &crate::emitter_config::InstanceConfig, database: &str) -> (String, String) {
     (
         format!("{}:{}", conn.host.to_ascii_lowercase(), conn.port),
         database.to_owned(),
@@ -127,7 +128,7 @@ pub fn ch_scope(conn: &crate::ch_emitter::InstanceConfig, database: &str) -> (St
 /// override could land on several connections, so two tenants never share
 /// a table through any route (runtime `config_*` rows included, which the
 /// DDL applicator holds to these scopes)
-pub fn clickhouse_scopes(cfg: &crate::ch_emitter::EmitterConfig) -> ChScopes {
+pub fn clickhouse_scopes(cfg: &crate::emitter_config::EmitterConfig) -> ChScopes {
     let conn_of = |instance: Option<&str>| {
         instance
             .and_then(|name| cfg.instances.get(name))
@@ -312,7 +313,7 @@ impl TenantDecl {
         let initial_load = match body.remove("initial_load") {
             None => "copy".to_string(),
             Some(toml::Value::String(mode)) => {
-                mode.parse::<crate::runtime_config::InitialLoadMode>()
+                mode.parse::<crate::mapping::InitialLoadMode>()
                     .map_err(|e| anyhow::anyhow!("[tenant.{id}] initial_load: {e}"))?;
                 mode
             }
@@ -442,7 +443,7 @@ impl TenantDecl {
     pub fn binding_digest(&self, root: &toml::Table) -> Result<String> {
         let (kind, fingerprint, state_dir) = self.destination_binding(root)?;
         let eff = self.effective_table(root);
-        let cfg = crate::ch_emitter::EmitterConfig::from_table(&eff)
+        let cfg = crate::emitter_config::EmitterConfig::from_table(&eff)
             .map_err(|e| anyhow::anyhow!("tenant {}: {e}", self.id))?;
         let scopes: Vec<_> = if kind == "clickhouse" {
             clickhouse_scopes(&cfg).into_iter().collect()
@@ -652,7 +653,7 @@ impl TenantDecl {
             ));
             out.insert(Resource::StateDir(canonical(&sf.state.directory)?));
         } else if eff.contains_key("ch") {
-            let cfg = crate::ch_emitter::EmitterConfig::from_table(&eff)
+            let cfg = crate::emitter_config::EmitterConfig::from_table(&eff)
                 .map_err(|e| anyhow::anyhow!("tenant {}: {e}", self.id))?;
             out.extend(
                 clickhouse_scopes(&cfg)
@@ -1156,7 +1157,7 @@ pub fn classify_change(
     let scopes = |d: &TenantDecl, root: &toml::Table| -> Option<ChScopes> {
         let eff = d.effective_table(root);
         eff.contains_key("ch")
-            .then(|| crate::ch_emitter::EmitterConfig::from_table(&eff).ok())
+            .then(|| crate::emitter_config::EmitterConfig::from_table(&eff).ok())
             .flatten()
             .map(|cfg| clickhouse_scopes(&cfg))
     };
@@ -1403,7 +1404,7 @@ mod tests {
         // So does a setting fixed when the tenant opens. The pool's default
         // tracks vCPUs: spelling the default out builds the same tenant, so
         // the change must be to a size this machine does not default to
-        let default = crate::ch_emitter::default_inserter_pool();
+        let default = crate::emitter_config::default_inserter_pool();
         let spelled = ch_tenant(&format!("database = 'a'\ninserter_pool_size = {default}\n"));
         assert_eq!(decl_a(&spelled).binding_digest(&spelled).unwrap(), binding);
         let other = if default == 3 { 4 } else { 3 };

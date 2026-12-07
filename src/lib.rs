@@ -40,9 +40,13 @@ mod cursor;
 pub mod decode;
 pub mod dsn;
 pub mod emit;
+pub mod emitter_config;
 pub mod filter;
 pub mod fs;
+mod label_class;
 pub mod mapping;
+#[doc(hidden)]
+pub mod mimalloc;
 pub mod ops;
 pub mod pg;
 pub mod pos;
@@ -54,6 +58,7 @@ pub mod source_db;
 pub mod table_rules;
 pub mod ticker;
 pub mod toast;
+pub mod toastdb;
 mod toml_de;
 pub mod xact;
 
@@ -66,12 +71,12 @@ pub use backfill::{
     backfill_bootstrap, backfill_staging, backfill_types, backup_backfill, backup_checkpoint,
     backup_page_walk, backup_sentinel, backup_source, backup_source_direct,
     backup_source_object_store, bootstrap_marker, bootstrap_window, copy_backfill, opt_in, pg_path,
-    spool, visibility_gate, visibility_pending, wal_replay, walk_barrier,
+    shadow_tablespaces, spool, visibility_gate, visibility_pending, wal_replay, walk_barrier,
 };
 #[doc(hidden)]
 pub use catalog::{desc_log, pending, shadow, shadow_catalog, type_bridge};
 #[doc(hidden)]
-pub use decode::{codecs, decoder_sink, fpi, heap_decoder, visibility, wal_xact};
+pub use decode::{codecs, datum, decoder_sink, fpi, heap_decoder, visibility, wal_xact};
 #[doc(hidden)]
 pub use emit::{ch_ddl, ch_emitter, pipeline};
 #[doc(hidden)]

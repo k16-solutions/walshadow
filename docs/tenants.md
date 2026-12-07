@@ -269,7 +269,8 @@ module and list tenant databases itself.
 - Changing which ClickHouse databases a tenant's config reaches takes effect
   when the tenant re-attaches or the daemon restarts; until then its DDL
   stays inside the databases it opened with.
-- `[toast] mode = "shadow"` is single-database only.
+- `[toast] mode = "shadow"` and the local store (`mode = "local"` or
+  `new_mode = "local"`) are single-database only.
 - Greenfield bootstrap with tenants builds shadow only (`direct` mode);
   tenants then initial-load with `copy`.
 - `--start-lsn` is single-database only.

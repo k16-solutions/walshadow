@@ -19,32 +19,19 @@
 //! statistics changed. Replay saved batch to avoid querying shadow after
 //! it has replayed past this commit
 //!
-//! valid_from bias-early: a descriptor is a backward-compatible reader of
-//! older tuples, never the reverse. Rotated filenode → the rfn's
-//! `XLOG_SMGR_CREATE` marker (before any page write); in-place change → the
-//! oid's first pg_class touch in the xact; fallback the xact tree's first
-//! catalog touch. Dropped tombstones at `next_lsn`.
+//! [`timeline::build`] combines the previous descriptor, reads and misses
+//! during the transaction, and the descriptor at commit. It records gaps
+//! where decoding may be unsafe. Record each gap by both filenode and OID
+//! so either lookup stops decoding there. Start a new filenode at its
+//! `XLOG_SMGR_CREATE` marker and retire its predecessor at the same LSN.
+//! Record dropped relations at `next_lsn`.
 //!
-//! Bias-early holds when the final descriptor provably reads the whole
-//! dirty interval, and when the only drift is one `catalog::compat` calls
-//! benign — declared shape changed, every byte reads the same. A physically
-//! unproven in-place transition publishes an `Ambiguity` over
-//! `[first_touch, next_lsn)` instead and lands its `Present` at `next_lsn`:
-//! post-commit rows decode, interval rows fail closed per record at the
-//! drain ([`crate::xact::xact_buffer::resolve_stash`]). One interval per
-//! identity key (rfn, oid) so both lookup paths see the same fence.
-//! Rotations skip the check: the rewrite emits final-layout tuples and
-//! superseded-generation rows retire with the old rfn. Fresh generations
-//! have no covered predecessor to compare.
-//!
-//! Command boundaries ([`crate::record::BoundaryKind::Command`]) sample the
-//! same relations mid-transaction, off the writing transaction's own
-//! uncommitted rows, into
-//! [`PendingCatalog`]. Nothing there
-//! is durable until this xact's commit folds those slots into the batch at
-//! their own positions, which is also what shrinks the fence: promoted slots
-//! are exact shapes at exact positions, so the ambiguity survives only over
-//! the run before the first of them, and rows past it decode.
+//! At each [`crate::record::BoundaryKind::Command`], read the transaction's
+//! uncommitted catalog rows for the named relations into [`PendingCatalog`].
+//! Use these reads to build the log entries at commit. Skip a read only when
+//! WAL shows no row of those relations is written between the command's
+//! first catalog write and the next read that covers them
+//! ([`crate::source::wal_stream`] finds that read in buffered WAL).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,19 +39,21 @@ use std::time::Duration;
 use tokio_postgres::types::Oid;
 use walrus::pg::walparser::RelFileNode;
 
-use crate::catalog::compat::Incompat;
 use crate::catalog::desc_log::{
     Ambiguity, AmbiguityReason, AmbiguityScope, BatchRecord, DescriptorLog, LogEntry, LogValue,
     ObservationKind, RelationObservation,
 };
 use crate::catalog::pending::{DegradeReason, PendingCatalog, PendingSlot};
 use crate::catalog::shadow_catalog::{CatalogError, ParkedAt, ShadowCatalog};
+use crate::catalog::timeline::{self, Shapes};
 #[cfg(feature = "test-support")]
 use crate::crash_test;
 use crate::filter::SmgrMarkers;
 use crate::ops::bridge::BridgeError;
 use crate::record::{BoundaryInfo, BoundaryKind, SinkError};
-use crate::schema::{DroppedPartition, RelDescriptor, SchemaEvent, compute_schema_diff};
+use crate::schema::{
+    DroppedPartition, MissingDefault, RelDescriptor, SchemaEvent, compute_schema_diff,
+};
 use crate::xact::xact_buffer::XactBuffer;
 use foldhash::{HashMap, HashMapExt, HashSet};
 
@@ -78,16 +67,18 @@ crate::atomic_stats! {
         pub skipped_covered,
         /// Descriptors fetched across SQL captures
         pub rels_captured,
-        /// Capture-all boundaries (whole-relcache inval or unenumerated
-        /// catalog write)
+        /// Commits that scanned the whole catalog after a cache flush or
+        /// a catalog write with no relation list.
         pub capture_all_runs,
         pub events_added,
         pub events_changed,
         pub events_dropped,
-        /// Ambiguity intervals published for unproven in-place changes
+        /// Intervals where no known descriptor could safely decode rows.
         pub ambiguities_published,
         /// Command boundaries captured into the pending timeline
         pub pending_captures,
+        /// Command boundaries skipped because WAL showed no row needs them
+        pub pending_skipped,
         /// Descriptors read across those captures
         pub pending_rels,
         /// Publication holds taken for a command boundary
@@ -98,7 +89,7 @@ crate::atomic_stats! {
         pub pending_entries_promoted,
         /// Pending slots dropped with an aborted tree
         pub pending_entries_dropped_abort,
-        /// Transactions degraded to commit-time capture, by reason
+        /// Transactions with missed catalog reads, by reason for the first miss.
         pub pending_degraded: [std::sync::atomic::AtomicU64; DegradeReason::ALL.len()],
         /// Capture duration, nanos (inside the boundary hold)
         pub capture_nanos,
@@ -115,32 +106,6 @@ impl CaptureStats {
     }
 }
 
-/// Cost controls on command-boundary capture. Every refusal degrades the
-/// transaction to commit-time capture, which is sound
-/// `[stream] pending_max_*` keys
-#[derive(Debug, Clone, Copy, serde::Deserialize)]
-#[serde(default)]
-pub struct PendingCaptureConfig {
-    /// Boundaries one transaction may hold for
-    #[serde(rename = "pending_max_boundaries_per_xact")]
-    pub max_boundaries_per_xact: u32,
-    /// Cumulative parked time one transaction may cost
-    #[serde(
-        rename = "pending_max_hold_ms",
-        deserialize_with = "crate::toml_de::de_millis"
-    )]
-    pub max_hold_per_xact: Duration,
-}
-
-impl Default for PendingCaptureConfig {
-    fn default() -> Self {
-        Self {
-            max_boundaries_per_xact: 64,
-            max_hold_per_xact: Duration::from_secs(10),
-        }
-    }
-}
-
 pub struct CatalogCapture {
     log: Arc<DescriptorLog>,
     catalog: Arc<tokio::sync::Mutex<ShadowCatalog>>,
@@ -149,8 +114,11 @@ pub struct CatalogCapture {
     /// Speculative per-transaction catalog state, written here at command
     /// boundaries and read by the commit drain
     pending: Arc<PendingCatalog>,
-    pending_cfg: PendingCaptureConfig,
     stats: Arc<CaptureStats>,
+    /// Command reads left to succeed before every later one fails,
+    /// `u32::MAX` disarmed
+    #[cfg(feature = "test-support")]
+    reads_before_failure: std::sync::atomic::AtomicU32,
 }
 
 /// One derived schema event keyed at its drain LSN
@@ -166,7 +134,6 @@ impl CatalogCapture {
         buffer: Arc<tokio::sync::Mutex<XactBuffer>>,
         markers: Arc<std::sync::Mutex<SmgrMarkers>>,
         pending: Arc<PendingCatalog>,
-        pending_cfg: PendingCaptureConfig,
     ) -> Self {
         Self {
             log,
@@ -174,71 +141,128 @@ impl CatalogCapture {
             buffer,
             markers,
             pending,
-            pending_cfg,
             stats: Arc::new(CaptureStats::default()),
+            #[cfg(feature = "test-support")]
+            reads_before_failure: std::sync::atomic::AtomicU32::new(u32::MAX),
         }
+    }
+
+    /// Fail every command read after `reads` more succeed
+    #[cfg(feature = "test-support")]
+    pub fn fail_command_read_after(&self, reads: u32) {
+        self.reads_before_failure
+            .store(reads, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "test-support")]
+    fn forced_failure(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = self.reads_before_failure.load(Relaxed);
+        if left == u32::MAX || left == 0 {
+            return left == 0;
+        }
+        self.reads_before_failure.store(left - 1, Relaxed);
+        false
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    fn forced_failure(&self) -> bool {
+        false
     }
 
     pub fn stats_handle(&self) -> Arc<CaptureStats> {
         self.stats.clone()
     }
 
-    /// Decide whether to wait for shadow replay before capture
-    /// Skip statistics-only commits and command boundaries excluded by
-    /// capture capabilities or invalidations
+    /// Decide whether to wait for shadow replay and read the catalog.
     pub fn admits(&self, info: &BoundaryInfo, next_lsn: u64) -> bool {
-        let BoundaryKind::Command { .. } = info.kind else {
+        let BoundaryKind::Command { writer_xid } = info.kind else {
             return !info.stats_only;
         };
-        // Aligned-prefix re-read: shadow replayed past this point long ago,
-        // so the scan could only answer for where replay is now. Degrades
-        // rather than skips silently — an xact straddling the horizon would
-        // otherwise claim coverage over boundaries nothing read
-        if next_lsn <= self.log.covered_through() {
-            self.degrade(info.drain_xid, DegradeReason::ReplayMismatch);
+        if no_row_needs(info, self.log.db_oid(), |rfn| self.owner(rfn)) {
+            self.stats
+                .pending_skipped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
-        // Whole-relcache flush or a namespace catcache hit names no
-        // relations, and a full catalog scan per command is the one shape
-        // that makes holds expensive. Filter emits a command boundary only
-        // when it names relations or is one of those
+        // At commit, record misses for reads from unlinked subtransactions
+        // that this name refresh could not reach.
         if info.capture_all {
-            self.degrade(info.drain_xid, DegradeReason::CaptureAll);
+            self.pending
+                .name_refresh(info.drain_xid, writer_xid, next_lsn);
+        }
+        let oids = self.boundary_oids(info);
+        // A namespace change before any catalog reads has no names to refresh.
+        if oids.is_empty() {
             return false;
         }
-        match self.pending.admit(
-            info.drain_xid,
-            self.pending_cfg.max_boundaries_per_xact,
-            self.pending_cfg.max_hold_per_xact.as_nanos() as u64,
-        ) {
-            Ok(()) => true,
-            Err(reason) => {
-                if let Some(reason) = reason {
-                    self.stats.count_degrade(reason);
-                }
-                false
-            }
+        // Shadow has already replayed past boundaries covered by the log.
+        if next_lsn > self.log.covered_through() {
+            return true;
         }
+        let reason = DegradeReason::ReplayMismatch;
+        if self.miss(info.drain_xid, writer_xid, &oids, next_lsn, reason) {
+            tracing::warn!(
+                target: "walshadow::desc_log",
+                xid = info.drain_xid,
+                boundary = format_args!("{next_lsn:#X}"),
+                reason = reason.label(),
+                "skipped catalog read at command boundary",
+            );
+        }
+        false
     }
 
-    /// Count a degrade only for the boundary that caused it
-    fn degrade(&self, xid: u32, reason: DegradeReason) {
-        if self.pending.degrade(xid, reason) {
+    /// Relation whose rows a filenode holds now
+    fn owner(&self, rfn: RelFileNode) -> Option<Oid> {
+        self.log
+            .peek_spanned(rfn, u64::MAX)
+            .ok()
+            .map(|(desc, _)| desc.oid)
+            .or_else(|| self.pending.rfn_owner(rfn))
+    }
+
+    /// Read named relations. A cache flush or namespace change can also
+    /// affect names, so re-read relations already captured for this
+    /// transaction. Layout changes always name their relations
+    /// ([`crate::catalog::pending`]).
+    fn boundary_oids(&self, info: &BoundaryInfo) -> Vec<Oid> {
+        let mut oids: Vec<Oid> = info.oids.iter().map(|a| a.oid).collect();
+        if info.capture_all {
+            oids.extend(self.pending.slot_oids(info.drain_xid));
+            oids.sort_unstable();
+            oids.dedup();
+        }
+        oids
+    }
+
+    /// Record a missed read. Count it and return `true` on the first miss
+    /// for this transaction.
+    fn miss(
+        &self,
+        top_xid: u32,
+        writer_xid: u32,
+        oids: &[Oid],
+        at: u64,
+        reason: DegradeReason,
+    ) -> bool {
+        let first = self.pending.miss(top_xid, writer_xid, oids, at, reason);
+        if first {
             self.stats.count_degrade(reason);
         }
+        first
     }
 
-    /// Charge a released command-boundary hold against the transaction's
-    /// cumulative budget
-    pub fn charge_hold(&self, info: &BoundaryInfo, held: Duration) {
+    /// Count a released command-boundary hold
+    pub fn count_hold(&self, info: &BoundaryInfo, held: Duration) {
         use std::sync::atomic::Ordering::Relaxed;
         let BoundaryKind::Command { .. } = info.kind else {
             return;
         };
-        let nanos = held.as_nanos() as u64;
         self.stats.pending_holds.fetch_add(1, Relaxed);
-        self.stats.pending_hold_nanos.fetch_add(nanos, Relaxed);
-        self.pending.charge_hold(info.drain_xid, nanos);
+        self.stats
+            .pending_hold_nanos
+            .fetch_add(held.as_nanos() as u64, Relaxed);
     }
 
     /// Aborted tree: its speculative slots die here, on the pump, before any
@@ -333,15 +357,21 @@ impl CatalogCapture {
     /// a boundary replayed from the log yields the same events by
     /// construction.
     ///
-    /// One event per oid: promoted command-boundary entries are intermediate
-    /// versions of the same commit, and capture always appends the commit
-    /// shape after them, so the oid's last non-`Retired` entry is the shape
-    /// CH is told about.
+    /// Send one event per table based on its final schema. Apply adds and
+    /// changes at its earliest `Present` entry so ClickHouse can accept
+    /// values for new columns before replay sends those rows.
     fn replay_events(&self, batch: &BatchRecord) -> Vec<PendingEvent> {
         let mut last_for_oid: HashMap<Oid, usize> = HashMap::with_capacity(batch.entries.len());
+        let mut first_present: HashMap<Oid, u64> = HashMap::with_capacity(batch.entries.len());
         for (at, entry) in batch.entries.iter().enumerate() {
             if !matches!(entry.value, LogValue::Retired) {
                 last_for_oid.insert(entry.oid, at);
+            }
+            if matches!(entry.value, LogValue::Present(_)) {
+                first_present
+                    .entry(entry.oid)
+                    .and_modify(|lsn| *lsn = (*lsn).min(entry.valid_from))
+                    .or_insert(entry.valid_from);
             }
         }
         let dropped_here: HashSet<Oid> = batch
@@ -357,10 +387,13 @@ impl CatalogCapture {
             }
             let pred_desc = self.present_before(entry.oid, batch.captured_at);
             // Not Present means Dropped, last_for_oid skips Retired
-            let event = if let LogValue::Present(desc) = &entry.value {
-                diff_event(pred_desc.as_deref(), desc)
+            let (lsn, event) = if let LogValue::Present(desc) = &entry.value {
+                (
+                    first_present[&entry.oid],
+                    diff_event(pred_desc.as_deref(), desc),
+                )
             } else {
-                pred_desc.map(|old| SchemaEvent::Dropped {
+                let dropped = pred_desc.map(|old| SchemaEvent::Dropped {
                     oid: entry.oid,
                     rel_name: old.rel_name.clone(),
                     partition: old.is_partition().then(|| DroppedPartition {
@@ -372,20 +405,18 @@ impl CatalogCapture {
                             .filter(|oid| dropped_here.contains(oid))
                             .collect(),
                     }),
-                })
+                });
+                (entry.valid_from, dropped)
             };
-            out.extend(event.map(|event| PendingEvent {
-                lsn: entry.valid_from,
-                event,
-            }));
+            out.extend(event.map(|event| PendingEvent { lsn, event }));
         }
+        inherit_partition_defaults(&mut out);
         out
     }
 
-    /// One command boundary: the shapes the writing transaction sees at
-    /// `next_lsn`, where shadow's replay is parked. Best effort — every
-    /// failure degrades the transaction to commit-time capture instead of
-    /// poisoning the stream
+    /// Read the transaction's catalog changes while shadow replay is paused
+    /// at this command boundary. Record a miss if the read fails so commit
+    /// can check compatibility.
     async fn capture_command(
         &self,
         info: &BoundaryInfo,
@@ -395,8 +426,10 @@ impl CatalogCapture {
         use std::sync::atomic::Ordering::Relaxed;
         let next_lsn = parked.lsn();
         let top_xid = info.drain_xid;
-        let oids: Vec<Oid> = info.oids.iter().map(|a| a.oid).collect();
-        let read = {
+        let oids = self.boundary_oids(info);
+        let read = if self.forced_failure() {
+            Err(CatalogError::Parse("forced command read failure".into()))
+        } else {
             let mut cat = self.catalog.lock().await;
             cat.fetch_overlay_descriptors(&oids, top_xid, parked).await
         };
@@ -404,43 +437,25 @@ impl CatalogCapture {
             Ok(descs) => descs,
             Err(e) => {
                 let reason = degrade_reason(&e);
-                // Admitted, so not degraded before this read
-                self.pending.degrade(top_xid, reason);
-                self.stats.count_degrade(reason);
+                self.miss(top_xid, writer_xid, &oids, next_lsn, reason);
                 tracing::warn!(
                     target: "walshadow::desc_log",
                     xid = top_xid,
                     boundary = format_args!("{next_lsn:#X}"),
                     reason = reason.label(),
                     err = %e,
-                    "pending capture degraded, commit-time capture stands",
+                    "catalog read failed at command boundary",
                 );
                 return Ok(());
             }
         };
         let slots: Vec<PendingSlot> = descs
             .into_iter()
-            .filter(|d| matches!(d.kind, 'r' | 'p' | 'm' | 't'))
-            .map(|desc| {
-                // A relation born in this xact cannot have changed layout
-                // before its first command boundary, and its rows start at
-                // the smgr create — the exact lower bound `CREATE TABLE AS`
-                // needs, where one command writes storage, fills it, and
-                // only then hits its CCI. Only the first shape seen on that
-                // generation may claim the marker; a later boundary
-                // answering from it would bury the earlier one
-                let pred_rfn = self.present_before(desc.oid, next_lsn).map(|d| d.rfn);
-                let first_seen =
-                    pred_rfn != Some(desc.rfn) && !self.pending.has_slots(top_xid, desc.rfn);
-                let valid_from = first_seen
-                    .then(|| self.marker_for(desc.rfn))
-                    .flatten()
-                    .unwrap_or(next_lsn);
-                PendingSlot {
-                    valid_from,
-                    writer_xid,
-                    desc: Arc::new(desc),
-                }
+            .filter(|d| matches!(d.kind, b'r' | b'p' | b'm' | b't'))
+            .map(|desc| PendingSlot {
+                boundary: next_lsn,
+                writer_xid,
+                desc: Arc::new(desc),
             })
             .collect();
         self.stats.pending_captures.fetch_add(1, Relaxed);
@@ -497,7 +512,7 @@ impl CatalogCapture {
 
         let fetched: HashMap<Oid, RelDescriptor> = descs
             .into_iter()
-            .filter(|d| matches!(d.kind, 'r' | 'p' | 'm' | 't'))
+            .filter(|d| matches!(d.kind, b'r' | b'p' | b'm' | b't'))
             .map(|d| (d.oid, d))
             .collect();
         // Tombstone scope: targeted capture checks its own oid list;
@@ -548,9 +563,6 @@ impl CatalogCapture {
             });
         }
 
-        // Command boundaries this xact held for. Slots are exact shapes at
-        // exact positions, so they promote even from a degraded xact; what
-        // degradation costs is the coverage claim, not the evidence
         let promoted = self.pending.promoted(info.drain_xid);
 
         let mut entries: Vec<Arc<LogEntry>> = Vec::new();
@@ -559,122 +571,70 @@ impl CatalogCapture {
             let pred_desc = self.present_before(oid, next_lsn);
             match fetched.get(&oid) {
                 Some(desc) => {
+                    let fin = Arc::new(desc.clone());
                     // Full physical identity: SET TABLESPACE changes spc
                     // alongside rel_node, and rel_node reuse across
                     // tablespaces must not read as "same filenode"
-                    let rotated = pred_desc.as_ref().is_some_and(|old| old.rfn != desc.rfn);
-                    let fresh = pred_desc.is_none();
-                    // New generation: rows cannot precede the smgr create,
-                    // the marker is an exact lower bound; in-place keeps
-                    // the pg_class-touch bias-early bound
-                    let marker = if rotated || fresh {
-                        self.marker_for(desc.rfn)
-                    } else {
-                        None
-                    };
-                    let first_touch = marker
-                        .or_else(|| pg_class_touch.get(&oid).copied())
+                    let in_place = pred_desc.as_ref().is_some_and(|old| old.rfn == fin.rfn);
+                    let first_touch = pg_class_touch
+                        .get(&oid)
+                        .copied()
                         .unwrap_or(info.tree_first_touch);
-                    if let Some(m) = marker {
+                    if !in_place && let Some(m) = self.marker_for(fin.rfn) {
                         observations.push(RelationObservation {
                             oid: Some(oid),
-                            rfn: Some(desc.rfn),
-                            first_touch_lsn: first_touch,
+                            rfn: Some(fin.rfn),
+                            first_touch_lsn: m,
                             smgr_create_lsn: Some(m),
                             kind: ObservationKind::SmgrCreate,
                         });
                     }
-                    if rotated && let Some(old) = &pred_desc {
-                        entries.push(Arc::new(LogEntry {
-                            valid_from: first_touch,
+                    let shapes = Shapes {
+                        pred: pred_desc.as_ref(),
+                        first_touch,
+                        slots: promoted.as_ref().map_or(&[][..], |p| p.slots_for(oid)),
+                        misses: promoted.as_ref().map_or(&[][..], |p| p.misses_for(oid)),
+                        fin: &fin,
+                        next_lsn,
+                    };
+                    let timeline = timeline::build(&shapes, |rfn| self.marker_for(rfn));
+                    for why in &timeline.benign {
+                        tracing::debug!(
+                            target: "walshadow::desc_log",
                             oid,
-                            rfn: old.rfn,
-                            value: LogValue::Retired,
-                        }));
+                            rel = %fin.rel_name,
+                            why,
+                            "descriptor change leaves row decoding unchanged",
+                        );
                     }
-                    let slots = promoted.as_ref().map_or(&[][..], |p| p.slots_for(oid));
-                    let changed = pred_desc.as_deref() != Some(desc);
-                    // A slot-carrying oid always lands its commit shape too,
-                    // even unchanged: the batch's last entry for an oid is
-                    // what event derivation reads, and an intermediate
-                    // version is not what CH is told about
-                    if changed || !slots.is_empty() {
-                        // In-place transition must prove the final
-                        // descriptor reads the whole dirty interval; a
-                        // rotation's rewrite emits final-layout tuples and
-                        // a fresh generation has no covered predecessor
-                        let mut valid_from = first_touch;
-                        if changed
-                            && !rotated
-                            && let Some(pred) = pred_desc.as_deref()
-                        {
-                            // The timeline answers from the first boundary
-                            // that named the relation on, so only the run
-                            // up to it stays fenced. Rows there predate the
-                            // transaction's first `CommandCounterIncrement`
-                            // and so were written under the predecessor,
-                            // which is what the fence protects: the exact
-                            // mutation position inside that run is still
-                            // unknown
-                            let covered_from = promoted.as_ref().and_then(|p| p.coverage_from(oid));
-                            let (from, published, incompat) = in_place_verdict(
-                                pred,
-                                desc,
-                                oid,
-                                first_touch,
-                                next_lsn,
-                                covered_from,
-                            );
-                            valid_from = from;
-                            if let Some(why) = incompat.filter(|i| !i.is_physical()) {
-                                tracing::debug!(
-                                    target: "walshadow::desc_log",
-                                    oid,
-                                    rel = %desc.rel_name,
-                                    why = why.why(),
-                                    "in-place change reads identically, bias-early kept",
-                                );
-                            }
-                            if !published.is_empty() {
-                                tracing::warn!(
-                                    target: "walshadow::desc_log",
-                                    oid,
-                                    rel = %desc.rel_name,
-                                    from = format_args!("{first_touch:#X}"),
-                                    through = format_args!("{next_lsn:#X}"),
-                                    why = incompat.map_or("", |i| i.why()),
-                                    "in-place change not provably decodable, ambiguity published",
-                                );
-                                // One verdict, one count: siblings name the
-                                // same event under different keys
-                                self.stats.ambiguities_published.fetch_add(1, Relaxed);
-                                ambiguities.extend(published.into_iter().map(Arc::new));
-                            }
-                        }
-                        // Promoted first, commit shape last: the batch reads
-                        // as the transaction's own sequence of shapes
-                        let mut prev = pred_desc.as_deref();
-                        for slot in slots {
-                            if prev == Some(slot.desc.as_ref()) {
-                                continue;
-                            }
-                            prev = Some(slot.desc.as_ref());
-                            entries.push(Arc::new(LogEntry {
-                                valid_from: slot.valid_from,
-                                oid,
-                                rfn: slot.desc.rfn,
-                                value: LogValue::Present(slot.desc.clone()),
-                            }));
-                            self.stats.pending_entries_promoted.fetch_add(1, Relaxed);
-                        }
-                        let desc = Arc::new(desc.clone());
-                        entries.push(Arc::new(LogEntry {
-                            valid_from,
+                    for run in &timeline.fenced {
+                        tracing::warn!(
+                            target: "walshadow::desc_log",
                             oid,
-                            rfn: desc.rfn,
-                            value: LogValue::Present(desc),
-                        }));
+                            rel = %fin.rel_name,
+                            from = format_args!("{:#X}", run.from),
+                            through = format_args!("{:#X}", run.through),
+                            why = run.why,
+                            "recorded an ambiguity interval because decoding may be unsafe",
+                        );
+                        // Count once even though both lookup keys get an entry.
+                        self.stats.ambiguities_published.fetch_add(1, Relaxed);
+                        let interval = |scope| {
+                            Arc::new(Ambiguity {
+                                scope,
+                                from_lsn: run.from,
+                                through_lsn: run.through,
+                                reason: AmbiguityReason::UnknownMutationPosition,
+                            })
+                        };
+                        // Keep entry order stable for batch equality and hashing.
+                        ambiguities.push(interval(AmbiguityScope::Rfn(fin.rfn)));
+                        ambiguities.push(interval(AmbiguityScope::Oid(oid)));
                     }
+                    self.stats
+                        .pending_entries_promoted
+                        .fetch_add(timeline.promoted as u64, Relaxed);
+                    entries.extend(timeline.entries.into_iter().map(Arc::new));
                 }
                 None => {
                     let Some(old) = pred_desc else { continue };
@@ -738,9 +698,23 @@ impl CatalogCapture {
     }
 }
 
-/// Why an overlay read failed, as the transaction's degrade reason. A
-/// replay position other than the boundary is its own case: shadow cannot
-/// rewind, so nothing later re-reads that point
+/// Whether skipping a command read leaves no row of database `db` without
+/// its descriptor. Rows of a filenode `owner` cannot place count, since they
+/// may belong to a relation this transaction created or rewrote
+fn no_row_needs(info: &BoundaryInfo, db: Oid, owner: impl Fn(RelFileNode) -> Option<Oid>) -> bool {
+    let (Some(before), Some(after)) = (&info.preceding_rows, &info.following_rows) else {
+        return false;
+    };
+    let mut rows = before.iter().chain(after).filter(|r| r.db_node == db);
+    if info.capture_all {
+        return rows.next().is_none();
+    }
+    // TOAST rows ride with a row on the owning heap
+    let named: Vec<Oid> = info.oids.iter().map(|a| a.oid).collect();
+    rows.all(|rfn| owner(*rfn).is_some_and(|oid| !named.contains(&oid)))
+}
+
+/// Shadow cannot rewind to retry a read at an earlier replay position.
 fn degrade_reason(err: &CatalogError) -> DegradeReason {
     match err {
         CatalogError::Bridge(BridgeError::ReplayMismatch { .. }) => DegradeReason::ReplayMismatch,
@@ -748,71 +722,19 @@ fn degrade_reason(err: &CatalogError) -> DegradeReason {
     }
 }
 
-/// Entry LSN for an in-place final version + the ambiguities covering the
-/// dirty interval when the final descriptor is not a proven reader of it.
-/// First pg_class touch bounds the interval; exact change positions inside
-/// stay unknown (only the first touch is tracked). Half-open end: the final
-/// version answers from `next_lsn`, keeping the post-commit descriptor
-/// usable over the ambiguous interval.
-///
-/// `covered_from` is where this transaction's own timeline starts answering
-/// for the relation, which ends the fence there: the promoted slots are
-/// exact shapes at exact positions, so only the run before the first of them
-/// has an unknown mutation position left in it. An empty run publishes
-/// nothing.
-///
-/// A benign reject (declared shape drifted, every byte reads the same)
-/// keeps bias-early and publishes nothing. A physical one publishes one
-/// interval per identity key so the rfn-keyed decode path and the oid-keyed
-/// truncate path agree; order is fixed, batch equality and digest are
-/// order-sensitive
-fn in_place_verdict(
-    pred: &RelDescriptor,
-    fin: &RelDescriptor,
-    oid: Oid,
-    first_touch: u64,
-    next_lsn: u64,
-    covered_from: Option<u64>,
-) -> (u64, Vec<Ambiguity>, Option<Incompat>) {
-    let Err(incompat) = crate::catalog::compat::compatible_reader(pred, fin) else {
-        return (first_touch, Vec::new(), None);
-    };
-    if !incompat.is_physical() {
-        return (first_touch, Vec::new(), Some(incompat));
-    }
-    let through_lsn = covered_from.unwrap_or(next_lsn).min(next_lsn);
-    if through_lsn <= first_touch {
-        return (next_lsn, Vec::new(), Some(incompat));
-    }
-    let interval = |scope| Ambiguity {
-        scope,
-        from_lsn: first_touch,
-        through_lsn,
-        reason: AmbiguityReason::UnknownMutationPosition,
-    };
-    (
-        next_lsn,
-        vec![
-            interval(AmbiguityScope::Rfn(fin.rfn)),
-            interval(AmbiguityScope::Oid(oid)),
-        ],
-        Some(incompat),
-    )
-}
-
 /// Added / Changed for heap kinds; toast shape changes are internal (chunk
 /// layout is fixed), only its Dropped feeds the retire ledger. Partition
 /// trees also report `ATTACH` / `DETACH` and identity or persistence
 /// changes, which decide whether a partition may route to its root
 fn diff_event(pred: Option<&RelDescriptor>, desc: &Arc<RelDescriptor>) -> Option<SchemaEvent> {
-    if desc.kind == 't' {
+    if desc.kind == b't' {
         return None;
     }
     match pred {
         None => Some(SchemaEvent::Added { desc: desc.clone() }),
         Some(old) => {
             let diff = compute_schema_diff(old, desc);
-            let tree = old.is_partition() || desc.is_partition() || desc.kind == 'p';
+            let tree = old.is_partition() || desc.is_partition() || desc.kind == b'p';
             let relinked = tree
                 && (old.parent_oid() != desc.parent_oid()
                     || old.replident != desc.replident
@@ -826,10 +748,142 @@ fn diff_event(pred: Option<&RelDescriptor>, desc: &Arc<RelDescriptor>) -> Option
     }
 }
 
+fn inherit_partition_defaults(events: &mut [PendingEvent]) {
+    let mut inherited: HashMap<(Oid, String), MissingDefault> = HashMap::new();
+    for PendingEvent { event, .. } in events.iter() {
+        let SchemaEvent::Changed { old, new, diff } = event else {
+            continue;
+        };
+        for att in &diff.added_columns {
+            let Some(default) = &att.missing_default else {
+                continue;
+            };
+            for ancestor in old.ancestors.iter().chain(&new.ancestors) {
+                inherited
+                    .entry((ancestor.oid, att.name.clone()))
+                    .or_insert_with(|| default.clone());
+            }
+        }
+    }
+    if inherited.is_empty() {
+        return;
+    }
+    for PendingEvent { event, .. } in events.iter_mut() {
+        let SchemaEvent::Changed { new, diff, .. } = event else {
+            continue;
+        };
+        if new.kind != b'p' {
+            continue;
+        }
+        for att in diff
+            .added_columns
+            .iter_mut()
+            .filter(|a| a.missing_default.is_none())
+        {
+            if let Some(default) = inherited.get(&(new.oid, att.name.clone())) {
+                att.missing_default = Some(default.clone());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::schema::{RelAttr, RelName, ReplIdent};
+
+    #[test]
+    fn partitioned_root_inherits_partition_fast_default() {
+        let col = |attnum, name: &str, default: Option<&str>| RelAttr {
+            attnum,
+            name: name.into(),
+            missing_default: default.map(|d| MissingDefault::Text(d.into())),
+            ..rel(23, 4, "x").attributes[0].clone()
+        };
+        let root = RelDescriptor {
+            kind: b'p',
+            ..rel(23, 4, "m")
+        };
+        let root_new = Arc::new(RelDescriptor {
+            attributes: vec![col(1, "c1", None), col(2, "d", None), col(3, "e", None)],
+            ..root.clone()
+        });
+        let leaf = RelDescriptor {
+            oid: 43,
+            ancestors: vec![root.as_ancestor()],
+            ..rel(23, 4, "m_1")
+        };
+        let leaf_new = Arc::new(RelDescriptor {
+            attributes: vec![
+                col(1, "c1", None),
+                col(2, "d", Some("5")),
+                col(3, "e", None),
+            ],
+            ..leaf.clone()
+        });
+        let plain = rel(23, 4, "t");
+        let plain_new = Arc::new(RelDescriptor {
+            attributes: vec![col(1, "c1", None), col(2, "d", None)],
+            ..plain.clone()
+        });
+        let pending = |event| PendingEvent { lsn: 1, event };
+        let mut events = vec![
+            pending(diff_event(Some(&root), &root_new).unwrap()),
+            pending(SchemaEvent::Added {
+                desc: plain_new.clone(),
+            }),
+            pending(diff_event(Some(&plain), &plain_new).unwrap()),
+            pending(diff_event(Some(&leaf), &leaf_new).unwrap()),
+        ];
+        let added = |events: &[PendingEvent]| {
+            events
+                .iter()
+                .filter_map(|e| {
+                    if let SchemaEvent::Changed { diff, .. } = &e.event {
+                        Some(
+                            diff.added_columns
+                                .iter()
+                                .map(|a| (a.name.clone(), a.missing_default.clone()))
+                                .collect::<Vec<_>>(),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        inherit_partition_defaults(&mut events);
+        let five = Some(MissingDefault::Text("5".into()));
+        assert_eq!(
+            added(&events),
+            [
+                vec![("d".into(), five.clone()), ("e".into(), None)],
+                vec![("d".into(), None)],
+                vec![("d".into(), five), ("e".into(), None)],
+            ]
+        );
+
+        let mut bare = vec![pending(diff_event(Some(&root), &root_new).unwrap())];
+        inherit_partition_defaults(&mut bare);
+        assert_eq!(added(&bare), [vec![("d".into(), None), ("e".into(), None)]]);
+
+        let detached = Arc::new(RelDescriptor {
+            ancestors: Vec::new(),
+            ..(*leaf_new).clone()
+        });
+        let mut detach = vec![
+            pending(diff_event(Some(&root), &root_new).unwrap()),
+            pending(diff_event(Some(&leaf), &detached).unwrap()),
+        ];
+        inherit_partition_defaults(&mut detach);
+        assert_eq!(
+            added(&detach)[0],
+            [
+                ("d".into(), Some(MissingDefault::Text("5".into()))),
+                ("e".into(), None)
+            ]
+        );
+    }
 
     fn rel(type_oid: u32, type_len: i16, name: &str) -> RelDescriptor {
         RelDescriptor {
@@ -842,8 +896,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", name),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: vec![RelAttr {
@@ -856,85 +910,19 @@ mod tests {
                 type_name: "t".into(),
                 type_byval: true,
                 type_len,
-                type_align: 'i',
-                type_storage: 'p',
+                type_align: b'i',
+                type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             }],
         }
-    }
-
-    #[test]
-    fn compatible_in_place_keeps_bias_early() {
-        let pred = rel(23, 4, "t");
-        let fin = rel(23, 4, "renamed");
-        let (from, published, incompat) = in_place_verdict(&pred, &fin, 42, 100, 500, None);
-        assert_eq!(from, 100);
-        assert!(published.is_empty());
-        assert_eq!(incompat, None);
-    }
-
-    #[test]
-    fn benign_in_place_keeps_bias_early() {
-        let pred = rel(1043, -1, "t");
-        let mut fin = rel(1043, -1, "t");
-        fin.attributes[0].typmod = 24;
-        let (from, published, incompat) = in_place_verdict(&pred, &fin, 42, 100, 500, None);
-        assert_eq!(from, 100, "read-identical drift keeps bias-early");
-        assert!(published.is_empty(), "no fence for a benign reject");
-        assert_eq!(incompat, Some(Incompat::Benign("typmod change")));
-    }
-
-    #[test]
-    fn physical_in_place_publishes_rfn_and_oid_siblings() {
-        let pred = rel(23, 4, "t");
-        let fin = rel(20, 8, "t");
-        let (from, published, incompat) = in_place_verdict(&pred, &fin, 42, 100, 500, None);
-        assert_eq!(from, 500, "final version serves post-commit rows only");
-        assert!(incompat.is_some_and(|i| i.is_physical()));
-        // Fixed order: batch equality and digest gate append idempotency
-        let scopes: Vec<AmbiguityScope> = published.iter().map(|a| a.scope).collect();
-        assert_eq!(
-            scopes,
-            vec![AmbiguityScope::Rfn(fin.rfn), AmbiguityScope::Oid(42)]
-        );
-        for amb in &published {
-            assert_eq!(amb.from_lsn, 100);
-            assert_eq!(amb.through_lsn, 500);
-            assert_eq!(amb.reason, AmbiguityReason::UnknownMutationPosition);
-        }
-    }
-
-    #[test]
-    fn pending_coverage_shrinks_the_fence_to_the_pre_boundary_run() {
-        let pred = rel(23, 4, "t");
-        let fin = rel(20, 8, "t");
-        let (from, published, _) = in_place_verdict(&pred, &fin, 42, 100, 500, Some(200));
-        assert_eq!(from, 500);
-        assert_eq!(published.len(), 2, "both identity keys still filed");
-        for amb in &published {
-            assert_eq!(amb.from_lsn, 100);
-            assert_eq!(
-                amb.through_lsn, 200,
-                "timeline answers from the first boundary on",
-            );
-        }
-    }
-
-    #[test]
-    fn coverage_from_the_first_touch_publishes_nothing() {
-        let pred = rel(23, 4, "t");
-        let fin = rel(20, 8, "t");
-        let (from, published, incompat) = in_place_verdict(&pred, &fin, 42, 100, 500, Some(100));
-        assert_eq!(from, 500);
-        assert!(published.is_empty(), "empty run needs no fence");
-        assert!(incompat.is_some_and(|i| i.is_physical()));
     }
 
     /// `ATTACH` and identity changes alter no column, yet decide routing
     #[test]
     fn partition_relinks_surface_as_changed() {
         let root = Arc::new(RelDescriptor {
-            kind: 'p',
+            kind: b'p',
             ..rel(23, 4, "m")
         });
         let standalone = rel(23, 4, "t");
@@ -957,7 +945,7 @@ mod tests {
         });
         assert!(diff_event(Some(&attached), &full).is_some());
         let unlogged = Arc::new(RelDescriptor {
-            persistence: 'u',
+            persistence: b'u',
             ..(*root).clone()
         });
         assert!(diff_event(Some(&root), &unlogged).is_some());
@@ -969,6 +957,58 @@ mod tests {
             diff_event(Some(&standalone), &plain_full).is_none(),
             "outside partition trees identity stays silent"
         );
+    }
+
+    #[test]
+    fn skipped_read_needs_rows_of_named_or_unknown_relations() {
+        use crate::record::AffectedOid;
+        let rfn = |db, rel_node| RelFileNode {
+            spc_node: 1663,
+            db_node: db,
+            rel_node,
+        };
+        let owner = |r: RelFileNode| match r.rel_node {
+            7000 => Some(42),
+            7001 => Some(43),
+            _ => None,
+        };
+        let info =
+            |before: Option<Vec<RelFileNode>>, after: Option<Vec<RelFileNode>>| BoundaryInfo {
+                oids: vec![AffectedOid {
+                    oid: 42,
+                    pg_class_touch: None,
+                }],
+                kind: BoundaryKind::Command { writer_xid: 7 },
+                preceding_rows: before,
+                following_rows: after,
+                ..Default::default()
+            };
+        let skip = |b: &BoundaryInfo| no_row_needs(b, 5, owner);
+        assert!(skip(&info(Some(vec![]), Some(vec![]))));
+        assert!(!skip(&info(None, Some(vec![]))), "command WAL unknown");
+        assert!(!skip(&info(Some(vec![]), None)), "no covering read found");
+        assert!(skip(&info(
+            Some(vec![rfn(5, 7001)]),
+            Some(vec![rfn(6, 7000)])
+        )));
+        assert!(
+            !skip(&info(Some(vec![]), Some(vec![rfn(5, 7000)]))),
+            "named"
+        );
+        assert!(
+            !skip(&info(Some(vec![rfn(5, 7002)]), Some(vec![]))),
+            "unknown"
+        );
+        let all = BoundaryInfo {
+            capture_all: true,
+            ..info(Some(vec![rfn(6, 7001)]), Some(vec![]))
+        };
+        assert!(skip(&all), "another database's rows");
+        let all = BoundaryInfo {
+            capture_all: true,
+            ..info(Some(vec![]), Some(vec![rfn(5, 7001)]))
+        };
+        assert!(!skip(&all), "names may change for any relation");
     }
 
     #[test]
@@ -1027,9 +1067,16 @@ impl CaptureSet {
             .any(|capture| capture.admits(info, next_lsn))
     }
 
-    pub fn charge_hold(&self, info: &BoundaryInfo, held: Duration) {
+    pub fn count_hold(&self, info: &BoundaryInfo, held: Duration) {
         for capture in self.scoped(info.db_oid) {
-            capture.charge_hold(info, held);
+            capture.count_hold(info, held);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fail_command_read_after(&self, reads: u32) {
+        for (_, capture) in &self.by_db {
+            capture.fail_command_read_after(reads);
         }
     }
 

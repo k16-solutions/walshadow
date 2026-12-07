@@ -28,132 +28,28 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 use clickhouse_c::{Allocator, TypeAst};
-use walrus::pg::replication::conn::PgConfig;
-use walrus::pg::replication::tls::{SslMode, TlsParams};
 
 use crate::ch::{CompressionChoice, EmitterError};
 use crate::column_rules::{ColumnRule, ColumnRules, ColumnRulesBuilder, Substitute};
-use crate::emit::ch_emitter::{EmitterConfig, InstanceConfig, default_database};
+use crate::emitter_config::{EmitterConfig, InstanceConfig, SourceConn, default_database};
 use crate::filter::shadow_relations::ShadowHeld;
+use crate::mapping::derive::{Retype, derive_columns_for_mapping, fold_diff_into_mapping};
 use crate::mapping::{
-    DropTableStrategy, MappingHandle, NameTemplate, NamespaceMapping, Retype, TableMapping,
-    TableTarget, derive_columns_for_mapping, fold_diff_into_mapping, named_instance,
+    DropTableStrategy, MappingHandle, NameTemplate, NamespaceMapping, TableMapping, TableTarget,
+    named_instance,
 };
-use crate::runtime_config::{ConfigEvent, ConfigOverlay, TableRow};
+use crate::mimalloc;
+use crate::runtime_config::{ConfigEvent, ConfigOverlay, MatchKind, TableRow};
 use crate::schema::{RelDescriptor, RelName, SchemaDiff};
-use crate::table_rules::{MatchKind, TableRule, TableRules, TableRulesBuilder};
+use crate::table_rules::{TableRule, TableRules, TableRulesBuilder};
 use foldhash::{HashMap, HashSet};
-
-#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
-pub struct SourceConn {
-    pub host: String,
-    #[serde(deserialize_with = "crate::toml_de::de_port")]
-    pub port: u16,
-    pub user: String,
-    pub password: Option<String>,
-    pub dbname: String,
-    #[serde(deserialize_with = "de_sslmode")]
-    pub sslmode: SslMode,
-    #[serde(deserialize_with = "crate::toml_de::de_nonempty")]
-    pub slot: Option<String>,
-    /// Standby endpoint for the bulk reads (BASE_BACKUP data files, COPY
-    /// initial loads), so they load a replica's disk instead of the
-    /// primary's. Unset falls back to `host` / `user`; the WAL stream, slot
-    /// and control queries always stay on the primary
-    #[serde(deserialize_with = "crate::toml_de::de_nonempty")]
-    pub replica_host: Option<String>,
-    /// Replica routing user, e.g. PlanetScale's `<user>|replica`; shares
-    /// `password`
-    #[serde(deserialize_with = "crate::toml_de::de_nonempty")]
-    pub replica_user: Option<String>,
-}
-
-impl Default for SourceConn {
-    fn default() -> Self {
-        Self {
-            host: String::new(),
-            port: 5432,
-            user: String::new(),
-            password: None,
-            dbname: String::new(),
-            // libpq default, matching `PgConfig::resolve`
-            sslmode: SslMode::Prefer,
-            slot: None,
-            replica_host: None,
-            replica_user: None,
-        }
-    }
-}
-
-/// Masks the password: `ResolvedConfig` is logged whole in places
-impl std::fmt::Debug for SourceConn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SourceConn")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("user", &self.user)
-            .field("password", &self.password.as_ref().map(|_| "***"))
-            .field("dbname", &self.dbname)
-            .field("sslmode", &self.sslmode)
-            .field("slot", &self.slot)
-            .field("replica_host", &self.replica_host)
-            .field("replica_user", &self.replica_user)
-            .finish()
-    }
-}
-
-fn de_sslmode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SslMode, D::Error> {
-    use serde::Deserialize;
-    SslMode::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
-}
-
-#[derive(serde::Deserialize)]
-struct SourceDocument {
-    #[serde(default)]
-    source: SourceConn,
-}
-
-impl SourceConn {
-    /// Parse `[source]` out of a merged config table. Absent section keeps the
-    /// defaults; a malformed port or sslmode is an error so `ctl apply`
-    /// rejects it before the daemon reloads onto an unreachable endpoint.
-    pub fn from_table(root: &toml::Table) -> Result<Self, String> {
-        let doc: SourceDocument = toml::Value::Table(root.clone())
-            .try_into()
-            .map_err(crate::toml_de::message)?;
-        Ok(doc.source)
-    }
-
-    /// Connection for the replication socket, its sidecar SQL client, and
-    /// backfill COPY. TLS material comes from the libpq env vars
-    /// (`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`), never from TOML, so it is
-    /// resolved per connect rather than carried here.
-    pub fn to_pg_config(&self) -> PgConfig {
-        PgConfig {
-            host: self.host.clone(),
-            port: self.port,
-            user: self.user.clone(),
-            password: self.password.clone(),
-            database: self.dbname.clone(),
-            application_name: "walshadow".into(),
-            sslmode: self.sslmode,
-            tls: TlsParams::resolve(&walrus::config::Vars::default()),
-        }
-    }
-
-    /// Credential-free endpoint for logs, metrics labels, and `ctl status`
-    pub fn endpoint(&self) -> String {
-        format!("{}:{}/{}", self.host, self.port, self.dbname)
-    }
-}
 
 /// Pre-materialised resolved config, snapshotted by subscribers via
 /// `watch::Receiver<Arc<ResolvedConfig>>`. Rebuilt whole on every reload,
 /// so a snapshot is internally consistent — no per-field tearing.
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
-    pub instances: std::collections::BTreeMap<String, crate::emit::ch_emitter::InstanceConfig>,
+    pub instances: std::collections::BTreeMap<String, crate::emitter_config::InstanceConfig>,
     /// Per-relation destination mapping
     pub tables: HashMap<RelName, TableMapping>,
     /// Per-namespace defaults keyed on PG schema name
@@ -164,6 +60,8 @@ pub struct ResolvedConfig {
     pub drop_table_strategy: DropTableStrategy,
     /// Global `DETACH PARTITION` fallback, overridden per namespace
     pub detach_strategy: DropTableStrategy,
+    /// Whether a source `TRUNCATE` clears ClickHouse rows
+    pub truncate_strategy: DropTableStrategy,
     /// Emitter batch-seal row trigger (live: batcher reads per seal decision)
     pub row_budget: usize,
     /// Emitter batch-seal byte trigger (live)
@@ -172,9 +70,10 @@ pub struct ResolvedConfig {
     pub flush_timeout: Duration,
     /// CH client retry budget (live: inserter reads per attempt loop)
     pub retry_max_attempts: u32,
-    /// CH connection (live: inserter + DDL applicator reconnect on change,
-    /// inserter rebuilds its codec on compression change)
+    /// CH connection (live: inserter + DDL applicator reconnect on change)
     pub conn: InstanceConfig,
+    /// Wire compression (live: resolvers seal later batches in it)
+    pub compression: CompressionChoice,
     /// Source PostgreSQL connection and slot, live via config reload
     pub source: SourceConn,
     /// Columns-less `[table.*]` opt-in intents (live: reorder coordinator
@@ -200,6 +99,7 @@ impl ResolvedConfig {
     pub fn dest_conn_eq(&self, cfg: &EmitterConfig) -> bool {
         cfg.instances == self.instances
             && cfg.conn == self.conn
+            && cfg.compression == self.compression
             && cfg.retry.max_attempts == self.retry_max_attempts
     }
 
@@ -207,6 +107,7 @@ impl ResolvedConfig {
         let mut out = EmitterConfig {
             instances: self.instances.clone(),
             conn: self.conn.clone(),
+            compression: self.compression,
             ..base.clone()
         };
         out.retry.max_attempts = self.retry_max_attempts;
@@ -872,11 +773,13 @@ impl ConfigResolver {
             rules: rules.clone(),
             drop_table_strategy: base.drop_table_strategy,
             detach_strategy: base.detach_strategy,
+            truncate_strategy: base.truncate_strategy,
             row_budget: base.row_budget,
             byte_budget: base.byte_budget,
             flush_timeout: base.flush_timeout,
             retry_max_attempts: base.retry.max_attempts,
             conn: base.conn.clone(),
+            compression: base.compression,
             source: base.source.clone(),
             table_opt_ins: base.table_opt_ins.clone(),
             paused: base.paused,
@@ -955,7 +858,7 @@ impl ConfigResolver {
                 // codec (e.g. zstd with the feature off) is rejected here, never
                 // surfaced as a fatal when the inserter reconnects.
                 match v.parse().map(|c: CompressionChoice| (c, c.build_codec())) {
-                    Ok((c, Ok(_))) => rc.conn.compression = c,
+                    Ok((c, Ok(_))) => rc.compression = c,
                     _ => {
                         rejections += 1;
                         tracing::warn!(target: "walshadow::config", value = %v, "config_global.compression rejected");
@@ -1077,7 +980,7 @@ impl ConfigResolver {
         // Read under `inner`, so a reload queued behind another publishes
         // what it reads once it holds the lock
         let mut inner = self.inner.lock().await;
-        let merged = crate::ch_emitter::load_effective(path, self.cli_base.clone()).await?;
+        let merged = crate::emitter_config::load_effective(path, self.cli_base.clone()).await?;
         self.apply_locked(
             &mut inner,
             Arc::new(merged),
@@ -1135,7 +1038,7 @@ impl ConfigResolver {
         crate::tenant::reject_database_sections(&merged)
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            crate::tenant::ctl::validate(&merged)
+            crate::tenant::check::validate(&merged)
                 .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         }
         if let Some(id) = self.tenant.get() {
@@ -1153,7 +1056,7 @@ impl ConfigResolver {
             .map_err(|e| EmitterError::Config(e.to_string()))?;
         // This resolver's own database, not whichever one `[source]` names
         let mut base = EmitterConfig::for_database(&merged, &self.dbname)?;
-        match (&inner.base.snowflake, selection.snowflake) {
+        match (inner.base.snowflake.get(), selection.snowflake) {
             (Some(runtime), Some(config)) => {
                 if base.source.dbname != inner.base.source.dbname {
                     return Err(EmitterError::Config("the source database is bound for the session; detach and re-attach the tenant to follow another".into()));
@@ -1174,7 +1077,7 @@ impl ConfigResolver {
                 base.row_budget = config.batch_rows;
                 base.byte_budget = config.batch_bytes;
                 base.flush_timeout = Duration::from_millis(config.flush_interval_ms);
-                base.snowflake = Some(runtime.clone());
+                base.snowflake = inner.base.snowflake.clone();
                 base.snowflake_snapshots = inner.base.snowflake_snapshots.clone();
             }
             (None, None) => {}
@@ -1205,6 +1108,7 @@ mod tests {
     use super::*;
     use crate::runtime_config::{ColumnRow, GlobalRow, NamespaceRow, TableRow};
     use foldhash::HashMapExt;
+    use walrus::pg::replication::tls::SslMode;
     // k16 fork: feature tests that share these fixtures (see FORK.md)
     include!("tenant/ext/config/tests.rs");
     include!("standby/ext/config/tests.rs");
@@ -1377,7 +1281,7 @@ mod tests {
         assert_eq!(r.row_budget, 1000);
         assert_eq!(r.byte_budget, 4096);
         assert_eq!(r.flush_timeout, Duration::from_millis(250));
-        assert_eq!(r.conn.compression, CompressionChoice::None);
+        assert_eq!(r.compression, CompressionChoice::None);
         assert_eq!(r.retry_max_attempts, 9);
     }
 
@@ -1423,7 +1327,7 @@ mod tests {
         // Prior (TOML/base) values survive each rejection.
         assert_eq!(r.drop_table_strategy, DropTableStrategy::Retain);
         assert_eq!(r.detach_strategy, DropTableStrategy::Retain);
-        assert_eq!(r.conn.compression, base.conn.compression);
+        assert_eq!(r.compression, base.compression);
         assert_eq!(r.row_budget, base.row_budget);
         assert_eq!(r.byte_budget, base.byte_budget);
         assert_eq!(r.flush_timeout, base.flush_timeout);
@@ -1761,7 +1665,7 @@ mod tests {
             &ColumnRules::default(),
         );
         assert_eq!(rejections, 0);
-        let policy = crate::emit::route::RowPolicy::default();
+        let policy = crate::mapping::RowPolicy::default();
         // No mapping, no descriptor, no CREATE yet: the shape is still known
         let sys = policy
             .for_rel(Some(&r), &RelName::new("app", "events_2026"))
@@ -1886,8 +1790,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new(namespace, name),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: vec![RelAttr {
@@ -1900,9 +1804,10 @@ mod tests {
                 type_name: "int4".into(),
                 type_byval: true,
                 type_len: 4,
-                type_align: 'i',
-                type_storage: 'p',
+                type_align: b'i',
+                type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             }],
         }
     }
@@ -2002,7 +1907,7 @@ mod tests {
 
     fn partition_desc(namespace: &str, name: &str) -> RelDescriptor {
         let mut root = rel_desc(namespace, "m");
-        root.kind = 'p';
+        root.kind = b'p';
         let mut leaf = rel_desc(namespace, name);
         leaf.oid = 30001;
         leaf.rfn.rel_node = 30001;
@@ -2044,7 +1949,7 @@ mod tests {
                 .get(&p.rel_name)
                 .expect("mapping survives retain");
             assert_ne!(m.target.database, "wide", "glob target skipped");
-            let policy = crate::emit::route::RowPolicy::default();
+            let policy = crate::mapping::RowPolicy::default();
             assert_eq!(
                 policy.for_rel(Some(&snap), &p.rel_name).system.lsn,
                 "_lsn",
@@ -2285,9 +2190,10 @@ mod tests {
             type_name: "text".into(),
             type_byval: false,
             type_len: -1,
-            type_align: 'i',
-            type_storage: 'x',
+            type_align: b'i',
+            type_storage: b'x',
             missing_default: None,
+            domain_elem: None,
         });
         let diff = SchemaDiff {
             added_columns: vec![desc.attributes[1].clone()],

@@ -12,13 +12,13 @@
 //! are NOT on disk: is_cidr comes from the column type OID (INETOID vs
 //! CIDROID), addr count is implied by family.
 
-use super::CodecError;
+use super::error::CodecError;
 use crate::ascii_buf::AsciiBuf;
 
 pub const PGSQL_AF_INET: u8 = 2;
 pub const PGSQL_AF_INET6: u8 = 3;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InetValue {
     pub family: u8,
     pub bits: u8,

@@ -19,7 +19,7 @@ async fn snowflake_rename_moves_mapping_and_suppresses_old_name_on_republish() {
     let new = RelName::new("public", "after");
     resolver
         .register_derived_mapping(
-            &crate::schema::int4_rel(16400, "before", 'r', &[(1, "id")]),
+            &crate::schema::int4_rel(16400, "before", b'r', &[(1, "id")]),
             TableMapping {
                 tees: Vec::new(),
                 target: TableTarget::new("default", "before"),

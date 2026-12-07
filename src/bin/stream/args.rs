@@ -3,12 +3,12 @@
 
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::Parser;
-use walshadow::ch_emitter::{BootstrapMode, EmitterConfig};
 use walshadow::config::cli_over_toml;
+use walshadow::emitter_config::{BootstrapMode, EmitterConfig};
 use walshadow::mapping::DropTableStrategy;
 use walshadow::retention::DEFAULT_RETENTION_BYTES;
 use walshadow::schema::RelName;
@@ -406,6 +406,11 @@ pub(crate) struct Args {
     /// config, starts and supervises postmaster, then stops it on exit
     #[arg(long)]
     pub(crate) bootstrap_shadow_data_dir: PathBuf,
+    /// Load shadow PostgreSQL settings from `*.conf` files.
+    /// Required walshadow settings take precedence.
+    /// Use a separate directory from `--bootstrap-shadow-data-dir`
+    #[arg(long, value_parser = absolute_path)]
+    pub(crate) shadow_conf_dir: Option<PathBuf>,
     /// Object-store backup name. `LATEST` resolves to newest sentinel;
     /// otherwise the literal `base_TTTTTTTTLLLLLLLLSSSSSSSS` form. Unset
     /// falls through to `[bootstrap] backup_name`, then to `LATEST`.
@@ -443,6 +448,11 @@ pub(crate) struct Args {
     pub(crate) bootstrap_wal_from_archive: bool,
 }
 
+/// PostgreSQL resolves relative `include_dir` paths from the including file's directory
+fn absolute_path(s: &str) -> std::io::Result<PathBuf> {
+    std::path::absolute(s)
+}
+
 impl Args {
     pub(crate) fn bridge_socket_path(&self) -> PathBuf {
         self.bridge_socket
@@ -473,7 +483,7 @@ pub(crate) fn cli_base(args: &Args) -> toml::Table {
     s.insert("sslmode".into(), args.sslmode.clone().into());
     let mut root = toml::Table::new();
     root.insert("source".into(), toml::Value::Table(s));
-    walshadow::ch_emitter::merge_tables(&mut root, args.url_base.clone());
+    walshadow::emitter_config::merge_tables(&mut root, args.url_base.clone());
     root
 }
 
@@ -554,8 +564,20 @@ pub(crate) fn validate_scratch_dir(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Startup clears scratch, which would erase a local TOAST store inside it
+fn validate_toast_dir(local_dir: &Path, args: &Args) -> Result<()> {
+    let scratch = std::path::absolute(args.scratch_dir())?;
+    anyhow::ensure!(
+        !std::path::absolute(local_dir)?.starts_with(&scratch),
+        "[toast] local_dir {} is inside --scratch-dir {}",
+        local_dir.display(),
+        scratch.display(),
+    );
+    Ok(())
+}
+
 /// CLI layer over a parsed `[ch]` config, applied to every database's copy
-pub(crate) fn finish_ch_config(mut cfg: EmitterConfig, args: &Args) -> EmitterConfig {
+pub(crate) fn finish_ch_config(mut cfg: EmitterConfig, args: &Args) -> Result<EmitterConfig> {
     if let Some(ms) = args.ch_flush_timeout_ms {
         cfg.flush_timeout = std::time::Duration::from_millis(ms);
     }
@@ -573,7 +595,12 @@ pub(crate) fn finish_ch_config(mut cfg: EmitterConfig, args: &Args) -> EmitterCo
         args.inserter_pool_size,
         cfg.inserter_pool_size,
     );
-    cfg
+    let toast_dir = cfg
+        .toast
+        .local_dir
+        .get_or_insert_with(|| args.spill_dir.join("toast"));
+    validate_toast_dir(toast_dir, args)?;
+    Ok(cfg)
 }
 
 /// Tenant bridge pool size and reservation, fixed before any owned shadow
@@ -613,11 +640,11 @@ pub(crate) async fn build_emitter_config(
         cfg.row_budget = snowflake.batch_rows;
         cfg.byte_budget = snowflake.batch_bytes;
         cfg.flush_timeout = std::time::Duration::from_millis(snowflake.flush_interval_ms);
-        cfg.snowflake = Some(
+        cfg.snowflake = walshadow::snowflake::slot::RuntimeSlot::of(
             walshadow::snowflake::runtime::SnowflakeRuntime::open(snowflake, sysid, dbname).await?,
         );
     }
-    Ok(Some(finish_ch_config(cfg, args)))
+    Ok(Some(finish_ch_config(cfg, args)?))
 }
 
 #[cfg(test)]
@@ -702,6 +729,18 @@ mod tests {
         ] {
             assert!(
                 validate_scratch_dir(&args_from(&["--scratch-dir", dir])).is_err(),
+                "{dir} must be rejected",
+            );
+        }
+    }
+
+    #[test]
+    fn toast_dir_rejects_scratch() {
+        let args = args_from(&[]);
+        assert!(validate_toast_dir(Path::new("/tmp/spill/toast"), &args).is_ok());
+        for dir in ["/tmp/spill/scratch", "/tmp/spill/scratch/toast"] {
+            assert!(
+                validate_toast_dir(Path::new(dir), &args).is_err(),
                 "{dir} must be rejected",
             );
         }

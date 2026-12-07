@@ -26,7 +26,7 @@ use std::fmt;
 use thiserror::Error;
 use tokio_postgres::Client;
 
-use crate::emit::ch_emitter::EmitterConfig;
+use crate::emitter_config::EmitterConfig;
 use crate::schema::RelName;
 
 /// Catalog accessors assume PG-16 column layouts; PG <16 unsupported.
@@ -248,7 +248,7 @@ pub async fn mapped_relations(
         let (ns, name): (&str, &str) = (&key.namespace, &key.name);
         let row = source_sql
             .query_opt(
-                "SELECT c.relreplident::text, \
+                "SELECT c.relreplident, \
                         EXISTS (SELECT 1 FROM pg_index i \
                                 WHERE i.indrelid = c.oid AND i.indisprimary) \
                  FROM pg_class c \
@@ -258,13 +258,12 @@ pub async fn mapped_relations(
             )
             .await?;
         if let Some(r) = row {
-            let id: String = r.get(0);
+            let ch = crate::pg::char_at(&r, 0);
             let has_pk: bool = r.get(1);
-            let ch = id.chars().next().unwrap_or('?');
             if !replica_identity_has_key(ch, has_pk) {
                 errors.push(PreflightError::BadReplicaIdentity {
                     rel: key.clone(),
-                    got: ch,
+                    got: char::from(ch),
                 });
             }
         } else {
@@ -346,8 +345,8 @@ fn archive_mode_active(mode: &str) -> bool {
 /// Replica identity gives DELETE a row key: `FULL`/`USING INDEX` always carry
 /// one, `DEFAULT` only with a primary key, `NOTHING` never. Cleared non-key
 /// values on the tombstone are fine — the key alone marks the row deleted.
-fn replica_identity_has_key(relreplident: char, has_pk: bool) -> bool {
-    matches!(relreplident, 'f' | 'i') || (relreplident == 'd' && has_pk)
+fn replica_identity_has_key(relreplident: u8, has_pk: bool) -> bool {
+    matches!(relreplident, b'f' | b'i') || (relreplident == b'd' && has_pk)
 }
 
 async fn scalar_text(client: &Client, sql: &str) -> Result<String, tokio_postgres::Error> {
@@ -389,14 +388,14 @@ mod tests {
     #[test]
     fn replica_identity_key_matrix() {
         // FULL / USING INDEX always carry a key
-        assert!(replica_identity_has_key('f', false));
-        assert!(replica_identity_has_key('i', false));
+        assert!(replica_identity_has_key(b'f', false));
+        assert!(replica_identity_has_key(b'i', false));
         // DEFAULT only with a PK
-        assert!(replica_identity_has_key('d', true));
-        assert!(!replica_identity_has_key('d', false));
+        assert!(replica_identity_has_key(b'd', true));
+        assert!(!replica_identity_has_key(b'd', false));
         // NOTHING never; unknown char never
-        assert!(!replica_identity_has_key('n', true));
-        assert!(!replica_identity_has_key('?', true));
+        assert!(!replica_identity_has_key(b'n', true));
+        assert!(!replica_identity_has_key(b'?', true));
     }
 
     #[test]

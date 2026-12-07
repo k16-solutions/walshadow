@@ -12,25 +12,54 @@
 //!
 //! A batch with no oracle column crosses unchanged, without touching the
 //! bridge.
+//!
+//! ## Output pool
+//!
+//! Each tail owns one pool, separate from the global admission pool its
+//! batches already hold. Batcher admits slab bytes per batch; permit rides
+//! batch through sealing until insert ack. Resolvers draw seal workspace
+//! from leaf reserve, which queued batches never hold, so sealing finishes
+//! however full the queue is. Order per block: take workspace, resolve,
+//! seal, drop slabs and workspace. Output past admitted slab bytes, such as
+//! frame overhead on incompressible data, settles as unmetered overshoot
+//! instead of waiting. Blocks whose workspace exceeds reserve seal one at a
+//! time. Inserters take nothing from pool, so acks always release it
 
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use backon::Retryable;
-use clickhouse_c::Allocator;
+use clickhouse_c::{Allocator, BlockBuilder, TypeAst};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::ch::EmitterError;
+use crate::budget::MemoryBudget;
+use crate::ch::{CompressionChoice, EmitterError};
 use crate::config::ResolvedConfig;
-use crate::emit::ch_emitter::{ColumnBuf, EmitterStats, RetryConfig, literal_column};
-use crate::emit::pipeline::Fatal;
-use crate::emit::pipeline::batcher::InsertBatch;
-use crate::ops::oracle::{Oracle, OracleBlock, OracleError, OracleRequestColumn};
+use crate::emit::column::{ColumnBuf, literal_column, with_roots};
+use crate::emit::pipeline::batcher::{BatchMeta, BlockSlabs, InsertBatch, NATIVE_BLOCK_BYTES};
+use crate::emit::pipeline::fatal::Fatal;
+use crate::emit::pipeline::sealed::SealedBlock;
+use crate::emit::stats::EmitterStats;
+use crate::emitter_config::RetryConfig;
+use crate::mimalloc;
+use crate::ops::oracle::{
+    ORACLE_BATCH_SEAL_BYTES, Oracle, OracleBlock, OracleError, OracleRequestColumn,
+};
+use crate::schema::TableKey;
+use foldhash::HashMap;
 
+/// Resolved INSERT: every block serialized and compressed, slabs and
+/// oracle output released
 pub(crate) struct ResolvedBatch {
-    pub batch: InsertBatch,
-    pub resolved: Option<OracleBlock>,
+    pub meta: Arc<BatchMeta>,
+    pub blocks: Vec<SealedBlock>,
+    /// Compression every block was sealed in
+    pub compression: CompressionChoice,
+    pub n_rows: usize,
+    pub per_seq: Vec<(u64, u64)>,
+    _encoded: crate::budget::MemoryPermit,
 }
 
 /// `None` oracle resolves nothing, which a pipeline with no oracle column
@@ -41,9 +70,48 @@ pub(crate) struct ResolverOptions {
     pub oracle: Option<Arc<Oracle>>,
     /// Boot budget for oracle transport retries, re-read from `config_rx`
     pub retry: RetryConfig,
+    /// Boot compression of prepared blocks, re-read from `config_rx`
+    pub codec: CompressionChoice,
     pub stats: Arc<EmitterStats>,
     pub fatal: Fatal,
     pub config_rx: Option<watch::Receiver<Arc<ResolvedConfig>>>,
+    /// Tail's output pool, see [`output_pool`]
+    pub budget: MemoryBudget,
+}
+
+/// clickhouse-c frame stage plus one compressed frame,
+/// `CHC_COMPRESS_MAX_CHUNK` in `clickhouse-compression.h`
+const SEAL_SCRATCH: usize = 160 << 10;
+
+/// Pool admitting `queued` bytes of batches, plus seal workspace for each
+/// of `resolvers`: largest block's output, and with `oracle` its request
+/// copy and decoded response
+pub(crate) fn output_pool(
+    queued: usize,
+    resolvers: usize,
+    oracle: bool,
+    gauge: Arc<std::sync::atomic::AtomicU64>,
+) -> MemoryBudget {
+    let oracle = if oracle {
+        2 * ORACLE_BATCH_SEAL_BYTES
+    } else {
+        0
+    };
+    let reserve = resolvers.max(1) * (SEAL_SCRATCH + NATIVE_BLOCK_BYTES + oracle);
+    MemoryBudget::gauged(queued.max(1) + reserve, reserve, gauge)
+}
+
+/// Bytes sealing `block` holds beside its slabs: compressed output before
+/// slabs drop, frame scratch, oracle request and response
+fn workspace_bytes(block: &BlockSlabs) -> usize {
+    let slabs: usize = block.buffers.iter().map(ColumnBuf::allocated_bytes).sum();
+    let oracle: usize = block
+        .buffers
+        .iter()
+        .filter(|b| matches!(b, ColumnBuf::Oracle(_)))
+        .map(ColumnBuf::allocated_bytes)
+        .sum();
+    slabs + slabs / 128 + SEAL_SCRATCH + 2 * oracle
 }
 
 /// Spawn `n` resolvers over the shared batch queue. Drops the sender it was
@@ -59,48 +127,181 @@ pub(crate) fn spawn_pool(
         .collect()
 }
 
+/// Per-task resolver state: parsed column types and compression codec
+pub(crate) struct Sealer {
+    alloc: Allocator,
+    compression: CompressionChoice,
+    codec: Option<std::pin::Pin<Box<clickhouse_c::Codec>>>,
+    /// Parsed column types per table, refreshed when a batch's
+    /// `schema_epoch` changes. `TypeAst` is `Send` but not `Sync`, so each
+    /// task parses its own
+    asts: HashMap<TableKey, (u64, Vec<TypeAst>)>,
+}
+
+impl Sealer {
+    pub(crate) fn new(compression: CompressionChoice) -> Result<Self, EmitterError> {
+        Ok(Self {
+            alloc: Allocator::global(&mimalloc::MiMalloc),
+            compression,
+            codec: compression.build_codec()?,
+            asts: HashMap::default(),
+        })
+    }
+
+    /// Config resolution rejects a codec this build cannot construct
+    fn set_compression(&mut self, compression: CompressionChoice) {
+        if compression != self.compression {
+            self.codec = compression.build_codec().expect("config validated codec");
+            self.compression = compression;
+        }
+    }
+
+    /// Serialize and compress one block over its slabs and oracle answer
+    pub(crate) fn seal(
+        &mut self,
+        meta: &BatchMeta,
+        block: &BlockSlabs,
+        resolved: Option<&OracleBlock>,
+    ) -> Result<SealedBlock, EmitterError> {
+        let asts = match self.asts.entry(meta.table_key.clone()) {
+            Entry::Occupied(e) if e.get().0 == meta.schema_epoch => e.into_mut(),
+            e => {
+                let parsed = meta
+                    .columns
+                    .iter()
+                    .map(|c| TypeAst::parse(&c.type_repr, self.alloc))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let fresh = (meta.schema_epoch, parsed);
+                match e {
+                    Entry::Occupied(mut e) => {
+                        e.insert(fresh);
+                        e.into_mut()
+                    }
+                    Entry::Vacant(e) => e.insert(fresh),
+                }
+            }
+        };
+        let (alloc, compression) = (self.alloc, self.compression);
+        let codec = self.codec.as_ref().map(|c| c.as_ref());
+        with_roots(&block.buffers, block.n_rows, |roots| {
+            let mut bb = BlockBuilder::new();
+            for (i, col) in meta.columns.iter().enumerate() {
+                match roots[i] {
+                    Some(node) => bb.append(&col.name, asts.1[i].view(), node)?,
+                    None => {
+                        let decoded =
+                            resolved.and_then(|r| r.column(i as u32)).ok_or_else(|| {
+                                EmitterError::Type(format!(
+                                    "oracle answered no column for {}",
+                                    col.name
+                                ))
+                            })?;
+                        bb.append_column(&col.name, asts.1[i].view(), decoded)?;
+                    }
+                }
+            }
+            SealedBlock::seal(&bb, compression, codec, alloc)
+        })
+    }
+}
+
 async fn run(
     rx: async_channel::Receiver<InsertBatch>,
     tx: async_channel::Sender<ResolvedBatch>,
     opts: ResolverOptions,
 ) {
-    let ResolverOptions {
-        oracle,
-        mut retry,
-        stats,
-        fatal,
-        config_rx,
-    } = opts;
-    let alloc = Allocator::global(&mimalloc::MiMalloc);
-    while let Ok(mut batch) = rx.recv().await {
-        if let Some(rx) = config_rx.as_ref() {
-            retry.max_attempts = rx.borrow().retry_max_attempts;
-        }
-        resolve_local_columns(&mut batch, &stats);
-        let started = std::time::Instant::now();
-        let resolved = match resolve_oracle_with_retry(&oracle, alloc, &batch, &retry, &stats).await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                // Seq stays unacknowledged, so a restart replays it
-                fatal.set(format!("oracle resolve: {e}"));
-                return;
-            }
-        };
-        stats
-            .oracle_resolve_nanos
-            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        if tx.send(ResolvedBatch { batch, resolved }).await.is_err() {
-            return;
-        }
+    let fatal = opts.fatal.clone();
+    if let Err(e) = resolve_batches(rx, tx, opts).await {
+        fatal.set(e);
     }
 }
 
-fn resolve_local_columns(batch: &mut InsertBatch, stats: &EmitterStats) {
+/// Resolve and seal until either channel closes; Err is fatal. A failed
+/// seq stays unacknowledged, so a restart replays it
+async fn resolve_batches(
+    rx: async_channel::Receiver<InsertBatch>,
+    tx: async_channel::Sender<ResolvedBatch>,
+    opts: ResolverOptions,
+) -> Result<(), String> {
+    let ResolverOptions {
+        oracle,
+        mut retry,
+        codec,
+        stats,
+        config_rx,
+        budget,
+        ..
+    } = opts;
+    let alloc = Allocator::global(&mimalloc::MiMalloc);
+    let mut sealer = Sealer::new(codec).map_err(|e| format!("seal codec: {e}"))?;
+    while let Ok(batch) = rx.recv().await {
+        if let Some(rx) = config_rx.as_ref() {
+            let rc = rx.borrow().clone();
+            retry.max_attempts = rc.retry_max_attempts;
+            sealer.set_compression(rc.compression);
+        }
+        let InsertBatch {
+            meta,
+            blocks,
+            n_rows,
+            per_seq,
+            mut encoded,
+        } = batch;
+        let mut sealed = Vec::with_capacity(blocks.len());
+        for mut block in blocks {
+            resolve_local_columns(&mut block, &stats);
+            let _workspace = budget.acquire(workspace_bytes(&block)).await;
+            let started = std::time::Instant::now();
+            let resolved = resolve_oracle_with_retry(&oracle, alloc, &meta, &block, &retry, &stats)
+                .await
+                .map_err(|e| format!("oracle resolve: {e}"))?;
+            stats
+                .oracle_resolve_nanos
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            // Blocking pool: compression holds a thread for the whole block
+            let at = meta.clone();
+            let (back, b) = tokio::task::spawn_blocking(move || {
+                let b = sealer.seal(&at, &block, resolved.as_ref());
+                (sealer, b)
+            })
+            .await
+            .expect("seal does not panic");
+            sealer = back;
+            let b = b.map_err(|e| format!("seal block: {e}"))?;
+            stats
+                .resident_raw_bytes
+                .fetch_add(b.raw_len() as u64, Ordering::Relaxed);
+            stats
+                .resident_stored_bytes
+                .fetch_add(b.allocated_bytes() as u64, Ordering::Relaxed);
+            sealed.push(b);
+            stats
+                .resident_seal_nanos
+                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        // Slabs and oracle output already dropped
+        encoded.settle(sealed.iter().map(|b| b.allocated_bytes() as u64).sum());
+        let ready = ResolvedBatch {
+            meta,
+            blocks: sealed,
+            compression: sealer.compression,
+            n_rows,
+            per_seq,
+            _encoded: encoded,
+        };
+        if tx.send(ready).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_local_columns(block: &mut BlockSlabs, stats: &EmitterStats) {
     let mut n = 0;
-    for buf in &mut batch.buffers {
+    for buf in &mut block.buffers {
         if let ColumnBuf::Oracle(o) = buf
-            && let Some(local) = literal_column(o, batch.n_rows)
+            && let Some(local) = literal_column(o, block.n_rows)
         {
             *buf = local;
             n += 1;
@@ -115,11 +316,12 @@ fn resolve_local_columns(batch: &mut InsertBatch, stats: &EmitterStats) {
 async fn resolve_oracle_with_retry(
     oracle: &Option<Arc<Oracle>>,
     alloc: Allocator,
-    batch: &InsertBatch,
+    meta: &BatchMeta,
+    block: &BlockSlabs,
     retry: &RetryConfig,
     stats: &EmitterStats,
 ) -> Result<Option<OracleBlock>, EmitterError> {
-    (|| resolve_oracle(oracle, alloc, batch))
+    (|| resolve_oracle(oracle, alloc, meta, block))
         .retry(retry.backoff())
         .when(OracleError::retryable)
         .notify(|_, _| {
@@ -132,17 +334,18 @@ async fn resolve_oracle_with_retry(
 async fn resolve_oracle(
     oracle: &Option<Arc<Oracle>>,
     alloc: Allocator,
-    batch: &InsertBatch,
+    meta: &BatchMeta,
+    block: &BlockSlabs,
 ) -> Result<Option<OracleBlock>, OracleError> {
-    let columns: Vec<OracleRequestColumn<'_>> = batch
+    let columns: Vec<OracleRequestColumn<'_>> = block
         .buffers
         .iter()
         .enumerate()
         .filter_map(|(i, buf)| match buf {
             ColumnBuf::Oracle(o) => Some(OracleRequestColumn {
                 ordinal: i as u32,
-                name: &batch.meta.columns[i].name,
-                target_type: &batch.meta.columns[i].type_repr,
+                name: &meta.columns[i].name,
+                target_type: &meta.columns[i].type_repr,
                 buf: o,
             }),
             _ => None,
@@ -154,11 +357,11 @@ async fn resolve_oracle(
     let oracle = oracle.as_ref().ok_or_else(|| {
         OracleError::Absent(format!(
             "{} needs the shadow oracle, which this pipeline has none of",
-            batch.meta.table_key
+            meta.table_key
         ))
     })?;
     oracle
-        .encode_batch(batch.meta.table_key.db_oid, &columns, batch.n_rows, alloc)
+        .encode_batch(meta.table_key.db_oid, &columns, block.n_rows, alloc)
         .await
         .map(Some)
 }
@@ -166,13 +369,10 @@ async fn resolve_oracle(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::decode::heap_decoder::{
-        ColumnValue, CommittedTuple, DecodedHeap, DecodedTuple, HeapOp,
-    };
-    use crate::emit::ch_emitter::Wire;
-    use crate::emit::pipeline::batcher::{
-        BatcherConfig, BatcherMsg, RoutedRow, RowChunk, RowTable,
-    };
+    use crate::decode::datum::build;
+    use crate::decode::heap_decoder::{CommittedTuple, DecodedHeap, DecodedTuple, HeapOp};
+    use crate::emit::column::Wire;
+    use crate::emit::pipeline::batcher::{BatcherConfig, BatcherMsg, PlacedSegment, RowTable};
     use crate::emit::route::RouteSnapshot;
     use crate::mapping::{ColumnMapping, TableMapping, TableTarget};
     use crate::schema::{RelAttr, RelDescriptor, RelName, ReplIdent};
@@ -184,7 +384,7 @@ pub(crate) mod tests {
     /// the daemon: the shape a PostGIS 2-D point takes
     pub(crate) const GEOM_OID: u32 = 999_999;
 
-    fn wkt_table() -> RowTable {
+    pub(crate) fn wkt_table() -> RowTable {
         let rel = Arc::new(RelDescriptor {
             rfn: RelFileNode {
                 spc_node: 1663,
@@ -195,8 +395,8 @@ pub(crate) mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", "g"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: vec![RelAttr {
@@ -209,9 +409,10 @@ pub(crate) mod tests {
                 type_name: "geometry".into(),
                 type_byval: false,
                 type_len: -1,
-                type_align: 'i',
-                type_storage: 'x',
+                type_align: b'i',
+                type_storage: b'x',
                 missing_default: None,
+                domain_elem: None,
             }],
         });
         let route = RouteSnapshot::freeze(
@@ -231,11 +432,10 @@ pub(crate) mod tests {
         RowTable { rel, route }
     }
 
-    pub(crate) fn wkt_row(seq: u64, text: Option<&str>) -> RoutedRow {
-        RoutedRow {
+    pub(crate) fn wkt_row(seq: u64, point: Option<(f64, f64)>) -> (u64, CommittedTuple) {
+        (
             seq,
-            table: 0,
-            committed: CommittedTuple {
+            CommittedTuple {
                 decoded: DecodedHeap {
                     rfn: RelFileNode {
                         spc_node: 1663,
@@ -246,7 +446,9 @@ pub(crate) mod tests {
                     source_lsn: 0x1000 + seq,
                     op: HeapOp::Insert,
                     new: Some(DecodedTuple {
-                        columns: vec![text.map(|t| ColumnValue::Text(t.into()))],
+                        columns: vec![
+                            point.map(|(x, y)| build::bytes(crate::ops::oracle::point_body(x, y))),
+                        ],
                         partial: false,
                     }),
                     old: None,
@@ -254,14 +456,13 @@ pub(crate) mod tests {
                 commit_ts: 0,
                 commit_lsn: (seq + 1) * 100,
             },
-            value_permit: None,
-        }
+        )
     }
 
     /// One batch of the rows, sealed through the real batcher: `InsertBatch`
     /// is only reachable that way, and its cell tags are what the encoder
     /// chose rather than what a test asserted
-    pub(crate) async fn seal(rows: Vec<RoutedRow>) -> InsertBatch {
+    pub(crate) async fn seal(rows: Vec<(u64, CommittedTuple)>) -> InsertBatch {
         let (msg_tx, msg_rx) = mpsc::channel(64);
         let (batches_tx, batches_rx) = async_channel::bounded(64);
         let fatal = Fatal::new();
@@ -274,18 +475,18 @@ pub(crate) mod tests {
                 inserters: 1,
                 flush_timeout: Duration::from_secs(3600),
             },
-            Allocator::global(&mimalloc::MiMalloc),
+            crate::budget::MemoryBudget::new(1 << 30),
             fatal.clone(),
             Arc::new(EmitterStats::default()),
             None,
         );
-        let chunk = RowChunk {
-            tables: vec![wkt_table()],
-            rows,
-            permit: None,
-        };
+        let RowTable { rel, route } = wkt_table();
+        let segments = rows
+            .into_iter()
+            .map(|(seq, row)| PlacedSegment::of_rows(seq, &rel, &route, &[row]).unwrap())
+            .collect();
         msg_tx
-            .send(BatcherMsg::Rows(chunk))
+            .send(BatcherMsg::Segments(segments))
             .await
             .expect("send rows");
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -307,64 +508,109 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn rendered_cells_against_a_string_target_stay_local() {
         let mut batch = seal(vec![
-            wkt_row(0, Some("POINT(1 2)")),
+            wkt_row(0, Some((1.0, 2.0))),
             wkt_row(0, None),
-            wkt_row(0, Some("")),
-            wkt_row(0, Some("POINT(3 4)")),
+            wkt_row(0, Some((3.0, 4.0))),
         ])
         .await;
         assert!(
-            matches!(batch.buffers[0], ColumnBuf::Oracle(_)),
+            matches!(batch.blocks[0].buffers[0], ColumnBuf::Oracle(_)),
             "premise: an uncovered source type routes to the oracle",
         );
 
         let alloc = Allocator::global(&mimalloc::MiMalloc);
         assert!(matches!(
-            resolve_oracle(&None, alloc, &batch).await,
+            resolve_oracle(&None, alloc, &batch.meta, &batch.blocks[0]).await,
             Err(OracleError::Absent(_)),
         ));
         let stats = EmitterStats::default();
-        resolve_local_columns(&mut batch, &stats);
+        resolve_local_columns(&mut batch.blocks[0], &stats);
         assert_eq!(stats.oracle_local_columns.load(Ordering::Relaxed), 1);
         assert_eq!(
-            batch.buffers[0].wire(),
+            batch.blocks[0].buffers[0].wire(),
             Wire::NullableString {
-                offsets: &[10, 10, 10, 20],
+                offsets: &[10, 10, 20],
                 data: b"POINT(1 2)POINT(3 4)",
-                null_map: &[0, 1, 0, 0],
+                null_map: &[0, 1, 0],
                 absent: b"",
             }
         );
 
         assert!(
-            resolve_oracle(&None, alloc, &batch)
+            resolve_oracle(&None, alloc, &batch.meta, &batch.blocks[0])
                 .await
                 .expect("no request to make")
                 .is_none(),
         );
-        resolve_local_columns(&mut batch, &stats);
+        resolve_local_columns(&mut batch.blocks[0], &stats);
         assert_eq!(stats.oracle_local_columns.load(Ordering::Relaxed), 1);
+    }
+
+    /// Queued batches holding all admitted bytes leave sealing its
+    /// workspace, so a stalled inserter cannot block its own queue
+    #[tokio::test]
+    async fn sealing_finishes_while_queued_output_fills_admission() {
+        let gauge = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let budget = output_pool(4 << 10, 1, false, gauge.clone());
+        let queued = budget.admit(budget.admission_max()).await;
+        let batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let (batch_tx, batch_rx) = async_channel::bounded(1);
+        let (resolved_tx, resolved_rx) = async_channel::bounded(1);
+        let fatal = Fatal::new();
+        let task = tokio::spawn(run(
+            batch_rx,
+            resolved_tx,
+            ResolverOptions {
+                oracle: None,
+                retry: RetryConfig::default(),
+                codec: CompressionChoice::Lz4,
+                stats: Arc::default(),
+                fatal: fatal.clone(),
+                config_rx: None,
+                budget: budget.clone(),
+            },
+        ));
+        batch_tx.send(batch).await.unwrap();
+        let resolved = tokio::time::timeout(Duration::from_secs(5), resolved_rx.recv())
+            .await
+            .expect("sealed under full admission")
+            .unwrap();
+        assert_eq!(resolved.blocks.len(), 1);
+        assert!(budget.peak_bytes() > queued.bytes(), "workspace taken");
+        assert_eq!(
+            budget.resident_bytes(),
+            queued.bytes(),
+            "workspace returned"
+        );
+        drop(batch_tx);
+        task.await.unwrap();
+        assert!(fatal.message().is_none());
+        drop(queued);
+        assert_eq!(gauge.load(Ordering::Relaxed), 0);
     }
 
     /// A cell PG must convert keeps the whole column in the request, even
     /// when its neighbours are rendered
     #[tokio::test]
     async fn one_unrendered_cell_keeps_the_column_remote() {
-        let mut rows = vec![wkt_row(0, Some("POINT(1 2)"))];
+        let mut rows = vec![wkt_row(0, Some((1.0, 2.0)))];
         let mut raw = wkt_row(0, None);
-        raw.committed.decoded.new.as_mut().unwrap().columns[0] = Some(ColumnValue::Unsupported {
-            type_oid: GEOM_OID,
-            raw: vec![1, 2, 3],
-        });
+        raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes(vec![1, 2, 3]));
         rows.push(raw);
         let mut batch = seal(rows).await;
 
         let stats = EmitterStats::default();
-        resolve_local_columns(&mut batch, &stats);
-        assert!(matches!(batch.buffers[0], ColumnBuf::Oracle(_)));
+        resolve_local_columns(&mut batch.blocks[0], &stats);
+        assert!(matches!(batch.blocks[0].buffers[0], ColumnBuf::Oracle(_)));
         assert_eq!(stats.oracle_local_columns.load(Ordering::Relaxed), 0);
         assert!(matches!(
-            resolve_oracle(&None, Allocator::global(&mimalloc::MiMalloc), &batch).await,
+            resolve_oracle(
+                &None,
+                Allocator::global(&mimalloc::MiMalloc),
+                &batch.meta,
+                &batch.blocks[0],
+            )
+            .await,
             Err(OracleError::Absent(_)),
         ));
     }
@@ -391,9 +637,11 @@ pub(crate) mod tests {
         let opts = ResolverOptions {
             oracle,
             retry,
+            codec: CompressionChoice::None,
             stats,
             fatal: fatal.clone(),
             config_rx: None,
+            budget: MemoryBudget::new(1 << 30),
         };
         let (in_tx, in_rx) = async_channel::bounded(1);
         let (out_tx, out_rx) = async_channel::bounded(1);
@@ -409,14 +657,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn resolver_exits_on_oracle_failure_or_closed_output() {
         let mut raw = wkt_row(0, None);
-        raw.committed.decoded.new.as_mut().unwrap().columns[0] = Some(ColumnValue::Unsupported {
-            type_oid: GEOM_OID,
-            raw: vec![1],
-        });
+        raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes(vec![1]));
         let fatal = run_one(seal(vec![raw]).await, true).await;
         let msg = fatal.message().expect("missing oracle trips fatal");
         assert!(msg.starts_with("oracle resolve: "), "{msg}");
-        let fatal = run_one(seal(vec![wkt_row(0, Some("POINT(1 2)"))]).await, false).await;
+        let fatal = run_one(seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await, false).await;
         assert!(fatal.message().is_none());
     }
 
@@ -433,10 +678,7 @@ pub(crate) mod tests {
         ]);
         let oracle = Arc::new(Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap())));
         let mut raw = wkt_row(0, None);
-        raw.committed.decoded.new.as_mut().unwrap().columns[0] = Some(ColumnValue::Unsupported {
-            type_oid: GEOM_OID,
-            raw: vec![1],
-        });
+        raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes([1]));
         let retry = RetryConfig {
             max_attempts: 1,
             initial_backoff: Duration::from_millis(1),
@@ -454,5 +696,68 @@ pub(crate) mod tests {
         let msg = fatal.message().expect("dead bridge trips fatal");
         assert!(msg.starts_with("oracle resolve: "), "{msg}");
         assert_eq!(stats.retries_attempted.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn short_slab_fails_seal() {
+        let mut sealer = Sealer::new(CompressionChoice::None).unwrap();
+        let mut batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let block = &mut batch.blocks[0];
+        block.buffers[0] = ColumnBuf::NullableFixed {
+            width: 4,
+            null_map: vec![0],
+            inner: Vec::new(),
+        };
+        let leaf = sealer
+            .seal(&batch.meta, block, None)
+            .err()
+            .expect("short nullable slab fails");
+        let mut batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let block = &mut batch.blocks[0];
+        let fixed = block
+            .buffers
+            .iter_mut()
+            .find(|b| matches!(b, ColumnBuf::Fixed { width: 8, .. }))
+            .unwrap();
+        *fixed = ColumnBuf::Fixed {
+            width: 8,
+            bytes: Vec::new(),
+        };
+        let root = sealer
+            .seal(&batch.meta, block, None)
+            .err()
+            .expect("short fixed slab fails");
+        for e in [leaf, root] {
+            assert!(e.to_string().contains("fixed data"), "{e}");
+        }
+    }
+
+    /// Block shape faults fail sealing
+    #[tokio::test]
+    async fn unanswered_oracle_column_and_bad_type_fail_seal() {
+        let mut sealer = Sealer::new(CompressionChoice::None).unwrap();
+        let mut raw = wkt_row(0, None);
+        raw.1.decoded.new.as_mut().unwrap().columns[0] = Some(build::bytes(vec![1]));
+        let batch = seal(vec![raw]).await;
+        let e = sealer
+            .seal(&batch.meta, &batch.blocks[0], None)
+            .err()
+            .expect("unanswered oracle column fails");
+        assert!(e.to_string().contains("oracle answered no column"), "{e}");
+
+        let mut batch = seal(vec![wkt_row(0, Some((1.0, 2.0)))]).await;
+        let mut columns = batch.meta.columns.clone();
+        columns[0].type_repr = "Nope(((".into();
+        batch.meta = Arc::new(BatchMeta {
+            table_key: batch.meta.table_key.clone(),
+            inserts: batch.meta.inserts.clone(),
+            columns,
+            schema_epoch: batch.meta.schema_epoch + 1,
+            rows_inserted: Arc::default(),
+        });
+        assert!(sealer.seal(&batch.meta, &batch.blocks[0], None).is_err());
+        let fatal = run_one(batch, true).await;
+        let msg = fatal.message().expect("bad type trips fatal");
+        assert!(msg.starts_with("seal block: "), "{msg}");
     }
 }

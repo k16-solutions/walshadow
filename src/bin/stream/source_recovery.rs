@@ -8,12 +8,14 @@ use anyhow::{Context, Result};
 use tokio_postgres::types::PgLsn;
 use walrus::pg::replication::conn::PgConfig;
 use walshadow::archive::{Archive, ArchiveFeed};
-use walshadow::config::SourceConn;
+use walshadow::emitter_config::SourceConn;
 use walshadow::manifest;
-use walshadow::pos::{Floor, Monotone, Pos};
+use walshadow::metrics::{ErrorKind, SourceMode};
+use walshadow::pos::{Durable, Floor, Monotone, Pos};
 use walshadow::record::WAL_SEG_SIZE;
 use walshadow::source_feed::SourceFeed;
 use walshadow::timeline::TimelineHistory;
+use walshadow::toastdb::ToastDb;
 use walshadow::transition::{TimelineStats, TransitionError, source_history};
 use walshadow::wal_stream::WalStream;
 
@@ -141,6 +143,7 @@ pub(crate) fn resume_manifest(
     shadow_floor: manifest::ShadowFloor,
     stream_timeline: u32,
     lsn: manifest::LsnSet,
+    horizon_xmin: Option<u64>,
 ) -> manifest::Manifest {
     // A rewind (`--start-lsn`, `--ignore-cursor`) lowers the floor by seeding
     // `resume_floor` at the rewind point, never through these terms
@@ -161,6 +164,7 @@ pub(crate) fn resume_manifest(
     manifest::Manifest {
         version: manifest::MANIFEST_VERSION,
         floor,
+        horizon_xmin,
         source: manifest::SourceIdentity {
             system_id: identity.system_id,
             timeline: floor_timeline,
@@ -171,23 +175,33 @@ pub(crate) fn resume_manifest(
     }
 }
 
-/// Commit a crossing's resume position: the fork segment's start, on the
-/// descendant. Sound only behind the barrier, which proved nothing below the
-/// fork is still in flight — the floor's contract is that a restart from it
-/// loses nothing, not that the natural terms have caught up to it
-/// (architecture/recovery.md).
+pub(crate) async fn persist_resume(
+    spill_dir: &Path,
+    state: &manifest::Manifest,
+    toastdb: Option<&ToastDb>,
+) -> Result<Durable<Floor>> {
+    if let Some(db) = toastdb {
+        db.cover(&state.source, state.floor)
+            .await
+            .context("cover toastdb before publishing the floor")?;
+    }
+    Ok(manifest::write(spill_dir, state).await?)
+}
+
+/// Publish the fork segment on the descendant after the fork barrier clears
 pub(crate) async fn commit_fork_resume(
     spill_dir: &Path,
     identity: &manifest::SourceIdentity,
     resume: walshadow::transition::ForkResume,
     lsn: manifest::LsnSet,
-    resume_floor: &Monotone<Floor>,
-    gc_floors: &[&Monotone<Floor>],
-) -> Result<()> {
+    horizon_xmin: Option<u64>,
+    published_floor: Pos<Floor>,
+    toastdb: Option<&ToastDb>,
+) -> Result<Durable<Floor>> {
     let floor = manifest::FloorInputs {
         resume_safe: lsn.emitter_ack,
         filter_durable: lsn.filter_durable,
-        published: resume_floor.get(),
+        published: published_floor,
         fork: Some(resume.floor()),
         ..manifest::FloorInputs::default()
     }
@@ -195,6 +209,7 @@ pub(crate) async fn commit_fork_resume(
     let committed = manifest::Manifest {
         version: manifest::MANIFEST_VERSION,
         floor,
+        horizon_xmin,
         source: manifest::SourceIdentity {
             system_id: identity.system_id,
             timeline: resume.timeline(),
@@ -207,14 +222,9 @@ pub(crate) async fn commit_fork_resume(
         },
         lsn,
     };
-    let persisted = manifest::write(spill_dir, &committed)
+    let persisted = persist_resume(spill_dir, &committed, toastdb)
         .await
         .context("write resume manifest at the fork")?;
-    // Descendant floor starts new position space
-    resume_floor.rebase(persisted);
-    for gc_floor in gc_floors {
-        gc_floor.rebase(persisted);
-    }
     tracing::info!(
         target: "walshadow",
         timeline = resume.timeline(),
@@ -222,7 +232,7 @@ pub(crate) async fn commit_fork_resume(
         switch_lsn = %resume.switch_lsn(),
         "committed the fork resume position",
     );
-    Ok(())
+    Ok(persisted)
 }
 
 /// Dial `[source]` until it answers, re-resolving the endpoint between
@@ -273,7 +283,7 @@ pub(crate) async fn connect_source_waiting(
         let Some(path) = args.ch_config.as_deref() else {
             continue;
         };
-        match walshadow::ch_emitter::load_effective(path, cli_base(args)).await {
+        match walshadow::emitter_config::load_effective(path, cli_base(args)).await {
             Ok(table) => match SourceConn::from_table(&table).map(|mut next| {
                 // Preserve CLI slot override across reloads
                 if args.slot.is_some() {
@@ -451,9 +461,70 @@ pub(crate) enum SourcePath {
 }
 
 impl SourcePath {
+    pub(crate) fn mode(&self, paused: bool, crossing_pending: bool) -> SourceMode {
+        match self {
+            Self::Redial => SourceMode::Reconnecting,
+            _ if paused => SourceMode::Paused,
+            Self::Archive(_) => SourceMode::Archive,
+            Self::AtSwitchpoint => SourceMode::Crossing,
+            Self::Live if crossing_pending => SourceMode::Crossing,
+            Self::Live => SourceMode::Streaming,
+        }
+    }
+
     pub(crate) fn archive(&mut self) -> Option<&mut ArchiveFeed> {
         let Self::Archive(a) = self else { return None };
         Some(a)
+    }
+}
+
+pub(crate) fn stream_error_kind(err: Option<&anyhow::Error>) -> ErrorKind {
+    match err {
+        Some(e) if walshadow::source_feed::is_wal_segment_removed(e) => ErrorKind::SourceWalRemoved,
+        Some(e) if is_disconnect(e) => ErrorKind::SourceDisconnect,
+        Some(_) => ErrorKind::SourceOther,
+        None => ErrorKind::SourceWalsenderExit,
+    }
+}
+
+fn is_disconnect(err: &anyhow::Error) -> bool {
+    err.chain().any(|c| {
+        c.is::<std::io::Error>() || {
+            let text = c.to_string();
+            text.contains("connection closed unexpectedly") || text.contains("receive timeout")
+        }
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct SourceModeStats {
+    mode: SourceMode,
+    pub(crate) errors: [u64; ErrorKind::COUNT],
+    removal_noted: bool,
+}
+
+impl SourceModeStats {
+    pub(crate) fn observe(&mut self, mode: SourceMode) {
+        self.mode = mode;
+    }
+
+    pub(crate) fn note_stream_error(&mut self, kind: ErrorKind) {
+        self.removal_noted |= kind == ErrorKind::SourceWalRemoved;
+        self.errors[kind.index()] += 1;
+    }
+
+    pub(crate) fn note_redial(&mut self, wal_removed: bool) {
+        if wal_removed && !self.removal_noted {
+            self.note_stream_error(ErrorKind::SourceWalRemoved);
+        }
+    }
+
+    pub(crate) fn reconnected(&mut self) {
+        self.removal_noted = false;
+    }
+
+    pub(crate) fn gauge(&self) -> [u64; SourceMode::COUNT] {
+        self.mode.one_hot()
     }
 }
 
@@ -500,6 +571,7 @@ pub(crate) struct SourceRecovery<'a> {
     pub(crate) floor: &'a Monotone<Floor>,
     pub(crate) prefetch: usize,
     pub(crate) backoff: ReconnectBackoff,
+    pub(crate) mode_stats: SourceModeStats,
 }
 
 impl SourceRecovery<'_> {
@@ -542,6 +614,7 @@ impl SourceRecovery<'_> {
                 Ok((fresh, point)) => {
                     *feed = fresh;
                     self.backoff.reset();
+                    self.mode_stats.reconnected();
                     tracing::info!(
                         target: "walshadow",
                         endpoint = source.endpoint(),
@@ -554,7 +627,11 @@ impl SourceRecovery<'_> {
                         ResumePoint::AtSwitchpoint => SourcePath::AtSwitchpoint,
                     });
                 }
-                Err(e) => e,
+                Err(e) => {
+                    let removed = walshadow::source_feed::is_wal_segment_removed(&e);
+                    self.mode_stats.note_redial(removed);
+                    e
+                }
             },
         };
         if let Some(refused) = error.downcast_ref::<TransitionError>() {
@@ -653,6 +730,7 @@ mod tests {
             floor,
             prefetch: 1,
             backoff: ReconnectBackoff::default(),
+            mode_stats: SourceModeStats::default(),
         }
     }
 
@@ -796,6 +874,69 @@ mod tests {
             .unwrap();
         assert!(matches!(path, SourcePath::Redial));
         assert!(!recovery.backoff.due());
+    }
+
+    #[test]
+    fn mode_precedence_and_error_classes() {
+        let mut stats = SourceModeStats::default();
+        assert_eq!(stats.gauge(), SourceMode::Streaming.one_hot());
+        stats.observe(SourceMode::Streaming);
+        stats.observe(SourceMode::Archive);
+        stats.observe(SourceMode::Archive);
+        stats.observe(SourceMode::Reconnecting);
+        stats.observe(SourceMode::Streaming);
+        assert_eq!(stats.gauge(), SourceMode::Streaming.one_hot());
+        assert_eq!(
+            SourceMode::Archive.one_hot()[SourceMode::Archive.index()],
+            1
+        );
+        assert_eq!(SourceMode::Archive.label(), "archive");
+        stats.observe(SourceMode::Paused);
+        assert_eq!(stats.gauge(), SourceMode::Paused.one_hot());
+        assert_eq!(
+            stream_error_kind(Some(&removed_wal())),
+            ErrorKind::SourceWalRemoved
+        );
+        let io: anyhow::Error = std::io::Error::from(std::io::ErrorKind::ConnectionReset).into();
+        assert_eq!(stream_error_kind(Some(&io)), ErrorKind::SourceDisconnect);
+        assert_eq!(stream_error_kind(None), ErrorKind::SourceWalsenderExit);
+        assert_eq!(
+            stream_error_kind(Some(&anyhow::anyhow!("boom"))),
+            ErrorKind::SourceOther
+        );
+        assert_eq!(ErrorKind::SourceOther.pair(), ["source", "other"]);
+        let removed = ErrorKind::SourceWalRemoved.index();
+        let mut outage = SourceModeStats::default();
+        outage.note_redial(false);
+        assert_eq!(outage.errors[removed], 0);
+        outage.note_redial(true);
+        outage.note_redial(true);
+        assert_eq!(outage.errors[removed], 1);
+        outage.reconnected();
+        outage.note_stream_error(ErrorKind::SourceWalRemoved);
+        outage.note_redial(true);
+        assert_eq!(outage.errors[removed], 2);
+        assert_eq!(
+            SourcePath::Redial.mode(true, true),
+            SourceMode::Reconnecting
+        );
+        assert_eq!(SourcePath::Live.mode(true, true), SourceMode::Paused);
+        assert_eq!(SourcePath::Live.mode(false, true), SourceMode::Crossing);
+        assert_eq!(
+            SourcePath::AtSwitchpoint.mode(false, false),
+            SourceMode::Crossing
+        );
+        assert_eq!(
+            SourcePath::AtSwitchpoint.mode(true, false),
+            SourceMode::Paused
+        );
+        for text in [
+            "postgres connection closed unexpectedly",
+            "source replication receive timeout",
+        ] {
+            let err = anyhow::anyhow!(text).context("next event");
+            assert_eq!(stream_error_kind(Some(&err)), ErrorKind::SourceDisconnect);
+        }
     }
 
     /// Two standbys of one primary, promoted independently, are both timeline 2

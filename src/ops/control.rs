@@ -17,8 +17,7 @@ use toml::{Table, Value};
 
 use walrus::pg::backup::format_pg_lsn;
 
-use crate::config::SourceConn;
-use crate::emit::ch_emitter::{InstanceConfig, instance_database};
+use crate::emitter_config::{InstanceConfig, SourceConn, instance_database};
 use crate::introspect;
 use crate::metrics::MetricsRegistry;
 use crate::schema::RelName;
@@ -41,7 +40,7 @@ pub struct SharedCtx {
     pub fragment: Fragment,
     /// CLI-arg `[source]` / `[ch]` defaults; the config file overrides them,
     /// matching the daemon's connection resolution
-    /// (see `ch_emitter::load_effective`).
+    /// (see `emitter_config::load_effective`).
     pub cli_base: Table,
     pub metrics: MetricsRegistry,
     pub reloader: Arc<Reloader>,
@@ -190,11 +189,11 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx, actor: &crate::ops::audit::Actor)
         "tables" => tables_list(ctx, &req).await,
         "schemas" => schemas_list(ctx, &req).await,
         "columns" => columns_list(ctx, &req).await,
-        "tenants" => crate::tenant::ctl::list(ctx).await,
-        "tenant-show" => crate::tenant::ctl::show(ctx, &req.config).await,
-        "tenant-put" => crate::tenant::ctl::put(ctx, &req.config, actor).await,
-        "tenant-remove" => crate::tenant::ctl::remove(ctx, &req.config, actor).await,
-        "tenant-state" => crate::tenant::ctl::set_state(ctx, &req.config, actor).await,
+        "tenants" => ctx.tenants().await,
+        "tenant-show" => ctx.tenant_show(&req.config).await,
+        "tenant-put" => ctx.tenant_put(&req.config, actor).await,
+        "tenant-remove" => ctx.tenant_remove(&req.config, actor).await,
+        "tenant-state" => ctx.tenant_state(&req.config, actor).await,
         other => Err(anyhow::anyhow!("unknown command {other}")),
     };
     res.unwrap_or_else(|e| err(format!("{e:#}")))
@@ -213,7 +212,7 @@ async fn apply(
     }
     let config = req.config.clone();
     let unfollowed = apply_fragment(ctx, actor, "config.apply", None, move |root| {
-        crate::ch_emitter::merge_tables(root, config);
+        crate::emitter_config::merge_tables(root, config);
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -363,14 +362,14 @@ fn apply_mask(root: &mut Table, mask: &Table) {
 /// Matches startup validation so accepted fragments remain restart-safe
 pub(crate) async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
     let mut merged = ctx.cli_base.clone();
-    crate::ch_emitter::merge_tables(
+    crate::emitter_config::merge_tables(
         &mut merged,
-        crate::ch_emitter::load_merged_with(&ctx.ch_config, Some((frag, root))).await?,
+        crate::emitter_config::load_merged_with(&ctx.ch_config, Some((frag, root))).await?,
     );
-    crate::ch_emitter::EmitterConfig::from_table(&merged)
+    crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    crate::tenant::ctl::validate(&merged)
+    crate::tenant::check::validate(&merged)
 }
 
 /// A request naming `tenant = "<id>"` reads through that tenant's view:
@@ -413,7 +412,7 @@ pub fn fragment_path(ch_config: &Path, name: &str) -> Result<Fragment> {
 }
 
 async fn get_config(ctx: &SharedCtx) -> Result<Table> {
-    Ok(crate::ch_emitter::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
+    Ok(crate::emitter_config::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
 }
 
 /// `ctl --tenant <id> tables`, as a table
@@ -462,7 +461,7 @@ async fn tables_list<'a>(ctx: &SharedCtx, req: &Request<'a>) -> Result<String> {
             row.insert("selected".into(), selected.contains(&key).into());
             row.insert(
                 "replica_identity".into(),
-                Value::String(t.replica_identity.to_string()),
+                Value::String(char::from(t.replica_identity).into()),
             );
             row.insert("has_row_key".into(), t.has_row_key().into());
             row.insert("namespace".into(), key.0.into());
@@ -547,7 +546,7 @@ fn selected_tables(root: &Table, db: &str) -> Vec<(String, String)> {
 }
 
 fn replicated_entries<'t>(root: &'t Table, db: &str) -> Vec<(&'t str, &'t str, &'t Table)> {
-    let mut out = crate::ch_emitter::table_entries_for(root, db);
+    let mut out = crate::emitter_config::table_entries_for(root, db);
     out.retain(|(.., block)| block.get("replicate").and_then(Value::as_bool) != Some(false));
     out
 }
@@ -892,7 +891,6 @@ async fn save(frag: &Fragment, root: &Table) -> Result<()> {
     .with_context(|| format!("write {}", frag.path().display()))
 }
 
-// TODO: use daemon catalog rather than a second connection per request
 /// `dbname` names one of the config's databases; `None` takes `[source] dbname`
 pub(crate) async fn pg_connect(root: &Table, dbname: Option<&str>) -> Result<Client> {
     let conn = SourceConn::from_table(root).map_err(|e| anyhow::anyhow!("[source] {e}"))?;
@@ -1019,7 +1017,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ch-config.toml");
         let doc: Table = "[ch]\nhost = \"ch\"\n".parse().unwrap();
-        let base = crate::ch_emitter::EmitterConfig::from_table(&doc).unwrap();
+        let base = crate::emitter_config::EmitterConfig::from_table(&doc).unwrap();
         let (resolver, _rx) = crate::config::ConfigResolver::new(
             &base,
             crate::config::CliOverrides::default(),
@@ -1188,7 +1186,7 @@ mod tests {
         let live_doc =
             format!("{doc}[table.public.items]\nreplicate = true\ninitial_load = \"copy\"\n");
         let base =
-            crate::ch_emitter::EmitterConfig::from_table(&live_doc.parse().unwrap()).unwrap();
+            crate::emitter_config::EmitterConfig::from_table(&live_doc.parse().unwrap()).unwrap();
         let (resolver, _rx) = crate::config::ConfigResolver::new(
             &base,
             crate::config::CliOverrides::default(),
@@ -1207,8 +1205,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", "events"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: vec![RelAttr {
@@ -1221,9 +1219,10 @@ mod tests {
                 type_name: "int4".into(),
                 type_byval: true,
                 type_len: 4,
-                type_align: 'i',
-                type_storage: 'p',
+                type_align: b'i',
+                type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             }],
         };
         for (namespace, name) in [
@@ -1314,7 +1313,7 @@ mod tests {
         let path = dir.path().join("ch-config.toml");
         tokio::fs::write(&path, DOC).await.unwrap();
         let doc: Table = DOC.parse().unwrap();
-        let base = crate::ch_emitter::EmitterConfig::for_database(&doc, "app").unwrap();
+        let base = crate::emitter_config::EmitterConfig::for_database(&doc, "app").unwrap();
         let (resolver, _rx) = crate::config::ConfigResolver::new(
             &base,
             crate::config::CliOverrides::default(),
@@ -1587,9 +1586,10 @@ mod tests {
             std::fs::read_to_string(confd.join("50-api.toml")).unwrap(),
             "[stream]\npaused = false\n"
         );
-        let merged = crate::ch_emitter::load_merged_with(&dir.path().join("ch-config.toml"), None)
-            .await
-            .unwrap();
+        let merged =
+            crate::emitter_config::load_merged_with(&dir.path().join("ch-config.toml"), None)
+                .await
+                .unwrap();
         assert_eq!(merged["stream"]["paused"].as_bool(), Some(true));
 
         assert!(
@@ -1597,9 +1597,10 @@ mod tests {
                 .await
                 .starts_with("OK")
         );
-        let merged = crate::ch_emitter::load_merged_with(&dir.path().join("ch-config.toml"), None)
-            .await
-            .unwrap();
+        let merged =
+            crate::emitter_config::load_merged_with(&dir.path().join("ch-config.toml"), None)
+                .await
+                .unwrap();
         assert_eq!(merged["stream"]["paused"].as_bool(), Some(false));
     }
 

@@ -17,13 +17,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clickhouse_c::{Allocator, TypeAst};
+use tokio_postgres::types::FromSql;
 use tokio_postgres::{Client, NoTls};
 use walshadow::bridge::{
     AttributeRow, Bridge, BridgeError, Catalog, ClassRow, IndexRow, NamespaceRow,
     PROJECTION_VERSION, PROTO_VERSION,
 };
+use walshadow::datum::{DatumRef, build};
+use walshadow::mimalloc;
 use walshadow::oracle::{Oracle, OracleCell, OracleColumnBuf, OracleRequestColumn};
-use walshadow::pg::socket_conninfo;
+use walshadow::pg::{Xid8, socket_conninfo};
 use walshadow::schema::{NUMERICOID, ReplIdent};
 use walshadow::shadow::{BridgeConf, Shadow, ShadowConfig};
 use walshadow::shadow_catalog::{CatalogError, ParkedAt, ShadowCatalog};
@@ -125,34 +128,23 @@ async fn open_mirror_catalog(sh: &Shadow, sock: &Path) -> (Arc<Bridge>, ShadowCa
     (bridge, cat)
 }
 
-async fn scalar(client: &Client, sql: &str) -> String {
-    client
-        .query_one(sql, &[])
-        .await
-        .expect(sql)
-        .get::<_, String>(0)
+async fn scalar<T: for<'a> FromSql<'a>>(client: &Client, sql: &str) -> T {
+    client.query_one(sql, &[]).await.expect(sql).get(0)
 }
 
 async fn oid_of(client: &Client, relname: &str) -> u32 {
-    scalar(client, &format!("SELECT '{relname}'::regclass::oid::text"))
-        .await
-        .parse()
-        .expect("oid")
+    scalar(client, &format!("SELECT '{relname}'::regclass::oid")).await
 }
 
 async fn oid_of_type(client: &Client, typname: &str) -> u32 {
-    scalar(client, &format!("SELECT '{typname}'::regtype::oid::text"))
-        .await
-        .parse()
-        .expect("type oid")
+    scalar(client, &format!("SELECT '{typname}'::regtype::oid")).await
 }
 
 /// `pg_current_xact_id` is xid8; the wire carries the 32-bit `TransactionId`
 async fn top_xid(client: &Client) -> u32 {
-    scalar(client, "SELECT pg_current_xact_id()::text")
+    scalar::<Xid8>(client, "SELECT pg_current_xact_id()")
         .await
-        .parse::<u64>()
-        .expect("xid8") as u32
+        .0 as u32
 }
 
 /// Uncompressed on-disk varlena body, ie header already stripped
@@ -330,7 +322,7 @@ async fn bridge_native_strings_match_typoutput() {
     assert_eq!(out.len(), cases.len());
 
     for (got, (ty, _, literal)) in out.iter().zip(&cases) {
-        let want = scalar(&sql, &format!("SELECT format('%s', ({literal})::{ty})")).await;
+        let want: String = scalar(&sql, &format!("SELECT format('%s', ({literal})::{ty})")).await;
         assert_eq!(got, &want, "{ty} from {literal} — PG renders {want}");
     }
 
@@ -474,7 +466,7 @@ async fn bridge_scans_uncommitted_ddl() {
     let mut names: Vec<&str> = class.iter().map(|r| r.relname.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["t", "u"], "{class:#?}");
-    assert!(class.iter().all(|r| r.relkind == 'r'));
+    assert!(class.iter().all(|r| r.relkind == b'r'));
 
     let attrs = bridge
         .scan(Catalog::Attribute, xid, &[oid_t])
@@ -505,13 +497,14 @@ async fn bridge_scans_uncommitted_ddl() {
         type_name: "int4".into(),
         type_byval: true,
         type_len: 4,
-        type_align: 'i',
-        type_storage: 'p',
+        type_align: b'i',
+        type_storage: b'p',
         missing_default: Some(walshadow::schema::MissingDefault::Raw(bytes)),
+        domain_elem: None,
     };
     assert_eq!(
-        walshadow::heap_decoder::missing_value_for(&c_attr),
-        walshadow::heap_decoder::ColumnValue::Int4(7)
+        walshadow::heap_decoder::resolve(&c_attr, DatumRef::Missing),
+        Some(build::int4(7))
     );
     assert_eq!(added.atttypid, 23);
     assert!(attrs[0].attmissingval.is_none());
@@ -706,13 +699,13 @@ async fn bridge_reconnects_after_worker_exit() {
     .await
     .expect("contrary defaults");
 
-    let killed = scalar(
+    let killed: i64 = scalar(
         &sql,
-        "SELECT count(pg_terminate_backend(pid))::text \
+        "SELECT count(pg_terminate_backend(pid)) \
          FROM pg_stat_activity WHERE backend_type = 'walshadow bridge'",
     )
     .await;
-    assert_eq!(killed, "1", "bridge worker not running");
+    assert_eq!(killed, 1, "bridge worker not running");
 
     // bgw_restart_time is 5s, so poll rather than assume the next call lands.
     // pg_terminate_backend returns at signal delivery, so a call can still
@@ -733,11 +726,14 @@ async fn bridge_reconnects_after_worker_exit() {
     }
     assert!(bridge.is_up());
     // Postmaster restarted the worker, not the cluster
-    assert_eq!(scalar(&sql, "SELECT 'alive'").await, "alive");
+    assert_eq!(scalar::<String>(&sql, "SELECT 'alive'").await, "alive");
 
     // The defaults did land on fresh connections...
     let fresh = connect_sql(&guard.sh).await;
-    assert_eq!(scalar(&fresh, "SHOW timezone").await, "America/New_York");
+    assert_eq!(
+        scalar::<String>(&fresh, "SHOW timezone").await,
+        "America/New_York"
+    );
     // ...and the worker pinned its canonical output over them
     let interval_90s = {
         let mut b = 90_000_000i64.to_le_bytes().to_vec(); // µs
@@ -796,6 +792,154 @@ async fn bridge_drops_bad_frames_per_connection() {
     assert_eq!(bridge.replay_lsn().await.expect("still serving"), 0);
     use std::sync::atomic::Ordering;
     assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bridge_domains_resolve_across_catalog_paths_and_copy() {
+    if !pg_available() {
+        return;
+    }
+    use walshadow::datum::{Datum, DatumRef};
+    use walshadow::decode::heap_decoder::{missing_defaults_equivalent, resolve};
+    use walshadow::schema::{INT4OID, JSONBOID, TEXTOID, TIMESTAMPOID};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let guard = start_pg(&tmp, ports::PG_SHADOW_PORT);
+    let bridge = Arc::new(dial(&guard.sh).await);
+    let mut cat = open_catalog(&guard.sh, bridge).await;
+    let (_, mut mirror) = open_mirror_catalog(&guard.sh, &tmp.path().join("moving.sock")).await;
+    let setup = connect_sql(&guard.sh).await;
+    setup
+        .batch_execute(
+            "CREATE SCHEMA app;
+         CREATE DOMAIN app.counter AS int;
+         CREATE DOMAIN app.money AS numeric(10,2);
+         CREATE DOMAIN app.cents AS app.money CHECK (VALUE >= 0);
+         CREATE DOMAIN app.moment AS timestamp(3);
+         CREATE DOMAIN app._int4 AS text;
+         CREATE DOMAIN app.document AS jsonb;
+         CREATE DOMAIN app.numbers AS int[];
+         CREATE TABLE app.domains (
+             id app.counter PRIMARY KEY, amount app.cents, at app.moment,
+             label app._int4, doc app.document, nums app.numbers, gone app.counter);
+         INSERT INTO app.domains VALUES
+             (1, 12.34, '2024-01-02 03:04:05.678', 'hello', '{\"k\": 1}', '{1,NULL,3}', 9);
+         ALTER TABLE app.domains DROP COLUMN gone;
+         ALTER TABLE app.domains ADD COLUMN counter app.counter DEFAULT 7;
+         ALTER TABLE app.domains ADD COLUMN counts app.counter[];
+         UPDATE app.domains SET counts = '{4,NULL}';",
+        )
+        .await
+        .unwrap();
+    let oid = oid_of(&setup, "app.domains").await;
+    let (_, committed) = cat.fetch_descriptors_batch(&[oid]).await.unwrap();
+    let (_, stated) = mirror.fetch_descriptors_batch(&[oid]).await.unwrap();
+    let pinned = cat
+        .fetch_overlay_descriptors(&[oid], 0, &ParkedAt::assume_for_test(0))
+        .await
+        .unwrap();
+    assert_eq!(committed, stated);
+    assert_eq!(committed, pinned);
+    let desc = &committed[0];
+    let expected = [
+        (INT4OID, "int4", -1, "Int32"),
+        (
+            NUMERICOID,
+            "numeric",
+            (10 << 16) + 2 + 4,
+            "Nullable(Decimal(10, 2))",
+        ),
+        (
+            TIMESTAMPOID,
+            "timestamp",
+            3,
+            "Nullable(DateTime64(3, 'UTC'))",
+        ),
+        (TEXTOID, "text", -1, "Nullable(String)"),
+        (JSONBOID, "jsonb", -1, "Nullable(String)"),
+        (1007, "_int4", -1, "Array(Nullable(Int32))"),
+    ];
+    for (attr, (oid, name, typmod, ch_type)) in desc.attributes.iter().zip(expected) {
+        assert_eq!(
+            (attr.type_oid, attr.type_name.as_str(), attr.typmod),
+            (oid, name, typmod)
+        );
+        assert_eq!(
+            walshadow::type_bridge::map(attr, attr.attnum == 1).ch_type,
+            ch_type
+        );
+    }
+    assert!(desc.attributes[6].dropped);
+    let counts = &desc.attributes[8];
+    assert_eq!(
+        (counts.type_name.as_str(), counts.typmod),
+        ("_counter", -1),
+        "array of domain keeps its type"
+    );
+    let counter: u32 = setup
+        .query_one("SELECT 'app.counter'::regtype::oid", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        counts.domain_elem,
+        Some(walshadow::schema::DomainElem {
+            oid: counter,
+            base_oid: INT4OID,
+            base_typmod: -1,
+            base_name: "int4".into(),
+        })
+    );
+    assert_eq!(
+        walshadow::type_bridge::map(counts, false).ch_type,
+        "Array(Nullable(Int32))"
+    );
+    let int4 = |v: i32| Some(Datum::fixed(&v.to_le_bytes()));
+    assert_eq!(resolve(&desc.attributes[7], DatumRef::Missing), int4(7));
+    assert_eq!(
+        walshadow::type_bridge::map(&desc.attributes[7], false)
+            .default_sql
+            .as_deref(),
+        Some("7")
+    );
+
+    let types = walshadow::pg::type_rows(&setup.query(walshadow::pg::TYPE_SQL, &[]).await.unwrap());
+    let sql_attrs = setup.query(walshadow::pg::ATTR_SQL, &[&oid]).await.unwrap();
+    for (row, attr) in sql_attrs.iter().zip(&desc.attributes) {
+        let mut sql_attr = walshadow::pg::RawAttr::from_row(row).build(&types).unwrap();
+        assert!(missing_defaults_equivalent(&sql_attr, attr));
+        sql_attr.missing_default = attr.missing_default.clone();
+        assert_eq!(&sql_attr, attr);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    assert_eq!(
+        walshadow::copy_backfill::copy_rows_into(
+            &setup,
+            desc,
+            42,
+            &tx,
+            &walshadow::emit::stats::EmitterStats::default(),
+            walshadow::copy_backfill::BlockRange {
+                start: 0,
+                end: None
+            },
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    let rows = rx.recv().await.unwrap();
+    let values = rows[0].cells(desc).unwrap();
+    assert_eq!(values[0], int4(1));
+    assert!(matches!(&values[1], Some(Datum::Varlena(_))));
+    assert!(matches!(&values[2], Some(Datum::Fixed(_))));
+    assert_eq!(values[3], Some(Datum::Varlena(b"hello".to_vec())));
+    assert_eq!(values[4], Some(Datum::Text(b"{\"k\": 1}".to_vec())));
+    assert!(matches!(&values[5], Some(Datum::Varlena(_))));
+    assert_eq!(values[6], Some(Datum::Null));
+    assert_eq!(values[7], int4(7));
+    assert!(matches!(&values[8], Some(Datum::Send(_))));
 }
 
 /// Three row sources — the mirroring statement, `SCAN` at top xid 0, and
@@ -891,8 +1035,9 @@ async fn bridge_overlay_descriptors_track_open_ddl() {
         "BEGIN;
          ALTER TABLE app.t ADD COLUMN c int DEFAULT 7;
          CREATE SCHEMA fresh;
-         CREATE DOMAIN fresh.cents AS int;
-         CREATE TABLE fresh.u (id int PRIMARY KEY, amount fresh.cents);",
+         CREATE DOMAIN fresh.money AS numeric(10,2);
+         CREATE DOMAIN fresh.cents AS fresh.money;
+         CREATE TABLE fresh.u (id int PRIMARY KEY, amount fresh.cents, amounts fresh.cents[]);",
     )
     .await
     .expect("open ddl");
@@ -912,8 +1057,8 @@ async fn bridge_overlay_descriptors_track_open_ddl() {
     let cols: Vec<&str> = t.attributes.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(cols, ["id", "a", "c"]);
     assert_eq!(
-        walshadow::heap_decoder::missing_value_for(&t.attributes[2]),
-        walshadow::heap_decoder::ColumnValue::Int4(7)
+        walshadow::heap_decoder::resolve(&t.attributes[2], DatumRef::Missing),
+        Some(build::int4(7))
     );
     assert_eq!(t.attributes[2].type_name, "int4");
     // Unchanged by the ALTER, so still the committed values
@@ -923,9 +1068,17 @@ async fn bridge_overlay_descriptors_track_open_ddl() {
 
     assert_eq!(u.rel_name.to_string(), "fresh.u", "in-xact schema name");
     assert_eq!(
-        u.attributes[1].type_name, "cents",
-        "in-xact domain name: {:#?}",
+        u.attributes[1].type_name, "numeric",
+        "in-xact domain base type: {:#?}",
         u.attributes
+    );
+    assert_eq!(u.attributes[1].type_oid, NUMERICOID);
+    assert_eq!(u.attributes[1].typmod, (10 << 16) + 2 + 4);
+    let elem = u.attributes[2].domain_elem.as_ref().unwrap();
+    assert_eq!(
+        (elem.base_oid, elem.base_typmod),
+        (NUMERICOID, (10 << 16) + 2 + 4),
+        "in-xact array of in-xact domain"
     );
     assert_eq!(
         u.replident,
@@ -1038,15 +1191,14 @@ async fn bridge_fetch_toast_refuses_malformed_frames() {
     let mut raw = UnixStream::connect(&path).expect("raw connect");
 
     // `[op][min_replay_lsn:u64][toast_relid:u32][nvalues:u32]`
-    // then `[value_id:u32][expected:u32]` per value
-    let frame = |nvalues: u32, values: &[(u32, u32)]| {
+    // then `[value_id:u32][size:u32][offset:u32][len:u32]` per range
+    let frame = |nvalues: u32, values: &[[u32; 4]]| {
         let mut body = vec![0x05u8];
         body.extend_from_slice(&0u64.to_be_bytes());
         body.extend_from_slice(&1u32.to_be_bytes());
         body.extend_from_slice(&nvalues.to_be_bytes());
-        for (id, expected) in values {
-            body.extend_from_slice(&id.to_be_bytes());
-            body.extend_from_slice(&expected.to_be_bytes());
+        for field in values.iter().flatten() {
+            body.extend_from_slice(&field.to_be_bytes());
         }
         let mut out = (body.len() as u32).to_be_bytes().to_vec();
         out.extend_from_slice(&body);
@@ -1063,9 +1215,15 @@ async fn bridge_fetch_toast_refuses_malformed_frames() {
         // Declared sizes over the response cap are refused before any read
         (
             2,
-            &[(1u32, u32::MAX / 2), (2, u32::MAX / 2)][..],
+            &[
+                [1, u32::MAX / 2, 0, u32::MAX / 2],
+                [2, u32::MAX / 2, 0, u32::MAX / 2],
+            ][..],
             "over the",
         ),
+        (1, &[[1, 8, 4, 5]][..], "bytes 4+5 from a 8 byte value"),
+        (1, &[[1, 8, 9, 0]][..], "bytes 9+0"),
+        (1, &[[1, 8, 3, 0]][..], "bytes 3+0"),
     ] {
         raw.write_all(&frame(nvalues, values)).expect("write");
         let msg = parse_error_frame(&read_frame(&mut raw));
@@ -1194,8 +1352,9 @@ fn spawn_toast_worker(
 #[tokio::test(flavor = "current_thread")]
 async fn shadow_store_read_survives_worker_restart() {
     use std::sync::atomic::{AtomicU64, Ordering};
+    use walshadow::toast::ChunkStore;
+    use walshadow::toast::fetched::FetchedValue;
     use walshadow::toast::shadow_store::ShadowToastStore;
-    use walshadow::toast::{ChunkStore, FetchedValue};
 
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("toast.sock");

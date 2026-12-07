@@ -350,14 +350,14 @@ impl ReloadTx<'_> {
     ) -> Result<Published, PublishError> {
         let reloader = self.reloader;
         let merged = match reloader.config_source() {
-            Some((path, cli_base)) => crate::ch_emitter::load_effective(&path, cli_base)
+            Some((path, cli_base)) => crate::emitter_config::load_effective(&path, cli_base)
                 .await
                 .map_err(|e| PublishError::Invalid(anyhow!("{e}")))?,
             None => Table::new(),
         };
         crate::tenant::reject_database_sections(&merged).map_err(PublishError::Invalid)?;
         let tenants_cfg = if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            crate::tenant::ctl::validate_with(&merged, reloader.spill_dir())
+            crate::tenant::check::validate_with(&merged, reloader.spill_dir())
                 .map_err(PublishError::Invalid)?;
             crate::tenant::TenantsConfig::from_table(&merged).map_err(PublishError::Invalid)?
         } else {
@@ -463,7 +463,7 @@ mod tests {
 
     fn resolver(path: PathBuf, doc: &str, db: &str) -> Arc<ConfigResolver> {
         let doc: Table = doc.parse().unwrap();
-        let base = crate::ch_emitter::EmitterConfig::for_database(&doc, db).unwrap();
+        let base = crate::emitter_config::EmitterConfig::for_database(&doc, db).unwrap();
         ConfigResolver::new(
             &base,
             crate::config::CliOverrides::default(),

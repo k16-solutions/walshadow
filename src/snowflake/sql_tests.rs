@@ -22,8 +22,8 @@ fn merge_keeps_tombstones_and_records_receipt() {
         toast_oid: 0,
         namespace_oid: 1,
         rel_name: RelName::new("public", "t"),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         replident: ReplIdent::Default {
             pk_attnums: Some(vec![1]),
         },
@@ -37,9 +37,10 @@ fn merge_keeps_tombstones_and_records_receipt() {
             type_name: String::new(),
             type_byval: true,
             type_len: 8,
-            type_align: 'd',
-            type_storage: 'p',
+            type_align: b'd',
+            type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }],
     };
     let s = TableSchema::from_descriptor(&d, "D", "T", &[]).unwrap();
@@ -82,8 +83,8 @@ fn copy_modes_have_distinct_error_contracts() {
         toast_oid: 0,
         namespace_oid: 1,
         rel_name: RelName::new("public", "t"),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         replident: ReplIdent::Default {
             pk_attnums: Some(vec![1]),
         },
@@ -97,9 +98,10 @@ fn copy_modes_have_distinct_error_contracts() {
             type_name: String::new(),
             type_byval: true,
             type_len: 8,
-            type_align: 'd',
-            type_storage: 'p',
+            type_align: b'd',
+            type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }],
     };
     let s = TableSchema::from_descriptor(&d, "D", "T", &[]).unwrap();
@@ -129,8 +131,8 @@ fn completeness_compares_typed_rows_without_serializing_object_keys() {
         toast_oid: 0,
         namespace_oid: 1,
         rel_name: RelName::new("public", "t"),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         replident: ReplIdent::Default {
             pk_attnums: Some(vec![1]),
         },
@@ -144,9 +146,10 @@ fn completeness_compares_typed_rows_without_serializing_object_keys() {
             type_name: String::new(),
             type_byval: true,
             type_len: 8,
-            type_align: 'd',
-            type_storage: 'p',
+            type_align: b'd',
+            type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }],
     };
     let schema = TableSchema::from_descriptor(&d, "D", "T", &[]).unwrap();

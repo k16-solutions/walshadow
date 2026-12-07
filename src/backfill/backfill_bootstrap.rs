@@ -14,6 +14,7 @@
 //! 4. source.run(shadow_data_dir, mux) → (StartInfo, EndInfo)
 //!    - During run: catalog files Keep'd onto shadow_data_dir;
 //!      user heap pages decoded → BackfillTuple → mpsc → emitter task
+//!    - After run: tablespace_map retires, tablespaces stay in place
 //! 5. Return EndInfo; daemon writes standby.signal w/
 //!    recovery_target_lsn = end_lsn, starts shadow, waits replay,
 //!    then rebinds WAL pump at end_lsn.
@@ -32,14 +33,13 @@ use tokio::task::JoinHandle;
 use tokio_postgres::Client;
 use walrus::pg::walparser::{Oid, RelFileNode};
 
-use crate::backfill::backup_page_walk::{
-    BOOTSTRAP_TUPLE_CHANNEL_CAP, BackfillTuple, CatalogMap, PageWalkSink, PageWalkStats,
-};
+use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap, PageWalkSink};
 use crate::backfill::backup_sink::{
     CatalogFilenodes, DiskLanderSink, DiskLanderStats, MultiplexSink,
 };
 use crate::backfill::backup_source::{BackupSink, BackupSource, EndInfo, PumpStats, StartInfo};
-use crate::decode::decoder_sink::TupleObserver;
+use crate::backfill::tuple::BackfillTuple;
+use crate::emit::stats::PageWalkStats;
 use crate::schema::{RelAttr, RelDescriptor, RelName, ReplIdent};
 
 /// Live counter handles, readable while the pump runs. The pump publishes
@@ -62,7 +62,7 @@ pub struct BootstrapConfig {
     pub catalog_filenodes: CatalogFilenodes,
     /// Filenodes worth decoding: mapped relations plus their TOAST heaps.
     /// `None` taps every seeded relation
-    pub tap_filenodes: Option<Arc<foldhash::HashSet<(Oid, Oid)>>>,
+    pub tap_filenodes: Option<Arc<foldhash::HashSet<RelFileNode>>>,
     /// Snowflake generation floor sampled before backup and covered by the
     /// concurrent WAL window. Page rows must not outrank window mutations.
     pub snapshot_lsn: Option<u64>,
@@ -80,14 +80,14 @@ impl BootstrapConfig {
         }
     }
 
-    pub fn with_catalog_filenodes(mut self, c: impl IntoIterator<Item = (Oid, Oid)>) -> Self {
+    pub fn with_catalog_filenodes(mut self, c: impl IntoIterator<Item = RelFileNode>) -> Self {
         self.catalog_filenodes = c.into_iter().collect();
         self
     }
 
     /// Decline every filenode outside `set` at `begin`, so unmapped
     /// relations drain off the wire without a page decode
-    pub fn with_tap_filenodes(mut self, set: Arc<foldhash::HashSet<(Oid, Oid)>>) -> Self {
+    pub fn with_tap_filenodes(mut self, set: Arc<foldhash::HashSet<RelFileNode>>) -> Self {
         self.tap_filenodes = Some(set);
         self
     }
@@ -118,19 +118,17 @@ pub fn tap_filenode_set(
     catalog: &CatalogMap,
     routed: impl Fn(&RelDescriptor) -> bool,
     walked: impl Fn(&RelDescriptor) -> bool,
-) -> Option<foldhash::HashSet<(Oid, Oid)>> {
+) -> Option<foldhash::HashSet<RelFileNode>> {
     use foldhash::HashSetExt;
-    let by_oid: foldhash::HashMap<Oid, (Oid, Oid)> = catalog
-        .descriptors()
-        .map(|d| (d.oid, (d.rfn.db_node, d.rfn.rel_node)))
-        .collect();
+    let by_oid: foldhash::HashMap<Oid, RelFileNode> =
+        catalog.descriptors().map(|d| (d.oid, d.rfn)).collect();
     let mut set = foldhash::HashSet::new();
     for d in catalog.descriptors() {
         if !routed(d) {
             continue;
         }
         if walked(d) {
-            set.insert((d.rfn.db_node, d.rfn.rel_node));
+            set.insert(d.rfn);
         }
         if d.toast_oid == 0 {
             continue;
@@ -158,10 +156,9 @@ pub fn tap_filenode_set(
 /// `rx.recv() == None` signals channel close.
 ///
 /// ```ignore
-/// let (rx, pump) = spawn_greenfield_bootstrap(cfg, source, catalog_map, store_toast);
-/// let drained = tokio::spawn(drain_backfill(rx, observer));
+/// let (mut rx, pump) = spawn_greenfield_bootstrap(cfg, source, catalog_map, store_toast);
+/// while let Some(slab) = rx.recv().await { /* consume */ }
 /// let outcome = pump.await?.context("bootstrap pump")?;
-/// let shipped = drained.await?;
 /// ```
 ///
 /// Channel is bounded ([`BOOTSTRAP_TUPLE_CHANNEL_CAP`]): PageWalkSink::chunk
@@ -198,12 +195,9 @@ pub fn spawn_greenfield_bootstrap(
 
         let lander = DiskLanderSink::new(cfg.catalog_filenodes);
         let disk = lander.stats.clone();
-        let overrides = cfg.snapshot_lsn.map(|lsn| {
-            catalog_map
-                .descriptors()
-                .map(|d| ((d.rfn.db_node, d.rfn.rel_node), lsn))
-                .collect()
-        });
+        let overrides = cfg
+            .snapshot_lsn
+            .map(|lsn| catalog_map.descriptors().map(|d| (d.rfn, lsn)).collect());
         let mut page_walk = PageWalkSink::new(catalog_map, tx, store_toast)
             .with_stats(cfg.progress.page_walk.clone());
         if let Some(overrides) = overrides {
@@ -221,6 +215,9 @@ pub fn spawn_greenfield_bootstrap(
             .run(data_dir, sink, cfg.progress.pump.clone())
             .await
             .context("bootstrap: source.run")?;
+        crate::backfill::shadow_tablespaces::retire_map(&cfg.shadow_data_dir)
+            .await
+            .context("bootstrap: retire tablespace_map")?;
 
         // Dropping the last sink Arc closes the channel sender in `out_tx`,
         // so a concurrent drain observes channel-close on next recv
@@ -236,8 +233,8 @@ pub fn spawn_greenfield_bootstrap(
 }
 
 /// Test/fixture wrapper: run pump to completion, collect every
-/// `BackfillTuple` into a `Vec`. Production callers use
-/// [`spawn_greenfield_bootstrap`] + [`drain_backfill`] to bound memory by
+/// `BackfillTuple` into a `Vec`. Production callers drain
+/// [`spawn_greenfield_bootstrap`] concurrently to bound memory by
 /// the emitter's drain rate, not the source's full tuple count
 pub async fn run_greenfield_bootstrap(
     cfg: BootstrapConfig,
@@ -258,54 +255,6 @@ pub async fn run_greenfield_bootstrap(
     Ok((outcome, tuples))
 }
 
-/// Drain backfill tuples into a [`TupleObserver`]. Each `BackfillTuple`
-/// becomes a synthetic
-/// [`CommittedTuple`](crate::decode::heap_decoder::CommittedTuple) with `op = Insert`,
-/// `commit_ts = 0`, `commit_lsn = source_lsn` (BASE_BACKUP `start_lsn`).
-/// Synthesises committed rows from on-disk pages, bypassing the daemon's
-/// xact-buffer + decoder chain.
-///
-/// `PageWalkSink` emits all rows for one rfn contiguously, so drive
-/// `on_xact_end` on every rfn flip: CH Native protocol forbids a new `Query`
-/// while a prior INSERT's data stream is open; without per-table flushes the
-/// second `send_query` races the first INSERT's body bytes and CH silently
-/// drops everything on the connection.
-///
-/// Final `on_xact_end` after channel-close lets the transitional emitter
-/// release CH state before the daemon swaps to the shadow-catalog emitter.
-pub async fn drain_backfill<O: TupleObserver + ?Sized>(
-    mut rx: mpsc::Receiver<Vec<BackfillTuple>>,
-    observer: &mut O,
-) -> Result<u64> {
-    let mut shipped: u64 = 0;
-    let mut last_rfn: Option<RelFileNode> = None;
-    let mut last_lsn: u64 = 0;
-    while let Some(slab) = rx.recv().await {
-        for tuple in slab {
-            if let Some(prev) = last_rfn
-                && prev != tuple.rfn
-            {
-                observer.on_xact_end(last_lsn).await.map_err(|e| {
-                    anyhow::anyhow!("bootstrap drain: emitter rejected mid-table xact end: {e}")
-                })?;
-            }
-            last_rfn = Some(tuple.rfn);
-            last_lsn = tuple.source_lsn;
-            let committed = tuple.into_committed_insert();
-            observer
-                .on_tuple(&committed)
-                .await
-                .context("bootstrap drain: emitter rejected tuple")?;
-            shipped += 1;
-        }
-    }
-    observer
-        .on_xact_end(last_lsn)
-        .await
-        .context("bootstrap drain: emitter rejected xact end")?;
-    Ok(shipped)
-}
-
 /// Build a [`CatalogMap`] by enumerating every source PG user relation
 /// upfront. Mirrors `ShadowCatalog::{fetch_by_rfn,fetch_attributes,
 /// fetch_replident}` (shadow_catalog.rs) but eager rather than lazy by
@@ -321,9 +270,9 @@ pub async fn seed_catalog_from_source(client: &Client) -> Result<CatalogMap> {
                 c.relnamespace::oid, \
                 n.nspname::text, \
                 c.relname::text, \
-                c.relkind::text, \
-                c.relpersistence::text, \
-                c.relreplident::text, \
+                c.relkind, \
+                c.relpersistence, \
+                c.relreplident, \
                 c.reltoastrelid::oid, \
                 coalesce(nullif(c.reltablespace, 0), \
                          (SELECT dattablespace FROM pg_database \
@@ -339,6 +288,12 @@ pub async fn seed_catalog_from_source(client: &Client) -> Result<CatalogMap> {
         )
         .await
         .context("bootstrap: enumerate user relations on source")?;
+    let types = crate::pg::type_rows(
+        &client
+            .query(crate::pg::TYPE_SQL, &[])
+            .await
+            .context("bootstrap: read pg_type on source")?,
+    );
 
     let mut by_oid: foldhash::HashMap<Oid, (Arc<RelDescriptor>, Option<Oid>)> =
         foldhash::HashMap::default();
@@ -347,9 +302,9 @@ pub async fn seed_catalog_from_source(client: &Client) -> Result<CatalogMap> {
         let namespace_oid: Oid = row.get(1);
         let namespace_name: String = row.get(2);
         let name: String = row.get(3);
-        let kind = one_char(row.get::<_, String>(4), "relkind")?;
-        let persistence = one_char(row.get::<_, String>(5), "relpersistence")?;
-        let replident_char = one_char(row.get::<_, String>(6), "relreplident")?;
+        let kind = crate::pg::char_at(&row, 4);
+        let persistence = crate::pg::char_at(&row, 5);
+        let replident_char = crate::pg::char_at(&row, 6);
         let toast_oid: Oid = row.get(7);
         let spc_node: Oid = row.get(8);
         let rel_node: Oid = row.get(9);
@@ -360,7 +315,7 @@ pub async fn seed_catalog_from_source(client: &Client) -> Result<CatalogMap> {
             rel_node,
         };
         let replident = fetch_replident(client, replident_char, oid).await?;
-        let attributes = fetch_attributes(client, oid).await?;
+        let attributes = fetch_attributes(client, oid, &types).await?;
         let desc = RelDescriptor {
             rfn,
             oid,
@@ -385,7 +340,7 @@ pub async fn seed_catalog_from_source(client: &Client) -> Result<CatalogMap> {
             next = *up;
         }
         let desc = Arc::new(desc);
-        if desc.kind == 'p' {
+        if desc.kind == b'p' {
             map.insert_partitioned(desc);
         } else {
             map.insert(desc);
@@ -413,9 +368,9 @@ pub async fn seed_in_snapshot(client: &Client) -> Result<CatalogMap> {
     result
 }
 
-async fn fetch_replident(client: &Client, c: char, rel_oid: Oid) -> Result<ReplIdent> {
+async fn fetch_replident(client: &Client, c: u8, rel_oid: Oid) -> Result<ReplIdent> {
     // Capture the PK even under FULL so the CH ORDER BY uses it, not `_lsn`
-    let pk_attnums = if c == 'd' || c == 'f' {
+    let pk_attnums = if c == b'd' || c == b'f' {
         client
             .query_opt(
                 "SELECT indkey::int2[] FROM pg_index \
@@ -427,7 +382,7 @@ async fn fetch_replident(client: &Client, c: char, rel_oid: Oid) -> Result<ReplI
     } else {
         None
     };
-    let using_index = if c == 'i' {
+    let using_index = if c == b'i' {
         client
             .query_opt(
                 "SELECT indexrelid::oid, indkey::int2[] FROM pg_index \
@@ -442,12 +397,16 @@ async fn fetch_replident(client: &Client, c: char, rel_oid: Oid) -> Result<ReplI
     ReplIdent::from_parts(c, pk_attnums, using_index).map_err(anyhow::Error::msg)
 }
 
-async fn fetch_attributes(client: &Client, rel_oid: Oid) -> Result<Vec<RelAttr>> {
+async fn fetch_attributes(
+    client: &Client,
+    rel_oid: Oid,
+    types: &foldhash::HashMap<Oid, crate::ops::bridge::TypeRow>,
+) -> Result<Vec<RelAttr>> {
     let rows = client.query(crate::pg::ATTR_SQL, &[&rel_oid]).await?;
     rows.iter()
         .map(|row| {
             crate::pg::RawAttr::from_row(row)
-                .build()
+                .build(types)
                 .map_err(anyhow::Error::msg)
         })
         .collect()
@@ -464,20 +423,12 @@ async fn current_database_oid(client: &Client) -> Result<Oid> {
     Ok(row.get(0))
 }
 
-fn one_char(s: String, what: &str) -> Result<char> {
-    let mut it = s.chars();
-    match (it.next(), it.next()) {
-        (Some(c), None) => Ok(c),
-        _ => anyhow::bail!("bootstrap: expected single char for {what}, got {s:?}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backfill::backup_page_walk::{PAGE_BYTES, make_rel, synth_single_tuple_page};
     use crate::backfill::backup_source::{BackupSink, BackupSource, FileMeta};
-    use crate::decode::heap_decoder::HeapOp;
+    use crate::decode::datum::build;
     use async_trait::async_trait;
     use walrus::pg::backup::tarball::{Entry, Kind, Reader, Writer};
 
@@ -491,22 +442,18 @@ mod tests {
     }
 
     #[test]
-    fn one_char_rejects_empty_and_long_values() {
-        assert_eq!(one_char("r".into(), "relkind").unwrap(), 'r');
-        for s in ["", "rp"] {
-            assert!(one_char(s.into(), "relkind").is_err());
-        }
-    }
-
-    #[test]
     fn with_catalog_filenodes_seeds_whitelist() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = BootstrapConfig::new(tmp.path().to_path_buf());
         assert!(cfg.catalog_filenodes.is_empty());
-        assert_eq!(cfg.snapshot_lsn, None);
-        let cfg = cfg.with_catalog_filenodes([(5, 50000), (0, 99999)]);
+        let rfn = |spc_node, db_node, rel_node| RelFileNode {
+            spc_node,
+            db_node,
+            rel_node,
+        };
+        let cfg = cfg.with_catalog_filenodes([rfn(1663, 5, 50000), rfn(1664, 0, 99999)]);
         assert_eq!(cfg.catalog_filenodes.len(), 2);
-        assert!(cfg.catalog_filenodes.is_catalog(5, 50000));
+        assert!(cfg.catalog_filenodes.is_catalog(rfn(1663, 5, 50000)));
     }
 
     /// Emits a curated file-event sequence; tests orchestrator without live PG
@@ -667,179 +614,8 @@ mod tests {
             "page rows must rank below WAL mutations between sampled S and backup start B"
         );
         assert_eq!(tuple.xid, 99);
-        assert_eq!(tuple.columns.len(), 1);
-        assert!(matches!(
-            tuple.columns[0],
-            Some(crate::decode::heap_decoder::ColumnValue::Int4(42))
-        ));
-    }
-
-    #[tokio::test]
-    async fn drain_backfill_synthesises_inserts_into_observer() {
-        use crate::decode::decoder_sink::CollectingTupleObserver;
-
-        let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(64);
-        let rfn = RelFileNode {
-            spc_node: 1663,
-            db_node: 5,
-            rel_node: 16400,
-        };
-        for v in 0..3 {
-            tx.send(vec![BackfillTuple {
-                rfn,
-                xid: 100 + v,
-                xmax: 0,
-                infomask: 0,
-                source_lsn: 0xCAFE,
-                page_lsn: 0,
-                blkno: 0,
-                offnum: 0,
-                columns: vec![Some(crate::decode::heap_decoder::ColumnValue::Int4(
-                    v as i32,
-                ))],
-            }])
-            .await
-            .unwrap();
-        }
-        drop(tx);
-
-        let mut observer = CollectingTupleObserver::default();
-        let shipped = drain_backfill(rx, &mut observer).await.unwrap();
-        assert_eq!(shipped, 3);
-        assert_eq!(observer.tuples.len(), 3);
-        for (i, c) in observer.tuples.iter().enumerate() {
-            assert_eq!(c.commit_ts, 0);
-            assert_eq!(c.commit_lsn, 0xCAFE);
-            assert_eq!(c.decoded.op, HeapOp::Insert);
-            assert!(c.decoded.old.is_none());
-            let new = c.decoded.new.as_ref().unwrap();
-            assert!(!new.partial);
-            assert!(matches!(
-                new.columns[0],
-                Some(crate::decode::heap_decoder::ColumnValue::Int4(v)) if v == i as i32
-            ));
-        }
-    }
-
-    #[derive(Default)]
-    struct CountingObserver {
-        on_tuple_calls: u32,
-        on_xact_end_calls: u32,
-        reject_xact_end: bool,
-    }
-
-    impl crate::decode::decoder_sink::TupleObserver for CountingObserver {
-        fn on_tuple<'a>(
-            &'a mut self,
-            _committed: &'a crate::decode::heap_decoder::CommittedTuple,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<(), crate::decode::decoder_sink::DecoderSinkError>,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            self.on_tuple_calls += 1;
-            Box::pin(async { Ok(()) })
-        }
-        fn on_xact_end<'a>(
-            &'a mut self,
-            commit_lsn: u64,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<u64, crate::decode::decoder_sink::DecoderSinkError>,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            self.on_xact_end_calls += 1;
-            let reject = self.reject_xact_end;
-            Box::pin(async move {
-                use crate::decode::decoder_sink::DecoderSinkError;
-                (!reject)
-                    .then_some(commit_lsn)
-                    .ok_or(DecoderSinkError::Observer("full".into()))
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn drain_backfill_calls_on_xact_end_after_channel_closes() {
-        let rfn = RelFileNode {
-            spc_node: 1663,
-            db_node: 5,
-            rel_node: 16400,
-        };
-        let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(64);
-        for v in 0..4u32 {
-            tx.send(vec![BackfillTuple {
-                rfn,
-                xid: v,
-                xmax: 0,
-                infomask: 0,
-                source_lsn: 1,
-                page_lsn: 0,
-                blkno: 0,
-                offnum: 0,
-                columns: vec![Some(crate::decode::heap_decoder::ColumnValue::Int4(
-                    v as i32,
-                ))],
-            }])
-            .await
-            .unwrap();
-        }
-        drop(tx);
-
-        let mut obs = CountingObserver::default();
-        let shipped = drain_backfill(rx, &mut obs).await.unwrap();
-        assert_eq!(shipped, 4);
-        assert_eq!(obs.on_tuple_calls, 4);
-        // One synthetic xact closes the backfill
-        assert_eq!(obs.on_xact_end_calls, 1);
-    }
-
-    #[tokio::test]
-    async fn drain_backfill_surfaces_a_rejected_table_flip() {
-        let tuple = |rel_node| BackfillTuple {
-            rfn: RelFileNode {
-                spc_node: 1663,
-                db_node: 5,
-                rel_node,
-            },
-            xid: 1,
-            xmax: 0,
-            infomask: 0,
-            source_lsn: 1,
-            page_lsn: 0,
-            blkno: 0,
-            offnum: 0,
-            columns: Vec::new(),
-        };
-        let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(1);
-        tx.send(vec![tuple(16400), tuple(16401)]).await.unwrap();
-        drop(tx);
-        let mut obs = CountingObserver {
-            reject_xact_end: true,
-            ..Default::default()
-        };
-        let err = drain_backfill(rx, &mut obs).await.unwrap_err();
-        assert!(err.to_string().contains("mid-table xact end"), "{err}");
-        assert_eq!(obs.on_tuple_calls, 1);
-    }
-
-    #[tokio::test]
-    async fn drain_backfill_calls_on_xact_end_even_on_empty_channel() {
-        // Sender dropped without a tuple; `on_xact_end` still fires so the
-        // transitional emitter's INSERT cleanup runs unconditionally
-        let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(64);
-        drop(tx);
-        let mut obs = CountingObserver::default();
-        let shipped = drain_backfill(rx, &mut obs).await.unwrap();
-        assert_eq!(shipped, 0);
-        assert_eq!(obs.on_tuple_calls, 0);
-        assert_eq!(obs.on_xact_end_calls, 1);
+        let columns = tuple.cells(&make_rel()).unwrap();
+        assert_eq!(columns, [Some(build::int4(42))]);
     }
 }
 

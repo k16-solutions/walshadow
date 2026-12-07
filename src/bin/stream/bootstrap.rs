@@ -18,22 +18,21 @@ use walshadow::backfill::visibility_gate::{
     DeferredLane, GateStats, GreenfieldSink, PendingGate, resolve_greenfield, stream_phase,
 };
 use walshadow::backfill_bootstrap::{
-    BootstrapConfig, BootstrapOutcome, BootstrapProgress, drain_backfill, seed_in_snapshot,
+    BootstrapConfig, BootstrapOutcome, BootstrapProgress, seed_in_snapshot,
     spawn_greenfield_bootstrap,
 };
 use walshadow::backup_source::BackupSource;
 use walshadow::backup_source_direct::{DirectSource, WalLeg};
 use walshadow::backup_source_object_store::ObjectStoreSource;
 use walshadow::bootstrap_marker::{self, BootstrapMarker};
-use walshadow::ch_emitter::{BootstrapMode, EmitterConfig, EmitterStats};
 use walshadow::config::{CliOverrides, ConfigResolver, cli_over_toml};
-use walshadow::decoder_sink::MetricsTupleObserver;
+use walshadow::emit::pipeline::fatal::Fatal;
 use walshadow::emit::route::routing;
-use walshadow::mapping::MappingHandle;
-use walshadow::metrics::{MetricsRegistry, MetricsSnapshot};
-use walshadow::pipeline::Fatal;
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{BootstrapMode, EmitterConfig};
+use walshadow::mapping::{InitialLoadMode, MappingHandle};
+use walshadow::metrics::{MetricsRegistry, MetricsSnapshot, SourceMode};
 use walshadow::pipeline::tail::OwnedTail;
-use walshadow::runtime_config::InitialLoadMode;
 use walshadow::schema::RelDescriptor;
 use walshadow::source_feed::SourceFeed;
 use walshadow::toast::ToastResolver;
@@ -148,7 +147,7 @@ fn refuse_unowned_cluster(previous: Option<&BootstrapMarker>, dir: &Path) -> Res
 /// (synthetic INSERT `_lsn = start_lsn`, `_commit_ts = 0`, `_is_deleted = 0`).
 /// `wait_through(K)` proves every bootstrap seq durable on CH before
 /// teardown, so the WAL pump resumes against a fully-shipped baseline.
-/// `None`: rows drain to a metrics-only observer via `drain_backfill`.
+/// `None`: rows drain counted only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_bootstrap(
     src_cfg: &PgConfig,
@@ -320,10 +319,25 @@ pub(crate) async fn run_bootstrap(
     let mut running_shadow: Option<OwnedShadow> = None;
     let shadow_toast_bridge = walshadow::toast::shadow_store::LateBridge::default();
     // Shadow starts before backup WAL processing needs value lookups, so the
-    // store reads through a cell this frame binds later
-    let boot_dest = ch_config
+    // store reads through a cell this frame binds later. A migration to the
+    // local store restarts once live streaming begins
+    let mut toastdb = ch_config
         .as_ref()
-        .map(|cfg| walshadow::config::DestEmitter::new(Arc::new(cfg.clone()), None));
+        .map(|cfg| walshadow::toastdb::open_configured(&cfg.toast))
+        .transpose()
+        .context("bootstrap: open toastdb")?
+        .flatten();
+    let migrating = ch_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.toast.migrates_to_local());
+    if let Some(db) = toastdb.take_if(|_| migrating) {
+        db.clear().context("bootstrap: void toast migration")?;
+    }
+    let boot_dest = ch_config.as_ref().map(|cfg| {
+        let mut cfg = cfg.clone();
+        cfg.toast.new_mode = None;
+        walshadow::config::DestEmitter::new(Arc::new(cfg), None)
+    });
     let resolver = match (&ch_config, &boot_dest) {
         (Some(cfg), Some(dest)) => ToastResolver::for_mode(
             dest.clone(),
@@ -416,7 +430,7 @@ pub(crate) async fn run_bootstrap(
         None => (None, false, Default::default(), Vec::new()),
     };
 
-    let shadow_toast_rels: foldhash::HashSet<(u32, u32)> = if shadow_toast {
+    let shadow_toast_rels: foldhash::HashSet<walrus::pg::walparser::RelFileNode> = if shadow_toast {
         walshadow::toast::shadow_landing::toast_relations(
             sql_client,
             drain_catalog.descriptors().map(Arc::as_ref),
@@ -459,6 +473,17 @@ pub(crate) async fn run_bootstrap(
     .context("prepare shadow data dir for bootstrap")?;
     let mut resume =
         bootstrap_marker::resumable_extraction(&shadow_data_dir, marker.backup_name.as_deref())?;
+    if let Some(db) = &toastdb {
+        if let Some(done) = &resume {
+            let extracted = done
+                .toastdb
+                .context("bootstrap: extracted backup has no toastdb checkpoint")?;
+            db.check_extracted(extracted.store, extracted.bytes)
+                .context("bootstrap: validate extracted toastdb")?;
+        } else {
+            db.reset().context("bootstrap: reset toastdb")?;
+        }
+    }
 
     // Sample window floor before BASE_BACKUP
     let source_ident = feed
@@ -509,7 +534,7 @@ pub(crate) async fn run_bootstrap(
         resolver: None,
         backfiller: None,
     };
-    let ticker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+    let _ticker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
         let metrics = metrics.clone();
         let progress = progress.clone();
         let stats = bootstrap_stats.clone();
@@ -522,6 +547,7 @@ pub(crate) async fn run_bootstrap(
                 metrics
                     .set(MetricsSnapshot {
                         by_database: vec![boot_db.series()],
+                        source_mode: SourceMode::InitialLoad.one_hot(),
                         ..stage_gauges(&StageCounters {
                             emitter: Some(&stats),
                             db_name: &|_| boot_db.database.clone(),
@@ -535,6 +561,9 @@ pub(crate) async fn run_bootstrap(
             }
         }
     }));
+    let walk_timing = resume
+        .is_none()
+        .then(|| walshadow::ops::stages::BOOTSTRAP_WALK.start());
     let (rx, pump) = match &resume {
         Some(done) => {
             let (_tx, rx) = tokio::sync::mpsc::channel(1);
@@ -765,19 +794,28 @@ pub(crate) async fn run_bootstrap(
         };
         let leg_fut = async {
             match live_cfg {
-                Some(cfg) => walshadow::backfill::bootstrap_window::stream_window(
-                    cfg,
-                    feed,
-                    source_ident.xlogpos,
-                    stop_rx,
-                )
-                .await
-                .map(Some),
+                Some(cfg) => walshadow::ops::stages::BOOTSTRAP_WINDOW
+                    .measure(walshadow::backfill::bootstrap_window::stream_window(
+                        cfg,
+                        feed,
+                        source_ident.xlogpos,
+                        stop_rx,
+                    ))
+                    .await
+                    .map(Some),
                 None => Ok(None),
             }
         };
-        let (gate_res, stage_res, pump_res, leg_res) =
-            tokio::join!(gate, stages.join(), pump_then_stop, leg_fut);
+        let walk = async {
+            let (gate_res, stage_res, pump_res) = tokio::join!(gate, stages.join(), pump_then_stop);
+            let walked = gate_res.is_ok() && stage_res.is_ok() && matches!(pump_res, Ok(Ok(_)));
+            walk_timing
+                .into_iter()
+                .filter(|_| walked)
+                .for_each(|timing| timing.finish());
+            (gate_res, stage_res, pump_res)
+        };
+        let ((gate_res, stage_res, pump_res), leg_res) = tokio::join!(walk, leg_fut);
         let prepared = (|| -> Result<_> {
             let drain_outcome = stage_res.map_err(|e| anyhow::anyhow!(e))?;
             let (gate_stats, gate_spool) =
@@ -847,11 +885,25 @@ pub(crate) async fn run_bootstrap(
                     });
                 }
             }
+            let extracted = if let Some(db) = &toastdb {
+                Some(bootstrap_marker::ToastdbExtracted {
+                    store: db
+                        .id()?
+                        .context("bootstrap: extracted toastdb has no identity")?,
+                    bytes: db
+                        .sync()
+                        .await
+                        .context("bootstrap: sync extracted toastdb")?,
+                })
+            } else {
+                None
+            };
             bootstrap_marker::ExtractedCheckpoint {
                 backup_name,
                 start_lsn: outcome.start.start_lsn,
                 end_lsn: outcome.end.end_lsn,
                 timeline: outcome.start.timeline,
+                toastdb: extracted,
                 deferred_spools,
                 handback_spools,
                 // k16 fork: what this extraction loaded, for a resumed attempt
@@ -980,23 +1032,24 @@ pub(crate) async fn run_bootstrap(
         // Replay backup WAL before resolving deferred value references
         if let Some(mut cfg) = window_cfg {
             cfg.timeline = outcome.start.timeline;
-            let replayed = async {
-                let segments = walshadow::backfill::bootstrap_window::segments_in_dir(
-                    &window_wal,
-                    outcome.start.timeline,
-                    outcome.start.start_lsn,
-                    outcome.end.end_lsn,
-                )
-                .await?;
-                walshadow::backfill::bootstrap_window::replay_segments(
-                    cfg,
-                    &segments,
-                    outcome.start.start_lsn,
-                    outcome.end.end_lsn,
-                )
-                .await
-            }
-            .await;
+            let replayed = walshadow::ops::stages::BOOTSTRAP_WINDOW
+                .measure(async {
+                    let segments = walshadow::backfill::bootstrap_window::segments_in_dir(
+                        &window_wal,
+                        outcome.start.timeline,
+                        outcome.start.start_lsn,
+                        outcome.end.end_lsn,
+                    )
+                    .await?;
+                    walshadow::backfill::bootstrap_window::replay_segments(
+                        cfg,
+                        &segments,
+                        outcome.start.start_lsn,
+                        outcome.end.end_lsn,
+                    )
+                    .await
+                })
+                .await;
             match replayed {
                 Ok(w) => window = Some(w),
                 Err(e) => {
@@ -1036,7 +1089,14 @@ pub(crate) async fn run_bootstrap(
         }
         let mut deferred_rows = 0;
         if !handback.is_empty() {
-            match sink.resolve_deferred(handback, coverage.clone()).await {
+            match walshadow::ops::stages::BOOTSTRAP_DEFERRED
+                .measure(async {
+                    let resolved = sink.resolve_deferred(handback, coverage.clone()).await;
+                    crate::metrics_publish::mirror_emitter_work(&bootstrap_stats);
+                    resolved
+                })
+                .await
+            {
                 Ok(resolved) => {
                     for (i, lane) in handback_at.into_iter().zip(resolved) {
                         drain_outcome[i].next_seq = lane.next_seq;
@@ -1073,13 +1133,21 @@ pub(crate) async fn run_bootstrap(
         });
         (rows_routed, outcome, window, landing_tracker)
     } else {
-        // Metrics-only skips destination convergence
-        let mut observer = MetricsTupleObserver::default();
-        let (drain_res, pump_res) = tokio::join!(drain_backfill(rx, &mut observer), pump);
-        let shipped = drain_res.context("bootstrap drain")?;
+        // Metrics-only skips destination convergence; the walk already
+        // validated every row against its descriptor
+        let count = async move {
+            let mut rx = rx;
+            let mut shipped = 0u64;
+            while let Some(slab) = rx.recv().await {
+                shipped += slab.len() as u64;
+            }
+            shipped
+        };
+        let (shipped, pump_res) = tokio::join!(count, pump);
         let outcome: BootstrapOutcome = pump_res
             .context("bootstrap pump join")?
             .context("bootstrap pump")?;
+        walk_timing.into_iter().for_each(|timing| timing.finish());
         (shipped, outcome, None, Some(landing_tracker))
     };
 
@@ -1123,7 +1191,6 @@ pub(crate) async fn run_bootstrap(
         files_skipped_unmapped = outcome.page_walk.files_skipped_unmapped.load(Ordering::Relaxed),
         "bootstrap stage timings",
     );
-    ticker.abort();
 
     let open_floor = window.as_ref().and_then(|w| w.open_floor);
     if let Some(w) = &window {
@@ -1165,10 +1232,15 @@ pub(crate) async fn run_bootstrap(
     // Resolve deferred tuples after window transaction overlay is complete
     let recorded = if let Some(pending) = pending_gate {
         let patch = std::mem::take(&mut *window_patch.lock().expect("window patch lock")).seal();
-        let (gate, pending_tables) =
-            resolve_greenfield(pending, &shadow_data_dir, &patch, source_major)
-                .await
-                .context("bootstrap: visibility gate")?;
+        let (gate, pending_tables) = walshadow::ops::stages::BOOTSTRAP_GATE
+            .measure(async {
+                let resolved =
+                    resolve_greenfield(pending, &shadow_data_dir, &patch, source_major).await;
+                crate::metrics_publish::mirror_emitter_work(&bootstrap_stats);
+                resolved
+            })
+            .await
+            .context("bootstrap: visibility gate")?;
         // Persist the ledger before clearing the marker so pending rows
         // already in ClickHouse can be published after restart
         let mut ledger = PendingLedger::load(&args.spill_dir, source_ident.system_id)
@@ -1259,6 +1331,21 @@ pub(crate) async fn run_bootstrap(
         timeline: outcome.start.timeline,
         open_floor,
     };
+    if let Some(db) = &toastdb {
+        let history =
+            walshadow::transition::load_boot_history(feed, source_ident.timeline, handoff.timeline)
+                .await?;
+        let source = walshadow::manifest::SourceIdentity {
+            system_id: source_ident.system_id,
+            timeline: handoff.timeline,
+            timeline_begin: walshadow::pos::Pos::new(
+                history.begin_of(handoff.timeline).unwrap_or(0),
+            ),
+        };
+        db.cover(&source, walshadow::pos::Pos::new(handoff.end_lsn))
+            .await
+            .context("bootstrap: cover toastdb before handoff")?;
+    }
     BootstrapMarker::hand_off(&shadow_data_dir, handoff, recorded).await?;
     #[cfg(feature = "test-support")]
     walshadow::crash_test::hit_now(walshadow::crash_test::Point::BootstrapHandoff);
@@ -1360,11 +1447,11 @@ pub(crate) async fn bootstrap_build_mapping(
     mapping.publish(merged_tables).await;
     let dest =
         walshadow::config::DestEmitter::new(Arc::new(emitter_cfg.clone()), Some(config_rx.clone()));
-    if let Some(runtime) = &emitter_cfg.snowflake {
+    if let Some(runtime) = emitter_cfg.snowflake.get() {
         return snowflake::snowflake_build_mapping(
             emitter_cfg,
             catalog,
-            runtime,
+            &runtime,
             dest,
             ddl_cfg,
             mapping,
@@ -1431,7 +1518,13 @@ pub(crate) fn resolve_shadow_start(args: &Args, mode: BootstrapMode) -> Result<S
         ("--out-dir", &args.out_dir),
         ("--spill-dir", &args.spill_dir),
         ("--shadow-socket-dir", &args.shadow_socket_dir),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        args.shadow_conf_dir
+            .iter()
+            .map(|d| ("--shadow-conf-dir", d)),
+    ) {
         anyhow::ensure!(
             !paths_overlap(dir, other),
             "--bootstrap-shadow-data-dir {} overlaps {flag} {}",
@@ -1797,6 +1890,22 @@ mod tests {
                 ]);
                 assert!(shadow_start(&args).is_err());
             }
+        }
+    }
+
+    /// Recreating shadow deletes files inside its data directory
+    #[test]
+    fn shadow_start_rejects_conf_dir_in_data_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        for (conf, ok) in [("data/conf.d", false), ("conf.d", true)] {
+            let args = args_from(&[
+                "--bootstrap-shadow-data-dir",
+                data.to_str().unwrap(),
+                "--shadow-conf-dir",
+                tmp.path().join(conf).to_str().unwrap(),
+            ]);
+            assert_eq!(shadow_start(&args).is_ok(), ok, "{conf}");
         }
     }
 

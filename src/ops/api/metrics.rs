@@ -8,7 +8,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::DescriptorEncoder;
 
-use crate::ops::metrics::{counter, counter_pairs, counter_series};
+use crate::ops::metrics::encode::{counter, counter_pairs, counter_series};
 
 type Requests = BTreeMap<(&'static str, String, String), u64>;
 

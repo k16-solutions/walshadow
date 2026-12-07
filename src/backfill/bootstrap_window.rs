@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use tokio::sync::{Mutex, watch};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::wal::segment::SegmentName;
-use walrus::pg::walparser::Oid;
+use walrus::pg::walparser::{Oid, RelFileNode};
 
 use crate::backfill::backup_page_walk::CatalogMap;
 use crate::backfill::wal_replay::{
@@ -22,10 +22,10 @@ use crate::backfill::wal_replay::{
 use crate::catalog::desc_log::{BatchRecord, DescLogIdentity, DescriptorLog, LogEntry, LogValue};
 use crate::config::ResolvedConfig;
 use crate::decode::visibility::PgXactPatch;
-use crate::emit::ch_emitter::EmitterStats;
-use crate::emit::pipeline::Fatal;
 use crate::emit::pipeline::ack::BufferedRowSender;
+use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::tail::OwnedTail;
+use crate::emit::stats::EmitterStats;
 use crate::mapping::MappingHandle;
 use crate::pos::Pos;
 use crate::record::{WAL_SEG_SIZE, segments_covering};
@@ -142,15 +142,12 @@ fn read_start(from_lsn: u64) -> u64 {
 /// Every catalog filenode decodes, so TOAST records reach their parent rows;
 /// only non-TOAST rels route. No ceiling: a leg owns every commit it decodes,
 /// the pump resumes at seal
-fn replay_scope(catalog: &CatalogMap) -> (HashSet<(Oid, Oid)>, ReplayTargets) {
-    let filter_rfns = catalog
-        .descriptors()
-        .map(|d| (d.rfn.db_node, d.rfn.rel_node))
-        .collect();
+fn replay_scope(catalog: &CatalogMap) -> (HashSet<RelFileNode>, ReplayTargets) {
+    let filter_rfns = catalog.descriptors().map(|d| d.rfn).collect();
     let targets = catalog
         .descriptors()
-        .filter(|d| !catalog.is_toast(d.rfn.db_node, d.rfn.rel_node))
-        .map(|d| ((d.rfn.db_node, d.rfn.rel_node), (d.clone(), u64::MAX)))
+        .filter(|d| !catalog.is_toast(d.rfn))
+        .map(|d| (d.rfn, (d.clone(), u64::MAX)))
         .collect();
     (filter_rfns, targets)
 }
@@ -232,7 +229,9 @@ impl Leg {
             next_seq: 0,
             patch: Some(cfg.patch.clone()),
             track_replaced: true,
-        });
+        })
+        // k16 fork: Snowflake replays records whole (see FORK.md)
+        .with_snowflake(cfg.dest.current().snowflake.is_some());
         Ok(Self { sink, tail, db_oid })
     }
 
@@ -498,7 +497,7 @@ mod tests {
 
         assert_eq!(filter.len(), 2);
         assert_eq!(
-            targets.keys().map(|(_, rel)| *rel).collect::<Vec<_>>(),
+            targets.keys().map(|rfn| rfn.rel_node).collect::<Vec<_>>(),
             [16400]
         );
         assert!(targets.values().all(|(_, ceiling)| *ceiling == u64::MAX));

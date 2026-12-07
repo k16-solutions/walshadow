@@ -23,16 +23,18 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::backfill::backfill_staging::{StagingSession, sql_str};
-use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, BackfillTuple, CatalogMap};
+use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap};
 use crate::backfill::spool::{DEFERRED_SPOOL_MEM_MAX, DeferredSpool};
+use crate::backfill::tuple::BackfillTuple;
+use crate::backfill::tuple::metadata_base;
 use crate::ch::quote_ident;
 use crate::config::ResolvedConfig;
-use crate::decode::heap_decoder::ColumnValue;
 use crate::decode::visibility::{PendingXids, PgXactView, XidStatus};
-use crate::emit::ch_emitter::EmitterStats;
+use crate::emit::pipeline::bootstrap;
+use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::tail::OwnedTail;
-use crate::emit::pipeline::{Fatal, bootstrap};
 use crate::emit::route::{FrozenRoutes, PartitionOf, RouteSnapshot, partition_mapping, routing};
+use crate::emit::stats::EmitterStats;
 use crate::mapping::{ColumnMapping, MappingSnapshot, TableMapping, TableTarget};
 use crate::ops::oracle::Oracle;
 use crate::pos::{Pos, Snapshot};
@@ -110,14 +112,6 @@ impl PendingRel {
     }
 }
 
-fn metadata_base(rel: &RelDescriptor) -> usize {
-    rel.attributes
-        .iter()
-        .map(|a| a.attnum.max(0) as usize)
-        .max()
-        .unwrap_or(0)
-}
-
 fn pending_table_mapping(
     mapping: &TableMapping,
     rel: &RelDescriptor,
@@ -159,19 +153,6 @@ fn pending_table_mapping(
     }
 }
 
-fn inject_metadata(tuple: &mut BackfillTuple, rel: &RelDescriptor, pending: PendingXids) {
-    let base = metadata_base(rel);
-    let infomask = tuple.infomask as i16;
-    debug_assert!(
-        tuple.columns.len() <= base,
-        "walk indexes columns by attnum-1 against this descriptor",
-    );
-    tuple.columns.resize(base, None);
-    tuple.columns.push(Some(ColumnValue::Oid(pending.insert)));
-    tuple.columns.push(Some(ColumnValue::Oid(pending.delete)));
-    tuple.columns.push(Some(ColumnValue::Int2(infomask)));
-}
-
 #[derive(Debug)]
 struct RelTally {
     xids: HashSet<u32>,
@@ -205,7 +186,7 @@ impl PendingSpool {
         mut tuple: BackfillTuple,
         pending: PendingXids,
     ) -> Result<bool, String> {
-        let Some(rel) = self.catalog.get(tuple.rfn.db_node, tuple.rfn.rel_node) else {
+        let Some(rel) = self.catalog.get(tuple.rfn) else {
             return Ok(false);
         };
         let tally = self
@@ -223,7 +204,7 @@ impl PendingSpool {
         }
         tally.start_lsn = tally.start_lsn.min(tuple.source_lsn);
         tally.rows += 1;
-        inject_metadata(&mut tuple, &rel, pending);
+        tuple.pending = Some(pending);
         self.spool
             .push(tuple)
             .await
@@ -259,12 +240,12 @@ pub async fn ship(
     scratch_dir: &Path,
 ) -> Result<Vec<PendingManifest>, String> {
     if let Some(emitter) = snowflake::snowflake_emitter(&dest)
-        && let Some(runtime) = &emitter.snowflake
+        && let Some(runtime) = emitter.snowflake.get()
     {
         return snowflake::ship_snowflake(
             pending,
             live,
-            runtime,
+            &runtime,
             stats,
             resolver,
             oracle,
@@ -404,8 +385,6 @@ async fn ship_rows(
         resolver,
         bootstrap::Deferral::Local(DeferredSpool::new(deferred, DEFERRED_SPOOL_MEM_MAX)),
         HashSet::new(),
-        // Snowflake returned above, so values are never neutral here
-        false,
         None,
     ));
 
@@ -802,7 +781,7 @@ pub async fn settle(
     sess: &mut StagingSession,
     stats: &EmitterStats,
 ) -> Result<(), String> {
-    if let Some(runtime) = sess.snowflake_runtime().cloned() {
+    if let Some(runtime) = sess.snowflake_runtime() {
         return snowflake::settle_snowflake(ledger, &runtime, stats).await;
     }
     settle_round(ledger, sess, stats)
@@ -961,6 +940,8 @@ fn xid_list(xids: &[u32]) -> String {
 mod tests {
     use super::*;
     use crate::backfill::backup_page_walk::make_rel_named;
+    use crate::backfill::tuple::{TupleData, metadata_patch};
+    use crate::decode::datum::{Datum, build};
 
     fn manifest(rel: &str, xids: Vec<u32>) -> PendingManifest {
         PendingManifest {
@@ -1011,7 +992,7 @@ mod tests {
         let pending = pending_table_mapping(&m, &desc, &rel);
         assert_eq!(pending.target.table, "t__wspending");
 
-        let mut tuple = BackfillTuple {
+        let tuple = BackfillTuple {
             rfn: desc.rfn,
             xid: 100,
             xmax: 200,
@@ -1020,26 +1001,40 @@ mod tests {
             page_lsn: 0,
             blkno: 0,
             offnum: 0,
-            columns: vec![Some(ColumnValue::Int4(1))],
-        };
-        inject_metadata(
-            &mut tuple,
-            &desc,
-            PendingXids {
+            data: TupleData::from_cells(&[Some(build::int4(1))]),
+            pending: Some(PendingXids {
                 insert: 100,
                 delete: 200,
-            },
+            }),
+        };
+        let mut patch = Vec::new();
+        metadata_patch(&tuple, &desc, &mut patch);
+        let route = RouteSnapshot::freeze(Arc::new(pending), Arc::default(), Default::default());
+        let view = tuple.view(&desc).unwrap().unwrap();
+        let stamp = crate::emit::ch_emitter::RowStamp {
+            source_lsn: tuple.source_lsn,
+            xid: tuple.xid,
+            commit_ts: 0,
+            op_code: crate::emit::ch_emitter::OP_INSERT,
+            leaf: None,
+        };
+        let mut chunks = crate::emit::pipeline::plan_spool::ChunkBuilder::new(1, usize::MAX);
+        chunks
+            .append((), &desc, &route, |enc| {
+                enc.append_view(&desc, &view.datums, &patch, &stamp)
+            })
+            .unwrap();
+        let chunks = chunks.take();
+        // UInt32 xids and UInt16 infomask read back as same-width ints
+        assert_eq!(
+            chunks[0].1.cells(),
+            [[
+                build::int4(1),
+                build::int4(100),
+                build::int4(200),
+                build::int2(0x0100),
+            ]],
         );
-        for c in &pending.columns[1..] {
-            let idx = (c.src_attnum - 1) as usize;
-            let got = tuple.columns[idx].as_ref().expect("metadata value");
-            let want = match c.target_name.as_str() {
-                XMIN_COLUMN => ColumnValue::Oid(100),
-                XMAX_COLUMN => ColumnValue::Oid(200),
-                _ => ColumnValue::Int2(0x0100),
-            };
-            assert_eq!(got, &want, "{}", c.target_name);
-        }
     }
 
     #[tokio::test]
@@ -1275,7 +1270,7 @@ mod tests {
         );
     }
 
-    fn tuple(rel_node: u32, columns: Vec<Option<ColumnValue>>) -> BackfillTuple {
+    fn tuple(rel_node: u32, columns: &[Option<Datum>]) -> BackfillTuple {
         BackfillTuple {
             rfn: walrus::pg::walparser::RelFileNode {
                 spc_node: 1663,
@@ -1289,7 +1284,8 @@ mod tests {
             page_lsn: 0,
             blkno: 0,
             offnum: 1,
-            columns,
+            data: TupleData::from_cells(columns),
+            pending: None,
         }
     }
 
@@ -1305,13 +1301,10 @@ mod tests {
             insert: 101,
             delete: 0,
         };
-        assert_eq!(spool.push(tuple(16401, Vec::new()), xids).await, Ok(false));
+        assert_eq!(spool.push(tuple(16401, &[]), xids).await, Ok(false));
         assert_eq!(spool.rows(), 0);
-        let wide = Some(ColumnValue::Text("x".repeat(DEFERRED_SPOOL_MEM_MAX)));
-        let err = spool
-            .push(tuple(16400, vec![wide]), xids)
-            .await
-            .unwrap_err();
+        let wide = Some(Datum::Varlena(vec![b'x'; DEFERRED_SPOOL_MEM_MAX]));
+        let err = spool.push(tuple(16400, &[wide]), xids).await.unwrap_err();
         assert!(err.starts_with("pending visibility: spool: "), "{err}");
     }
 
@@ -1319,7 +1312,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut spool = DeferredSpool::new(tmp.path().join("spool"), DEFERRED_SPOOL_MEM_MAX);
         for _ in 0..rows {
-            spool.push(tuple(16400, Vec::new())).await.unwrap();
+            spool.push(tuple(16400, &[])).await.unwrap();
         }
         let (tx, mut rx) = mpsc::channel(4);
         if !open {

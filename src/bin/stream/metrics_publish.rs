@@ -5,11 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use walshadow::atomic_stats::HistogramSnapshot;
 use walshadow::backfill_bootstrap::BootstrapProgress;
 use walshadow::boundary_hold::BoundaryHoldStats;
-use walshadow::ch_emitter::EmitterStats;
 use walshadow::config::ConfigResolver;
-use walshadow::metrics::{DbSeries, MetricsRegistry, MetricsSnapshot, RateEstimator};
+use walshadow::emit::stats::EmitterStats;
+use walshadow::metrics::{
+    Buffer, DbSeries, MetricsRegistry, MetricsSnapshot, RateEstimator, WorkerState,
+    source_server_wal_end,
+};
 use walshadow::pipeline::row_ledger::TableRowCounts;
 use walshadow::pos::{
     Drain, EmitterAck, FilterDispatched, Floor, Pos, ShadowReplay, SourceReceived,
@@ -27,7 +31,9 @@ pub(crate) struct ShadowMetricsView {
     /// yet, so the gauges keep their last value
     pub(crate) apply_lag: Option<(u64, f64)>,
     pub(crate) active_connections: u64,
-    pub(crate) dropped_total: u64,
+    pub(crate) socket_events: [u64; walshadow::shadow_stream::SocketEvent::COUNT],
+    pub(crate) backfill_bytes_total: u64,
+    pub(crate) send_queue_bytes: u64,
 }
 
 /// Apply lag against the source head. A zero `shadow_replay` means no walreceiver
@@ -157,6 +163,15 @@ impl DbMetricSources {
         let bridge_op_seconds = |pick: fn(&BridgeStats) -> &[AtomicU64; OP_COUNT]| {
             bridge_ops(pick).map(|nanos| nanos as f64 / 1e9)
         };
+        let bridge_latency = || -> [HistogramSnapshot; OP_COUNT] {
+            std::array::from_fn(|i| {
+                let mut folded = HistogramSnapshot::default();
+                for s in self.bridge.iter().flatten() {
+                    folded.merge(s.request_latency[i].snapshot(1e9));
+                }
+                folded
+            })
+        };
         let log_stats = self.desc_log.as_ref().map(|log| log.stats_handle());
         let log = |pick: fn(&DescLogStats) -> &AtomicU64| -> u64 {
             log_stats.as_ref().map_or(0, |s| ld(pick(s)))
@@ -178,6 +193,7 @@ impl DbMetricSources {
             bridge_requests_by_op: bridge_ops(|s| &s.requests),
             bridge_errors_by_op: bridge_ops(|s| &s.errors),
             bridge_request_seconds_by_op: bridge_op_seconds(|s| &s.request_nanos),
+            request_duration_seconds: bridge_latency(),
             bridge_lock_wait_seconds_by_op: bridge_op_seconds(|s| &s.lock_wait_nanos),
             bridge_service_seconds_by_op: bridge_op_seconds(|s| &s.service_nanos),
             bridge_request_bytes_by_op: bridge_ops(|s| &s.request_bytes),
@@ -199,6 +215,7 @@ impl DbMetricSources {
             descriptor_ambiguous_total: cap(|s| &s.ambiguities_published),
             pending_captures_total: cap(|s| &s.pending_captures),
             pending_rels_total: cap(|s| &s.pending_rels),
+            pending_skipped_total: cap(|s| &s.pending_skipped),
             pending_holds_total: cap(|s| &s.pending_holds),
             pending_hold_seconds_total: cap_seconds(|s| &s.pending_hold_nanos),
             pending_entries_promoted_total: cap(|s| &s.pending_entries_promoted),
@@ -235,8 +252,6 @@ pub(crate) struct DrainResident {
     pub(crate) chunks: u64,
     pub(crate) rows: u64,
     pub(crate) spool: u64,
-    pub(crate) raw_pending_rows: u64,
-    pub(crate) raw_pending_bytes: u64,
 }
 
 impl DrainResident {
@@ -246,8 +261,6 @@ impl DrainResident {
             chunks: b.drain_chunk_resident_bytes(),
             rows: b.drain_row_resident_bytes(),
             spool: b.toast_spool_bytes(),
-            raw_pending_rows: b.raw_pending_rows(),
-            raw_pending_bytes: b.raw_pending_bytes(),
         }
     }
 }
@@ -256,10 +269,13 @@ impl DrainResident {
 pub(crate) async fn populate_metrics(
     registry: &MetricsRegistry,
     source_received_lsn: Pos<SourceReceived>,
+    source_wal_end: Option<u64>,
     filter_lsn: Pos<FilterDispatched>,
     shadow_replay_lsn: Pos<ShadowReplay>,
     decoder_commit_lsn: Pos<Drain>,
     emitter_ack_lsn: Pos<EmitterAck>,
+    ack_commit_ts: Option<i64>,
+    source_commit_ts: Option<i64>,
     rec_metrics: &MetricsRecordSink,
     pump_queue_depth: u64,
     queue_records_out_total: u64,
@@ -280,10 +296,13 @@ pub(crate) async fn populate_metrics(
         .unwrap_or((prev.shadow_apply_lag_bytes, prev.shadow_apply_lag_seconds));
     let base = MetricsSnapshot {
         source_received_lsn,
+        source_server_wal_end_lsn: source_server_wal_end(source_wal_end),
         filter_lsn,
         shadow_replay_lsn,
         decoder_commit_lsn,
         emitter_ack_lsn,
+        emitter_ack_commit_timestamp_seconds: ack_commit_ts,
+        source_last_commit_timestamp_seconds: source_commit_ts,
         source_endpoint_swaps_total: source_swap.swaps,
         source_endpoint_swap_failures_total: source_swap.failures,
         source_endpoint_swap_pending: u64::from(source_swap.pending),
@@ -312,7 +331,9 @@ pub(crate) async fn populate_metrics(
         shadow_apply_lag_bytes: apply_lag_bytes,
         shadow_apply_lag_seconds: apply_lag_seconds,
         shadow_stream_active_connections: shadow_view.active_connections,
-        shadow_stream_dropped_connections_total: shadow_view.dropped_total,
+        shadow_stream_sockets_by_event: shadow_view.socket_events,
+        wal_bytes: [shadow_view.backfill_bytes_total],
+        buffer_bytes: [shadow_view.send_queue_bytes, 0, 0],
         ..registry.snapshot().await
     };
     populate_pipeline_metrics(
@@ -431,8 +452,6 @@ pub(crate) async fn populate_pipeline_metrics(
             xact_stats.raw_stash_bytes_mem,
             xact_stats.raw_stash_bytes_spill,
         ],
-        raw_pending_rows: drain_resident.raw_pending_rows,
-        raw_pending_bytes: drain_resident.raw_pending_bytes,
         pump_queue_depth,
         queue_records_out_total,
         catalog_boundary_holds_total: boundary_hold.holds.load(Ordering::Relaxed),
@@ -457,7 +476,7 @@ pub(crate) async fn populate_pipeline_metrics(
 /// reset: the emitter handle is shared, and the two oracle bridges' cumulative
 /// counters sum into one series
 pub(crate) struct StageCounters<'a> {
-    pub(crate) emitter: Option<&'a walshadow::ch_emitter::EmitterStats>,
+    pub(crate) emitter: Option<&'a walshadow::emit::stats::EmitterStats>,
     /// `database=` label for a source database oid
     pub(crate) db_name: &'a (dyn Fn(u32) -> String + Sync),
     /// Live first, bootstrap's second. Only one of the pair is ever serving
@@ -507,7 +526,33 @@ fn skipped_by_rel(
         .collect()
 }
 
+fn mirror_stage_work(v: &StageCounters<'_>) {
+    use walshadow::ops::stages::{BOOTSTRAP_WALK, BOOTSTRAP_WINDOW};
+    let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let Some(p) = v.bootstrap else {
+        return;
+    };
+    BOOTSTRAP_WALK.set_work(ld(&p.pump.parts_done), ld(&p.pump.parts_total));
+    BOOTSTRAP_WALK.set_rows(ld(&p.page_walk.tuples_emitted));
+    if let Some(s) = v.emitter {
+        BOOTSTRAP_WINDOW.set_rows(ld(&s.bootstrap_replay_covered_rows));
+        mirror_emitter_work(s);
+    }
+}
+
+pub(crate) fn mirror_emitter_work(s: &EmitterStats) {
+    use walshadow::ops::stages::{BOOTSTRAP_DEFERRED, BOOTSTRAP_GATE};
+    let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    if BOOTSTRAP_DEFERRED.is_active() {
+        BOOTSTRAP_DEFERRED.set_work(ld(&s.bootstrap_filled_bytes), ld(&s.bootstrap_fill_bytes));
+    }
+    if BOOTSTRAP_GATE.is_active() {
+        BOOTSTRAP_GATE.set_work(ld(&s.gate_rechecked), ld(&s.gate_recheck_total));
+    }
+}
+
 pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> MetricsSnapshot {
+    mirror_stage_work(v);
     let (proc_cpu, proc_rss, proc_threads) = read_process_stats();
     let by_table = |pick: fn(&EmitterStats) -> &TableRowCounts| {
         v.emitter.map_or_else(Vec::new, |s| {
@@ -536,7 +581,11 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
             .map(|s| pick(s).load(Ordering::Relaxed))
             .sum()
     };
+    let mut buffer_bytes = base.buffer_bytes;
+    buffer_bytes[Buffer::InsertOutput.index()] = emitter(|s| &s.output_resident_bytes);
+    buffer_bytes[Buffer::BatcherOpen.index()] = emitter(|s| &s.batcher_open_bytes);
     MetricsSnapshot {
+        buffer_bytes,
         bootstrap_deferred_bytes: emitter(|s| &s.bootstrap_deferred_bytes),
         bootstrap_deferred_spool_bytes: emitter(|s| &s.bootstrap_deferred_spool_bytes),
         bootstrap_deferred_replay_bytes: emitter(|s| &s.bootstrap_deferred_replay_bytes),
@@ -556,6 +605,12 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         toast_value_fetch_seconds: emitter_seconds(|s| &s.toast_value_fetch_nanos),
         toast_values_read_ahead_total: emitter(|s| &s.toast_values_read_ahead),
         toast_value_wait_seconds: emitter_seconds(|s| &s.toast_value_wait_nanos),
+        toast_values_per_fetch: v.emitter.map_or_else(HistogramSnapshot::default, |s| {
+            s.toast_values_per_fetch.snapshot(1.0)
+        }),
+        replication_latency_seconds: v.emitter.map_or_else(HistogramSnapshot::default, |s| {
+            s.replication_latency.snapshot(1e6)
+        }),
         toast_image_rows_mirrored_total: emitter(|s| &s.toast_image_rows_mirrored),
         toast_values_filled_superseded_total: emitter(|s| &s.toast_values_filled_superseded),
         toast_values_filled_mismatch_total: emitter(|s| &s.toast_values_filled_mismatch),
@@ -563,9 +618,15 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         toast_values_filled_oversize_total: emitter(|s| &s.toast_values_filled_oversize),
         toast_fetch_miss_total: emitter(|s| &s.toast_fetch_miss),
         bootstrap_replay_covered_rows_total: emitter(|s| &s.bootstrap_replay_covered_rows),
-        bootstrap_gate_emitted_total: emitter(|s| &s.gate_emitted),
-        bootstrap_gate_gated_total: emitter(|s| &s.gate_gated),
-        bootstrap_gate_deferred_total: emitter(|s| &s.gate_deferred),
+        bootstrap_gate_tuples_by_verdict: emitter_counts(
+            v.emitter,
+            [
+                |s| &s.gate_emitted,
+                |s| &s.gate_gated,
+                |s| &s.gate_deferred,
+                |s| &s.gate_pending,
+            ],
+        ),
         bootstrap_gate_chunks_gated_total: emitter(|s| &s.gate_chunks_gated),
         bootstrap_gate_multixact_emitted_total: emitter(|s| &s.gate_multixact_emitted),
         toast_mirror_truncates_total: emitter(|s| &s.toast_mirror_truncates),
@@ -593,6 +654,7 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
                 |s| &s.plan_failures_detoast,
                 |s| &s.plan_failures_partial_update,
                 |s| &s.plan_failures_view,
+                |s| &s.plan_failures_encode,
                 |s| &s.plan_failures_drain,
             ],
         ),
@@ -614,7 +676,9 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         insertbatch_batches_out_total: emitter(|s| &s.insertbatch_batches_out),
         inserter_batches_in_total: emitter(|s| &s.inserter_batches_in),
         inserter_ch_seconds_total: emitter_seconds(|s| &s.inserter_ch_nanos),
-        inserter_encode_seconds_total: emitter_seconds(|s| &s.inserter_encode_nanos),
+        resident_seal_seconds_total: emitter_seconds(|s| &s.resident_seal_nanos),
+        resident_raw_bytes_total: emitter(|s| &s.resident_raw_bytes),
+        resident_stored_bytes_total: emitter(|s| &s.resident_stored_bytes),
         oracle_resolve_seconds_total: emitter_seconds(|s| &s.oracle_resolve_nanos),
         process_cpu_seconds_total: proc_cpu,
         process_resident_memory_bytes: proc_rss,
@@ -641,7 +705,7 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         oracle_errors_total: oracle(|s| &s.errors),
         uptime_seconds: v.uptime_secs,
         bootstrap_attempt: v.bootstrap_attempt,
-        ..bootstrap_gauges(v.bootstrap, base)
+        ..bootstrap_gauges(v.bootstrap, v.emitter, base)
     }
 }
 
@@ -650,12 +714,38 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
 /// attributable after the fact
 pub(crate) fn bootstrap_gauges(
     progress: Option<&BootstrapProgress>,
+    emitter: Option<&EmitterStats>,
     base: MetricsSnapshot,
 ) -> MetricsSnapshot {
     let Some(p) = progress else {
         return base;
     };
     let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let mut base = base;
+    let mut worker_seconds = std::mem::take(&mut base.worker_seconds);
+    if let Some(s) = emitter {
+        merge_worker_seconds(&mut worker_seconds, emitter_worker_seconds(s).to_vec());
+    }
+    merge_worker_seconds(
+        &mut worker_seconds,
+        vec![
+            (
+                "backup_tap",
+                WorkerState::Busy,
+                secs(&p.pump.sink_chunk_nanos),
+            ),
+            (
+                "backup_walk",
+                WorkerState::Busy,
+                secs(&p.page_walk.decode_nanos),
+            ),
+            (
+                "backup_walk",
+                WorkerState::BlockedOut,
+                secs(&p.page_walk.channel_block_nanos),
+            ),
+        ],
+    );
     MetricsSnapshot {
         bootstrap_parts_total: ld(&p.pump.parts_total),
         bootstrap_parts_done: ld(&p.pump.parts_done),
@@ -664,11 +754,80 @@ pub(crate) fn bootstrap_gauges(
         bootstrap_tuples_emitted: ld(&p.page_walk.tuples_emitted),
         bootstrap_files_walked: ld(&p.page_walk.files_walked),
         bootstrap_files_skipped_unmapped: ld(&p.page_walk.files_skipped_unmapped),
-        bootstrap_decode_seconds: ld(&p.page_walk.decode_nanos) as f64 / 1e9,
-        bootstrap_tap_seconds: ld(&p.pump.sink_chunk_nanos) as f64 / 1e9,
-        bootstrap_channel_block_seconds: ld(&p.page_walk.channel_block_nanos) as f64 / 1e9,
+        worker_seconds,
         ..base
     }
+}
+
+pub(crate) fn merge_worker_seconds(
+    into: &mut Vec<(&'static str, WorkerState, f64)>,
+    fresh: Vec<(&'static str, WorkerState, f64)>,
+) {
+    for row in fresh {
+        if let Some(slot) = into.iter_mut().find(|(w, s, _)| *w == row.0 && *s == row.1) {
+            slot.2 = row.2;
+        } else {
+            into.push(row);
+        }
+    }
+}
+
+fn secs(nanos: &AtomicU64) -> f64 {
+    nanos.load(Ordering::Relaxed) as f64 / 1e9
+}
+
+pub(crate) struct PumpClock {
+    pub(crate) busy_secs: f64,
+    pub(crate) idle_secs: f64,
+    pub(crate) hold_secs: f64,
+    pub(crate) lap: Instant,
+    pub(crate) waited_secs: f64,
+}
+
+impl PumpClock {
+    pub(crate) fn lap(&mut self, send_wait_secs: f64) {
+        let now = Instant::now();
+        let spent = now.duration_since(self.lap).as_secs_f64();
+        self.lap = now;
+        let waited = self.idle_secs + self.hold_secs + send_wait_secs;
+        self.busy_secs += (spent - (waited - self.waited_secs)).max(0.0);
+        self.waited_secs = waited;
+    }
+}
+
+pub(crate) fn pipeline_worker_seconds(
+    pump: &PumpClock,
+    pump_send_wait_secs: f64,
+    queue: [f64; 4],
+    emitter: Option<&EmitterStats>,
+) -> Vec<(&'static str, WorkerState, f64)> {
+    use WorkerState::{BlockedIn, BlockedOut, Busy, Idle};
+    let [queue_busy, queue_idle, queue_predecode, queue_blocked_out] = queue;
+    let mut out = vec![
+        ("pump", Busy, pump.busy_secs),
+        ("pump", Idle, pump.idle_secs),
+        ("pump", BlockedIn, pump.hold_secs),
+        ("pump", BlockedOut, pump_send_wait_secs),
+        ("queue", Busy, queue_busy),
+        ("queue", Idle, queue_idle),
+        ("queue", BlockedIn, queue_predecode),
+        ("queue", BlockedOut, queue_blocked_out),
+    ];
+    if let Some(s) = emitter {
+        out.extend(emitter_worker_seconds(s));
+    }
+    out
+}
+
+fn emitter_worker_seconds(s: &EmitterStats) -> [(&'static str, WorkerState, f64); 5] {
+    use WorkerState::{BlockedOut, Busy, Idle};
+    [
+        ("batcher", Busy, secs(&s.batcher_busy_nanos)),
+        ("batcher", Idle, secs(&s.batcher_idle_nanos)),
+        ("batcher", BlockedOut, secs(&s.batcher_send_nanos)),
+        ("inserter", Busy, secs(&s.inserter_ch_nanos)),
+        ("inserter", Idle, secs(&s.inserter_idle_nanos)),
+    ]
 }
 
 #[cfg(test)]
@@ -717,6 +876,56 @@ mod tests {
         assert_eq!(snap.archive_restore_active, 1);
     }
 
+    #[test]
+    fn bootstrap_gauges_keep_pipeline_worker_rows() {
+        let progress = BootstrapProgress::default();
+        progress
+            .pump
+            .sink_chunk_nanos
+            .store(2_000_000_000, Ordering::Relaxed);
+        let base = MetricsSnapshot {
+            worker_seconds: vec![
+                ("queue", WorkerState::Busy, 1.5),
+                ("backup_tap", WorkerState::Busy, 1.0),
+            ],
+            ..MetricsSnapshot::default()
+        };
+        let emitter = EmitterStats::default();
+        let mut pump = PumpClock {
+            busy_secs: 1.0,
+            idle_secs: 0.0,
+            hold_secs: 0.25,
+            lap: Instant::now() - Duration::from_secs(2),
+            waited_secs: 0.0,
+        };
+        pump.lap(0.0);
+        assert!(pump.busy_secs >= 2.75, "{}", pump.busy_secs);
+        pump.busy_secs = 1.0;
+        let rows = pipeline_worker_seconds(&pump, 0.0, [1.5, 0.0, 0.0, 0.5], Some(&emitter));
+        assert!(rows.contains(&("queue", WorkerState::Busy, 1.5)));
+        assert!(rows.contains(&("queue", WorkerState::BlockedOut, 0.5)));
+        assert!(rows.contains(&("pump", WorkerState::BlockedIn, 0.25)));
+        let during_bootstrap =
+            bootstrap_gauges(Some(&progress), Some(&emitter), MetricsSnapshot::default());
+        assert!(
+            during_bootstrap
+                .worker_seconds
+                .iter()
+                .any(|(worker, ..)| *worker == "inserter")
+        );
+        let snap = bootstrap_gauges(Some(&progress), None, base);
+        assert_eq!(snap.worker_seconds[0], ("queue", WorkerState::Busy, 1.5));
+        assert_eq!(
+            snap.worker_seconds[1],
+            ("backup_tap", WorkerState::Busy, 2.0)
+        );
+        assert_eq!(snap.worker_seconds.len(), 4);
+        let mut rows = snap.worker_seconds;
+        merge_worker_seconds(&mut rows, vec![("queue", WorkerState::Busy, 3.0)]);
+        assert_eq!(rows[0], ("queue", WorkerState::Busy, 3.0));
+        assert_eq!(rows.len(), 4);
+    }
+
     #[tokio::test]
     async fn pipeline_metrics_refresh_during_archive_recovery() {
         use walshadow::record::WAL_SEG_SIZE;
@@ -753,8 +962,6 @@ mod tests {
                         chunks: 0,
                         rows: n * 10,
                         spool: 0,
-                        raw_pending_rows: n,
-                        raw_pending_bytes: n * 10,
                     },
                     budget: None,
                     decoder_stats: &decoder,
@@ -778,7 +985,6 @@ mod tests {
             assert_eq!(snap.pump_queue_depth, n);
             assert_eq!(snap.queue_records_out_total, n * 3);
             assert_eq!(snap.drain_resident_bytes, n * 10);
-            assert_eq!(snap.raw_pending_rows, n);
             assert_eq!(snap.uptime_seconds, n);
             assert_eq!(snap.archive_restore_active, 1);
             assert_eq!(snap.archive_wal_segments_total, 42);
@@ -946,6 +1152,7 @@ mod tests {
         let bump = |s: &BridgeStats, n: u64| {
             s.up.store(1, Ordering::Relaxed);
             s.requests[encode].fetch_add(n, Ordering::Relaxed);
+            s.request_latency[encode].observe(30_000);
             s.native_bytes.fetch_add(n, Ordering::Relaxed);
         };
         let (live, boot) = (
@@ -967,6 +1174,10 @@ mod tests {
         let handed_over = sources([Some(live.clone()), Some(boot.clone())]).series();
         assert_eq!(handed_over.database, "app");
         assert_eq!(handed_over.bridge_native_bytes_total, 7);
+        assert_eq!(
+            handed_over.request_duration_seconds[encode].count, 2,
+            "both bridges' latency samples fold into one histogram"
+        );
         assert_eq!(
             handed_over.bridge_requests_by_op[encode], 7,
             "both bridges' requests land on the database's series"

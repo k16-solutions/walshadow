@@ -49,19 +49,20 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use walrus::pg::backup::BACKUP_NAME_PREFIX;
 use walrus::pg::replication::base_backup::BaseBackupOpts;
 use walrus::pg::wal::segment::SegmentName;
-use walrus::pg::walparser::{Oid, RmId};
+use walrus::pg::walparser::{Oid, RelFileNode, RmId};
 
-use crate::backfill::backfill_types::{BackupRequest, PassContext, PassError, PassOutcome};
+use crate::backfill::backfill_types::BackupRequest;
 use crate::backfill::backup_checkpoint::{self, BackupCheckpoint, WalkState};
 use crate::backfill::backup_page_walk::{
-    BOOTSTRAP_TUPLE_CHANNEL_CAP, BackfillTuple, CatalogMap, CompleteAccums, GateAccums,
-    PageWalkSink,
+    BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap, CompleteAccums, GateAccums, PageWalkSink,
 };
 use crate::backfill::backup_sentinel::build_lsn_pair;
 use crate::backfill::backup_source::{BackupSink, BackupSource, EndInfo, StartInfo};
 use crate::backfill::backup_source_direct::DirectSource;
 use crate::backfill::backup_source_object_store::ObjectStoreSource;
+use crate::backfill::pass::{PassContext, PassError, PassOutcome};
 use crate::backfill::spool::{DEFERRED_SPOOL_MEM_MAX, DeferredSpool, Replayable, SpoolMark};
+use crate::backfill::tuple::BackfillTuple;
 use crate::backfill::visibility_gate::{GateStats, resolve_phase, stream_phase};
 use crate::backfill::visibility_pending::{self, PendingSpool};
 use crate::backfill::wal_replay::{
@@ -74,17 +75,17 @@ use crate::decode::wal_xact::{
     XLOG_XACT_ABORT, XLOG_XACT_ABORT_PREPARED, XLOG_XACT_COMMIT, XLOG_XACT_COMMIT_PREPARED,
     XLOG_XACT_OPMASK, parse_xact_payload,
 };
-use crate::emit::ch_emitter::EmitterStats;
+use crate::emit::pipeline::bootstrap;
+use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::tail::OwnedTail;
-use crate::emit::pipeline::{Fatal, bootstrap};
 use crate::emit::route::freeze_routes;
+use crate::emit::stats::EmitterStats;
 use crate::filter::main_data::{parse_xl_heap_truncate, parse_xl_relmap_update};
 use crate::filter::pg_class_decoder::{
     DecodeOutcome, decode_pg_class_tuple, info_carries_new_tuple_heap,
 };
+use crate::mapping::InitialLoadMode;
 use crate::record::{Record, RecordSink, SinkError, WAL_SEG_SIZE, segments_covering_lineage};
-use crate::runtime_config::InitialLoadMode;
-use crate::schema::RelDescriptor;
 use crate::source::archive;
 use crate::source::timeline::TimelineHistory;
 use crate::ticker::Ticker;
@@ -120,7 +121,7 @@ async fn run_base_backup_pass(ctx: &PassContext, reqs: &[BackupRequest]) -> Resu
     };
     let source = Box::new(DirectSource::new(ctx.pg.clone(), opts));
     // Tag S per rel: backup B ≥ S, live stream covers (S, ∞)
-    let tags: HashMap<(Oid, Oid), u64> = reqs.iter().map(|r| (rfn_key(&r.desc), r.s_lsn)).collect();
+    let tags: HashMap<RelFileNode, u64> = reqs.iter().map(|r| (r.desc.rfn, r.s_lsn)).collect();
     let mut outcome = PassOutcome::default();
     walk_and_ship(
         ctx,
@@ -160,7 +161,7 @@ fn target_db_oid(reqs: &[BackupRequest]) -> Result<Oid> {
 
 struct ObjectStorePass {
     source: Box<dyn BackupSource>,
-    tags: HashMap<(Oid, Oid), u64>,
+    tags: HashMap<RelFileNode, u64>,
     patch: SealedPatch,
     replay: Option<ReplayLeg>,
     outcome: PassOutcome,
@@ -293,9 +294,9 @@ async fn prepare_object_store_pass(
     // Tag min(B_redo, S) per rel: gap replay covers (B_redo, S], so walked
     // rows must lose to replayed commits; a backup newer than the opt-in
     // has no replay leg for that rel and tags S
-    let tags: HashMap<(Oid, Oid), u64> = reqs
+    let tags: HashMap<RelFileNode, u64> = reqs
         .iter()
-        .map(|r| (rfn_key(&r.desc), r.s_lsn.min(b_redo)))
+        .map(|r| (r.desc.rfn, r.s_lsn.min(b_redo)))
         .collect();
     let had_gap = !gap_segments.is_empty();
     Ok(ObjectStorePass {
@@ -309,10 +310,6 @@ async fn prepare_object_store_pass(
     })
 }
 
-fn rfn_key(desc: &RelDescriptor) -> (Oid, Oid) {
-    (desc.rfn.db_node, desc.rfn.rel_node)
-}
-
 /// Gap replay inputs: fetched segments, `B_redo`
 type ReplayLeg = (Vec<(SegmentName, PathBuf)>, u64);
 
@@ -323,7 +320,7 @@ async fn walk_and_ship(
     ctx: &PassContext,
     source: Box<dyn BackupSource>,
     reqs: &[BackupRequest],
-    tags: &HashMap<(Oid, Oid), u64>,
+    tags: &HashMap<RelFileNode, u64>,
     patch: SealedPatch,
     replay: Option<ReplayLeg>,
     outcome: &mut PassOutcome,
@@ -333,7 +330,7 @@ async fn walk_and_ship(
     // filtered walk carries external chunks. Toast rows tag their parent's
     // boundary.
     let mut filter = CatalogMap::new();
-    let mut lsn_overrides: HashMap<(Oid, Oid), u64> = tags.clone();
+    let mut lsn_overrides: HashMap<RelFileNode, u64> = tags.clone();
     for r in reqs {
         filter.insert(r.desc.clone());
         let toast = ctx
@@ -344,7 +341,7 @@ async fn walk_and_ship(
             .await
             .context("backup_backfill: toast descriptor")?;
         if let Some(td) = toast {
-            lsn_overrides.insert(rfn_key(&td), tags[&rfn_key(&r.desc)]);
+            lsn_overrides.insert(td.rfn, tags[&r.desc.rfn]);
             filter.insert(td);
         }
     }
@@ -484,7 +481,6 @@ async fn walk_and_ship(
                 &ctx.dest.current().row_policy(),
                 config.as_deref(),
                 next_seq,
-                ctx.dest.current().snowflake.is_some(),
                 replay_checkpoint,
                 None,
             )
@@ -495,7 +491,7 @@ async fn walk_and_ship(
         if let Some((segments, b_redo)) = replay {
             let s_by_rfn: ReplayTargets = reqs
                 .iter()
-                .map(|r| (rfn_key(&r.desc), (r.desc.clone(), r.s_lsn)))
+                .map(|r| (r.desc.rfn, (r.desc.clone(), r.s_lsn)))
                 .collect();
             // Segments wholly below the resume point replayed already; commits at
             // or below it are filtered, so only a transaction the boundary caught
@@ -560,7 +556,7 @@ async fn run_walk(
     ctx: &PassContext,
     source: Box<dyn BackupSource>,
     filter: &CatalogMap,
-    lsn_overrides: HashMap<(Oid, Oid), u64>,
+    lsn_overrides: HashMap<RelFileNode, u64>,
     patch: SealedPatch,
     resolver: &ToastResolver,
     tail: &OwnedTail,
@@ -680,7 +676,6 @@ async fn run_walk(
             resolver.clone(),
             bootstrap::Deferral::Handback(toast_spool),
             HashSet::new(),
-            ctx.dest.current().snowflake.is_some(),
             barrier.clone(),
         ),
     );
@@ -775,7 +770,15 @@ async fn gate_task(
     };
     let segments = accums.segment_count();
     let view = accums.view(&patch);
-    resolve_phase(deferred, &view, &tx, Some(&mut pending), &mut stats).await?;
+    resolve_phase(
+        deferred,
+        &view,
+        &tx,
+        Some(&mut pending),
+        &mut stats,
+        &counters,
+    )
+    .await?;
     Ok((stats, segments, pending))
 }
 
@@ -923,7 +926,7 @@ async fn replay_gap(
     buffer.lock().await.clear_scratch_dir().ok();
 
     // Include opted-in main and TOAST filenodes
-    let mut filter_rfns: HashSet<(Oid, Oid)> = targets.keys().copied().collect();
+    let mut filter_rfns: HashSet<RelFileNode> = targets.keys().copied().collect();
     for (desc, _) in targets.values() {
         if let Some(td) = ctx
             .catalog
@@ -933,7 +936,7 @@ async fn replay_gap(
             .await
             .context("backup_backfill: toast descriptor")?
         {
-            filter_rfns.insert(rfn_key(&td));
+            filter_rfns.insert(td.rfn);
         }
     }
 
@@ -959,7 +962,9 @@ async fn replay_gap(
         // Pre-scan already harvested transaction patch
         patch: None,
         track_replaced: false,
-    });
+    })
+    // k16 fork: Snowflake replays records whole (see FORK.md)
+    .with_snowflake(ctx.dest.current().snowflake.is_some());
     let Some((first, _)) = segments.first() else {
         return sink
             .finish()
@@ -1191,6 +1196,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backfill::tuple::TupleData;
     use crate::decode::visibility::{
         HEAP_XMAX_INVALID, HEAP_XMAX_IS_MULTI, HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID,
         PgMultiXactAccum, PgXactAccum, PgXactView,
@@ -1682,7 +1688,8 @@ mod tests {
             page_lsn: 0,
             blkno: 0,
             offnum: 0,
-            columns: Vec::new(),
+            data: TupleData::Heap(Box::default()),
+            pending: None,
         }
     }
 
@@ -1988,7 +1995,7 @@ mod tests {
         let tail = OwnedTail::null();
         // Second registration of seq 0 wedges the ack collector
         for _ in 0..2 {
-            tail.ack.seqs(0).mark(0);
+            tail.ack.seqs(0).mark(0, None);
         }
         let barrier = WalkBarrier::new(std::time::Duration::from_millis(1));
         barrier
@@ -2000,7 +2007,7 @@ mod tests {
             InitialLoadMode::ObjectStore,
             &[],
             &Arc::default(),
-            &crate::emit::ch_emitter::EmitterConfig::default(),
+            &crate::emitter_config::EmitterConfig::default(),
             None,
         );
         let err = record_walked(Some(&barrier), &tail, &mut state, dir.path()).await;

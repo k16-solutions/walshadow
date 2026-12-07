@@ -1330,7 +1330,7 @@ async fn expired_delete_and_invalid_restore_leave_the_tenant_unchanged() {
         (s, out["error"]["code"].clone()),
         (StatusCode::NOT_FOUND, json!("not_found"))
     );
-    let root = crate::ch_emitter::load_effective(&api.state.ctx.ch_config, toml::Table::new())
+    let root = crate::emitter_config::load_effective(&api.state.ctx.ch_config, toml::Table::new())
         .await
         .unwrap();
     let decl = crate::tenant::TenantsConfig::from_table(&root)
@@ -1538,9 +1538,10 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
         .unwrap_err();
     assert_eq!(err.code, "invalid_config");
     assert!(!api.state.ctx.fragment.path().exists());
-    let merged = crate::ch_emitter::load_effective(&api.state.ctx.ch_config, toml::Table::new())
-        .await
-        .unwrap();
+    let merged =
+        crate::emitter_config::load_effective(&api.state.ctx.ch_config, toml::Table::new())
+            .await
+            .unwrap();
     let decl = crate::tenant::TenantsConfig::from_table(&merged)
         .unwrap()
         .unwrap()
@@ -1548,7 +1549,7 @@ async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
         .unwrap()
         .clone();
     let base =
-        crate::ch_emitter::EmitterConfig::from_table(&decl.effective_table(&merged)).unwrap();
+        crate::emitter_config::EmitterConfig::from_table(&decl.effective_table(&merged)).unwrap();
     let (resolver, _) = ConfigResolver::new(
         &base,
         CliOverrides::default(),
@@ -1829,7 +1830,7 @@ async fn rollback_conflict_and_storage_failure_audit_their_actual_outcomes() {
     use std::os::unix::fs::PermissionsExt;
     let api = Api::new(false, generous()).await;
     api.attach_on_disk("a").await;
-    let root = crate::ch_emitter::load_effective(&api.state.ctx.ch_config, toml::Table::new())
+    let root = crate::emitter_config::load_effective(&api.state.ctx.ch_config, toml::Table::new())
         .await
         .unwrap();
     let decl = crate::tenant::TenantsConfig::from_table(&root)
@@ -1838,7 +1839,8 @@ async fn rollback_conflict_and_storage_failure_audit_their_actual_outcomes() {
         .get("a")
         .unwrap()
         .clone();
-    let base = crate::ch_emitter::EmitterConfig::from_table(&decl.effective_table(&root)).unwrap();
+    let base =
+        crate::emitter_config::EmitterConfig::from_table(&decl.effective_table(&root)).unwrap();
     let (resolver, _) = ConfigResolver::new(
         &base,
         CliOverrides::default(),

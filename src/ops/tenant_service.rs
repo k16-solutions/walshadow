@@ -278,7 +278,7 @@ impl TenantService {
         let _mutation = self.ctx.mutation_lock.lock().await;
         let mut tx = self.ctx.reloader.begin().await;
         let root =
-            crate::ch_emitter::load_effective(&self.ctx.ch_config, self.ctx.cli_base.clone())
+            crate::emitter_config::load_effective(&self.ctx.ch_config, self.ctx.cli_base.clone())
                 .await
                 .map_err(ServiceError::internal)?;
         let tenants = TenantsConfig::from_table(&root)
@@ -318,9 +318,9 @@ impl TenantService {
             all.remove(id);
         }
         if let Some(next) = &next {
-            crate::ch_emitter::merge_tables(&mut preview, next.to_fragment());
+            crate::emitter_config::merge_tables(&mut preview, next.to_fragment());
         }
-        crate::tenant::ctl::validate_with(&preview, self.ctx.spill_dir.as_deref())
+        crate::tenant::check::validate_with(&preview, self.ctx.spill_dir.as_deref())
             .map_err(|e| ServiceError::new(422, "invalid_config", format!("{e:#}")))?;
         let change = match (&current, &next) {
             (_, None) => Change::Live,
@@ -630,7 +630,7 @@ impl TenantService {
 
     async fn registry_client(&self) -> ServiceResult<tokio_postgres::Client> {
         let root =
-            crate::ch_emitter::load_effective(&self.ctx.ch_config, self.ctx.cli_base.clone())
+            crate::emitter_config::load_effective(&self.ctx.ch_config, self.ctx.cli_base.clone())
                 .await
                 .map_err(ServiceError::internal)?;
         let client = crate::control::pg_connect(&root, None)
@@ -1065,7 +1065,7 @@ mod tests {
         }
 
         async fn root(&self) -> Table {
-            crate::ch_emitter::load_effective(&self.svc.ctx.ch_config, Table::new())
+            crate::emitter_config::load_effective(&self.svc.ctx.ch_config, Table::new())
                 .await
                 .unwrap()
         }
@@ -1075,7 +1075,8 @@ mod tests {
             let root = self.root().await;
             let decl = self.current(id).await;
             let base =
-                crate::ch_emitter::EmitterConfig::from_table(&decl.effective_table(&root)).unwrap();
+                crate::emitter_config::EmitterConfig::from_table(&decl.effective_table(&root))
+                    .unwrap();
             let (r, _) = ConfigResolver::new(
                 &base,
                 CliOverrides::default(),

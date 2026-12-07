@@ -8,10 +8,12 @@ use anyhow::Context;
 use foldhash::HashSet;
 use tokio::sync::Mutex;
 use walrus::pg::backup::format_pg_lsn;
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats};
-use walshadow::config::{CliOverrides, ConfigResolver, ResolverBoot, SourceConn};
+use walshadow::config::{CliOverrides, ConfigResolver, ResolverBoot};
+use walshadow::desc_log::{ANCESTRY_VERSION, DOMAIN_ELEM_VERSION, DescriptorLog};
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, SourceConn};
+use walshadow::mapping::InitialLoadMode;
 use walshadow::pos::{Floor, Pos, RawStart};
-use walshadow::runtime_config::InitialLoadMode;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, SourceDb};
@@ -27,7 +29,7 @@ pub(crate) struct SourceDbInputs<'a> {
     pub(crate) cfg: EmitterConfig,
     /// `[source] dbname`: the one database a cluster backup can load
     pub(crate) primary: bool,
-    pub(crate) desc_log: &'a Arc<walshadow::desc_log::DescriptorLog>,
+    pub(crate) desc_log: &'a Arc<DescriptorLog>,
     /// Backfill ledger lives here, beside this database's descriptor log
     pub(crate) spill_dir: PathBuf,
     pub(crate) source: &'a SourceConn,
@@ -165,7 +167,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         cfg.row_budget = rc.row_budget;
         cfg.byte_budget = rc.byte_budget;
         cfg.flush_timeout = rc.flush_timeout;
-        cfg.conn.compression = rc.conn.compression;
+        cfg.compression = rc.compression;
         cfg.retry.max_attempts = rc.retry_max_attempts;
     }
     // DDL applicator owned by the reorder coordinator so ALTER /
@@ -352,10 +354,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
 }
 
 /// Without `[ch]` a database routes nothing, so it needs no mapping or resolver
-pub(crate) fn metrics_only_db(
-    conn: &DbLink,
-    desc_log: &Arc<walshadow::desc_log::DescriptorLog>,
-) -> SourceDb {
+pub(crate) fn metrics_only_db(conn: &DbLink, desc_log: &Arc<DescriptorLog>) -> SourceDb {
     SourceDb::new(
         conn,
         desc_log.clone(),
@@ -382,7 +381,7 @@ pub(crate) struct DescLogInputs<'a> {
 /// Open one database's descriptor log, seeding a baseline when it is empty
 pub(crate) async fn open_db_desc_log(
     input: DescLogInputs<'_>,
-) -> anyhow::Result<Arc<walshadow::desc_log::DescriptorLog>> {
+) -> anyhow::Result<Arc<DescriptorLog>> {
     let args = input.args;
     let dir = input.dir;
     // A resumed manifest implies prior progress whose records the log must
@@ -405,7 +404,12 @@ pub(crate) async fn open_db_desc_log(
             let _ = tokio::fs::remove_file(dir.join(f)).await;
         }
     }
-    if walshadow::desc_log::DescriptorLog::predates_partitions(dir).await?
+    let types = if DescriptorLog::predates(dir, DOMAIN_ELEM_VERSION).await? {
+        Some(input.catalog.lock().await.type_rows().await?)
+    } else {
+        None
+    };
+    if DescriptorLog::predates(dir, ANCESTRY_VERSION).await?
         && let Some(d) = (input.catalog.lock().await.fetch_all_descriptors().await?.1)
             .into_iter()
             .find(|d| d.is_partition())
@@ -418,7 +422,7 @@ pub(crate) async fn open_db_desc_log(
         );
     }
     let desc_log = Arc::new(
-        walshadow::desc_log::DescriptorLog::open_on_branch(dir, input.identity, input.lineage)
+        DescriptorLog::open_on_branch(dir, input.identity, input.lineage, types.as_ref())
             .await
             .context(format!("open descriptor log for database {}", input.dbname))?,
     );
@@ -499,12 +503,9 @@ pub(crate) async fn list_databases(
     client: &tokio_postgres::Client,
 ) -> anyhow::Result<foldhash::HashMap<String, u32>> {
     let rows = client
-        .query("SELECT datname::text, oid::int8 FROM pg_database", &[])
+        .query("SELECT datname, oid FROM pg_database", &[])
         .await?;
-    Ok(rows
-        .iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u32))
-        .collect())
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
 /// Source sidecar connection to one database, for config seeding and COPY

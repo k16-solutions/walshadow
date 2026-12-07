@@ -15,7 +15,11 @@ Review these limits before production use
 - prepared transactions are not supported for production use; commit and abort
   records are handled, but full restart and bootstrap cases are unvalidated
 - sequence state is not replicated, values already stored in table rows still replicate
-- non-default tablespaces are unsafe for bootstrap and managed-shadow lifecycle
+- shadow keeps every tablespace inside its own data dir, as PostgreSQL's
+  in-place tablespace, so catalogs of a database stored in a user tablespace
+  count toward shadow disk use. `ALTER DATABASE … SET TABLESPACE` fails on
+  source while a bootstrap or backfill session holds that database; retry
+  once it finishes
 - partitions replicate through their root only; see
   [partitioned tables](table-selection.md#replicate-partitioned-tables). Root
   renames, root replica identity changes, and attaching a partitioned table as
@@ -55,9 +59,12 @@ and workload limits before attaching
 
 ## Types shadow PostgreSQL converts
 
-Values outside walshadow's own codec set (arrays, `hstore`, enums, ranges,
-domains, extension types) are converted by shadow PostgreSQL, one request per
-insert batch
+Values outside walshadow's own codec set (arrays beyond
+[built-in elements in one layer](destination-tables.md#default-type-mapping), `hstore`, enums,
+ranges, domains, extension types) are converted by shadow PostgreSQL in
+batches, one request per Native block needing conversion. Native map
+destination types still require this conversion; prepared sending and
+compression do not remove shadow requests
 
 - a value shadow PostgreSQL cannot convert stops the batch and names the
   column and row, rather than writing a substituted value
@@ -94,7 +101,8 @@ insert batch
   unmapped external columns need no wait
 - restored TOAST page images in backup-window WAL mirror every chunk they
   carry, repairing pages the backup copied mid-write. They date from the page's
-  own version, so walked chunks never outrank them
+  own version or earlier: a chunk's own insert in the window, or backup start
+  for chunks written before it. Walked chunks never outrank them
 - greenfield bootstrap reads deferred external values at heap page LSN or
   backup start, whichever is later. It skips a backup row whose value cannot be
   reassembled only if backup-window replay deleted or updated that row's heap
@@ -154,21 +162,24 @@ old values until merges finish
 
 ### Shadow value mode
 
-`[toast] mode = "shadow"` (see
-[configuration](configuration.md#value-mode)) serves both a greenfield
-bootstrap and live CDC. It has three important limitations:
+`[toast] mode = "shadow"` is deprecated. Existing deployments can
+[migrate to local mode](configuration.md#migrate-from-shadow-to-local)
+without a fresh bootstrap. Shadow mode serves greenfield bootstrap and live CDC
+with these limitations:
 
-- **No reclamation fence.** walshadow does not delay prune, vacuum,
-  `TRUNCATE`, `DROP TABLE`, or rewrite records during shadow replay. Shadow
-  applies them as soon as WAL arrives, while rows wait for ClickHouse. If
-  shadow removes a value before ClickHouse writes its row, the value becomes
-  NULL and increments `toast_values_filled_superseded`. Restart from a
-  position below durable processing progress has the same risk
+- **Partial reclamation fence.** `[toast] source_horizon_pin` holds source
+  xmin so prune and vacuum keep values pending rows reference. It does not
+  cover `TRUNCATE`, `DROP TABLE`, rewrites, bootstrap window, slot
+  invalidation, or time disconnected without `[source] slot`. Shadow applies those
+  as soon as WAL arrives, while rows wait for ClickHouse. If shadow removes a
+  value before ClickHouse writes its row, the value becomes NULL and increments
+  `toast_values_filled_superseded`. Pin also delays cleanup and freezing
+  across source cluster for as long as ClickHouse lags
 - **Shadow stores required data, not only catalog state.** Losing shadow does
   not lose a ClickHouse chunk mirror, but it does lose values stored by this
   mode. Recovery requires a fresh bootstrap
-- **No migration path.** Modes store different history. Switching an
-  existing deployment requires a fresh bootstrap
+- **One-way migration.** After switching to `local`, returning to `shadow`
+  requires a fresh bootstrap
 
 Shadow reads current generation directly, avoiding mirror's mixed-generation
 ambiguity described above. A reused value ID can still return a newer value.
@@ -178,6 +189,23 @@ transaction ID assigned when that record was written. Newer chunks increment
 `toast_values_filled_generation` instead of returning replacement bytes,
 whether complete or partial. Sampling at 1 MiB WAL intervals and frozen `xmin`
 values can hide reuse, so passing this check does not prove a value is original
+
+### Local value mode
+
+`[toast] mode = "local"` follows mirror semantics, including generation
+ambiguity during backup described above. Differences:
+
+- **Store is required data.** Losing `local_dir` loses values. Recovery
+  requires a fresh bootstrap
+- **Versions drop at the resolved floor.** Reads below the persisted floor can
+  miss an older version, where a ClickHouse mirror could still hold it until
+  a merge
+- **Migration from shadow is one-way.** Local mode stops replaying TOAST heaps
+  into shadow, so returning to `shadow` requires a fresh bootstrap. The
+  migration copies TOAST heaps from source, not shadow
+- **Migration from ClickHouse is one-way.** Local mode stops writing the
+  mirror, so returning to `clickhouse` requires a fresh bootstrap. The
+  migration copies mirror rows as merges left them
 
 ## Not an HA system
 

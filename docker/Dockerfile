@@ -34,10 +34,11 @@ ENV CFLAGS="-Dunreachable()=__builtin_unreachable()"
 ARG WALSHADOW_GIT_SHA=unknown
 ENV WALSHADOW_GIT_SHA=$WALSHADOW_GIT_SHA
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY bench ./bench
 COPY benches ./benches
 COPY src ./src
+COPY vendor/mimalloc ./vendor/mimalloc
 # Cache mounts persist cargo's registry/git and the target dir across builds,
 # so a source change recompiles only the changed crates, not all deps. The
 # target dir lives in the cache mount (not the image layer), so the binary is
@@ -62,12 +63,23 @@ RUN make -C pgext clean \
 
 
 FROM postgres:${PG_MAJOR}-alpine AS runtime
+ARG PG_MAJOR
 # ca-certificates: TLS to clickhouse.
 # postgis: so the daemon-owned shadow PG can render the schema's geography
-# column via typoutput. libstdc++: rocksdb's C++ runtime.
-RUN apk add --no-cache ca-certificates libstdc++ postgis
+# column via typoutput. Alpine's package installs under its own
+# /usr/lib/postgresql<major>, not this image's $libdir, and only for Alpine's
+# default major, so link it in where the majors match.
+# libstdc++: rocksdb's C++ runtime (k16 fork).
+RUN apk add --no-cache ca-certificates libstdc++ postgis \
+    && src=/usr/lib/postgresql${PG_MAJOR} \
+    && if [ -e "$src/postgis-3.so" ]; then \
+           ln -s "$src"/postgis*-3.so "$(pg_config --pkglibdir)/"; \
+       else \
+           echo "postgis: Alpine has no build for PG ${PG_MAJOR}" >&2; \
+       fi
 
 COPY --from=rust-builder /usr/local/bin/walshadow-stream /usr/local/bin/walshadow-stream
+COPY vendor/mimalloc/LICENSE /usr/local/share/licenses/walshadow/mimalloc/LICENSE
 COPY --from=ext-builder /src/pgext/walshadow.so \
         /usr/local/lib/postgresql/walshadow.so
 
