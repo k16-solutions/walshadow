@@ -45,11 +45,12 @@ impl SnowflakeRuntime {
         let _guard = lock.lock().await;
         let record = self.prepare_generation_journal(&schema, snapshot_lsn, operation_id)?;
         let plan = self.generation_sql_plan(&schema, record.generation_id)?;
+        let tag = self.plan_tag(&plan.base, StatementKind::Ddl);
         self.http
             .execute_sql(
                 &plan.create_storage_sql,
                 request_id(operation_id, "prepare-storage"),
-                self.table_tag(&schema, StatementKind::Ddl),
+                tag,
             )
             .await?;
         Ok(record)
@@ -449,7 +450,7 @@ impl SnowflakeRuntime {
         }
         let plan = self.generation_sql_plan(&schema, record.generation_id)?;
         ensure!(
-            self.storage_exists(&schema, &plan).await?,
+            self.storage_exists(&plan).await?,
             "snapshot generation storage is missing"
         );
         let active = self.active_generation(&schema)?;
@@ -484,12 +485,9 @@ impl SnowflakeRuntime {
                 plan.replay_live_sql(source, record.snapshot_lsn)
             }
             .map_err(anyhow::Error::msg)?;
+            let tag = self.plan_tag(&plan.base, StatementKind::Merge);
             self.http
-                .execute_sql(
-                    &sql,
-                    request_id(operation_id, "replay-live"),
-                    self.table_tag(&schema, StatementKind::Merge),
-                )
+                .execute_sql(&sql, request_id(operation_id, "replay-live"), tag)
                 .await?;
             self.switch_view(operation_id, &schema, &plan).await?;
         }
@@ -540,7 +538,7 @@ impl SnowflakeRuntime {
                     if self.view_comment(schema, &plan).await?.as_deref() == Some(&plan.view_marker)
                     {
                         ensure!(
-                            self.storage_exists(schema, &plan).await?,
+                            self.storage_exists(&plan).await?,
                             "published generation storage missing"
                         );
                         self.finish_publication(schema, operation_id, active, &record, &plan)?;
@@ -709,12 +707,13 @@ impl SnowflakeRuntime {
         schema: &TableSchema,
         plan: &GenerationSqlPlan,
     ) -> Result<()> {
+        let tag = self.plan_tag(&plan.base, StatementKind::Ddl);
         if let Err(error) = self
             .http
             .execute_sql(
                 &plan.view_switch_sql,
                 request_id(operation_id, "switch-view"),
-                self.table_tag(schema, StatementKind::Ddl),
+                tag,
             )
             .await
         {
@@ -770,6 +769,12 @@ impl SnowflakeRuntime {
         schema: &TableSchema,
         _plan: &GenerationSqlPlan,
     ) -> Result<Option<String>> {
+        let tag = QueryTag {
+            tenant: &self.tenant,
+            schema: Some(&schema.database),
+            table: Some(&schema.table),
+            kind: StatementKind::Verify,
+        };
         let result = self
             .http
             .execute_sql_once(
@@ -778,7 +783,7 @@ impl SnowflakeRuntime {
                     super::super::sql::quote_literal(&schema.table),
                     super::super::sql::quote_ident(&schema.database).map_err(anyhow::Error::msg)?
                 ),
-                self.table_tag(schema, StatementKind::Verify),
+                tag,
             )
             .await?;
         let names = result_column(&result.row_type, "name")?;
@@ -798,17 +803,11 @@ impl SnowflakeRuntime {
         Ok(found)
     }
 
-    pub(super) async fn storage_exists(
-        &self,
-        schema: &TableSchema,
-        plan: &GenerationSqlPlan,
-    ) -> Result<bool> {
+    pub(super) async fn storage_exists(&self, plan: &GenerationSqlPlan) -> Result<bool> {
+        let tag = self.plan_tag(&plan.base, StatementKind::Verify);
         let result = self
             .http
-            .execute_sql_once(
-                &plan.show_storage_sql,
-                self.table_tag(schema, StatementKind::Verify),
-            )
+            .execute_sql_once(&plan.show_storage_sql, tag)
             .await?;
         let names = result_column(&result.row_type, "name")?;
         let expected = plan

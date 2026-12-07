@@ -81,12 +81,16 @@ pub(crate) fn request_json(request: &str) -> Value {
 
 pub(crate) fn request_query_tag(request: &str) -> Value {
     let body = request_json(request);
-    let raw = body["parameters"]["QUERY_TAG"].as_str().unwrap();
+    let raw = body["parameters"]["query_tag"].as_str().unwrap();
     serde_json::from_str(raw).unwrap()
 }
 
-const TEST_TAG: QueryTag<'static> =
-    QueryTag::new("acme", Some(("public", "orders")), StatementKind::Verify);
+const TEST_TAG: QueryTag<'static> = QueryTag {
+    tenant: "acme",
+    schema: Some("public"),
+    table: Some("orders"),
+    kind: StatementKind::Verify,
+};
 
 #[test]
 fn query_tag_serializes_all_kinds_escapes_identifiers_and_omits_absent_table() {
@@ -98,42 +102,57 @@ fn query_tag_serializes_all_kinds_escapes_identifiers_and_omits_absent_table() {
         (StatementKind::Verify, "verify"),
         (StatementKind::Cleanup, "cleanup"),
     ] {
-        let encoded = QueryTag::new("acme", None, kind).encode();
+        let encoded = QueryTag {
+            tenant: "acme",
+            schema: None,
+            table: None,
+            kind,
+        }
+        .encode();
         let parsed: Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed, json!({"tenant": "acme", "kind": expected}));
+        assert!(parsed.get("schema").is_none());
         assert!(parsed.get("table").is_none());
     }
-    let escaped = QueryTag::new("acme", Some(("my\"ns", "t\\1\n")), StatementKind::Ddl).encode();
+    let escaped = QueryTag {
+        tenant: "acme",
+        schema: Some("my\"ns"),
+        table: Some("t\\1\n"),
+        kind: StatementKind::Ddl,
+    }
+    .encode();
     let parsed: Value = serde_json::from_str(&escaped).unwrap();
     assert_eq!(
         parsed,
-        json!({"tenant": "acme", "table": "my\"ns.t\\1\n", "kind": "ddl"})
+        json!({"tenant": "acme", "schema": "my\"ns", "table": "t\\1\n", "kind": "ddl"})
     );
 }
 
 #[test]
-fn query_tag_truncates_oversized_table_names_within_snowflake_limit() {
-    let long_ascii = "a".repeat(2500);
-    let encoded =
-        QueryTag::new("acme", Some(("public", &long_ascii)), StatementKind::Merge).encode();
-    assert!(encoded.len() <= MAX_QUERY_TAG_BYTES);
-    let parsed: Value = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(parsed["tenant"], "acme");
-    assert_eq!(parsed["kind"], "merge");
-    let table = parsed["table"].as_str().unwrap();
-    assert!(table.starts_with("public.aaa"));
-    assert!(table.len() < long_ascii.len());
-
-    // Multi-byte UTF-8 and JSON-escaped characters must still truncate on a
-    // char boundary and stay within the serialized byte budget
-    let mixed = "\"é🦀".repeat(500);
-    let encoded = QueryTag::new("acme", Some(("public", &mixed)), StatementKind::Copy).encode();
-    assert!(encoded.len() <= MAX_QUERY_TAG_BYTES);
-    let parsed: Value = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(parsed["tenant"], "acme");
-    assert_eq!(parsed["kind"], "copy");
-    let full = format!("public.{mixed}");
-    assert!(full.starts_with(parsed["table"].as_str().unwrap()));
+fn query_tag_distinguishes_dotted_schema_and_table_identifiers() {
+    let a = QueryTag {
+        tenant: "acme",
+        schema: Some("sales.eu"),
+        table: Some("orders"),
+        kind: StatementKind::Merge,
+    }
+    .encode();
+    let b = QueryTag {
+        tenant: "acme",
+        schema: Some("sales"),
+        table: Some("eu.orders"),
+        kind: StatementKind::Merge,
+    }
+    .encode();
+    assert_ne!(a, b);
+    assert_eq!(
+        serde_json::from_str::<Value>(&a).unwrap(),
+        json!({"tenant": "acme", "schema": "sales.eu", "table": "orders", "kind": "merge"})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap(),
+        json!({"tenant": "acme", "schema": "sales", "table": "eu.orders", "kind": "merge"})
+    );
 }
 
 #[test]
@@ -192,7 +211,7 @@ async fn sql_polls_and_reads_all_partitions_with_context() {
     assert!(body["parameters"].get("MULTI_STATEMENT_COUNT").is_none());
     assert_eq!(
         request_query_tag(&requests[0]),
-        json!({"tenant": "acme", "table": "public.orders", "kind": "verify"})
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
     );
     assert!(requests[2].contains("partition=1"));
 }
@@ -217,7 +236,7 @@ async fn retry_keeps_request_id_and_restart_safe_retry_flag() {
     for request in &requests {
         assert_eq!(
             request_query_tag(request),
-            json!({"tenant": "acme", "table": "public.orders", "kind": "verify"})
+            json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
         );
     }
 }
@@ -231,7 +250,12 @@ async fn multi_statement_requires_and_checks_each_individual_result() {
         (200, r#"{"statementHandle":"33333333-3333-4333-8333-333333333333","resultSetMetaData":{"rowType":[],"partitionInfo":[{}]},"data":[]}"#),
     ]).await;
     let client = client(url).await;
-    let merge_tag = QueryTag::new("acme", Some(("public", "orders")), StatementKind::Merge);
+    let merge_tag = QueryTag {
+        tenant: "acme",
+        schema: Some("public"),
+        table: Some("orders"),
+        kind: StatementKind::Merge,
+    };
     let results = client
         .execute_sql_multi(
             &["BEGIN".into(), "COMMIT".into()],
@@ -246,7 +270,7 @@ async fn multi_statement_requires_and_checks_each_individual_result() {
     assert_eq!(body["parameters"]["MULTI_STATEMENT_COUNT"], "2");
     assert_eq!(
         request_query_tag(&requests[0]),
-        json!({"tenant": "acme", "table": "public.orders", "kind": "merge"})
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "merge"})
     );
     assert!(requests[0].contains("BEGIN;\\nCOMMIT"));
     assert!(requests[2].contains("/api/v2/statements/22222222-2222-4222-8222-222222222222"));
@@ -450,7 +474,12 @@ const DONE: &str = r#"{"statementHandle":"11111111-1111-4111-8111-111111111111",
 async fn one_shot_statement_marks_only_its_own_retries_as_resubmissions() {
     let (url, task) = server(vec![(503, "upstream unavailable"), (200, DONE)]).await;
     let client = client(url).await;
-    let tag = QueryTag::new("acme", None, StatementKind::Ddl);
+    let tag = QueryTag {
+        tenant: "acme",
+        schema: None,
+        table: None,
+        kind: StatementKind::Ddl,
+    };
     client.execute_sql_once("SHOW VIEWS", tag).await.unwrap();
     let requests = task.await.unwrap();
     assert!(!requests[0].contains("retry=true"));
@@ -593,7 +622,7 @@ async fn fast_statement_is_answered_by_its_own_submission() {
     assert!(!requests[0].contains("async="));
     assert_eq!(
         request_query_tag(&requests[0]),
-        json!({"tenant": "acme", "table": "public.orders", "kind": "verify"})
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
     );
 }
 
@@ -656,7 +685,12 @@ async fn durable_statements_and_transactions_stay_asynchronous() {
         .execute_sql_multi(
             &["BEGIN".into(), "COMMIT".into()],
             Uuid::new_v4(),
-            QueryTag::new("acme", Some(("public", "orders")), StatementKind::Merge),
+            QueryTag {
+                tenant: "acme",
+                schema: Some("public"),
+                table: Some("orders"),
+                kind: StatementKind::Merge,
+            },
         )
         .await
         .unwrap();
@@ -667,7 +701,7 @@ async fn durable_statements_and_transactions_stay_asynchronous() {
     assert!(requests[0].contains("retry=true"));
     assert_eq!(
         request_query_tag(&requests[0]),
-        json!({"tenant": "acme", "table": "public.orders", "kind": "merge"})
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "merge"})
     );
 
     let (url, task) = server(vec![(200, DONE)]).await;
@@ -676,7 +710,12 @@ async fn durable_statements_and_transactions_stay_asynchronous() {
         .execute_sql(
             "COPY INTO T",
             Uuid::new_v4(),
-            QueryTag::new("acme", Some(("public", "orders")), StatementKind::Copy),
+            QueryTag {
+                tenant: "acme",
+                schema: Some("public"),
+                table: Some("orders"),
+                kind: StatementKind::Copy,
+            },
         )
         .await
         .unwrap();
@@ -685,7 +724,7 @@ async fn durable_statements_and_transactions_stay_asynchronous() {
     assert!(requests[0].contains("retry=true"));
     assert_eq!(
         request_query_tag(&requests[0]),
-        json!({"tenant": "acme", "table": "public.orders", "kind": "copy"})
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "copy"})
     );
 }
 

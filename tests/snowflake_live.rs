@@ -17,7 +17,12 @@ use walshadow::snowflake::{
 const LIVE_TENANT: &str = "live_fixture";
 
 fn live_tag<'a>(table: Option<(&'a str, &'a str)>, kind: StatementKind) -> QueryTag<'a> {
-    QueryTag::new(LIVE_TENANT, table, kind)
+    QueryTag {
+        tenant: LIVE_TENANT,
+        schema: table.map(|(schema, _)| schema),
+        table: table.map(|(_, table)| table),
+        kind,
+    }
 }
 
 #[test]
@@ -91,19 +96,21 @@ async fn run_case(http: &SnowflakeHttp, isolated: &str) -> Result<()> {
         key_indexes: vec![0],
     };
     let plan = TableSqlPlan::new(&schema, isolated).map_err(anyhow::Error::msg)?;
+    let table = Some((plan.target_schema.as_str(), plan.target_table.as_str()));
     for ddl in [
         &plan.create_landing_sql,
         &plan.create_state_sql,
-        &plan.create_receipts_sql,
         &plan.view_sql,
     ] {
-        http.execute_sql(
-            ddl,
-            Uuid::new_v4(),
-            live_tag(Some((isolated, "CURRENT_ROWS")), StatementKind::Ddl),
-        )
-        .await?;
+        http.execute_sql(ddl, Uuid::new_v4(), live_tag(table, StatementKind::Ddl))
+            .await?;
     }
+    http.execute_sql(
+        &plan.create_receipts_sql,
+        Uuid::new_v4(),
+        live_tag(None, StatementKind::Ddl),
+    )
+    .await?;
     apply(&plan, http, "b10", "first", 10, false).await?;
     assert_value(&plan, http, Some("first")).await?;
     apply(&plan, http, "b20", "new", 20, false).await?;
@@ -130,13 +137,18 @@ async fn apply(
         "INSERT INTO {} (\"ID\",\"VALUE\",_WS_KEY,_WS_SOURCE_IDENTITY,_WS_RELATION_INCARNATION,_WS_LOAD_GENERATION,_WS_COMMIT_LSN,_WS_RECORD_LSN,_WS_ROW_ORDINAL,_WS_EVENT_ID,_WS_DELETED,_WS_BATCH_ID) VALUES (1,'{value}','[\"ID:d:1\"]','live-test',1,0,{lsn},{lsn},0,'event-{lsn}',{deleted},'{batch}')",
         plan.landing_table
     );
-    http.execute_sql(&insert, Uuid::new_v4(), live_tag(None, StatementKind::Copy))
-        .await?;
+    let table = Some((plan.target_schema.as_str(), plan.target_table.as_str()));
+    http.execute_sql(
+        &insert,
+        Uuid::new_v4(),
+        live_tag(table, StatementKind::Copy),
+    )
+    .await?;
     let completeness = http
         .execute_sql(
             &plan.batch_completeness_sql(batch, 1),
             Uuid::new_v4(),
-            live_tag(None, StatementKind::Verify),
+            live_tag(table, StatementKind::Verify),
         )
         .await?;
     ensure!(
@@ -151,14 +163,14 @@ async fn apply(
             "COMMIT".into(),
         ],
         Uuid::new_v4(),
-        live_tag(None, StatementKind::Merge),
+        live_tag(table, StatementKind::Merge),
     )
     .await?;
     let receipt = http
         .execute_sql(
             &plan.receipt_sql(batch),
             Uuid::new_v4(),
-            live_tag(None, StatementKind::Receipt),
+            live_tag(table, StatementKind::Receipt),
         )
         .await?;
     ensure!(
@@ -173,6 +185,7 @@ async fn assert_value(
     http: &SnowflakeHttp,
     expected: Option<&str>,
 ) -> Result<()> {
+    let table = Some((plan.target_schema.as_str(), plan.target_table.as_str()));
     let result = http
         .execute_sql(
             &format!(
@@ -180,7 +193,7 @@ async fn assert_value(
                 plan.public_view
             ),
             Uuid::new_v4(),
-            live_tag(None, StatementKind::Verify),
+            live_tag(table, StatementKind::Verify),
         )
         .await?;
     match expected {

@@ -11,7 +11,6 @@ use walshadow::snowflake::{
 pub struct SnowflakeDest {
     http: SnowflakeHttp,
     view: String,
-    tag_table: Option<(String, String)>,
 }
 
 impl SnowflakeDest {
@@ -20,28 +19,19 @@ impl SnowflakeDest {
         let config = DestinationConfig::parse(&text)?
             .snowflake
             .context("benchmark config must select Snowflake")?;
-        let parts: Vec<&str> = view.split('.').collect();
-        let tag_table = match parts.as_slice() {
-            [_, schema, table] | [schema, table] => {
-                Some(((*schema).to_owned(), (*table).to_owned()))
-            }
-            _ => None,
-        };
         Ok(Self {
             http: SnowflakeHttp::new(config.http_config()?)?,
             view: quote_qualified_ident(view).map_err(anyhow::Error::msg)?,
-            tag_table,
         })
     }
 
     async fn count(&self, predicate: &str) -> Result<u64> {
-        let tag = QueryTag::new(
-            walshadow::tenant::LEGACY_TENANT,
-            self.tag_table
-                .as_ref()
-                .map(|(schema, table)| (schema.as_str(), table.as_str())),
-            StatementKind::Verify,
-        );
+        let tag = QueryTag {
+            tenant: walshadow::tenant::LEGACY_TENANT,
+            schema: None,
+            table: None,
+            kind: StatementKind::Verify,
+        };
         let result = self
             .http
             .execute_sql_once(

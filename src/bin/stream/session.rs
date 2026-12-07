@@ -324,17 +324,7 @@ async fn session_body(
     // Single-tenant layout: its config drives bootstrap too. With tenants
     // each opens its own below, and bootstrap builds shadow only
     let ch_config = match &tenants_cfg {
-        None => {
-            build_emitter_config(
-                args,
-                &merged,
-                sysid,
-                &source_conn.dbname,
-                walshadow::tenant::LEGACY_TENANT,
-                None,
-            )
-            .await?
-        }
+        None => build_emitter_config(args, &merged, sysid, &source_conn.dbname, None).await?,
         Some(_) => None,
     };
     if let Some(cfg) = ch_config.as_ref()
@@ -931,15 +921,7 @@ async fn session_body(
                 let emitter = if i == primary_index {
                     ch_config.clone()
                 } else if ch_config.is_some() {
-                    build_emitter_config(
-                        args,
-                        &merged,
-                        sysid,
-                        name,
-                        walshadow::tenant::LEGACY_TENANT,
-                        None,
-                    )
-                    .await?
+                    build_emitter_config(args, &merged, sysid, name, None).await?
                 } else {
                     None
                 };

@@ -227,20 +227,24 @@ commits transactions that large.
 
 ### Query tags
 
-Every SQL API request sets `parameters.QUERY_TAG` to a compact JSON object for
+Every SQL API request sets `parameters.query_tag` to a compact JSON object for
 `QUERY_HISTORY` cost attribution:
 
 ```json
-{"tenant":"acme","table":"public.orders","kind":"merge"}
+{"tenant":"acme","schema":"public","table":"orders","kind":"merge"}
 ```
 
 - `tenant` is the configured tenant id (`default` in the single-database layout).
-- `table` is `<target_schema>.<table>`, omitted on statements not tied to one
-  table (preflight, shared schema and receipts DDL, receipts pruning). Long
-  table names are truncated on a UTF-8 boundary to stay within Snowflake's
-  2000-character limit.
-- `kind` is one of `merge`, `copy`, `ddl`, `receipt`, `verify` or `cleanup`.
-  Row values never appear in the tag.
+- `schema` and `table` are the unquoted target schema and table names, omitted
+  on statements not tied to one table (preflight, shared schema and receipts
+  DDL, receipts pruning).
+- `kind` classifies the SQL API request: `merge`, `copy`, `ddl`, `receipt`,
+  `verify` or `cleanup`. A MERGE transaction's receipt write carries `merge`,
+  and the separate receipt readback carries `receipt`. Row values never appear
+  in the tag.
+
+Snowpipe Streaming ingest is not a SQL statement, so its cost shows in Snowpipe
+Streaming usage rather than `QUERY_HISTORY`.
 
 ## Verification and qualification
 

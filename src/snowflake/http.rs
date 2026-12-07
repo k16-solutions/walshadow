@@ -17,8 +17,6 @@ const MAX_ATTEMPTS: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Refresh cached credentials this long before they would expire
 const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(45 * 60);
-/// Snowflake caps `QUERY_TAG` at 2000 characters
-pub const MAX_QUERY_TAG_BYTES: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,65 +29,20 @@ pub enum StatementKind {
     Cleanup,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct QueryTag<'a> {
     pub tenant: &'a str,
-    pub table: Option<(&'a str, &'a str)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<&'a str>,
     pub kind: StatementKind,
 }
 
-impl<'a> QueryTag<'a> {
-    pub const fn new(
-        tenant: &'a str,
-        table: Option<(&'a str, &'a str)>,
-        kind: StatementKind,
-    ) -> Self {
-        Self {
-            tenant,
-            table,
-            kind,
-        }
-    }
-
+impl QueryTag<'_> {
     pub fn encode(&self) -> String {
-        let Some((namespace, name)) = self.table else {
-            return serialize_query_tag(self.tenant, None, self.kind);
-        };
-        let full = format!("{namespace}.{name}");
-        let encoded = serialize_query_tag(self.tenant, Some(&full), self.kind);
-        if encoded.len() <= MAX_QUERY_TAG_BYTES {
-            return encoded;
-        }
-        let boundaries: Vec<usize> = full.char_indices().map(|(i, _)| i).collect();
-        let (mut lo, mut hi) = (0, boundaries.len() - 1);
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if serialize_query_tag(self.tenant, Some(&full[..boundaries[mid]]), self.kind).len()
-                <= MAX_QUERY_TAG_BYTES
-            {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        serialize_query_tag(self.tenant, Some(&full[..boundaries[lo]]), self.kind)
+        serde_json::to_string(self).expect("serializable query tag")
     }
-}
-
-fn serialize_query_tag(tenant: &str, table: Option<&str>, kind: StatementKind) -> String {
-    #[derive(Serialize)]
-    struct WireTag<'a> {
-        tenant: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        table: Option<&'a str>,
-        kind: StatementKind,
-    }
-    serde_json::to_string(&WireTag {
-        tenant,
-        table,
-        kind,
-    })
-    .expect("serializable query tag")
 }
 
 #[derive(Clone)]
@@ -511,7 +464,7 @@ impl SnowflakeHttp {
                 url.query_pairs_mut().append_pair("retry", "true");
             }
             let mut parameters = serde_json::Map::new();
-            parameters.insert("QUERY_TAG".into(), Value::String(query_tag.clone()));
+            parameters.insert("query_tag".into(), Value::String(query_tag.clone()));
             if let Some(count) = count {
                 parameters.insert(
                     "MULTI_STATEMENT_COUNT".into(),
