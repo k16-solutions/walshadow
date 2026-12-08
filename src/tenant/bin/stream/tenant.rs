@@ -1062,16 +1062,6 @@ impl Supervisor {
         self.queue_attach(id);
     }
 
-    fn queue_due_retries(&mut self, tcfg: &walshadow::tenant::TenantsConfig, tenants: &[Tenant]) {
-        let now = walshadow::tenant::now_unix_secs();
-        for id in self
-            .tracker
-            .due_retries(tcfg, tenants.iter().map(|t| t.id.as_str()), now)
-        {
-            self.queue_attach_now(&id);
-        }
-    }
-
     /// Queue `id` again once `after` passes: each attempt flushes the router
     /// and dials shadow, so a database replay has yet to create is not
     /// retried every chunk
@@ -1080,19 +1070,27 @@ impl Supervisor {
         self.queue_attach(id);
     }
 
-    /// First queued tenant whose retry, if any, is due
+    /// First queued tenant whose retry, if any, is due, or one due backoff retry
     pub fn next_attach(
         &mut self,
         tcfg: &walshadow::tenant::TenantsConfig,
         tenants: &[Tenant],
     ) -> Option<String> {
-        self.queue_due_retries(tcfg, tenants);
         let now = Instant::now();
-        let at = self
+        if let Some(at) = self
             .attach_queue
             .iter()
-            .position(|id| self.retry_at.get(id).is_none_or(|t| *t <= now))?;
-        let id = self.attach_queue.remove(at)?;
+            .position(|id| self.retry_at.get(id).is_none_or(|t| *t <= now))
+        {
+            let id = self.attach_queue.remove(at)?;
+            self.retry_at.remove(&id);
+            return Some(id);
+        }
+        let id = self.tracker.next_due_retry(
+            tcfg,
+            tenants.iter().map(|t| t.id.as_str()),
+            walshadow::tenant::now_unix_secs(),
+        )?;
         self.retry_at.remove(&id);
         Some(id)
     }
@@ -1116,9 +1114,24 @@ impl Supervisor {
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<Option<(Tenant, BoundaryHoldSink, u64)>> {
         use walshadow::tenant::lifecycle::BootAction;
-        use walshadow::tenant::{TenantState, now_unix_secs, tenant_dir};
+        use walshadow::tenant::{Desired, TenantState, now_unix_secs, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
-        let state = TenantState::load(&dir).await?;
+        let state = if decl.desired == Desired::Detached {
+            match TenantState::load(&dir).await {
+                Ok(state) => state,
+                Err(e) => {
+                    tracing::error!(
+                        target: "walshadow::tenant",
+                        tenant = %decl.id,
+                        error = %format!("{e:#}"),
+                        "could not load state for detached tenant at boot",
+                    );
+                    None
+                }
+            }
+        } else {
+            TenantState::load(&dir).await?
+        };
         match self.tracker.boot_action(
             decl,
             state.as_ref(),
@@ -1136,7 +1149,13 @@ impl Supervisor {
                 }
                 return Ok(None);
             }
-            BootAction::Quarantined => return Ok(None),
+            BootAction::Quarantined { update_next_retry } => {
+                if let Some(next_retry_at) = update_next_retry {
+                    self.persist_next_retry(&args.spill_dir, &decl.id, next_retry_at)
+                        .await;
+                }
+                return Ok(None);
+            }
             BootAction::Attach => {
                 self.queue_attach(&decl.id);
                 return Ok(None);
@@ -1199,14 +1218,9 @@ impl Supervisor {
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<(Tenant, BoundaryHoldSink)> {
         use walshadow::tenant::{Phase, TenantState, tenant_dir};
-        let dir = tenant_dir(&args.spill_dir, &decl.id);
-        // A fresh attachment owns none of an earlier one's history or ledgers
-        if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
-            tokio::fs::remove_dir_all(&dir)
-                .await
-                .with_context(|| format!("clear tenant dir {}", dir.display()))?;
-        }
         let emitter = shared.tenant_emitter(args, merged, tenants, decl).await?;
+        let dir = tenant_dir(&args.spill_dir, &decl.id);
+        self.tracker.prepare_attach_dir(&dir, decl).await?;
         // The tenant's descriptor history and floor both start at the attachment
         let mut boot = shared.boot(
             args,
@@ -1328,7 +1342,12 @@ impl Supervisor {
         }
     }
 
-    async fn clear_persisted_quarantine(&mut self, spill_dir: &Path, id: &str) {
+    async fn update_persisted_state(
+        spill_dir: &Path,
+        id: &str,
+        op: &str,
+        f: impl FnOnce(&mut walshadow::tenant::TenantState) -> bool,
+    ) {
         use walshadow::tenant::{TenantState, tenant_dir};
         let dir = tenant_dir(spill_dir, id);
         let mut state = match TenantState::load(&dir).await {
@@ -1339,22 +1358,43 @@ impl Supervisor {
                     target: "walshadow::tenant",
                     tenant = %id,
                     error = %format!("{e:#}"),
-                    "could not load tenant state to clear quarantine",
+                    "could not load tenant state to {op}",
                 );
                 return;
             }
         };
-        state.quarantined = false;
-        state.eviction_count = 0;
-        state.next_retry_at = None;
+        if !f(&mut state) {
+            return;
+        }
         if let Err(e) = state.store(&dir).await {
             tracing::error!(
                 target: "walshadow::tenant",
                 tenant = %id,
                 error = %format!("{e:#}"),
-                "could not clear persisted quarantine state",
+                "could not store tenant state to {op}",
             );
         }
+    }
+
+    async fn clear_persisted_quarantine(&self, spill_dir: &Path, id: &str) {
+        Self::update_persisted_state(spill_dir, id, "clear quarantine", |state| {
+            state.quarantined = false;
+            state.eviction_count = 0;
+            state.next_retry_at = None;
+            true
+        })
+        .await;
+    }
+
+    async fn persist_next_retry(&self, spill_dir: &Path, id: &str, next_retry_at: Option<u64>) {
+        Self::update_persisted_state(spill_dir, id, "update next_retry_at", |state| {
+            if !state.quarantined {
+                return false;
+            }
+            state.next_retry_at = next_retry_at;
+            true
+        })
+        .await;
     }
 }
 
@@ -1531,26 +1571,6 @@ pub(crate) struct SessionRefs<'a> {
     pub spill_dir: &'a Path,
 }
 
-impl<'a> SessionRefs<'a> {
-    pub fn new(
-        tenants: &'a mut Vec<Tenant>,
-        router: &'a mut walshadow::tenant::router::TenantRouter,
-        stream: &'a mut WalStream,
-        supervisor: &'a mut Supervisor,
-        reloader: &'a walshadow::control::Reloader,
-        spill_dir: &'a Path,
-    ) -> Self {
-        Self {
-            tenants,
-            router,
-            stream,
-            supervisor,
-            reloader,
-            spill_dir,
-        }
-    }
-}
-
 pub(crate) async fn apply_reconcile(
     tenants_cfg: &mut Option<walshadow::tenant::TenantsConfig>,
     merged: &mut toml::Table,
@@ -1560,7 +1580,7 @@ pub(crate) async fn apply_reconcile(
     ctx: &mut SessionRefs<'_>,
 ) {
     use std::collections::BTreeMap;
-    use walshadow::tenant::lifecycle::ReconcileConfig;
+    use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
     use walshadow::tenant::{TenantState, tenant_dir};
     let old = tenants_cfg.take().expect("tenants mode");
     let old_merged = std::mem::replace(merged, next_merged);
@@ -1568,21 +1588,24 @@ pub(crate) async fn apply_reconcile(
     let force_attach = ctx.reloader.take_tenant_attaches();
     let mut persisted = BTreeMap::new();
     for d in &next.decls {
-        if ctx.tenants.iter().any(|t| t.id == d.id) || ctx.supervisor.tracker.is_tracked(&d.id) {
+        if ctx.tenants.iter().any(|t| t.id == d.id) {
             continue;
         }
         let dir = tenant_dir(ctx.spill_dir, &d.id);
         match TenantState::load(&dir).await {
             Ok(Some(state)) => {
-                persisted.insert(d.id.clone(), state);
+                persisted.insert(d.id.clone(), PersistedState::Loaded(state));
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!(
-                target: "walshadow::tenant",
-                tenant = %d.id,
-                error = %format!("{e:#}"),
-                "could not load tenant state during reconcile",
-            ),
+            Err(e) => {
+                tracing::error!(
+                    target: "walshadow::tenant",
+                    tenant = %d.id,
+                    error = %format!("{e:#}"),
+                    "could not load tenant state during reconcile",
+                );
+                persisted.insert(d.id.clone(), PersistedState::Unreadable);
+            }
         }
     }
     let plan = ctx.supervisor.tracker.reconcile(
@@ -1611,6 +1634,11 @@ pub(crate) async fn apply_reconcile(
         if !plan.attach.contains(id) {
             ctx.supervisor.forget(id);
         }
+    }
+    for (id, next_retry_at) in &plan.update_next_retry {
+        ctx.supervisor
+            .persist_next_retry(ctx.spill_dir, id, *next_retry_at)
+            .await;
     }
     for id in plan.attach {
         if force_attach.contains(&id) {

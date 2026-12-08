@@ -1422,14 +1422,14 @@ async fn session_body(
                         walshadow::tenant::TenantsConfig::from_table(&m).map(|t| (m, t))
                     }) {
                     Ok((next_merged, Some(next))) => {
-                        let mut ctx = tenant::SessionRefs::new(
-                            &mut tenants,
-                            &mut record_sink.decoder_xact,
-                            &mut stream,
-                            &mut supervisor,
+                        let mut ctx = tenant::SessionRefs {
+                            tenants: &mut tenants,
+                            router: &mut record_sink.decoder_xact,
+                            stream: &mut stream,
+                            supervisor: &mut supervisor,
                             reloader,
-                            &args.spill_dir,
-                        );
+                            spill_dir: &args.spill_dir,
+                        };
                         tenant::apply_reconcile(
                             &mut tenants_cfg,
                             &mut merged,
@@ -1454,14 +1454,14 @@ async fn session_body(
             let tcfg = tenants_cfg.as_ref().expect("tenants mode");
             tenant::evict_tenants(
                 tcfg,
-                &mut tenant::SessionRefs::new(
-                    &mut tenants,
-                    &mut record_sink.decoder_xact,
-                    &mut stream,
-                    &mut supervisor,
+                &mut tenant::SessionRefs {
+                    tenants: &mut tenants,
+                    router: &mut record_sink.decoder_xact,
+                    stream: &mut stream,
+                    supervisor: &mut supervisor,
                     reloader,
-                    &args.spill_dir,
-                ),
+                    spill_dir: &args.spill_dir,
+                },
             )
             .await;
             // Attach at most one queued tenant per iteration, at a position

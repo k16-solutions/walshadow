@@ -202,17 +202,21 @@ An evicted tenant is detached and quarantined: it stops holding WAL, and
 `tenant.toml` persists the reason class, full reason text, detach time,
 quarantine state and next retry time. By default it stays detached across
 config reloads, SIGHUP, registry polls and daemon restarts. Fixing the config
-and reloading does not re-attach a quarantined tenant; only `ctl tenant attach`
-or a scheduled retry clears quarantine and re-attaches with fresh initial
-loads. Legacy `tenant.toml` files without quarantine fields re-attach once
-after upgrade without migration. The other tenants never stop.
+and reloading does not re-attach a quarantined tenant; `ctl tenant attach`,
+removing and re-adding the tenant, setting `state = "detached"` and back, or a
+scheduled retry clears quarantine and re-attaches with fresh initial loads.
+Legacy `tenant.toml` files without quarantine fields re-attach once after
+upgrade without migration. The other tenants never stop.
 
 Set `[tenants] retry_initial_backoff_secs` (and optionally
 `retry_max_backoff_secs`, default `max(retry_initial_backoff_secs, 3600)`) to
 retry quarantined tenants automatically with exponential backoff capped at the
-max. The next retry time persists in `tenant.toml` across restarts. Operator
-detaches (`ctl tenant detach` or `state = "detached"`) are not evictions and
-never auto-retry.
+max. The next retry time persists in `tenant.toml` across restarts. The
+backoff count resets only after the tenant stays active for
+`retry_max_backoff_secs` (or 3600s when backoff is off), or on operator
+clear (`ctl tenant attach`, removing and re-adding, or setting
+`state = "detached"` and back). Operator detaches (`ctl tenant detach` or
+`state = "detached"`) are not evictions and never auto-retry.
 
 `ctl tenant list` shows the detach timestamp and reason for detached tenants.
 
