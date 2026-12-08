@@ -505,6 +505,40 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     let rows_total = fx::parse_metric(&metrics, "walshadow_emitter_rows_total").unwrap();
     assert_ne!(rows_a, rows_c, "{metrics}");
     assert_eq!(rows_total, rows_a + rows_b + rows_c, "{metrics}");
+    let mut min_commit = u64::MAX;
+    for id in ["a", "b", "c"] {
+        let commit = fx::parse_metric(
+            &metrics,
+            &format!("walshadow_tenant_decoder_commit_lsn{{tenant=\"{id}\"}}"),
+        )
+        .unwrap();
+        assert!(
+            commit > 0,
+            "tenant {id} decoder_commit_lsn zero:\n{metrics}"
+        );
+        min_commit = min_commit.min(commit);
+        assert!(
+            fx::parse_metric(
+                &metrics,
+                &format!("walshadow_tenant_xact_bytes_in_memory{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing xact_bytes_in_memory:\n{metrics}"
+        );
+        assert!(
+            fx::parse_metric(
+                &metrics,
+                &format!("walshadow_tenant_resident_payload_bytes{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing resident_payload_bytes:\n{metrics}"
+        );
+    }
+    assert_eq!(
+        fx::parse_metric(&metrics, "walshadow_position_lsn{at=\"decoder_commit\"}"),
+        Some(min_commit),
+        "{metrics}"
+    );
     // A spec that fails validation is refused and changes nothing
     assert!(
         h.ctl(&["tenant", "add", "bad", "--dbname", "app_a"], "")
@@ -552,6 +586,37 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     assert!(rows_total_after > rows_total, "{after}");
     assert!(
         !after.contains("walshadow_tenant_xact_bytes_in_memory{tenant=\"b\"}"),
+        "{after}"
+    );
+    let mut min_commit_after = u64::MAX;
+    for id in ["a", "c"] {
+        let commit = fx::parse_metric(
+            &after,
+            &format!("walshadow_tenant_decoder_commit_lsn{{tenant=\"{id}\"}}"),
+        )
+        .unwrap();
+        assert!(commit > 0, "tenant {id} decoder_commit_lsn zero:\n{after}");
+        min_commit_after = min_commit_after.min(commit);
+        assert!(
+            fx::parse_metric(
+                &after,
+                &format!("walshadow_tenant_xact_bytes_in_memory{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing xact_bytes_in_memory:\n{after}"
+        );
+        assert!(
+            fx::parse_metric(
+                &after,
+                &format!("walshadow_tenant_resident_payload_bytes{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing resident_payload_bytes:\n{after}"
+        );
+    }
+    assert_eq!(
+        fx::parse_metric(&after, "walshadow_position_lsn{at=\"decoder_commit\"}"),
+        Some(min_commit_after),
         "{after}"
     );
     // A reload with nothing changed reconciles to the same tenant set

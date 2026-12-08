@@ -2351,6 +2351,14 @@ async fn session_body(
             let filter = stream.filter();
             let filter_stats = filter.stats();
             let tracker_stats = filter.tracker().stats();
+            let (decoder_line, xact_line, oracle_line) = tenant::status_lines(
+                tenants_cfg.as_ref(),
+                &tenants,
+                decoder_stats,
+                xact_line,
+                oracle_line,
+            )
+            .await;
             tracing::info!(
                 target: "walshadow",
                 segments_shipped,
@@ -2363,7 +2371,7 @@ async fn session_body(
                 relmap_updates = tracker_stats.relmap_updates,
                 pg_class_undecoded = tracker_stats.pg_class_writes_undecoded,
                 pg_class_oid_in_prefix = tracker_stats.pg_class_writes_oid_in_prefix,
-                decoder = %decoder_stats.summary(),
+                decoder = %decoder_line,
                 xact_buffer = %xact_line,
                 oracle = %oracle_line,
                 bridge = %bridge_line,
@@ -2385,7 +2393,11 @@ async fn session_body(
         if let Some((pin, ack_snap)) = tenant::pinning(&tenants).await {
             let since = inflight_stall_since.get_or_insert(Instant::now());
             if !inflight_stall_logged && since.elapsed() >= Duration::from_secs(5) {
-                let snap = pin.xact_buffer.lock().await.inflight_snapshot();
+                let (pin_active, pin_drain, snap) = {
+                    let b = pin.xact_buffer.lock().await;
+                    let s = b.stats();
+                    (s.xacts_active, s.drain_lsn, b.inflight_snapshot())
+                };
                 let summary: String = snap
                     .iter()
                     .map(|e| {
@@ -2407,9 +2419,9 @@ async fn session_body(
                 tracing::warn!(
                     target: "walshadow",
                     tenant = %pin.id,
-                    xacts_active = xact_stats.xacts_active,
+                    xacts_active = pin_active,
                     emitter_ack_lsn = %emitter_ack_for_metric,
-                    drain_lsn = %xact_stats.drain_lsn,
+                    drain_lsn = %pin_drain,
                     source_received = %received,
                     filter_dispatched = format_pg_lsn(now_dispatched).to_string(),
                     inflight = %summary,

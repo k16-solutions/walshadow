@@ -267,6 +267,9 @@ pub struct TenantRouter<S = BoundaryHoldSink> {
     /// evicted instead. Off for the single-database layout, where a pipeline
     /// error has always been the daemon's
     isolate: bool,
+    retired_processed: u64,
+    retired_send_wait_seconds: f64,
+    retired_queue_seconds: [f64; 4],
 }
 
 impl<S: TenantSink> TenantRouter<S> {
@@ -276,6 +279,9 @@ impl<S: TenantSink> TenantRouter<S> {
             stall_timeout,
             last: (0, 0),
             isolate,
+            retired_processed: 0,
+            retired_send_wait_seconds: 0.0,
+            retired_queue_seconds: [0.0; 4],
         }
     }
 
@@ -286,7 +292,17 @@ impl<S: TenantSink> TenantRouter<S> {
     /// Remove a tenant, returning its sink for the caller to drain or drop
     pub fn detach(&mut self, id: &str) -> Option<RoutedTenant<S>> {
         let at = self.tenants.iter().position(|t| t.id == id)?;
-        Some(self.tenants.remove(at))
+        let tenant = self.tenants.remove(at);
+        self.retired_processed += tenant.sink.processed();
+        self.retired_send_wait_seconds += tenant.sink.send_wait_seconds();
+        for (acc, s) in self
+            .retired_queue_seconds
+            .iter_mut()
+            .zip(tenant.sink.queue_seconds())
+        {
+            *acc += s;
+        }
+        Some(tenant)
     }
 
     pub fn tenants(&self) -> &[RoutedTenant<S>] {
@@ -336,24 +352,28 @@ impl<S: TenantSink> TenantRouter<S> {
     }
 
     pub fn processed(&self) -> u64 {
-        self.tenants.iter().map(|t| t.sink.processed()).sum()
+        self.retired_processed + self.tenants.iter().map(|t| t.sink.processed()).sum::<u64>()
     }
 
     pub fn send_wait_seconds(&self) -> f64 {
-        self.tenants
-            .iter()
-            .map(|t| t.sink.send_wait_seconds())
-            .sum()
+        self.retired_send_wait_seconds
+            + self
+                .tenants
+                .iter()
+                .map(|t| t.sink.send_wait_seconds())
+                .sum::<f64>()
     }
 
     /// Every tenant's queueing worker seconds, summed per state
     pub fn queue_seconds(&self) -> [f64; 4] {
-        self.tenants.iter().fold([0.0; 4], |mut sum, t| {
-            for (acc, s) in sum.iter_mut().zip(t.sink.queue_seconds()) {
-                *acc += s;
-            }
-            sum
-        })
+        self.tenants
+            .iter()
+            .fold(self.retired_queue_seconds, |mut sum, t| {
+                for (acc, s) in sum.iter_mut().zip(t.sink.queue_seconds()) {
+                    *acc += s;
+                }
+                sum
+            })
     }
 
     async fn deliver(&mut self, record: &Record<'_>) -> Result<(), SinkError> {
@@ -589,6 +609,8 @@ mod tests {
         stall: Option<&'static str>,
         parks: bool,
         header_only: bool,
+        send_wait: f64,
+        queue_secs: [f64; 4],
     }
 
     impl Fake {
@@ -671,7 +693,11 @@ mod tests {
         }
 
         fn send_wait_seconds(&self) -> f64 {
-            0.0
+            self.send_wait
+        }
+
+        fn queue_seconds(&self) -> [f64; 4] {
+            self.queue_secs
         }
     }
 
@@ -800,5 +826,44 @@ mod tests {
         let r = router(true, vec![("a", 5, parks), ("b", 6, Fake::default())]);
         assert!(r.may_park(&at(5, 0x10)));
         assert!(!r.may_park(&at(6, 0x10)), "b never parks");
+    }
+
+    #[tokio::test]
+    async fn detach_and_reattach_keeps_queue_counters_monotonic() {
+        let a = Fake {
+            send_wait: 0.25,
+            queue_secs: [1.0, 2.0, 0.5, 0.25],
+            ..Fake::default()
+        };
+        let b = Fake {
+            send_wait: 0.75,
+            queue_secs: [3.0, 4.0, 1.5, 0.75],
+            ..Fake::default()
+        };
+        let mut r = router(true, vec![("a", 5, a), ("b", 6, b)]);
+        for (db, lsn) in [(5, 0x10), (5, 0x18), (6, 0x20), (6, 0x28), (6, 0x30)] {
+            r.on_record(&at(db, lsn)).await.unwrap();
+        }
+        assert_eq!(r.processed(), 5);
+        assert_eq!(r.send_wait_seconds(), 1.0);
+        assert_eq!(r.queue_seconds(), [4.0, 6.0, 2.0, 1.0]);
+
+        assert!(r.detach("missing").is_none());
+        let detached = r.detach("b").expect("b attached");
+        assert_eq!(detached.id, "b");
+        assert_eq!(r.processed(), 5);
+        assert_eq!(r.send_wait_seconds(), 1.0);
+        assert_eq!(r.queue_seconds(), [4.0, 6.0, 2.0, 1.0]);
+
+        let fresh_b = Fake {
+            send_wait: 0.5,
+            queue_secs: [0.5, 1.0, 0.25, 0.125],
+            ..Fake::default()
+        };
+        r.attach(RoutedTenant::new("b".into(), vec![6], 0, fresh_b));
+        r.on_record(&at(6, 0x38)).await.unwrap();
+        assert_eq!(r.processed(), 6);
+        assert_eq!(r.send_wait_seconds(), 1.5);
+        assert_eq!(r.queue_seconds(), [4.5, 7.0, 2.25, 1.125]);
     }
 }

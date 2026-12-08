@@ -214,15 +214,19 @@ Every tenant reports under a `tenant` label, and daemon-wide pipeline metrics
 aggregate across tenants:
 
 - Counters, histograms and `walshadow_worker_seconds_total` sum attached
-  tenants plus a daemon-lifetime baseline folded in on detach, so detaching or
+  tenants plus a session baseline folded in on detach, so detaching or
   re-attaching a tenant never resets an aggregate counter.
+- `walshadow_oracle_*_total` also includes the bootstrap oracle, so it can
+  exceed the sum of `walshadow_tenant_oracle_*_total`.
 - Gauges sum attached tenants only.
-- `walshadow_resident_payload_peak_bytes` tracks the high-water mark of the
-  summed current residency across ticks.
+- `walshadow_resident_payload_peak_bytes` tracks the maximum of its prior
+  value, the summed current residency across ticks and every tenant's own
+  budget peak, so it never reads below one tenant's peak.
 - `walshadow_position_lsn{at="decoder_commit"}` takes the minimum non-zero
   drain position across attached tenants.
-- `walshadow_commit_timestamp_seconds{at="ack"}` takes the maximum across
-  attached tenants.
+- `walshadow_commit_timestamp_seconds{at="ack"}` reports the commit timestamp
+  of the attached tenant with the lowest ack LSN (taking the maximum timestamp
+  when several share that LSN).
 
 Every declared tenant (`priming`, `active`, `pending` or `detached`) exports:
 

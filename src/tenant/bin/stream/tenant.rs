@@ -1471,12 +1471,15 @@ pub(crate) async fn detach(
         supervisor.forget(id);
         return;
     };
+    let db_names: HashMap<u32, String> = tenants
+        .iter()
+        .flat_map(|t| t.db_oids.iter().map(move |&oid| (oid, t.dbname.clone())))
+        .collect();
     let t = tenants.remove(at);
     for db in &t.db_oids {
         stream.filter_mut().remove_target_db(*db);
     }
     let dbname = t.dbname.clone();
-    let db_oids = t.db_oids.clone();
     let xact_buffer = t.xact_buffer.clone();
     let budget = t.pipeline.as_ref().map(|p| p.budget.clone());
     let oracle = t.oracle.clone();
@@ -1484,9 +1487,11 @@ pub(crate) async fn detach(
     let emitter_stats = t.emitter_stats.clone();
     let boundary_hold_stats = t.boundary_hold_stats.clone();
     let sink = routed.map(|r| r.sink);
+    let deadline = tokio::time::Instant::now() + drain_limit;
+    let mut drained = false;
     if graceful {
-        match tokio::time::timeout(drain_limit, t.shutdown(sink)).await {
-            Ok(Ok(_)) => {}
+        match tokio::time::timeout_at(deadline, t.shutdown(sink)).await {
+            Ok(Ok(_)) => drained = true,
             Ok(Err(e)) => tracing::warn!(
                 target: "walshadow::tenant",
                 tenant = %id,
@@ -1503,18 +1508,20 @@ pub(crate) async fn detach(
         drop(sink);
         t.abandon();
     }
-    let xact_stats = xact_buffer.lock().await.stats().clone();
+    let xact_stats = if drained {
+        tokio::time::timeout_at(deadline, xact_buffer.lock())
+            .await
+            .ok()
+            .map(|b| b.stats().clone())
+    } else {
+        xact_buffer.try_lock().ok().map(|b| b.stats().clone())
+    };
     {
-        let db_name = |oid: u32| {
-            if db_oids.contains(&oid) {
-                dbname.clone()
-            } else {
-                String::new()
-            }
-        };
+        let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
         supervisor.metrics.retire(
+            id,
             &walshadow::tenant::metrics::RetiredTenant {
-                xact_stats: &xact_stats,
+                xact_stats: xact_stats.as_ref(),
                 budget: budget.as_ref(),
                 oracle: oracle.as_ref().map(|o| o.stats.as_ref()),
                 decoder: decoder_stats.as_ref(),
@@ -1673,6 +1680,38 @@ pub(crate) fn single_primary<'a>(
         return None;
     }
     tenants.first()
+}
+
+pub(crate) async fn status_lines(
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
+    tenants: &[Tenant],
+    decoder_stats: &walshadow::decoder_sink::DecoderStats,
+    xact_line: String,
+    oracle_line: String,
+) -> (String, String, String) {
+    if tenants_cfg.is_none() {
+        return (decoder_stats.summary(), xact_line, oracle_line);
+    }
+    let decoder = tenants
+        .iter()
+        .map(|t| format!("{}={}", t.id, t.decoder_stats.summary()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut xacts = Vec::with_capacity(tenants.len());
+    for t in tenants {
+        let summary = t.xact_buffer.lock().await.stats().summary();
+        xacts.push(format!("{}={summary}", t.id));
+    }
+    let oracle = tenants
+        .iter()
+        .filter_map(|t| {
+            t.oracle
+                .as_ref()
+                .map(|o| format!("{}={}", t.id, o.stats.summary()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (decoder, xacts.join(" "), oracle)
 }
 
 pub(crate) async fn stage_metrics(
