@@ -139,7 +139,7 @@ fn spawn_snowflake_tail(
         budgets.bytes = budgets.bytes.min(pool.batch_max());
         budgets.output = Some(pool.tenant_output(stats.output_resident_bytes.clone()));
     }
-    let worker = tokio::spawn(async move {
+    let worker = crate::task_scope::spawn(async move {
         let mut router = SnowflakeRouter {
             senders: HashMap::new(),
             workers: tokio::task::JoinSet::new(),
@@ -193,8 +193,8 @@ fn spawn_snowflake_tail(
         msg_tx,
         ack,
         TailParts {
-            collector: AbortOnDropHandle::new(collector),
-            batcher: AbortOnDropHandle::new(worker),
+            collector,
+            batcher: worker,
             resolvers: Vec::new(),
             inserters: Vec::new(),
         },

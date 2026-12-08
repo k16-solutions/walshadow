@@ -633,7 +633,7 @@ impl SnowflakeRuntime {
         for _ in 0..self.config.max_in_flight {
             let runtime = Arc::downgrade(self);
             let rx = rx.clone();
-            tokio::spawn(async move {
+            crate::task_scope::detach(async move {
                 loop {
                     let Some(id) = rx.lock().await.recv().await else {
                         return;
@@ -1467,7 +1467,7 @@ impl SnowflakeRuntime {
     pub(crate) async fn for_test(
         dir: &std::path::Path,
         responses: Vec<(u16, &'static str)>,
-    ) -> (Self, tokio::task::JoinHandle<Vec<String>>) {
+    ) -> (Self, tokio_util::task::AbortOnDropHandle<Vec<String>>) {
         let (url, requests) = super::http::tests::server(responses).await;
         let http = super::http::tests::client(url).await;
         let config: SnowflakeConfig = serde_json::from_value(serde_json::json!({
@@ -1678,7 +1678,7 @@ pub(crate) mod tests {
         DurableBatch,
         TableSchema,
         TableSqlPlan,
-        tokio::task::JoinHandle<Vec<String>>,
+        tokio_util::task::AbortOnDropHandle<Vec<String>>,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), responses).await;

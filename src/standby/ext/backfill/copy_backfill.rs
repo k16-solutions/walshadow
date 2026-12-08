@@ -8,6 +8,7 @@ use crate::pg::is_recovery_conflict;
 use crate::source::timeline::TimelineHistory;
 use tokio_postgres::Client;
 use tokio_postgres::types::PgLsn;
+use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::replication::conn::{ReplicationConn, SystemIdentity};
 
 /// A standby this far behind `S` is not one to load from
@@ -18,7 +19,7 @@ const STANDBY_PAIR_ATTEMPTS: u64 = 20;
 
 pub(super) struct CopySession {
     pub(super) client: Client,
-    _driver: AbortOnDropHandle<()>,
+    _driver: AbortOnDropHandle<Result<(), tokio_postgres::Error>>,
     standby: Option<Standby>,
 }
 

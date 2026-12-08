@@ -524,9 +524,7 @@ async fn connect(source: &Shadow, db: &str) -> Result<tokio_postgres::Client> {
     let conninfo =
         walshadow::pg::socket_conninfo(cfg.socket_dir.to_str().unwrap(), cfg.port, "postgres", db);
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    walshadow::task_scope::detach(conn);
     Ok(client)
 }
 

@@ -8,14 +8,9 @@ use crate::budget::MemoryBudget;
 use crate::emitter_config::EmitterConfig;
 use std::sync::OnceLock;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 
 #[derive(Clone, Default)]
 pub(super) struct Workers {
-    stop: CancellationToken,
-    tasks: TaskTracker,
-    session_io: TaskTracker,
     snapshot_output: Arc<OnceLock<MemoryBudget>>,
     seeds: watch::Sender<usize>,
 }
@@ -38,44 +33,52 @@ impl Workers {
         &self,
         cfg: &EmitterConfig,
         stats: &EmitterStats,
+        in_flight: usize,
     ) -> Option<MemoryBudget> {
         let pool = cfg.tenant_output.as_ref()?;
         let budget = self.snapshot_output.get_or_init(|| {
-            MemoryBudget::gauged(pool.batch_max(), 0, stats.output_resident_bytes.clone())
+            // Keep at least one batch free for peer tenants when the cluster
+            // holds more than one batch, while letting this tenant pipeline up
+            // to `in_flight` snapshot deliveries within the shared pool
+            let peer_headroom = pool
+                .admission_max()
+                .saturating_sub(pool.batch_max())
+                .max(pool.batch_max());
+            let limit = pool
+                .batch_max()
+                .saturating_mul(in_flight.max(1))
+                .min(peer_headroom);
+            MemoryBudget::gauged(limit, 0, stats.output_resident_bytes.clone())
                 .with_cluster(Some(pool))
         });
         Some(budget.clone())
-    }
-
-    pub(super) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let task = self.stop.clone().run_until_cancelled_owned(task);
-        self.tasks.spawn(self.session_io.track_future(task));
     }
 }
 
 const SEED_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 pub struct BackfillTasks {
+    scope: TaskScope,
     workers: Workers,
     seed_deadline: OnceLock<Instant>,
 }
 
 impl BackfillTasks {
-    pub fn new(session_io: &TaskTracker) -> Self {
+    pub fn new(parent: &TaskScope) -> Self {
         Self {
-            workers: Workers {
-                session_io: session_io.clone(),
-                ..Default::default()
-            },
+            scope: parent.child(),
+            workers: Workers::default(),
             seed_deadline: OnceLock::new(),
         }
     }
 
+    pub fn scope(&self) -> TaskScope {
+        self.scope.clone()
+    }
+
     pub async fn shutdown(&self) {
         self.seed_deadline();
-        self.workers.stop.cancel();
-        self.workers.tasks.close();
-        self.workers.tasks.wait().await;
+        self.scope.close().await;
     }
 
     fn seed_deadline(&self) -> Instant {
@@ -108,7 +111,7 @@ impl BackfillTasks {
 
 impl Drop for BackfillTasks {
     fn drop(&mut self) {
-        self.workers.stop.cancel();
+        self.scope.cancel();
     }
 }
 
@@ -143,9 +146,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_interrupts_only_seeds_that_outlast_the_shared_grace_period() {
-        let io = TaskTracker::new();
-        let first = BackfillTasks::new(&io);
-        let second = BackfillTasks::new(&io);
+        let parent = TaskScope::default();
+        let first = BackfillTasks::new(&parent);
+        let second = BackfillTasks::new(&parent);
         let _seed = first.workers.seeding();
         first.shutdown().await;
         second.shutdown().await;
@@ -162,7 +165,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn completed_seed_leaves_normal_queue_drain_and_errors_intact() {
-        let owner = BackfillTasks::new(&TaskTracker::new());
+        let owner = BackfillTasks::new(&TaskScope::default());
         let seed = owner.workers.seeding();
         owner.shutdown().await;
         let result = owner
@@ -178,22 +181,21 @@ mod tests {
 
     #[tokio::test]
     async fn failed_attach_cancels_running_and_late_backfills_before_session_exit() {
-        let io = TaskTracker::new();
-        let owner = BackfillTasks::new(&io);
-        let workers = owner.workers.clone();
+        let parent = TaskScope::default();
+        let owner = BackfillTasks::new(&parent);
+        let scope = owner.scope();
         let running = Arc::new(Notify::new());
         let started = running.clone();
-        workers.spawn(std::future::poll_fn(move |_| {
+        scope.spawn(std::future::poll_fn(move |_| {
             started.notify_one();
             std::task::Poll::Pending
         }));
         running.notified().await;
-        assert_eq!(io.len(), 1);
+        assert!(!parent.is_empty());
         drop(owner);
         let (late, result) = oneshot::channel();
-        workers.spawn(async move { late.send(()).unwrap() });
-        io.close();
-        tokio::time::timeout(Duration::from_secs(1), io.wait())
+        scope.spawn(async move { late.send(()).unwrap() });
+        tokio::time::timeout(Duration::from_secs(1), parent.close())
             .await
             .unwrap();
         assert_eq!(Arc::strong_count(&running), 1);

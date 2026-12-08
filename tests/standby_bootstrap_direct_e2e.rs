@@ -87,9 +87,7 @@ async fn direct_source_wal_leg_streams_backup_window_into_pg_wal() {
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls)
         .await
         .expect("source tokio_postgres connect");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    walshadow::task_scope::detach(conn);
     let catalog_map = seed_in_snapshot(&client).await.expect("seed catalog");
 
     let pgcfg = PgConfig {
@@ -112,7 +110,7 @@ async fn direct_source_wal_leg_streams_backup_window_into_pg_wal() {
     let direct = DirectSource::new(pgcfg.clone(), opts).with_wal_leg(WalLeg { source: pgcfg });
 
     // Writes racing the copy put records inside the window
-    let writer = tokio::spawn(async move {
+    let writer = walshadow::task_scope::spawn(async move {
         for i in 0..50 {
             client
                 .execute(

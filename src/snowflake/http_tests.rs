@@ -34,10 +34,10 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
 
 pub(crate) async fn server(
     responses: Vec<(u16, &'static str)>,
-) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
+) -> (Url, tokio_util::task::AbortOnDropHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut requests = Vec::new();
         for (status, body) in responses {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -908,7 +908,7 @@ async fn later_result_partitions_are_decompressed() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let first = r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","resultSetMetaData":{"rowType":[],"partitionInfo":[{},{}]},"data":[["1"]]}"#;
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut requests = Vec::new();
         for (encoding, body) in [
             ("", first.as_bytes()),
@@ -1851,7 +1851,7 @@ async fn key_rotation_during_scoped_token_exchange_re_exchanges_on_next_ingest()
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let rotate_dir = dir.path().to_path_buf();
     let rotate_path = key_path.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let responses = [
             "127.0.0.1",
             "scoped-from-key-1",
@@ -2043,7 +2043,7 @@ async fn truncated_401_body_still_invalidates_and_retries() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut requests = Vec::new();
         let (mut first, _) = listener.accept().await.unwrap();
         requests.push(read_http_request(&mut first).await);
@@ -2273,7 +2273,7 @@ async fn queued_ingest_observes_key_rotation_after_in_flight_exchange() {
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let (at_exchange_tx, at_exchange_rx) = tokio::sync::oneshot::channel();
     let (release_exchange_tx, release_exchange_rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut at_exchange_tx = Some(at_exchange_tx);
         let mut release_exchange_rx = Some(release_exchange_rx);
         let mut oauth_calls = 0usize;
@@ -2307,7 +2307,7 @@ async fn queued_ingest_observes_key_rotation_after_in_flight_exchange() {
 
     let client = jwt_client(url, key_path.clone(), None);
     let channel = test_channel();
-    let first = tokio::spawn({
+    let first = crate::task_scope::spawn({
         let client = client.clone();
         let channel = channel.clone();
         async move { client.channel_status(&channel).await }
@@ -2315,7 +2315,7 @@ async fn queued_ingest_observes_key_rotation_after_in_flight_exchange() {
     at_exchange_rx.await.unwrap();
 
     let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
-    let second = tokio::spawn({
+    let second = crate::task_scope::spawn({
         let client = client.clone();
         let channel = channel.clone();
         async move {
