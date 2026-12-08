@@ -133,6 +133,7 @@ pub struct AckSnapshot {
     pub wedged: u64,
     /// Events for retired seqs, benign: inserter batches straddle retirement
     pub late: u64,
+    pub ack_lsn: Pos<EmitterAck>,
 }
 
 impl AckSnapshot {
@@ -328,6 +329,7 @@ impl AckState {
             ack_commit_ts: self.watermark_ts,
             wedged: self.wedged,
             late: self.late,
+            ack_lsn: self.emitter_ack.get(),
         }
     }
 
@@ -546,7 +548,10 @@ pub fn spawn_observed(
     let (tx, mut rx) = mpsc::unbounded_channel::<AckEvent>();
     let frontier_cell = Monotone::default();
     let frontier = frontier_cell.watch();
-    let (probe_tx, probe) = watch::channel(AckSnapshot::default());
+    let (probe_tx, probe) = watch::channel(AckSnapshot {
+        ack_lsn: emitter_ack.get(),
+        ..AckSnapshot::default()
+    });
     let mut state = AckState::new(emitter_ack, frontier_cell, probe_tx, fatal, stats);
     let handle = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {

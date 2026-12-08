@@ -1466,8 +1466,12 @@ pub(crate) async fn detach(
     decl: Option<&walshadow::tenant::TenantDecl>,
 ) {
     let routed = router.detach(id);
+    let queue_counters = routed.as_ref().map(|r| r.sink.inner.counters());
     reloader.set_tenant_resolver(id, None).await;
     let Some(at) = tenants.iter().position(|t| t.id == id) else {
+        if let Some(counters) = &queue_counters {
+            router.retire(counters.into());
+        }
         supervisor.forget(id);
         return;
     };
@@ -1490,7 +1494,16 @@ pub(crate) async fn detach(
     let deadline = tokio::time::Instant::now() + drain_limit;
     let mut drained = false;
     if graceful {
-        match tokio::time::timeout_at(deadline, t.shutdown(sink)).await {
+        let drain = async {
+            if let (Some(sink), Some(counters)) = (sink, queue_counters.as_ref()) {
+                sink.inner
+                    .close_reporting(counters)
+                    .await
+                    .with_context(|| format!("tenant {}: drain queueing decoder sink", t.id))?;
+            }
+            t.shutdown(None).await
+        };
+        match tokio::time::timeout_at(deadline, drain).await {
             Ok(Ok(_)) => drained = true,
             Ok(Err(e)) => tracing::warn!(
                 target: "walshadow::tenant",
@@ -1507,6 +1520,9 @@ pub(crate) async fn detach(
     } else {
         drop(sink);
         t.abandon();
+    }
+    if let Some(counters) = &queue_counters {
+        router.retire(counters.into());
     }
     let xact_stats = if drained {
         tokio::time::timeout_at(deadline, xact_buffer.lock())
@@ -1751,14 +1767,8 @@ pub(crate) async fn publish_metrics(
             });
             continue;
         };
-        let ack_lsn = t.emitter_ack.get();
-        let (xact_stats, drain_resident, resume_safe_lsn) = {
-            let mut b = t.xact_buffer.lock().await;
-            let safe = b.resume_safe_lsn(ack_lsn).get();
-            let stats = b.stats().clone();
-            let resident = walshadow::tenant::metrics::DrainResidentBytes::from_buffer(&b);
-            (stats, resident, safe)
-        };
+        let sample =
+            walshadow::tenant::metrics::BufferSample::capture(&t.ack_probe, &t.xact_buffer).await;
         let queue_depth = router
             .tenants()
             .iter()
@@ -1773,13 +1783,12 @@ pub(crate) async fn publish_metrics(
                 } else {
                     "active"
                 },
-                ack_lsn: ack_lsn.get(),
-                resume_safe_lsn,
-                lag_bytes: head.saturating_sub(resume_safe_lsn),
+                ack: sample.ack,
+                resume_safe_lsn: sample.resume_safe_lsn,
+                lag_bytes: head.saturating_sub(sample.resume_safe_lsn),
                 queue_depth,
-                ack_commit_ts: t.ack_probe.borrow().ack_commit_ts,
-                xact_stats,
-                drain_resident,
+                xact_stats: sample.xact_stats,
+                drain_resident: sample.drain_resident,
                 budget: t.pipeline.as_ref().map(|p| &p.budget),
                 oracle: t.oracle.as_ref().map(|o| o.stats.as_ref()),
                 decoder: t.decoder_stats.as_ref(),

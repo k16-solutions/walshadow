@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tokio::sync::{Mutex, watch};
+
 use crate::atomic_stats::HistogramSnapshot;
 use crate::budget::MemoryBudget;
 use crate::decode::decoder_sink::{DecoderStats, SkipReason};
+use crate::emit::pipeline::ack::AckSnapshot;
 use crate::emit::pipeline::row_ledger::TableRowCounts;
 use crate::emit::stats::EmitterStats;
 use crate::ops::metrics::{Buffer, MetricsSnapshot, SkippedRel, TenantMetrics, WorkerState};
@@ -41,15 +44,40 @@ impl DrainResidentBytes {
     }
 }
 
+pub struct BufferSample {
+    pub ack: AckSnapshot,
+    pub xact_stats: XactBufferStats,
+    pub drain_resident: DrainResidentBytes,
+    pub resume_safe_lsn: u64,
+}
+
+impl BufferSample {
+    pub async fn capture(
+        ack_probe: &watch::Receiver<AckSnapshot>,
+        xact_buffer: &Mutex<XactBuffer>,
+    ) -> Self {
+        let ack = *ack_probe.borrow();
+        let mut b = xact_buffer.lock().await;
+        let resume_safe_lsn = b.resume_safe_lsn(ack.ack_lsn).get();
+        let xact_stats = b.stats().clone();
+        let drain_resident = DrainResidentBytes::from_buffer(&b);
+        Self {
+            ack,
+            xact_stats,
+            drain_resident,
+            resume_safe_lsn,
+        }
+    }
+}
+
 pub struct AttachedTenantMetrics<'a> {
     pub id: &'a str,
     pub dbname: &'a str,
     pub phase: &'static str,
-    pub ack_lsn: u64,
+    pub ack: AckSnapshot,
     pub resume_safe_lsn: u64,
     pub lag_bytes: u64,
     pub queue_depth: u64,
-    pub ack_commit_ts: Option<i64>,
     pub xact_stats: XactBufferStats,
     pub drain_resident: DrainResidentBytes,
     pub budget: Option<&'a MemoryBudget>,
@@ -553,7 +581,7 @@ fn build_tenant_metrics(t: &AttachedTenantMetrics<'_>) -> TenantMetrics {
         dbname: t.dbname.to_owned(),
         phase: t.phase,
         attached: true,
-        ack_lsn: t.ack_lsn,
+        ack_lsn: t.ack.ack_lsn.get(),
         resume_safe_lsn: t.resume_safe_lsn,
         lag_bytes: t.lag_bytes,
         queue_depth: t.queue_depth,
@@ -611,13 +639,14 @@ impl GaugeTotals {
             let pos = Pos::new(view.decoder_commit_lsn);
             self.drain_lsn = Some(self.drain_lsn.map_or(pos, |cur| cur.min(pos)));
         }
+        let ack_lsn = t.ack.ack_lsn.get();
         match self.min_ack {
-            None => self.min_ack = Some((view.ack_lsn, t.ack_commit_ts)),
-            Some((cur_lsn, _)) if view.ack_lsn < cur_lsn => {
-                self.min_ack = Some((view.ack_lsn, t.ack_commit_ts));
+            None => self.min_ack = Some((ack_lsn, t.ack.ack_commit_ts)),
+            Some((cur_lsn, _)) if ack_lsn < cur_lsn => {
+                self.min_ack = Some((ack_lsn, t.ack.ack_commit_ts));
             }
-            Some((cur_lsn, cur_ts)) if view.ack_lsn == cur_lsn => {
-                self.min_ack = Some((cur_lsn, cur_ts.max(t.ack_commit_ts)));
+            Some((cur_lsn, cur_ts)) if ack_lsn == cur_lsn => {
+                self.min_ack = Some((cur_lsn, cur_ts.max(t.ack.ack_commit_ts)));
             }
             Some(_) => {}
         }
@@ -782,6 +811,14 @@ mod tests {
             .unwrap()
     }
 
+    fn ack(lsn: u64, ack_commit_ts: Option<i64>) -> AckSnapshot {
+        AckSnapshot {
+            ack_lsn: Pos::new(lsn),
+            ack_commit_ts,
+            ..Default::default()
+        }
+    }
+
     fn attached<'a>(
         id: &'a str,
         dbname: &'a str,
@@ -793,11 +830,10 @@ mod tests {
             id,
             dbname,
             phase,
-            ack_lsn: 0,
+            ack: AckSnapshot::default(),
             resume_safe_lsn: 0,
             lag_bytes: 0,
             queue_depth: 0,
-            ack_commit_ts: None,
             xact_stats: XactBufferStats::default(),
             drain_resident: DrainResidentBytes::default(),
             budget: None,
@@ -954,7 +990,7 @@ mod tests {
         };
         let entries = [
             TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-                ack_commit_ts: Some(5_000_000),
+                ack: ack(0, Some(5_000_000)),
                 xact_stats: XactBufferStats {
                     xacts_active: 2,
                     bytes_in_memory: 11_000,
@@ -980,7 +1016,7 @@ mod tests {
                 ..attached("acme", "acme_db", "active", &decoder_a, &hold_a)
             })),
             TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-                ack_commit_ts: Some(2_000_000),
+                ack: ack(0, Some(2_000_000)),
                 xact_stats: XactBufferStats {
                     xacts_active: 5,
                     bytes_in_memory: 29_000,
@@ -1174,7 +1210,7 @@ mod tests {
         };
         let entry_a = || {
             TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-                ack_commit_ts: Some(1_000_000),
+                ack: ack(0, Some(1_000_000)),
                 xact_stats: xact_a.clone(),
                 drain_resident: DrainResidentBytes {
                     total: 400,
@@ -1187,7 +1223,7 @@ mod tests {
             }))
         };
         let entry_b = TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-            ack_commit_ts: Some(4_000_000),
+            ack: ack(0, Some(4_000_000)),
             xact_stats: xact_b.clone(),
             drain_resident: DrainResidentBytes {
                 total: 600,
@@ -1321,7 +1357,7 @@ mod tests {
         let fresh_hold_b = BoundaryHoldStats::default();
         let reattached = [TenantMetricsEntry::Attached(Box::new(
             AttachedTenantMetrics {
-                ack_commit_ts: Some(6_000_000),
+                ack: ack(0, Some(6_000_000)),
                 emitter: Some(&fresh_em_b),
                 ..attached("b", "globex_db", "active", &fresh_dec_b, &fresh_hold_b)
             },
@@ -1404,15 +1440,13 @@ mod tests {
 
         let fast = || {
             TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-                ack_lsn: 0x5000,
-                ack_commit_ts: Some(10_000_000),
+                ack: ack(0x5000, Some(10_000_000)),
                 ..attached("fast", "acme_db", "active", &dec, &hold)
             }))
         };
         let stalled = |ts| {
             TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-                ack_lsn: 0x2000,
-                ack_commit_ts: ts,
+                ack: ack(0x2000, ts),
                 ..attached("stalled", "globex_db", "active", &dec, &hold)
             }))
         };
@@ -1437,12 +1471,110 @@ mod tests {
         assert_eq!(snap.emitter_ack_commit_timestamp_seconds, None);
 
         let caught_up = TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
-            ack_lsn: 0x5000,
-            ack_commit_ts: Some(2_000_000),
+            ack: ack(0x5000, Some(2_000_000)),
             ..attached("idle", "globex_db", "active", &dec, &hold)
         }));
         agg.apply(&mut snap, &[caught_up, fast()], None, &db_label);
         assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(10_000_000));
+    }
+
+    #[tokio::test]
+    async fn ack_sample_stays_consistent_when_collector_advances_across_buffer_lock() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        use crate::emit::pipeline::ack;
+        use crate::emit::pipeline::fatal::Fatal;
+        use crate::pos::{EmitterAck, Monotone};
+
+        let ack_a = Arc::new(Monotone::<EmitterAck>::new(Pos::new(0x1000)));
+        let (handle_a, collector_a) = ack::spawn(ack_a, Fatal::new());
+        let mut probe_a = handle_a.probe();
+        assert_eq!(probe_a.borrow().ack_lsn, Pos::new(0x1000));
+        assert_eq!(probe_a.borrow().ack_commit_ts, None);
+
+        let ack_b = Arc::new(Monotone::<EmitterAck>::default());
+        let (handle_b, collector_b) = ack::spawn(ack_b, Fatal::new());
+        let mut probe_b = handle_b.probe();
+
+        let mut seqs_a = handle_a.seqs(0);
+        seqs_a.mark(0x2000, Some(2_000_000));
+        while probe_a.borrow().ack_lsn < Pos::new(0x2000) {
+            probe_a.changed().await.unwrap();
+        }
+        let mut seqs_b = handle_b.seqs(0);
+        seqs_b.mark(0x3000, Some(3_000_000));
+        while probe_b.borrow().ack_lsn < Pos::new(0x3000) {
+            probe_b.changed().await.unwrap();
+        }
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let buf_a =
+            Mutex::new(XactBuffer::new(XactBufferConfig::new(dir_a.path().to_path_buf())).unwrap());
+        let buf_b =
+            Mutex::new(XactBuffer::new(XactBufferConfig::new(dir_b.path().to_path_buf())).unwrap());
+
+        let guard = buf_a.lock().await;
+        let mut watch_a = probe_a.clone();
+        let cap_a = BufferSample::capture(&probe_a, &buf_a);
+        tokio::pin!(cap_a);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(cap_a.as_mut().poll(&mut cx), Poll::Pending));
+
+        seqs_a.mark(0x5000, Some(5_000_000));
+        while watch_a.borrow().ack_lsn < Pos::new(0x5000) {
+            watch_a.changed().await.unwrap();
+        }
+        assert_eq!(watch_a.borrow().ack_commit_ts, Some(5_000_000));
+
+        drop(guard);
+        let sample_a = cap_a.await;
+        let sample_b = BufferSample::capture(&probe_b, &buf_b).await;
+
+        let dec = DecoderStats::default();
+        let hold = BoundaryHoldStats::default();
+        let mut agg = TenantAggregator::default();
+        let mut snap = MetricsSnapshot::default();
+        let entry = |id: &'static str, dbname: &'static str, s: BufferSample| {
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                ack: s.ack,
+                resume_safe_lsn: s.resume_safe_lsn,
+                xact_stats: s.xact_stats,
+                drain_resident: s.drain_resident,
+                ..attached(id, dbname, "active", &dec, &hold)
+            }))
+        };
+        agg.apply(
+            &mut snap,
+            &[
+                entry("a", "acme_db", sample_a),
+                entry("b", "globex_db", sample_b),
+            ],
+            None,
+            &db_label,
+        );
+        assert_eq!(snap.tenants[0].ack_lsn, 0x2000);
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(2_000_000));
+
+        let next_a = BufferSample::capture(&probe_a, &buf_a).await;
+        let next_b = BufferSample::capture(&probe_b, &buf_b).await;
+        agg.apply(
+            &mut snap,
+            &[
+                entry("a", "acme_db", next_a),
+                entry("b", "globex_db", next_b),
+            ],
+            None,
+            &db_label,
+        );
+        assert_eq!(snap.tenants[0].ack_lsn, 0x5000);
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(3_000_000));
+
+        drop((seqs_a, handle_a, seqs_b, handle_b));
+        collector_a.await.unwrap();
+        collector_b.await.unwrap();
     }
 
     #[test]
