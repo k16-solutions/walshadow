@@ -215,7 +215,11 @@ aggregate across tenants:
 
 - Counters, histograms and `walshadow_worker_seconds_total` sum attached
   tenants plus a session baseline folded in on detach, so detaching or
-  re-attaching a tenant never resets an aggregate counter.
+  re-attaching a tenant never resets an aggregate counter. Shared emitter
+  counters (`walshadow_emitter_rows_total`, `walshadow_emitter_blocks_total`,
+  `walshadow_emitter_xacts_total`, `walshadow_emitter_unsupported_relations_total`)
+  sum separately per `destination` label, keeping a retired baseline per
+  destination.
 - `walshadow_oracle_*_total` also includes the bootstrap oracle, so it can
   exceed the sum of `walshadow_tenant_oracle_*_total`.
 - Gauges sum attached tenants only.
@@ -232,7 +236,7 @@ Every declared tenant (`priming`, `active`, `pending` or `detached`) exports:
 
 | Metric | Meaning |
 |---|---|
-| `walshadow_tenant_info{tenant,dbname,phase}` | `priming`, `active`, `pending` or `detached` |
+| `walshadow_tenant_info{tenant,dbname,phase,destination}` | `priming`, `active`, `pending` or `detached`, and `clickhouse` or `snowflake` |
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |

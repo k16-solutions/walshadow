@@ -477,7 +477,9 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     }
     let metrics = h
         .wait_metrics(Duration::from_secs(10), |body| {
-            body.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1")
+            body.contains(
+                "walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\",destination=\"clickhouse\"} 1",
+            )
                 && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"a\"}")
                     .is_some_and(|n| n >= 81)
                 && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"b\"}")
@@ -502,7 +504,11 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
         "walshadow_tenant_rows_emitted_total{tenant=\"c\"}",
     )
     .unwrap();
-    let rows_total = fx::parse_metric(&metrics, "walshadow_emitter_rows_total").unwrap();
+    let rows_total = fx::parse_metric(
+        &metrics,
+        "walshadow_emitter_rows_total{destination=\"clickhouse\"}",
+    )
+    .unwrap();
     assert_ne!(rows_a, rows_c, "{metrics}");
     assert_eq!(rows_total, rows_a + rows_b + rows_c, "{metrics}");
     let mut min_commit = u64::MAX;
@@ -566,7 +572,7 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     let after = h
         .wait_metrics(Duration::from_secs(10), |body| {
             body.contains(
-                "walshadow_tenant_info{tenant=\"b\",dbname=\"app_b\",phase=\"detached\"} 1",
+                "walshadow_tenant_info{tenant=\"b\",dbname=\"app_b\",phase=\"detached\",destination=\"clickhouse\"} 1",
             ) && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}")
                 .is_some_and(|n| n > rows_c)
         })
@@ -576,7 +582,11 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
         fx::parse_metric(&after, "walshadow_tenant_rows_emitted_total{tenant=\"a\"}").unwrap();
     let rows_c_after =
         fx::parse_metric(&after, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}").unwrap();
-    let rows_total_after = fx::parse_metric(&after, "walshadow_emitter_rows_total").unwrap();
+    let rows_total_after = fx::parse_metric(
+        &after,
+        "walshadow_emitter_rows_total{destination=\"clickhouse\"}",
+    )
+    .unwrap();
     assert_ne!(rows_a_after, rows_c_after, "{after}");
     assert_eq!(
         rows_total_after,

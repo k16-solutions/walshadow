@@ -5,7 +5,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DestinationKind {
     #[default]
@@ -19,14 +19,6 @@ impl DestinationKind {
         match self {
             Self::ClickHouse => "clickhouse",
             Self::Snowflake => "snowflake",
-        }
-    }
-
-    pub const fn from_snowflake(is_snowflake: bool) -> Self {
-        if is_snowflake {
-            Self::Snowflake
-        } else {
-            Self::ClickHouse
         }
     }
 }

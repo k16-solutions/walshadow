@@ -9,9 +9,12 @@ use crate::decode::decoder_sink::{DecoderStats, SkipReason};
 use crate::emit::pipeline::ack::AckSnapshot;
 use crate::emit::pipeline::row_ledger::TableRowCounts;
 use crate::emit::stats::EmitterStats;
-use crate::ops::metrics::{Buffer, MetricsSnapshot, SkippedRel, TenantMetrics, WorkerState};
+use crate::ops::metrics::{
+    Buffer, DestinationEmitterMetrics, MetricsSnapshot, SkippedRel, TenantMetrics, WorkerState,
+};
 use crate::ops::oracle::OracleStats;
 use crate::pos::{Drain, Pos};
+use crate::snowflake::config::DestinationKind;
 use crate::source::boundary_hold::BoundaryHoldStats;
 use crate::xact::xact_buffer::{XactBuffer, XactBufferStats};
 
@@ -74,6 +77,7 @@ pub struct AttachedTenantMetrics<'a> {
     pub id: &'a str,
     pub dbname: &'a str,
     pub phase: &'static str,
+    pub destination: DestinationKind,
     pub ack: AckSnapshot,
     pub resume_safe_lsn: u64,
     pub lag_bytes: u64,
@@ -102,6 +106,7 @@ pub enum TenantMetricsEntry<'a> {
         id: &'a str,
         dbname: &'a str,
         phase: &'static str,
+        destination: DestinationKind,
     },
 }
 
@@ -283,7 +288,6 @@ scalar_counter_group! {
             backfill_backup_rows_total => backfill_backup_walk.tuples_emitted,
             backfill_backup_bytes_total => backfill_backup_pump.bytes_tapped,
             backfill_copy_bytes_total => backfill_copy_bytes,
-            emitter_blocks_total => blocks_sent,
             queue_jobs_out_total => queue_jobs_out,
             decode_jobs_in_total => decode_jobs_in,
             decode_rows_out_total => decode_rows_out,
@@ -292,8 +296,6 @@ scalar_counter_group! {
             inserter_batches_in_total => inserter_batches_in,
             resident_raw_bytes_total => resident_raw_bytes,
             resident_stored_bytes_total => resident_stored_bytes,
-            emitter_xacts_total => xacts_committed,
-            emitter_unsupported_relations => unsupported_relations,
             emitter_deletes_discarded => deletes_discarded,
             emitter_retries_attempted_total => retries_attempted,
             emitter_reconnects_total => reconnects,
@@ -304,6 +306,7 @@ scalar_counter_group! {
             toast_value_fetch_seconds => toast_value_fetch_nanos,
             toast_value_wait_seconds => toast_value_wait_nanos,
             inserter_ch_seconds_total => inserter_ch_nanos,
+            snowflake_delivery_seconds_total => snowflake_delivery_nanos,
             resident_seal_seconds_total => resident_seal_nanos,
             oracle_resolve_seconds_total => oracle_resolve_nanos,
         }
@@ -352,6 +355,10 @@ struct CounterTotals {
     skipped_by_rel: BTreeMap<(String, u32, &'static str, SkipReason), u64>,
     has_emitter: bool,
     emitter_rows_total: u64,
+    emitter_blocks_total: u64,
+    emitter_xacts_total: u64,
+    emitter_unsupported_relations: u64,
+    emitter_by_destination: BTreeMap<DestinationKind, DestinationEmitterMetrics>,
     backfill_copy_rows_total: u64,
     worker_nanos: [u64; 5],
     emitter: EmitterScalars,
@@ -397,19 +404,36 @@ impl CounterTotals {
         }
     }
 
-    fn add_emitter(&mut self, s: &EmitterStats, db_name: &dyn Fn(u32) -> String) {
+    fn add_emitter(
+        &mut self,
+        s: &EmitterStats,
+        rows_emitted: u64,
+        db_name: &dyn Fn(u32) -> String,
+    ) {
         self.has_emitter = true;
         self.emitter.add(s);
+        let blocks = ld(&s.blocks_sent);
+        let xacts = ld(&s.xacts_committed);
+        let unsupported = ld(&s.unsupported_relations);
+        self.emitter_blocks_total += blocks;
+        self.emitter_xacts_total += xacts;
+        self.emitter_unsupported_relations += unsupported;
+        if let Some(dest) = s.destination() {
+            let slot = self.emitter_by_destination.entry(dest).or_default();
+            slot.rows += rows_emitted;
+            slot.blocks += blocks;
+            slot.xacts += xacts;
+            slot.unsupported_relations += unsupported;
+        }
         add_arr(
             &mut self.worker_nanos,
             [
-                &s.batcher_busy_nanos,
-                &s.batcher_idle_nanos,
-                &s.batcher_send_nanos,
-                &s.inserter_ch_nanos,
-                &s.inserter_idle_nanos,
-            ]
-            .map(ld),
+                ld(&s.batcher_busy_nanos),
+                ld(&s.batcher_idle_nanos),
+                ld(&s.batcher_send_nanos),
+                s.inserter_busy_nanos(),
+                ld(&s.inserter_idle_nanos),
+            ],
         );
         self.toast_values_per_fetch
             .merge(s.toast_values_per_fetch.snapshot(1.0));
@@ -503,7 +527,7 @@ impl CounterTotals {
         self.emitter_rows_total += overlap.emitter_rows_total;
         self.backfill_copy_rows_total += overlap.backfill_copy_rows_total;
         if let Some(e) = t.emitter {
-            self.add_emitter(e, db_name);
+            self.add_emitter(e, overlap.emitter_rows_total, db_name);
         }
     }
 
@@ -557,6 +581,10 @@ impl CounterTotals {
         }
         self.emitter.write_into(snap);
         snap.emitter_rows_total = self.emitter_rows_total;
+        snap.emitter_blocks_total = self.emitter_blocks_total;
+        snap.emitter_xacts_total = self.emitter_xacts_total;
+        snap.emitter_unsupported_relations = self.emitter_unsupported_relations;
+        snap.emitter_by_destination = self.emitter_by_destination;
         snap.backfill_copy_rows_total = self.backfill_copy_rows_total;
         snap.toast_values_per_fetch = self.toast_values_per_fetch;
         snap.replication_latency_seconds = self.replication_latency_seconds;
@@ -580,6 +608,7 @@ fn build_tenant_metrics(t: &AttachedTenantMetrics<'_>) -> TenantMetrics {
         id: t.id.to_owned(),
         dbname: t.dbname.to_owned(),
         phase: t.phase,
+        destination: t.destination,
         attached: true,
         ack_lsn: t.ack.ack_lsn.get(),
         resume_safe_lsn: t.resume_safe_lsn,
@@ -761,11 +790,17 @@ impl TenantAggregator {
                     gauges.add(t, &view);
                     tenant_views.push(view);
                 }
-                TenantMetricsEntry::Inactive { id, dbname, phase } => {
+                TenantMetricsEntry::Inactive {
+                    id,
+                    dbname,
+                    phase,
+                    destination,
+                } => {
                     tenant_views.push(TenantMetrics {
                         id: (*id).to_owned(),
                         dbname: (*dbname).to_owned(),
                         phase,
+                        destination: *destination,
                         ..Default::default()
                     });
                 }
@@ -830,6 +865,7 @@ mod tests {
             id,
             dbname,
             phase,
+            destination: DestinationKind::ClickHouse,
             ack: AckSnapshot::default(),
             resume_safe_lsn: 0,
             lag_bytes: 0,
@@ -1045,6 +1081,7 @@ mod tests {
                 id: "initech",
                 dbname: "initech_db",
                 phase: "detached",
+                destination: DestinationKind::ClickHouse,
             },
         ];
 
@@ -1265,6 +1302,7 @@ mod tests {
             id: "b",
             dbname: "globex_db",
             phase: "detached",
+            destination: DestinationKind::ClickHouse,
         };
         agg.apply(&mut snap, &[entry_a(), b_detached], None, &db_label);
         assert_eq!(snap.emitter_rows_total, 105);
@@ -1321,11 +1359,13 @@ mod tests {
                 id: "a",
                 dbname: "acme_db",
                 phase: "detached",
+                destination: DestinationKind::ClickHouse,
             },
             TenantMetricsEntry::Inactive {
                 id: "b",
                 dbname: "globex_db",
                 phase: "detached",
+                destination: DestinationKind::ClickHouse,
             },
         ];
         agg.apply(&mut snap, &none_attached, None, &db_label);
@@ -1591,6 +1631,7 @@ mod tests {
             id: "idle",
             dbname: "idle_db",
             phase: "pending",
+            destination: DestinationKind::ClickHouse,
         }];
         agg.apply(&mut snap, &inactive, None, &db_label);
         assert!(!snap.tenants[0].attached);
@@ -1774,6 +1815,16 @@ mod tests {
             emitter_blocks_total: 1,
             emitter_xacts_total: 1,
             emitter_unsupported_relations: 1,
+            emitter_by_destination: BTreeMap::from([(
+                DestinationKind::Snowflake,
+                DestinationEmitterMetrics {
+                    rows: 1,
+                    blocks: 1,
+                    xacts: 1,
+                    unsupported_relations: 1,
+                },
+            )]),
+            snowflake_delivery_seconds_total: 1.0,
             emitter_deletes_discarded: 1,
             emitter_retries_attempted_total: 1,
             emitter_reconnects_total: 1,
@@ -1869,5 +1920,178 @@ mod tests {
                 ..Default::default()
             })
         );
+    }
+
+    #[test]
+    fn mixed_destinations_aggregate_and_stay_monotonic_per_destination_across_detach() {
+        let dec_ch1 = DecoderStats::default();
+        let dec_ch2 = DecoderStats::default();
+        let dec_sf = DecoderStats::default();
+        let hold_ch1 = BoundaryHoldStats::default();
+        let hold_ch2 = BoundaryHoldStats::default();
+        let hold_sf = BoundaryHoldStats::default();
+
+        let em_ch1 = EmitterStats::default();
+        em_ch1.set_destination(DestinationKind::ClickHouse);
+        em_ch1.rows_emitted.store(100, Ordering::Relaxed);
+        em_ch1.blocks_sent.store(10, Ordering::Relaxed);
+        em_ch1.xacts_committed.store(5, Ordering::Relaxed);
+        em_ch1.unsupported_relations.store(2, Ordering::Relaxed);
+        em_ch1
+            .inserter_ch_nanos
+            .store(2_000_000_000, Ordering::Relaxed);
+
+        let em_ch2 = EmitterStats::default();
+        em_ch2.set_destination(DestinationKind::ClickHouse);
+        em_ch2.rows_emitted.store(50, Ordering::Relaxed);
+        em_ch2.blocks_sent.store(4, Ordering::Relaxed);
+        em_ch2.xacts_committed.store(3, Ordering::Relaxed);
+        em_ch2.unsupported_relations.store(1, Ordering::Relaxed);
+        em_ch2
+            .inserter_ch_nanos
+            .store(1_000_000_000, Ordering::Relaxed);
+
+        let em_sf = EmitterStats::default();
+        em_sf.set_destination(DestinationKind::Snowflake);
+        em_sf.rows_emitted.store(400, Ordering::Relaxed);
+        em_sf.blocks_sent.store(20, Ordering::Relaxed);
+        em_sf.xacts_committed.store(12, Ordering::Relaxed);
+        em_sf.unsupported_relations.store(6, Ordering::Relaxed);
+        em_sf
+            .snowflake_delivery_nanos
+            .store(4_500_000_000, Ordering::Relaxed);
+
+        let mut agg = TenantAggregator::default();
+        let mut snap = MetricsSnapshot::default();
+        let entries = [
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                destination: DestinationKind::ClickHouse,
+                emitter: Some(&em_ch1),
+                ..attached("ch1", "ch1_db", "active", &dec_ch1, &hold_ch1)
+            })),
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                destination: DestinationKind::ClickHouse,
+                emitter: Some(&em_ch2),
+                ..attached("ch2", "ch2_db", "active", &dec_ch2, &hold_ch2)
+            })),
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                destination: DestinationKind::Snowflake,
+                emitter: Some(&em_sf),
+                ..attached("sf1", "sf1_db", "active", &dec_sf, &hold_sf)
+            })),
+        ];
+        agg.apply(&mut snap, &entries, None, &db_label);
+
+        assert_eq!(snap.emitter_rows_total, 550);
+        assert_eq!(snap.emitter_blocks_total, 34);
+        assert_eq!(snap.emitter_xacts_total, 20);
+        assert_eq!(snap.emitter_unsupported_relations, 9);
+        assert_eq!(snap.inserter_ch_seconds_total, 3.0);
+        assert_eq!(snap.snowflake_delivery_seconds_total, 4.5);
+        assert_eq!(worker_sec(&snap, "inserter", WorkerState::Busy), 7.5);
+        let body = render(snap.clone());
+        for want in [
+            "walshadow_tenant_info{tenant=\"ch1\",dbname=\"ch1_db\",phase=\"active\",destination=\"clickhouse\"} 1",
+            "walshadow_tenant_info{tenant=\"ch2\",dbname=\"ch2_db\",phase=\"active\",destination=\"clickhouse\"} 1",
+            "walshadow_tenant_info{tenant=\"sf1\",dbname=\"sf1_db\",phase=\"active\",destination=\"snowflake\"} 1",
+            "walshadow_emitter_rows_total{destination=\"clickhouse\"} 150",
+            "walshadow_emitter_blocks_total{destination=\"clickhouse\"} 14",
+            "walshadow_emitter_xacts_total{destination=\"clickhouse\"} 8",
+            "walshadow_emitter_unsupported_relations_total{destination=\"clickhouse\"} 3",
+            "walshadow_emitter_rows_total{destination=\"snowflake\"} 400",
+            "walshadow_emitter_blocks_total{destination=\"snowflake\"} 20",
+            "walshadow_emitter_xacts_total{destination=\"snowflake\"} 12",
+            "walshadow_emitter_unsupported_relations_total{destination=\"snowflake\"} 6",
+            "walshadow_inserter_ch_seconds_total 3.0",
+            "walshadow_snowflake_delivery_seconds_total 4.5",
+            "walshadow_worker_seconds_total{worker=\"inserter\",state=\"busy\"} 7.5",
+        ] {
+            assert!(body.contains(want), "missing {want}\n{body}");
+        }
+
+        em_ch1.rows_emitted.fetch_add(10, Ordering::Relaxed);
+        em_ch1.blocks_sent.fetch_add(1, Ordering::Relaxed);
+        em_ch1.xacts_committed.fetch_add(1, Ordering::Relaxed);
+        em_ch1.unsupported_relations.fetch_add(1, Ordering::Relaxed);
+        agg.retire(
+            "ch1",
+            &RetiredTenant {
+                xact_stats: None,
+                budget: None,
+                oracle: None,
+                decoder: &dec_ch1,
+                emitter: Some(&em_ch1),
+                boundary_hold: &hold_ch1,
+            },
+            &db_label,
+        );
+
+        em_sf.rows_emitted.fetch_add(25, Ordering::Relaxed);
+        em_sf.blocks_sent.fetch_add(2, Ordering::Relaxed);
+        em_sf
+            .snowflake_delivery_nanos
+            .fetch_add(500_000_000, Ordering::Relaxed);
+        agg.retire(
+            "sf1",
+            &RetiredTenant {
+                xact_stats: None,
+                budget: None,
+                oracle: None,
+                decoder: &dec_sf,
+                emitter: Some(&em_sf),
+                boundary_hold: &hold_sf,
+            },
+            &db_label,
+        );
+
+        em_ch2.rows_emitted.fetch_add(30, Ordering::Relaxed);
+        em_ch2.blocks_sent.fetch_add(3, Ordering::Relaxed);
+        em_ch2
+            .inserter_ch_nanos
+            .fetch_add(1_000_000_000, Ordering::Relaxed);
+
+        let after_detach = [
+            TenantMetricsEntry::Inactive {
+                id: "ch1",
+                dbname: "ch1_db",
+                phase: "detached",
+                destination: DestinationKind::ClickHouse,
+            },
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                destination: DestinationKind::ClickHouse,
+                emitter: Some(&em_ch2),
+                ..attached("ch2", "ch2_db", "active", &dec_ch2, &hold_ch2)
+            })),
+            TenantMetricsEntry::Inactive {
+                id: "sf1",
+                dbname: "sf1_db",
+                phase: "detached",
+                destination: DestinationKind::Snowflake,
+            },
+        ];
+        agg.apply(&mut snap, &after_detach, None, &db_label);
+
+        assert_eq!(snap.inserter_ch_seconds_total, 4.0);
+        assert_eq!(snap.snowflake_delivery_seconds_total, 5.0);
+        assert_eq!(worker_sec(&snap, "inserter", WorkerState::Busy), 9.0);
+        let body = render(snap);
+        for want in [
+            "walshadow_tenant_info{tenant=\"ch1\",dbname=\"ch1_db\",phase=\"detached\",destination=\"clickhouse\"} 1",
+            "walshadow_tenant_info{tenant=\"ch2\",dbname=\"ch2_db\",phase=\"active\",destination=\"clickhouse\"} 1",
+            "walshadow_tenant_info{tenant=\"sf1\",dbname=\"sf1_db\",phase=\"detached\",destination=\"snowflake\"} 1",
+            "walshadow_emitter_rows_total{destination=\"clickhouse\"} 190",
+            "walshadow_emitter_blocks_total{destination=\"clickhouse\"} 18",
+            "walshadow_emitter_xacts_total{destination=\"clickhouse\"} 9",
+            "walshadow_emitter_unsupported_relations_total{destination=\"clickhouse\"} 4",
+            "walshadow_emitter_rows_total{destination=\"snowflake\"} 425",
+            "walshadow_emitter_blocks_total{destination=\"snowflake\"} 22",
+            "walshadow_emitter_xacts_total{destination=\"snowflake\"} 12",
+            "walshadow_emitter_unsupported_relations_total{destination=\"snowflake\"} 6",
+            "walshadow_inserter_ch_seconds_total 4.0",
+            "walshadow_snowflake_delivery_seconds_total 5.0",
+            "walshadow_worker_seconds_total{worker=\"inserter\",state=\"busy\"} 9.0",
+        ] {
+            assert!(body.contains(want), "missing {want}\n{body}");
+        }
     }
 }

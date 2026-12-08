@@ -327,7 +327,11 @@ snapshot! {
         emitter_blocks_total: u64,
         emitter_xacts_total: u64,
         emitter_unsupported_relations: u64,
-        emitter_destination: crate::snowflake::config::DestinationKind,
+        emitter_by_destination: BTreeMap<
+            crate::snowflake::config::DestinationKind,
+            DestinationEmitterMetrics,
+        >,
+        snowflake_delivery_seconds_total: f64,
     }
 
     gauge xact_active: u64 = "Active transactions buffered in memory or on spill.",
@@ -431,7 +435,7 @@ snapshot! {
     histogram toast_values_per_fetch: HistogramSnapshot =
         "Values requested per chunk-store fetch round trip; the distribution behind the batching factor toast_values_fetched_total / toast_value_fetch_batches_total.",
     histogram replication_latency_seconds: HistogramSnapshot =
-        "Seconds from a transaction's commit on the source to the destination confirming it, one observation per confirmed commit: 1ms doubling to 131s. The commit time is the source's clock and the confirmation time is this host's, so clock skew between them shifts every sample. Commits delivered during an archive catch-up are counted at their true, large delay. Initial loads and table backfills are not counted.",
+        "Seconds from a transaction's commit on the source to ClickHouse confirming it, one observation per confirmed commit: 1ms doubling to 131s. The commit time is the source's clock and the confirmation time is this host's, so clock skew between them shifts every sample. Commits delivered during an archive catch-up are counted at their true, large delay. Initial loads and table backfills are not counted.",
     counter toast_image_rows_mirrored_total: u64 =
         "Chunk rows mirrored from restored page images during a backup window; non-zero means the backup copied TOAST pages mid-write.",
     counter toast_values_filled_superseded_total: u64 =
@@ -2029,3 +2033,4 @@ mod tenant;
 pub use tenant::TenantMetrics;
 #[path = "../snowflake/ext/ops/metrics.rs"]
 mod snowflake;
+pub use snowflake::DestinationEmitterMetrics;

@@ -361,6 +361,15 @@ impl TenantDecl {
         root
     }
 
+    pub fn destination_kind(&self) -> crate::snowflake::config::DestinationKind {
+        self.body
+            .get("destination")
+            .and_then(|v| v.get("kind"))
+            .cloned()
+            .and_then(|v| v.try_into().ok())
+            .unwrap_or_default()
+    }
+
     /// Changing any of these changes what the tenant's durable state is
     /// bound to, so it needs a detach and a fresh attach, never a reload
     pub fn identity_differs(&self, other: &Self, root: &toml::Table) -> Result<bool> {
@@ -583,6 +592,17 @@ mod tests {
         assert_eq!(acme.dbname, "acme_db");
         assert_eq!(acme.max_lag_bytes, Some(100));
         assert_eq!(acme.initial_load, "copy");
+        assert_eq!(
+            acme.destination_kind(),
+            crate::snowflake::config::DestinationKind::ClickHouse
+        );
+        let sf_root =
+            root("[tenant.sf]\ndbname = 'sf_db'\n[tenant.sf.destination]\nkind = 'snowflake'\n");
+        let sf = TenantsConfig::from_table(&sf_root).unwrap().unwrap();
+        assert_eq!(
+            sf.get("sf").unwrap().destination_kind(),
+            crate::snowflake::config::DestinationKind::Snowflake
+        );
         let eff = acme.effective_table(&r);
         assert!(!eff.contains_key("tenant") && !eff.contains_key("tenants"));
         assert_eq!(eff["source"]["dbname"].as_str(), Some("acme_db"));

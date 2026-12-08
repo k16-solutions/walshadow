@@ -504,9 +504,6 @@ pub(crate) async fn run_bootstrap(
         &drain_catalog,
     )
     .await?;
-    bootstrap_stats
-        .destination_snowflake
-        .store(snowflake_greenfield.is_some(), Ordering::Relaxed);
 
     let mut cfg = BootstrapConfig::new(shadow_data_dir.clone()).with_catalog_filenodes(
         catalog_filenodes

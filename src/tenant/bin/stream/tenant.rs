@@ -675,9 +675,9 @@ pub(crate) async fn open_tenant(
         .emitter
         .as_ref()
         .and_then(|c| c.snowflake.get());
-    emitter_stats
-        .destination_snowflake
-        .store(snowflake.is_some(), Ordering::Relaxed);
+    if let Some(cfg) = db_conns[primary].emitter.as_ref() {
+        emitter_stats.set_destination_from_config(cfg);
+    }
     let pcfg = if db_conns[primary].emitter.is_some() {
         // Cluster-wide knobs come off the primary's copy: every database
         // parsed the same `[ch]`, `[memory]` and `[stream]` document
@@ -1759,6 +1759,7 @@ pub(crate) async fn publish_metrics(
     let head = router.last_record_end();
     let mut entries = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
+        let destination = decl.destination_kind();
         let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
             entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Inactive {
                 id: &decl.id,
@@ -1767,6 +1768,7 @@ pub(crate) async fn publish_metrics(
                     walshadow::tenant::Desired::Detached => "detached",
                     walshadow::tenant::Desired::Active => "pending",
                 },
+                destination,
             });
             continue;
         };
@@ -1786,6 +1788,7 @@ pub(crate) async fn publish_metrics(
                 } else {
                     "active"
                 },
+                destination,
                 ack: sample.ack,
                 resume_safe_lsn: sample.resume_safe_lsn,
                 lag_bytes: head.saturating_sub(sample.resume_safe_lsn),
