@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn validate(config: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_walshadow-stream"))
+    Command::new(std::env::var("CARGO_BIN_EXE_walshadow-stream").unwrap())
         .args(["validate", "--config"])
         .arg(config)
         .output()
