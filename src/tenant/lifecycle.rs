@@ -245,6 +245,7 @@ pub struct TenantTracker {
     detached: BTreeMap<String, DetachedInfo>,
     retry_attempts: BTreeMap<String, RetryState>,
     evictions: BTreeMap<String, [u64; DetachReason::COUNT]>,
+    pending_removals: BTreeSet<String>,
 }
 
 impl TenantTracker {
@@ -579,18 +580,22 @@ impl TenantTracker {
             if d.desired != Desired::Active || attached.contains(d.id.as_str()) {
                 continue;
             }
-            if force_attach.contains(&d.id) {
+            if force_attach.contains(&d.id) || self.pending_removals.contains(&d.id) {
                 let unreadable = matches!(persisted.get(&d.id), Some(PersistedState::Unreadable));
-                let needs_clear = !unreadable
-                    && (self.detached.get(&d.id).is_some_and(|i| i.quarantined)
-                        || self.retry_attempts.contains_key(&d.id)
-                        || persisted
-                            .get(&d.id)
-                            .and_then(PersistedState::loaded)
-                            .is_some_and(|s| s.quarantined || s.eviction_count > 0));
+                let retry_removal =
+                    self.pending_removals.contains(&d.id) && !force_attach.contains(&d.id);
+                let needs_clear = retry_removal
+                    || !unreadable
+                        && (self.detached.get(&d.id).is_some_and(|i| i.quarantined)
+                            || self.retry_attempts.contains_key(&d.id)
+                            || persisted
+                                .get(&d.id)
+                                .and_then(PersistedState::loaded)
+                                .is_some_and(|s| s.quarantined || s.eviction_count > 0));
                 if needs_clear {
                     clear_quarantine.insert(d.id.clone(), ClearOutcome::ForceAttach);
                 } else {
+                    self.pending_removals.remove(&d.id);
                     self.detached.remove(&d.id);
                     self.retry_attempts.remove(&d.id);
                     plan.attach.push(d.id.clone());
@@ -658,10 +663,14 @@ impl TenantTracker {
 
     pub async fn persist_reconcile_plan(&mut self, spill_dir: &Path, plan: &mut ReconcilePlan) {
         for (id, outcome) in &plan.clear_outcomes {
-            if clear_persisted_quarantine(spill_dir, id).await.is_ok()
-                && self.apply_clear_outcome(id, outcome)
-                && !plan.attach.contains(id)
-            {
+            if clear_persisted_quarantine(spill_dir, id).await.is_err() {
+                if *outcome == ClearOutcome::Removed {
+                    self.pending_removals.insert(id.clone());
+                }
+                continue;
+            }
+            self.pending_removals.remove(id);
+            if self.apply_clear_outcome(id, outcome) && !plan.attach.contains(id) {
                 plan.attach.push(id.clone());
             }
         }
@@ -689,6 +698,7 @@ impl TenantTracker {
             .iter()
             .filter(|(id, info)| {
                 info.quarantined
+                    && !self.pending_removals.contains(id.as_str())
                     && info.next_retry_at.is_some_and(|at| now >= at)
                     && !attached.contains(id.as_str())
                     && next.get(id).is_some_and(|d| d.desired == Desired::Active)
@@ -2245,6 +2255,69 @@ mod tests {
             .await
             .unwrap();
         assert!(clear_persisted_quarantine(spill.path(), "c").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn readding_tenant_retries_failed_removal_clear_before_attachment() {
+        let spill = tempfile::tempdir().unwrap();
+        let (root, cfg) = parse(
+            "[tenants]\nretry_initial_backoff_secs = 10\nretry_max_backoff_secs = 60\n\
+             [tenant.a]\ndbname = 'a_db'\n[tenant.b]\ndbname = 'b_db'\n",
+        );
+        let (removed_root, removed_cfg) = parse("[tenants]\n[tenant.b]\ndbname = 'b_db'\n");
+        let mut tracker = TenantTracker::default();
+        let mut state = TenantState::new("a", "a_db", 10);
+        tracker.record_detached(
+            "a",
+            &mut state,
+            Eviction::new(DetachReason::Lag, "lagged"),
+            1000,
+            cfg.retry_backoff,
+        );
+        let dir = tenant_dir(spill.path(), "a");
+        state.store(&dir).await.unwrap();
+        let blocked_tmp = dir.join(format!("{STATE_FILE}.tmp"));
+        tokio::fs::create_dir(&blocked_tmp).await.unwrap();
+        let none = BTreeSet::new();
+        let persisted = BTreeMap::from([("a".to_string(), PersistedState::Loaded(state))]);
+        let mut remove = tracker.reconcile(
+            rc(&cfg, &root),
+            rc(&removed_cfg, &removed_root),
+            ["b"].into_iter(),
+            &none,
+            &persisted,
+        );
+        tracker
+            .persist_reconcile_plan(spill.path(), &mut remove)
+            .await;
+        assert!(tracker.detached("a").unwrap().quarantined);
+        let mut readd = tracker.reconcile(
+            rc(&removed_cfg, &removed_root),
+            rc(&cfg, &root),
+            ["b"].into_iter(),
+            &none,
+            &persisted,
+        );
+        assert_eq!(readd.clear_quarantine, ["a"]);
+        tracker
+            .persist_reconcile_plan(spill.path(), &mut readd)
+            .await;
+        assert!(readd.attach.is_empty());
+        assert_eq!(tracker.next_due_retry(&cfg, ["b"].into_iter(), 1010), None);
+        tokio::fs::remove_dir(&blocked_tmp).await.unwrap();
+        let mut reload = tracker.reconcile(
+            rc(&cfg, &root),
+            rc(&cfg, &root),
+            ["b"].into_iter(),
+            &none,
+            &persisted,
+        );
+        tracker
+            .persist_reconcile_plan(spill.path(), &mut reload)
+            .await;
+        assert_eq!(reload.attach, ["a"]);
+        assert!(tracker.detached("a").is_none());
+        assert!(!TenantState::load(&dir).await.unwrap().unwrap().quarantined);
     }
 
     #[tokio::test]
