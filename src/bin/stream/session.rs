@@ -327,18 +327,6 @@ async fn session_body(
         None => build_emitter_config(args, &merged, sysid, &source_conn.dbname, None).await?,
         Some(_) => None,
     };
-    if let Some(cfg) = ch_config.as_ref() {
-        let dest = if cfg.snowflake.is_some() {
-            walshadow::snowflake::config::DestinationKind::Snowflake
-        } else {
-            walshadow::snowflake::config::DestinationKind::ClickHouse
-        };
-        metrics
-            .update(|snap| {
-                snap.emitter_by_destination.entry(dest).or_default();
-            })
-            .await;
-    }
     if let Some(cfg) = ch_config.as_ref()
         && cfg.databases.len() > 1
     {
@@ -414,9 +402,7 @@ async fn session_body(
     // the streaming pipeline write the same series, so sharing it is what
     // keeps inserter and TOAST totals from resetting at handoff
     let emitter_stats = Arc::new(EmitterStats::default());
-    if let Some(cfg) = ch_config.as_ref() {
-        emitter_stats.set_destination_from_config(cfg);
-    }
+    walshadow::metrics::seed_destination(&metrics, &emitter_stats, ch_config.as_ref()).await;
     let mut bootstrap_metrics: Option<BootstrapMetrics> = None;
     let mut bootstrap_handoff = if let ShadowStart::Bootstrap(_, attempt) = &shadow_start {
         if !args.skip_preflight {

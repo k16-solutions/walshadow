@@ -581,25 +581,15 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
             .map(|s| pick(s).load(Ordering::Relaxed))
             .sum()
     };
-    let mut base = base;
     let mut buffer_bytes = base.buffer_bytes;
     buffer_bytes[Buffer::InsertOutput.index()] = emitter(|s| &s.output_resident_bytes);
     buffer_bytes[Buffer::BatcherOpen.index()] = emitter(|s| &s.batcher_open_bytes);
-    let dest_emitter = walshadow::metrics::DestinationEmitterMetrics {
-        rows: emitter(|s| &s.rows_emitted),
-        blocks: emitter(|s| &s.blocks_sent),
-        xacts: emitter(|s| &s.xacts_committed),
-        unsupported_relations: emitter(|s| &s.unsupported_relations),
-    };
-    let mut emitter_by_destination = std::mem::take(&mut base.emitter_by_destination);
-    walshadow::metrics::DestinationEmitterMetrics::update_single(
-        &mut emitter_by_destination,
-        v.emitter,
-        dest_emitter,
-    );
     MetricsSnapshot {
         buffer_bytes,
-        emitter_by_destination,
+        emitter_by_destination: walshadow::metrics::DestinationEmitterMetrics::by_destination(
+            v.emitter,
+            &base.emitter_by_destination,
+        ),
         bootstrap_deferred_bytes: emitter(|s| &s.bootstrap_deferred_bytes),
         bootstrap_deferred_spool_bytes: emitter(|s| &s.bootstrap_deferred_spool_bytes),
         bootstrap_deferred_replay_bytes: emitter(|s| &s.bootstrap_deferred_replay_bytes),
@@ -677,12 +667,12 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
             emitter_ops(|s| &s.raw_decode_ordinary_ops),
         ],
         raw_decode_rows_by_op: emitter_ops(|s| &s.raw_decode_rows_ops),
-        emitter_rows_total: dest_emitter.rows,
+        emitter_rows_total: emitter(|s| &s.rows_emitted),
         backfill_backup_rows_total: emitter(|s| &s.backfill_backup_walk.tuples_emitted),
         backfill_backup_bytes_total: emitter(|s| &s.backfill_backup_pump.bytes_tapped),
         backfill_copy_rows_total: emitter(|s| &s.backfill_copy_rows),
         backfill_copy_bytes_total: emitter(|s| &s.backfill_copy_bytes),
-        emitter_blocks_total: dest_emitter.blocks,
+        emitter_blocks_total: emitter(|s| &s.blocks_sent),
         queue_jobs_out_total: emitter(|s| &s.queue_jobs_out),
         decode_jobs_in_total: emitter(|s| &s.decode_jobs_in),
         decode_rows_out_total: emitter(|s| &s.decode_rows_out),
@@ -698,8 +688,8 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         process_cpu_seconds_total: proc_cpu,
         process_resident_memory_bytes: proc_rss,
         process_threads: proc_threads,
-        emitter_xacts_total: dest_emitter.xacts,
-        emitter_unsupported_relations: dest_emitter.unsupported_relations,
+        emitter_xacts_total: emitter(|s| &s.xacts_committed),
+        emitter_unsupported_relations: emitter(|s| &s.unsupported_relations),
         emitter_deletes_discarded: emitter(|s| &s.deletes_discarded),
         unmapped_rows_by_table,
         rows_inserted_by_table: by_table(|s| &s.rows_inserted_by_table),
@@ -1205,3 +1195,7 @@ mod tests {
         assert_eq!(boot_only.bridge_native_bytes_total, 5);
     }
 }
+
+#[cfg(test)]
+#[path = "../../snowflake/ext/bin/stream/metrics_publish.rs"]
+mod snowflake;

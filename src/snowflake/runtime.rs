@@ -1453,7 +1453,7 @@ pub(crate) mod tests {
 
     pub(crate) async fn test_outbox_runtime(
         dir: &std::path::Path,
-        ready_schema: Option<&TableSchema>,
+        ready_schema: &TableSchema,
     ) -> (
         Arc<SnowflakeRuntime>,
         tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -1478,13 +1478,10 @@ pub(crate) mod tests {
             )
             .unwrap(),
         );
-        let ready = Mutex::new(HashMap::new());
-        if let Some(schema) = ready_schema {
-            ready
-                .lock()
-                .await
-                .insert(table_key(schema), serde_json::to_vec(schema).unwrap());
-        }
+        let ready = Mutex::new(HashMap::from([(
+            table_key(ready_schema),
+            serde_json::to_vec(ready_schema).unwrap(),
+        )]));
         let appliers = std::sync::OnceLock::new();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = appliers.set(tx);

@@ -288,6 +288,7 @@ scalar_counter_group! {
             backfill_backup_rows_total => backfill_backup_walk.tuples_emitted,
             backfill_backup_bytes_total => backfill_backup_pump.bytes_tapped,
             backfill_copy_bytes_total => backfill_copy_bytes,
+            emitter_blocks_total => blocks_sent,
             queue_jobs_out_total => queue_jobs_out,
             decode_jobs_in_total => decode_jobs_in,
             decode_rows_out_total => decode_rows_out,
@@ -296,6 +297,8 @@ scalar_counter_group! {
             inserter_batches_in_total => inserter_batches_in,
             resident_raw_bytes_total => resident_raw_bytes,
             resident_stored_bytes_total => resident_stored_bytes,
+            emitter_xacts_total => xacts_committed,
+            emitter_unsupported_relations => unsupported_relations,
             emitter_deletes_discarded => deletes_discarded,
             emitter_retries_attempted_total => retries_attempted,
             emitter_reconnects_total => reconnects,
@@ -355,9 +358,6 @@ struct CounterTotals {
     skipped_by_rel: BTreeMap<(String, u32, &'static str, SkipReason), u64>,
     has_emitter: bool,
     emitter_rows_total: u64,
-    emitter_blocks_total: u64,
-    emitter_xacts_total: u64,
-    emitter_unsupported_relations: u64,
     emitter_by_destination: BTreeMap<DestinationKind, DestinationEmitterMetrics>,
     backfill_copy_rows_total: u64,
     worker_nanos: [u64; 5],
@@ -412,18 +412,12 @@ impl CounterTotals {
     ) {
         self.has_emitter = true;
         self.emitter.add(s);
-        let blocks = ld(&s.blocks_sent);
-        let xacts = ld(&s.xacts_committed);
-        let unsupported = ld(&s.unsupported_relations);
-        self.emitter_blocks_total += blocks;
-        self.emitter_xacts_total += xacts;
-        self.emitter_unsupported_relations += unsupported;
         if let Some(dest) = s.destination() {
             let slot = self.emitter_by_destination.entry(dest).or_default();
             slot.rows += rows_emitted;
-            slot.blocks += blocks;
-            slot.xacts += xacts;
-            slot.unsupported_relations += unsupported;
+            slot.blocks += ld(&s.blocks_sent);
+            slot.xacts += ld(&s.xacts_committed);
+            slot.unsupported_relations += ld(&s.unsupported_relations);
         }
         add_arr(
             &mut self.worker_nanos,
@@ -581,9 +575,6 @@ impl CounterTotals {
         }
         self.emitter.write_into(snap);
         snap.emitter_rows_total = self.emitter_rows_total;
-        snap.emitter_blocks_total = self.emitter_blocks_total;
-        snap.emitter_xacts_total = self.emitter_xacts_total;
-        snap.emitter_unsupported_relations = self.emitter_unsupported_relations;
         snap.emitter_by_destination = self.emitter_by_destination;
         snap.backfill_copy_rows_total = self.backfill_copy_rows_total;
         snap.toast_values_per_fetch = self.toast_values_per_fetch;

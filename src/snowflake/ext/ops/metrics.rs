@@ -17,19 +17,42 @@ pub struct DestinationEmitterMetrics {
 }
 
 impl DestinationEmitterMetrics {
-    pub fn update_single(
-        map: &mut BTreeMap<DestinationKind, Self>,
+    pub fn by_destination(
         stats: Option<&crate::emit::stats::EmitterStats>,
-        counts: Self,
-    ) {
+        base: &BTreeMap<DestinationKind, Self>,
+    ) -> BTreeMap<DestinationKind, Self> {
         let Some(stats) = stats else {
-            return;
+            return base.clone();
         };
-        map.clear();
-        if let Some(dest) = stats.destination() {
-            map.insert(dest, counts);
-        }
+        let Some(dest) = stats.destination() else {
+            return BTreeMap::new();
+        };
+        BTreeMap::from([(
+            dest,
+            Self {
+                rows: stats.rows_emitted.load(Ordering::Relaxed),
+                blocks: stats.blocks_sent.load(Ordering::Relaxed),
+                xacts: stats.xacts_committed.load(Ordering::Relaxed),
+                unsupported_relations: stats.unsupported_relations.load(Ordering::Relaxed),
+            },
+        )])
     }
+}
+
+pub async fn seed_destination(
+    metrics: &MetricsRegistry,
+    stats: &crate::emit::stats::EmitterStats,
+    cfg: Option<&crate::emitter_config::EmitterConfig>,
+) {
+    let Some(cfg) = cfg else {
+        return;
+    };
+    let dest = stats.set_destination_from_config(cfg);
+    metrics
+        .update(|snap| {
+            snap.emitter_by_destination.entry(dest).or_default();
+        })
+        .await;
 }
 
 impl crate::emit::stats::EmitterStats {
@@ -49,12 +72,17 @@ impl crate::emit::stats::EmitterStats {
         self.destination.store(code, Ordering::Relaxed);
     }
 
-    pub fn set_destination_from_config(&self, cfg: &crate::emitter_config::EmitterConfig) {
-        self.set_destination(if cfg.snowflake.is_some() {
+    pub fn set_destination_from_config(
+        &self,
+        cfg: &crate::emitter_config::EmitterConfig,
+    ) -> DestinationKind {
+        let kind = if cfg.snowflake.is_some() {
             DestinationKind::Snowflake
         } else {
             DestinationKind::ClickHouse
-        });
+        };
+        self.set_destination(kind);
+        kind
     }
 
     pub fn inserter_busy_nanos(&self) -> u64 {
@@ -101,12 +129,18 @@ pub(super) fn encode_emitter(
                 .map(|(dest, counts)| (dest.label(), pick(counts))),
         )?;
     }
-    counter(
-        enc,
-        "walshadow_snowflake_delivery_seconds",
-        "Cumulative time inside Snowflake batch delivery.",
-        snap.snowflake_delivery_seconds_total,
-    )
+    if snap
+        .emitter_by_destination
+        .contains_key(&DestinationKind::Snowflake)
+    {
+        counter(
+            enc,
+            "walshadow_snowflake_delivery_seconds",
+            "Cumulative time inside Snowflake batch delivery.",
+            snap.snowflake_delivery_seconds_total,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -139,10 +173,26 @@ mod tests {
             "walshadow_emitter_blocks_total{",
             "walshadow_emitter_xacts_total{",
             "walshadow_emitter_unsupported_relations_total{",
+            "walshadow_snowflake_delivery_seconds",
         ] {
             assert!(!body.contains(absent), "unexpected {absent}\n{body}");
         }
-        assert!(body.contains("walshadow_snowflake_delivery_seconds_total 0.0"));
+
+        let ch_body = render(MetricsSnapshot {
+            emitter_by_destination: BTreeMap::from([(
+                DestinationKind::ClickHouse,
+                DestinationEmitterMetrics::default(),
+            )]),
+            ..MetricsSnapshot::default()
+        });
+        assert!(
+            ch_body.contains("walshadow_emitter_rows_total{destination=\"clickhouse\"} 0"),
+            "{ch_body}"
+        );
+        assert!(
+            !ch_body.contains("walshadow_snowflake_delivery_seconds"),
+            "{ch_body}"
+        );
     }
 
     #[test]
@@ -243,13 +293,20 @@ mod tests {
     fn emitter_stats_tracks_optional_destination_and_inserter_busy_nanos() {
         let stats = EmitterStats::default();
         assert_eq!(stats.destination(), None);
-        stats.set_destination_from_config(&EmitterConfig::default());
+        assert_eq!(
+            stats.set_destination_from_config(&EmitterConfig::default()),
+            DestinationKind::ClickHouse
+        );
         assert_eq!(stats.destination(), Some(DestinationKind::ClickHouse));
         stats.set_destination(DestinationKind::Snowflake);
         assert_eq!(stats.destination(), Some(DestinationKind::Snowflake));
         stats.destination.store(0, Ordering::Relaxed);
         assert_eq!(stats.destination(), None);
 
+        stats.rows_emitted.store(10, Ordering::Relaxed);
+        stats.blocks_sent.store(2, Ordering::Relaxed);
+        stats.xacts_committed.store(1, Ordering::Relaxed);
+        stats.unsupported_relations.store(3, Ordering::Relaxed);
         stats.inserter_ch_nanos.store(300, Ordering::Relaxed);
         stats.snowflake_delivery_nanos.store(700, Ordering::Relaxed);
         assert_eq!(stats.inserter_busy_nanos(), 1000);
@@ -260,15 +317,81 @@ mod tests {
             xacts: 1,
             unsupported_relations: 3,
         };
-        let mut by_dest = BTreeMap::from([(DestinationKind::Snowflake, counts)]);
-        DestinationEmitterMetrics::update_single(&mut by_dest, None, counts);
-        assert_eq!(by_dest.get(&DestinationKind::Snowflake), Some(&counts));
-        DestinationEmitterMetrics::update_single(&mut by_dest, Some(&stats), counts);
-        assert!(by_dest.is_empty());
+        let seeded = BTreeMap::from([(DestinationKind::Snowflake, counts)]);
+        assert_eq!(
+            DestinationEmitterMetrics::by_destination(None, &seeded),
+            seeded
+        );
+        assert!(DestinationEmitterMetrics::by_destination(Some(&stats), &seeded).is_empty());
         stats.set_destination(DestinationKind::ClickHouse);
-        DestinationEmitterMetrics::update_single(&mut by_dest, Some(&stats), counts);
-        assert_eq!(by_dest.len(), 1);
-        assert_eq!(by_dest.get(&DestinationKind::ClickHouse), Some(&counts));
+        let base = MetricsSnapshot {
+            emitter_by_destination: seeded,
+            ..MetricsSnapshot::default()
+        };
+        let pass = |s: MetricsSnapshot| s;
+        let updated = MetricsSnapshot {
+            emitter_by_destination: DestinationEmitterMetrics::by_destination(
+                Some(&stats),
+                &base.emitter_by_destination,
+            ),
+            ..pass(base)
+        };
+        assert_eq!(updated.emitter_by_destination.len(), 1);
+        assert_eq!(
+            updated
+                .emitter_by_destination
+                .get(&DestinationKind::ClickHouse),
+            Some(&counts)
+        );
+    }
+
+    #[tokio::test]
+    async fn seed_destination_sets_stats_and_seeds_snapshot_for_each_destination() {
+        use crate::snowflake::slot::RuntimeSlot;
+        use crate::snowflake::types::TableSchema;
+
+        let registry = MetricsRegistry::new();
+        let stats = EmitterStats::default();
+        seed_destination(&registry, &stats, None).await;
+        assert_eq!(stats.destination(), None);
+        assert!(registry.snapshot().await.emitter_by_destination.is_empty());
+
+        let ch_cfg = EmitterConfig::default();
+        seed_destination(&registry, &stats, Some(&ch_cfg)).await;
+        assert_eq!(stats.destination(), Some(DestinationKind::ClickHouse));
+        assert_eq!(
+            registry.snapshot().await.emitter_by_destination,
+            BTreeMap::from([(
+                DestinationKind::ClickHouse,
+                DestinationEmitterMetrics::default()
+            )])
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = TableSchema {
+            database: "PUBLIC".into(),
+            table: "T".into(),
+            columns: vec![],
+            key_indexes: vec![],
+            relation_oid: 1,
+        };
+        let (runtime, _rx) =
+            crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), &schema).await;
+        let sf_cfg = EmitterConfig {
+            snowflake: RuntimeSlot::of(runtime),
+            ..EmitterConfig::default()
+        };
+        let sf_registry = MetricsRegistry::new();
+        let sf_stats = EmitterStats::default();
+        seed_destination(&sf_registry, &sf_stats, Some(&sf_cfg)).await;
+        assert_eq!(sf_stats.destination(), Some(DestinationKind::Snowflake));
+        assert_eq!(
+            sf_registry.snapshot().await.emitter_by_destination,
+            BTreeMap::from([(
+                DestinationKind::Snowflake,
+                DestinationEmitterMetrics::default()
+            )])
+        );
     }
 
     #[test]

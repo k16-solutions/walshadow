@@ -546,23 +546,24 @@ async fn snowflake_start_delivery(
             async {
                 let n_rows = held.rows.len() as u64;
                 let started = std::time::Instant::now();
-                match &held.snapshot {
+                let res = match &held.snapshot {
                     Some(operation) => runtime
                         .deliver_snapshot(held.schema, held.rows, operation)
                         .await
                         .map(|_| ()),
                     None => runtime.deliver(held.schema, held.rows).await,
-                }?;
+                };
+                stats.snowflake_delivery_nanos.fetch_add(
+                    started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                res?;
                 stats
                     .rows_emitted
                     .fetch_add(n_rows, std::sync::atomic::Ordering::Relaxed);
                 stats
                     .blocks_sent
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                stats.snowflake_delivery_nanos.fetch_add(
-                    started.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
                 Ok(())
             },
             &ack,
@@ -772,8 +773,8 @@ mod tests {
             key_indexes: vec![],
             relation_oid: 1,
         };
-        let (runtime, _outbox_rx) =
-            crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), Some(&schema)).await;
+        let (runtime, outbox_rx) =
+            crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), &schema).await;
         let sf_cfg = EmitterConfig {
             snowflake: RuntimeSlot::of(runtime.clone()),
             ..EmitterConfig::default()
@@ -790,41 +791,61 @@ mod tests {
         let mut seqs = ack.seqs(0);
         let seq = seqs.open(100, None, ack::Publish::Commit);
         seqs.place(seq, 1);
-        let mut per_seq = HashMap::new();
-        per_seq.insert(0, 1);
-        let mut batch = Some(SnowflakeBatch {
-            snapshot: None,
-            schema,
-            rows: vec![SnowflakeRow {
-                values: vec![],
-                key: "k".into(),
-                source_identity: "s".into(),
-                relation_incarnation: 1,
-                load_generation: 0,
-                commit_lsn: 100,
-                record_lsn: 90,
-                row_ordinal: 0,
-                event_id: "e".into(),
-                deleted: false,
-            }],
-            per_seq,
-            permits: vec![],
-            bytes: 16,
-            deadline: Instant::now() + Duration::from_secs(1),
-        });
+        let make_batch = |seq_id| {
+            let mut per_seq = HashMap::new();
+            per_seq.insert(seq_id, 1);
+            Some(SnowflakeBatch {
+                snapshot: None,
+                schema: schema.clone(),
+                rows: vec![SnowflakeRow {
+                    values: vec![],
+                    key: "k".into(),
+                    source_identity: "s".into(),
+                    relation_incarnation: 1,
+                    load_generation: 0,
+                    commit_lsn: 100,
+                    record_lsn: 90,
+                    row_ordinal: 0,
+                    event_id: "e".into(),
+                    deleted: false,
+                }],
+                per_seq,
+                permits: vec![],
+                bytes: 16,
+                deadline: Instant::now() + Duration::from_secs(1),
+            })
+        };
+        let mut batch = make_batch(0);
         let mut deliveries = tokio::task::JoinSet::new();
         snowflake_start_delivery(&runtime, &sf_stats, &ack, &mut batch, &mut deliveries, 1)
             .await
             .unwrap();
         snowflake_drain_deliveries(&mut deliveries).await.unwrap();
+        let after_ok_nanos = sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed);
         assert_eq!(sf_stats.rows_emitted.load(Ordering::Relaxed), 1);
         assert_eq!(sf_stats.blocks_sent.load(Ordering::Relaxed), 1);
-        assert!(sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed) > 0);
+        assert!(after_ok_nanos > 0);
         assert_eq!(sf_stats.inserter_ch_nanos.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            sf_stats.inserter_busy_nanos(),
-            sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed)
-        );
+        assert_eq!(sf_stats.inserter_busy_nanos(), after_ok_nanos);
+
+        drop(outbox_rx);
+        let seq2 = seqs.open(200, None, ack::Publish::Commit);
+        seqs.place(seq2, 1);
+        let mut failed_batch = make_batch(1);
+        snowflake_start_delivery(
+            &runtime,
+            &sf_stats,
+            &ack,
+            &mut failed_batch,
+            &mut deliveries,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(snowflake_drain_deliveries(&mut deliveries).await.is_err());
+        assert!(sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed) > after_ok_nanos);
+        assert_eq!(sf_stats.rows_emitted.load(Ordering::Relaxed), 1);
+        assert_eq!(sf_stats.blocks_sent.load(Ordering::Relaxed), 1);
         drop((ack, seqs));
         collector.await.unwrap();
     }

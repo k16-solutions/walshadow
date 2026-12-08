@@ -2033,4 +2033,4 @@ mod tenant;
 pub use tenant::TenantMetrics;
 #[path = "../snowflake/ext/ops/metrics.rs"]
 mod snowflake;
-pub use snowflake::DestinationEmitterMetrics;
+pub use snowflake::{DestinationEmitterMetrics, seed_destination};

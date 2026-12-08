@@ -213,9 +213,14 @@ Named Channel rejected-row counts, and S3/COPY failures. Shared emitter metrics
 `walshadow_emitter_xacts_total`, and
 `walshadow_emitter_unsupported_relations_total`) carry
 `destination="snowflake"` (or `destination="clickhouse"` on ClickHouse
-deployments), and Snowflake batch delivery time exports as
-`walshadow_snowflake_delivery_seconds_total` (included in
-`walshadow_worker_seconds_total{worker="inserter",state="busy"}`). A streaming offset alone
+deployments). The labelled series are absent until the destination is known and
+in metrics-only runs. One-to-one PromQL matching between these four counters and
+unlabelled series needs `ignoring(destination)` or `sum(...)`. Snowflake batch
+delivery time exports as `walshadow_snowflake_delivery_seconds_total` once a
+Snowflake destination is known and counts toward
+`walshadow_worker_seconds_total{worker="inserter",state="busy"}`;
+`walshadow_inserter_ch_seconds_total` no longer counts Snowflake delivery and
+reads `0` on Snowflake deployments. A streaming offset alone
 does not prove a complete batch; the daemon checks the landing batch and an
 apply receipt before acknowledging source progress. Stop and investigate any
 rejected row or unsupported schema transition. Keep the S3 prefix and local
