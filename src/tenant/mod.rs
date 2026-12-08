@@ -362,7 +362,7 @@ impl TenantDecl {
     }
 
     pub fn destination_kind(&self) -> Result<crate::snowflake::config::DestinationKind> {
-        Ok(crate::snowflake::config::DestinationConfig::from_table(&self.body)?.kind)
+        crate::snowflake::config::DestinationKind::from_table(&self.body)
     }
 
     /// Changing any of these changes what the tenant's durable state is
