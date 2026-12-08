@@ -56,6 +56,20 @@ struct SourceEntry {
     is_table: bool,
 }
 
+fn strip_indices(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut rest = key;
+    while let Some(open) = rest.find('[') {
+        let Some(close) = rest[open..].find(']') else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Default)]
 struct KeySources {
     files: BTreeMap<Vec<String>, SourceEntry>,
@@ -92,21 +106,16 @@ impl KeySources {
     }
 
     fn file_for(&self, key: &str) -> Option<PathBuf> {
-        let parts: Vec<String> = key
-            .split('.')
-            .map(|seg| {
-                seg.strip_suffix(']')
-                    .and_then(|s| s.rsplit_once('['))
-                    .map_or(seg, |(head, _)| head)
-                    .to_owned()
+        let key = strip_indices(key);
+        self.files
+            .iter()
+            .map(|(path, entry)| (path.join("."), entry))
+            .filter(|(joined, _)| {
+                key.strip_prefix(joined.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
             })
-            .collect();
-        for len in (1..=parts.len()).rev() {
-            if let Some(entry) = self.files.get(&parts[..len]) {
-                return Some(entry.file.clone());
-            }
-        }
-        None
+            .max_by_key(|(joined, _)| joined.len())
+            .map(|(_, entry)| entry.file.clone())
     }
 
     fn error_from(&self, err: &anyhow::Error) -> ValidationError {
@@ -650,6 +659,18 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         );
         assert_eq!(
             col_sources.file_for("table.public.orders.replicate"),
+            Some(PathBuf::from("base.toml"))
+        );
+
+        let dotted: Table =
+            toml::from_str("[table.public.\"orders.2026\"]\nroute = \"self\"\n").unwrap();
+        col_sources.record(&dotted, &mut prefix, Path::new("30-dotted.toml"));
+        assert_eq!(
+            col_sources.file_for("table.public.orders.2026.route"),
+            Some(PathBuf::from("30-dotted.toml"))
+        );
+        assert_eq!(
+            col_sources.file_for("table.public.orders.columns[0"),
             Some(PathBuf::from("base.toml"))
         );
 
