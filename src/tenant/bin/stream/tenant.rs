@@ -1718,9 +1718,7 @@ pub(crate) async fn stage_metrics(
     tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
     metrics: &walshadow::metrics::MetricsRegistry,
 ) -> Option<walshadow::metrics::MetricsRegistry> {
-    if tenants_cfg.is_none() {
-        return None;
-    }
+    tenants_cfg?;
     let staged = walshadow::metrics::MetricsRegistry::new();
     staged.set(metrics.snapshot().await).await;
     Some(staged)
