@@ -56,7 +56,7 @@ pub const TENANT_SECTIONS: &[&str] = &[
     "toast",
 ];
 
-const STATE_FILE: &str = "tenant.toml";
+pub(crate) const STATE_FILE: &str = "tenant.toml";
 const STATE_VERSION: u32 = 1;
 
 /// What the operator wants a tenant to be

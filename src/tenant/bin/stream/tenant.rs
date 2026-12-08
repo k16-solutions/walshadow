@@ -1114,48 +1114,22 @@ impl Supervisor {
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<Option<(Tenant, BoundaryHoldSink, u64)>> {
         use walshadow::tenant::lifecycle::BootAction;
-        use walshadow::tenant::{Desired, TenantState, now_unix_secs, tenant_dir};
+        use walshadow::tenant::{now_unix_secs, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
-        let state = if decl.desired == Desired::Detached {
-            match TenantState::load(&dir).await {
-                Ok(state) => state,
-                Err(e) => {
-                    tracing::error!(
-                        target: "walshadow::tenant",
-                        tenant = %decl.id,
-                        error = %format!("{e:#}"),
-                        "could not load state for detached tenant at boot",
-                    );
-                    None
-                }
-            }
-        } else {
-            TenantState::load(&dir).await?
-        };
-        match self.tracker.boot_action(
-            decl,
-            state.as_ref(),
-            args.ignore_cursor,
-            tenants.retry_backoff,
-            now_unix_secs(),
-        ) {
-            BootAction::Detached => {
-                if state
-                    .as_ref()
-                    .is_some_and(|s| s.quarantined || s.eviction_count > 0)
-                {
-                    self.clear_persisted_quarantine(&args.spill_dir, &decl.id)
-                        .await;
-                }
-                return Ok(None);
-            }
-            BootAction::Quarantined { update_next_retry } => {
-                if let Some(next_retry_at) = update_next_retry {
-                    self.persist_next_retry(&args.spill_dir, &decl.id, next_retry_at)
-                        .await;
-                }
-                return Ok(None);
-            }
+        let (action, state) = self
+            .tracker
+            .boot_persisted(
+                &args.spill_dir,
+                decl,
+                args.ignore_cursor,
+                tenants.retry_backoff,
+                now_unix_secs(),
+            )
+            .await;
+        match action {
+            BootAction::Detached { .. }
+            | BootAction::Quarantined { .. }
+            | BootAction::Unreadable => return Ok(None),
             BootAction::Attach => {
                 self.queue_attach(&decl.id);
                 return Ok(None);
@@ -1340,61 +1314,6 @@ impl Supervisor {
                 "could not persist detached state",
             );
         }
-    }
-
-    async fn update_persisted_state(
-        spill_dir: &Path,
-        id: &str,
-        op: &str,
-        f: impl FnOnce(&mut walshadow::tenant::TenantState) -> bool,
-    ) {
-        use walshadow::tenant::{TenantState, tenant_dir};
-        let dir = tenant_dir(spill_dir, id);
-        let mut state = match TenantState::load(&dir).await {
-            Ok(Some(state)) => state,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::error!(
-                    target: "walshadow::tenant",
-                    tenant = %id,
-                    error = %format!("{e:#}"),
-                    "could not load tenant state to {op}",
-                );
-                return;
-            }
-        };
-        if !f(&mut state) {
-            return;
-        }
-        if let Err(e) = state.store(&dir).await {
-            tracing::error!(
-                target: "walshadow::tenant",
-                tenant = %id,
-                error = %format!("{e:#}"),
-                "could not store tenant state to {op}",
-            );
-        }
-    }
-
-    async fn clear_persisted_quarantine(&self, spill_dir: &Path, id: &str) {
-        Self::update_persisted_state(spill_dir, id, "clear quarantine", |state| {
-            state.quarantined = false;
-            state.eviction_count = 0;
-            state.next_retry_at = None;
-            true
-        })
-        .await;
-    }
-
-    async fn persist_next_retry(&self, spill_dir: &Path, id: &str, next_retry_at: Option<u64>) {
-        Self::update_persisted_state(spill_dir, id, "update next_retry_at", |state| {
-            if !state.quarantined {
-                return false;
-            }
-            state.next_retry_at = next_retry_at;
-            true
-        })
-        .await;
     }
 }
 
@@ -1608,7 +1527,7 @@ pub(crate) async fn apply_reconcile(
             }
         }
     }
-    let plan = ctx.supervisor.tracker.reconcile(
+    let mut plan = ctx.supervisor.tracker.reconcile(
         ReconcileConfig {
             tenants: &old,
             root: &old_merged,
@@ -1621,24 +1540,20 @@ pub(crate) async fn apply_reconcile(
         &force_attach,
         &persisted,
     );
-    for (id, ev) in plan.detach {
+    for (id, ev) in std::mem::take(&mut plan.detach) {
         detach(&id, ev, true, next, ctx).await;
         if next.get(&id).is_none() {
             ctx.supervisor.tracker.forget_detached(&id);
         }
     }
+    ctx.supervisor
+        .tracker
+        .persist_reconcile_plan(ctx.spill_dir, &mut plan)
+        .await;
     for id in &plan.clear_quarantine {
-        ctx.supervisor
-            .clear_persisted_quarantine(ctx.spill_dir, id)
-            .await;
         if !plan.attach.contains(id) {
             ctx.supervisor.forget(id);
         }
-    }
-    for (id, next_retry_at) in &plan.update_next_retry {
-        ctx.supervisor
-            .persist_next_retry(ctx.spill_dir, id, *next_retry_at)
-            .await;
     }
     for id in plan.attach {
         if force_attach.contains(&id) {
@@ -1662,15 +1577,10 @@ pub(crate) async fn evict_tenants(
 ) {
     use walshadow::tenant::router::Eviction;
     use walshadow::tenant::{DetachReason, now_unix_secs};
-    for id in ctx
-        .supervisor
+    ctx.supervisor
         .tracker
-        .settle_healthy(now_unix_secs(), tcfg.retry_backoff)
-    {
-        ctx.supervisor
-            .clear_persisted_quarantine(ctx.spill_dir, &id)
-            .await;
-    }
+        .settle_healthy(ctx.spill_dir, now_unix_secs(), tcfg.retry_backoff)
+        .await;
     let mut evict = ctx.router.evictions();
     let head = ctx.router.last_record_end();
     for t in ctx.tenants.iter() {
