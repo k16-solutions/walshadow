@@ -403,6 +403,7 @@ async fn session_body(
     // the streaming pipeline write the same series, so sharing it is what
     // keeps inserter and TOAST totals from resetting at handoff
     let emitter_stats = Arc::new(EmitterStats::default());
+    walshadow::metrics::seed_destination(&metrics, &emitter_stats, ch_config.as_ref()).await;
     let mut bootstrap_metrics: Option<BootstrapMetrics> = None;
     let mut bootstrap_handoff = if let ShadowStart::Bootstrap(_, attempt) = &shadow_start {
         if !args.skip_preflight {
@@ -1873,14 +1874,15 @@ async fn session_body(
             .update(|snap| {
                 snap.source_mode = source_recovery.mode_stats.gauge();
                 snap.errors = source_recovery.mode_stats.errors;
-                // k16 fork: every tenant's queue, the first one's pipeline
+                // k16 fork: every tenant's queue; single-db pipeline here, tenants in publish_metrics
                 merge_worker_seconds(
                     &mut snap.worker_seconds,
                     pipeline_worker_seconds(
                         &pump_clock,
                         record_sink.decoder_xact.send_wait_seconds(),
                         record_sink.decoder_xact.queue_seconds(),
-                        tenants.first().and_then(|t| t.emitter_stats.as_deref()),
+                        tenant::single_primary(tenants_cfg.as_ref(), &tenants)
+                            .and_then(|t| t.emitter_stats.as_deref()),
                     ),
                 );
                 snap.archive_restore_active = 0;
@@ -2158,10 +2160,7 @@ async fn session_body(
         );
         let now_dispatched = stream.dispatched_lsn();
         let advanced = now_dispatched != prev_dispatched;
-        // Pipeline-shaped metrics describe the first tenant; every tenant
-        // also reports under its own label, and every followed database
-        // under its `database` label
-        let primary = tenants.first();
+        let primary = tenant::single_primary(tenants_cfg.as_ref(), &tenants);
         let (xact_stats, drain_resident, xact_line) = match primary {
             Some(t) => {
                 let b = t.xact_buffer.lock().await;
@@ -2212,8 +2211,9 @@ async fn session_body(
                 );
             }
         }
+        let staged_metrics = tenant::stage_metrics(tenants_cfg.as_ref(), &metrics).await;
         populate_metrics(
-            &metrics,
+            staged_metrics.as_ref().unwrap_or(&metrics),
             received,
             source_wal_end,
             Pos::new(now_dispatched),
@@ -2272,11 +2272,16 @@ async fn session_body(
             },
         )
         .await;
-        if let Some(tcfg) = &tenants_cfg {
-            let view =
-                tenant::metrics_view(&tenants, tcfg, &supervisor, &record_sink.decoder_xact).await;
-            metrics.update(|snap| snap.tenants = view).await;
-        }
+        tenant::publish_metrics(
+            &metrics,
+            staged_metrics,
+            tenants_cfg.as_ref(),
+            &tenants,
+            &mut supervisor,
+            &record_sink.decoder_xact,
+            bootstrap_metrics.as_ref().map(|b| &*b.oracle),
+        )
+        .await;
         if advanced {
             let new_segs = (now_dispatched - prev_dispatched) / WAL_SEG_SIZE;
             segments_shipped += new_segs;
@@ -2285,6 +2290,14 @@ async fn session_body(
             let filter = stream.filter();
             let filter_stats = filter.stats();
             let tracker_stats = filter.tracker().stats();
+            let (decoder_line, xact_line, oracle_line) = tenant::status_lines(
+                tenants_cfg.as_ref(),
+                &tenants,
+                decoder_stats,
+                xact_line,
+                oracle_line,
+            )
+            .await;
             tracing::info!(
                 target: "walshadow",
                 segments_shipped,
@@ -2297,7 +2310,7 @@ async fn session_body(
                 relmap_updates = tracker_stats.relmap_updates,
                 pg_class_undecoded = tracker_stats.pg_class_writes_undecoded,
                 pg_class_oid_in_prefix = tracker_stats.pg_class_writes_oid_in_prefix,
-                decoder = %decoder_stats.summary(),
+                decoder = %decoder_line,
                 xact_buffer = %xact_line,
                 oracle = %oracle_line,
                 bridge = %bridge_line,
@@ -2319,7 +2332,11 @@ async fn session_body(
         if let Some((pin, ack_snap)) = tenant::pinning(&tenants).await {
             let since = inflight_stall_since.get_or_insert(Instant::now());
             if !inflight_stall_logged && since.elapsed() >= Duration::from_secs(5) {
-                let snap = pin.xact_buffer.lock().await.inflight_snapshot();
+                let (pin_active, pin_drain, snap) = {
+                    let b = pin.xact_buffer.lock().await;
+                    let s = b.stats();
+                    (s.xacts_active, s.drain_lsn, b.inflight_snapshot())
+                };
                 let summary: String = snap
                     .iter()
                     .map(|e| {
@@ -2341,9 +2358,9 @@ async fn session_body(
                 tracing::warn!(
                     target: "walshadow",
                     tenant = %pin.id,
-                    xacts_active = xact_stats.xacts_active,
+                    xacts_active = pin_active,
                     emitter_ack_lsn = %emitter_ack_for_metric,
-                    drain_lsn = %xact_stats.drain_lsn,
+                    drain_lsn = %pin_drain,
                     source_received = %received,
                     filter_dispatched = format_pg_lsn(now_dispatched).to_string(),
                     inflight = %summary,

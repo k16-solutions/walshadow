@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use walshadow::shadow::{Shadow, ShadowConfig};
@@ -78,7 +78,8 @@ impl Harness {
             let c = connect(h_source, db).await?;
             c.batch_execute(&format!(
                 "CREATE SCHEMA app;\n\
-                 CREATE TABLE app.orders (id bigint PRIMARY KEY, note text NOT NULL);\n\
+                 CREATE TABLE app.orders (id bigint PRIMARY KEY, note text NOT NULL) \
+                 WITH (autovacuum_enabled = false);\n\
                  INSERT INTO app.orders SELECT g, '{db}-seed-' || g FROM generate_series(1, 50) g;\n"
             ))
             .await?;
@@ -308,20 +309,24 @@ impl Harness {
         }
     }
 
-    async fn wait_metrics(&self, needle: &str, timeout: Duration) -> Result<String> {
+    async fn wait_metrics(
+        &self,
+        timeout: Duration,
+        mut ready: impl FnMut(&str) -> bool,
+    ) -> Result<String> {
         let deadline = Instant::now() + timeout;
-        let mut last = String::new();
         loop {
-            if let Ok(body) = fx::http_get(self.metrics_addr, "/metrics") {
-                if body.contains(needle) {
-                    return Ok(body);
-                }
-                last = body;
+            let body = fx::http_get(self.metrics_addr, "/metrics")?;
+            if ready(&body) {
+                return Ok(body);
             }
             if Instant::now() >= deadline {
-                bail!("metrics never contained {needle:?}\n{last}");
+                bail!(
+                    "metrics never met condition:\n{body}\n{}",
+                    tail(&self.stderr())
+                );
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -441,10 +446,32 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
             .any(|l| l.contains("tenant=b") && l.contains("ensure CH dest")),
         "explicit tables stay out of scope while priming"
     );
+    let idle_metrics = h
+        .wait_metrics(t, |m| {
+            m.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\",destination=\"clickhouse\"} 1")
+        })
+        .await
+        .unwrap();
+    assert!(
+        !idle_metrics.contains("walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}"),
+        "{idle_metrics}"
+    );
+    assert_eq!(
+        fx::parse_metric(
+            &idle_metrics,
+            "walshadow_tenant_replication_latency_seconds_count{tenant=\"a\"}",
+        ),
+        Some(0),
+        "{idle_metrics}"
+    );
 
     // Live changes stay in their own tenant
     let a = connect(&h.source, "app_a").await.unwrap();
     let b = connect(&h.source, "app_b").await.unwrap();
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     a.batch_execute(
         "INSERT INTO app.orders SELECT g, 'app_a-live-' || g FROM generate_series(51, 80) g;\n\
          DELETE FROM app.orders WHERE id <= 10;\n",
@@ -496,9 +523,116 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     for id in ["a", "b", "c"] {
         assert!(listed.lines().any(|l| l.starts_with(id)), "{listed}");
     }
-    let metrics = fx::http_get(h.metrics_addr, "/metrics").unwrap();
+    let metrics = h
+        .wait_metrics(Duration::from_secs(10), |body| {
+            body.contains(
+                "walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\",destination=\"clickhouse\"} 1",
+            )
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"a\"}")
+                    .is_some_and(|n| n >= 81)
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"b\"}")
+                    .is_some_and(|n| n >= 60)
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}")
+                    .is_some_and(|n| n >= 51)
+        })
+        .await
+        .unwrap();
+    let rows_a = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"a\"}",
+    )
+    .unwrap();
+    let rows_b = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"b\"}",
+    )
+    .unwrap();
+    let rows_c = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"c\"}",
+    )
+    .unwrap();
+    let rows_total = fx::parse_metric(
+        &metrics,
+        "walshadow_emitter_rows_total{destination=\"clickhouse\"}",
+    )
+    .unwrap();
+    assert_ne!(rows_a, rows_c, "{metrics}");
+    assert_eq!(rows_total, rows_a + rows_b + rows_c, "{metrics}");
+    let mut min_commit = u64::MAX;
+    for id in ["a", "b", "c"] {
+        let commit = fx::parse_metric(
+            &metrics,
+            &format!("walshadow_tenant_decoder_commit_lsn{{tenant=\"{id}\"}}"),
+        )
+        .unwrap();
+        assert!(
+            commit > 0,
+            "tenant {id} decoder_commit_lsn zero:\n{metrics}"
+        );
+        min_commit = min_commit.min(commit);
+        assert!(
+            fx::parse_metric(
+                &metrics,
+                &format!("walshadow_tenant_xact_bytes_in_memory{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing xact_bytes_in_memory:\n{metrics}"
+        );
+        assert!(
+            fx::parse_metric(
+                &metrics,
+                &format!("walshadow_tenant_resident_payload_bytes{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing resident_payload_bytes:\n{metrics}"
+        );
+    }
+    assert_eq!(
+        fx::parse_metric(&metrics, "walshadow_position_lsn{at=\"decoder_commit\"}"),
+        Some(min_commit),
+        "{metrics}"
+    );
+    let metrics = h
+        .wait_metrics(t, |m| {
+            fx::parse_metric(
+                m,
+                "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
+            )
+            .is_some()
+                && fx::parse_metric(
+                    m,
+                    "walshadow_tenant_replication_latency_seconds_count{tenant=\"a\"}",
+                )
+                .is_some_and(|n| n > 0)
+        })
+        .await
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     assert!(
-        metrics.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1"),
+        metrics.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\",destination=\"clickhouse\"} 1"),
+        "{metrics}"
+    );
+    let ts = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
+    )
+    .unwrap();
+    assert!(
+        (before - 1..=now + 1).contains(&ts),
+        "ts={ts} outside {}..={}\n{metrics}",
+        before - 1,
+        now + 1
+    );
+    assert!(
+        fx::parse_metric(
+            &metrics,
+            "walshadow_tenant_replication_latency_seconds_count{tenant=\"a\"}",
+        )
+        .is_some_and(|n| n > 0),
         "{metrics}"
     );
     // A spec that fails validation is refused and changes nothing
@@ -525,6 +659,66 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     h.wait_rows("b", "app_b", 60, Duration::from_secs(1))
         .await
         .unwrap();
+    let after = h
+        .wait_metrics(Duration::from_secs(10), |body| {
+            body.contains(
+                "walshadow_tenant_info{tenant=\"b\",dbname=\"app_b\",phase=\"detached\",destination=\"clickhouse\"} 1",
+            ) && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}")
+                .is_some_and(|n| n > rows_c)
+        })
+        .await
+        .unwrap();
+    let rows_a_after =
+        fx::parse_metric(&after, "walshadow_tenant_rows_emitted_total{tenant=\"a\"}").unwrap();
+    let rows_c_after =
+        fx::parse_metric(&after, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}").unwrap();
+    let rows_total_after = fx::parse_metric(
+        &after,
+        "walshadow_emitter_rows_total{destination=\"clickhouse\"}",
+    )
+    .unwrap();
+    assert_ne!(rows_a_after, rows_c_after, "{after}");
+    assert_eq!(
+        rows_total_after,
+        rows_a_after + rows_c_after + rows_b,
+        "{after}"
+    );
+    assert!(rows_total_after > rows_total, "{after}");
+    assert!(
+        !after.contains("walshadow_tenant_xact_bytes_in_memory{tenant=\"b\"}"),
+        "{after}"
+    );
+    let mut min_commit_after = u64::MAX;
+    for id in ["a", "c"] {
+        let commit = fx::parse_metric(
+            &after,
+            &format!("walshadow_tenant_decoder_commit_lsn{{tenant=\"{id}\"}}"),
+        )
+        .unwrap();
+        assert!(commit > 0, "tenant {id} decoder_commit_lsn zero:\n{after}");
+        min_commit_after = min_commit_after.min(commit);
+        assert!(
+            fx::parse_metric(
+                &after,
+                &format!("walshadow_tenant_xact_bytes_in_memory{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing xact_bytes_in_memory:\n{after}"
+        );
+        assert!(
+            fx::parse_metric(
+                &after,
+                &format!("walshadow_tenant_resident_payload_bytes{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing resident_payload_bytes:\n{after}"
+        );
+    }
+    assert_eq!(
+        fx::parse_metric(&after, "walshadow_position_lsn{at=\"decoder_commit\"}"),
+        Some(min_commit_after),
+        "{after}"
+    );
     // A reload with nothing changed reconciles to the same tenant set
     h.sighup().unwrap();
     c.batch_execute("INSERT INTO app.orders VALUES (53, 'app_c-after-reload')")
@@ -697,10 +891,9 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
         );
 
         let metrics = h
-            .wait_metrics(
-                "walshadow_tenant_evictions_total{tenant=\"c\",reason=\"attach\"} 1",
-                Duration::from_secs(15),
-            )
+            .wait_metrics(Duration::from_secs(15), |m| {
+                m.contains("walshadow_tenant_evictions_total{tenant=\"c\",reason=\"attach\"} 1")
+            })
             .await?;
         ensure!(
             metrics.contains("walshadow_tenant_detach_reason{tenant=\"c\",reason=\"attach\"} 1"),
@@ -949,10 +1142,9 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
             .and_then(|v| v.as_integer())
             .context("b detached_at missing")? as u64;
         let metrics = h
-            .wait_metrics(
-                "walshadow_tenant_evictions_total{tenant=\"b\",reason=\"lag\"} 1",
-                Duration::from_secs(15),
-            )
+            .wait_metrics(Duration::from_secs(15), |m| {
+                m.contains("walshadow_tenant_evictions_total{tenant=\"b\",reason=\"lag\"} 1")
+            })
             .await?;
         ensure!(
             metrics.contains("walshadow_tenant_detach_reason{tenant=\"b\",reason=\"lag\"} 1"),

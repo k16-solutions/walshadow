@@ -32,6 +32,7 @@ use crate::filter::main_data::{
 };
 use crate::record::{Record, RecordSink, Route, SinkError};
 use crate::source::boundary_hold::BoundaryHoldSink;
+use crate::source::queueing_record_sink::QueueCounters;
 use crate::tenant::reason::DetachReason;
 
 /// Tenants a record belongs to
@@ -280,6 +281,23 @@ impl<S: TenantSink> RoutedTenant<S> {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QueueTotals {
+    pub processed: u64,
+    pub send_wait_seconds: f64,
+    pub queue_seconds: [f64; 4],
+}
+
+impl From<&QueueCounters> for QueueTotals {
+    fn from(counters: &QueueCounters) -> Self {
+        Self {
+            processed: counters.processed(),
+            send_wait_seconds: counters.send_wait_seconds(),
+            queue_seconds: counters.queue_seconds(),
+        }
+    }
+}
+
 pub struct TenantRouter<S = BoundaryHoldSink> {
     tenants: Vec<RoutedTenant<S>>,
     stall_timeout: Duration,
@@ -289,6 +307,7 @@ pub struct TenantRouter<S = BoundaryHoldSink> {
     /// evicted instead. Off for the single-database layout, where a pipeline
     /// error has always been the daemon's
     isolate: bool,
+    retired: QueueTotals,
 }
 
 impl<S: TenantSink> TenantRouter<S> {
@@ -298,6 +317,7 @@ impl<S: TenantSink> TenantRouter<S> {
             stall_timeout,
             last: (0, 0),
             isolate,
+            retired: QueueTotals::default(),
         }
     }
 
@@ -309,6 +329,19 @@ impl<S: TenantSink> TenantRouter<S> {
     pub fn detach(&mut self, id: &str) -> Option<RoutedTenant<S>> {
         let at = self.tenants.iter().position(|t| t.id == id)?;
         Some(self.tenants.remove(at))
+    }
+
+    pub fn retire(&mut self, totals: QueueTotals) {
+        self.retired.processed += totals.processed;
+        self.retired.send_wait_seconds += totals.send_wait_seconds;
+        for (acc, s) in self
+            .retired
+            .queue_seconds
+            .iter_mut()
+            .zip(totals.queue_seconds)
+        {
+            *acc += s;
+        }
     }
 
     pub fn tenants(&self) -> &[RoutedTenant<S>] {
@@ -358,24 +391,28 @@ impl<S: TenantSink> TenantRouter<S> {
     }
 
     pub fn processed(&self) -> u64 {
-        self.tenants.iter().map(|t| t.sink.processed()).sum()
+        self.retired.processed + self.tenants.iter().map(|t| t.sink.processed()).sum::<u64>()
     }
 
     pub fn send_wait_seconds(&self) -> f64 {
-        self.tenants
-            .iter()
-            .map(|t| t.sink.send_wait_seconds())
-            .sum()
+        self.retired.send_wait_seconds
+            + self
+                .tenants
+                .iter()
+                .map(|t| t.sink.send_wait_seconds())
+                .sum::<f64>()
     }
 
     /// Every tenant's queueing worker seconds, summed per state
     pub fn queue_seconds(&self) -> [f64; 4] {
-        self.tenants.iter().fold([0.0; 4], |mut sum, t| {
-            for (acc, s) in sum.iter_mut().zip(t.sink.queue_seconds()) {
-                *acc += s;
-            }
-            sum
-        })
+        self.tenants
+            .iter()
+            .fold(self.retired.queue_seconds, |mut sum, t| {
+                for (acc, s) in sum.iter_mut().zip(t.sink.queue_seconds()) {
+                    *acc += s;
+                }
+                sum
+            })
     }
 
     async fn deliver(&mut self, record: &Record<'_>) -> Result<(), SinkError> {
@@ -611,6 +648,8 @@ mod tests {
         stall: Option<&'static str>,
         parks: bool,
         header_only: bool,
+        send_wait: f64,
+        queue_secs: [f64; 4],
     }
 
     impl Fake {
@@ -693,7 +732,11 @@ mod tests {
         }
 
         fn send_wait_seconds(&self) -> f64 {
-            0.0
+            self.send_wait
+        }
+
+        fn queue_seconds(&self) -> [f64; 4] {
+            self.queue_secs
         }
     }
 
@@ -854,5 +897,170 @@ mod tests {
         let r = router(true, vec![("a", 5, parks), ("b", 6, Fake::default())]);
         assert!(r.may_park(&at(5, 0x10)));
         assert!(!r.may_park(&at(6, 0x10)), "b never parks");
+    }
+
+    #[tokio::test]
+    async fn detach_and_reattach_keeps_queue_counters_monotonic() {
+        let a = Fake {
+            send_wait: 0.25,
+            queue_secs: [1.0, 2.0, 0.5, 0.25],
+            ..Fake::default()
+        };
+        let b = Fake {
+            send_wait: 0.75,
+            queue_secs: [3.0, 4.0, 1.5, 0.75],
+            ..Fake::default()
+        };
+        let mut r = router(true, vec![("a", 5, a), ("b", 6, b)]);
+        for (db, lsn) in [(5, 0x10), (5, 0x18), (6, 0x20), (6, 0x28), (6, 0x30)] {
+            r.on_record(&at(db, lsn)).await.unwrap();
+        }
+        assert_eq!(r.processed(), 5);
+        assert_eq!(r.send_wait_seconds(), 1.0);
+        assert_eq!(r.queue_seconds(), [4.0, 6.0, 2.0, 1.0]);
+
+        assert!(r.detach("missing").is_none());
+        let detached = r.detach("b").expect("b attached");
+        assert_eq!(detached.id, "b");
+        r.retire(QueueTotals {
+            processed: detached.sink.processed(),
+            send_wait_seconds: detached.sink.send_wait_seconds(),
+            queue_seconds: detached.sink.queue_seconds(),
+        });
+        assert_eq!(r.processed(), 5);
+        assert_eq!(r.send_wait_seconds(), 1.0);
+        assert_eq!(r.queue_seconds(), [4.0, 6.0, 2.0, 1.0]);
+
+        let fresh_b = Fake {
+            send_wait: 0.5,
+            queue_secs: [0.5, 1.0, 0.25, 0.125],
+            ..Fake::default()
+        };
+        r.attach(RoutedTenant::new("b".into(), vec![6], 0, fresh_b));
+        r.on_record(&at(6, 0x38)).await.unwrap();
+        assert_eq!(r.processed(), 6);
+        assert_eq!(r.send_wait_seconds(), 1.5);
+        assert_eq!(r.queue_seconds(), [4.5, 7.0, 2.25, 1.125]);
+    }
+
+    struct GatedWorkerSink {
+        gate: Arc<tokio::sync::Semaphore>,
+        busy: Duration,
+    }
+
+    impl RecordSink for GatedWorkerSink {
+        fn on_record<'a>(
+            &'a mut self,
+            _record: &'a Record<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
+            let gate = self.gate.clone();
+            let busy = self.busy;
+            Box::pin(async move {
+                gate.acquire().await.expect("gate open").forget();
+                if !busy.is_zero() {
+                    tokio::time::sleep(busy).await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    fn hold_sink(
+        gate: Arc<tokio::sync::Semaphore>,
+        batch_size: usize,
+        max_records: usize,
+        busy: Duration,
+    ) -> BoundaryHoldSink {
+        let state = Arc::new(tokio::sync::Mutex::new(
+            crate::source::shadow_stream::ShadowStreamState::new(1, "sys".into(), 0x1000, 1024),
+        ));
+        let inner = crate::source::queueing_record_sink::QueueingRecordSink::spawn(
+            GatedWorkerSink { gate, busy },
+            batch_size,
+            max_records,
+            None,
+        );
+        BoundaryHoldSink::new(
+            inner,
+            crate::source::boundary_hold::CatalogBoundaryGate::new(
+                state,
+                crate::source::boundary_hold::BoundaryGateConfig::default(),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn records_drained_during_close_count_in_retired_totals() {
+        let gate_a = Arc::new(tokio::sync::Semaphore::new(10));
+        let gate_b = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut r: TenantRouter<BoundaryHoldSink> = TenantRouter::new(Duration::from_secs(1), true);
+        r.attach(RoutedTenant::new(
+            "a".into(),
+            vec![5],
+            0,
+            hold_sink(gate_a, 1, 8, Duration::ZERO),
+        ));
+        r.attach(RoutedTenant::new(
+            "b".into(),
+            vec![6],
+            0,
+            hold_sink(gate_b.clone(), 2, 2, Duration::from_millis(2)),
+        ));
+
+        r.on_record(&at(5, 0x10)).await.unwrap();
+        for lsn in [0x20, 0x28, 0x30, 0x38, 0x40] {
+            r.on_record(&at(6, lsn)).await.unwrap();
+        }
+        while r.tenants()[0].sink.processed() < 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(r.tenants()[1].sink.processed(), 0);
+        assert_eq!(r.processed(), 1);
+
+        let detached = r.detach("b").expect("b attached");
+        let counters = detached.sink.inner.counters();
+        let before_send_wait = counters.send_wait_seconds();
+        let before_queue_secs = counters.queue_seconds()[0];
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            gate_b.add_permits(5);
+        });
+        detached
+            .sink
+            .inner
+            .close_reporting(&counters)
+            .await
+            .unwrap();
+        release.await.unwrap();
+        r.retire((&counters).into());
+
+        assert_eq!(r.processed(), 6);
+        assert!(counters.send_wait_seconds() > before_send_wait);
+        assert!(r.send_wait_seconds() >= counters.send_wait_seconds());
+        assert!(counters.queue_seconds()[0] > before_queue_secs);
+        assert!(r.queue_seconds()[0] >= counters.queue_seconds()[0]);
+
+        let gate_c = Arc::new(tokio::sync::Semaphore::new(1));
+        r.attach(RoutedTenant::new(
+            "c".into(),
+            vec![7],
+            0,
+            hold_sink(gate_c, 1, 4, Duration::ZERO),
+        ));
+        r.on_record(&at(7, 0x48)).await.unwrap();
+        r.on_record(&at(7, 0x50)).await.unwrap();
+        while r.tenants()[1].sink.processed() < 1 {
+            tokio::task::yield_now().await;
+        }
+        let stalled = r.detach("c").expect("c attached");
+        let stalled_counters = stalled.sink.inner.counters();
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(15),
+            stalled.sink.inner.close_reporting(&stalled_counters),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        r.retire((&stalled_counters).into());
+        assert_eq!(r.processed(), 7);
     }
 }

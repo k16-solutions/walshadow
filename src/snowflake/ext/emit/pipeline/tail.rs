@@ -31,6 +31,7 @@ pub(super) fn snowflake_tail(
     oracle: &Option<Arc<Oracle>>,
 ) -> Option<(mpsc::Sender<BatcherMsg>, AckHandle, TailParts)> {
     let emitter = dest.current();
+    stats.set_destination_from_config(&emitter);
     let runtime = emitter.snowflake.get()?;
     Some(spawn_snowflake_tail(
         &emitter,
@@ -115,7 +116,7 @@ fn spawn_snowflake_tail(
     fatal: Fatal,
     oracle: Option<Arc<Oracle>>,
 ) -> (mpsc::Sender<BatcherMsg>, AckHandle, TailParts) {
-    let (ack, collector) = ack::spawn(emitter_ack, fatal.clone());
+    let (ack, collector) = ack::spawn_observed(emitter_ack, fatal.clone(), Some(stats.clone()));
     let (msg_tx, mut rx) = mpsc::channel::<BatcherMsg>(256);
     let worker_ack = ack.clone();
     let snapshot_operations = emitter.snowflake_snapshots.clone();
@@ -545,23 +546,24 @@ async fn snowflake_start_delivery(
             async {
                 let n_rows = held.rows.len() as u64;
                 let started = std::time::Instant::now();
-                match &held.snapshot {
+                let res = match &held.snapshot {
                     Some(operation) => runtime
                         .deliver_snapshot(held.schema, held.rows, operation)
                         .await
                         .map(|_| ()),
                     None => runtime.deliver(held.schema, held.rows).await,
-                }?;
+                };
+                stats.snowflake_delivery_nanos.fetch_add(
+                    started.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                res?;
                 stats
                     .rows_emitted
                     .fetch_add(n_rows, std::sync::atomic::Ordering::Relaxed);
                 stats
                     .blocks_sent
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                stats.inserter_ch_nanos.fetch_add(
-                    started.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
                 Ok(())
             },
             &ack,
@@ -746,5 +748,160 @@ mod tests {
         assert_eq!(watermark.get(), 200);
         drop((ack, seqs));
         collector.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snowflake_tail_sets_destination_and_records_snowflake_delivery_timer() {
+        use crate::snowflake::config::DestinationKind;
+        use crate::snowflake::slot::RuntimeSlot;
+        use std::sync::atomic::Ordering;
+
+        let watermark = Arc::new(Monotone::<EmitterAck>::new(crate::pos::Pos::ZERO));
+        let fatal = Fatal::new();
+
+        let ch_stats = Arc::new(EmitterStats::default());
+        assert_eq!(ch_stats.destination(), None);
+        let ch_dest = DestEmitter::new(Arc::new(EmitterConfig::default()), None);
+        assert!(snowflake_tail(&ch_dest, &ch_stats, &watermark, &fatal, &None).is_none());
+        assert_eq!(ch_stats.destination(), Some(DestinationKind::ClickHouse));
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = TableSchema {
+            database: "PUBLIC".into(),
+            table: "T".into(),
+            columns: vec![],
+            key_indexes: vec![],
+            relation_oid: 1,
+        };
+        let (runtime, outbox_rx) =
+            crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), &schema).await;
+        let sf_cfg = EmitterConfig {
+            snowflake: RuntimeSlot::of(runtime.clone()),
+            ..EmitterConfig::default()
+        };
+        let sf_dest = DestEmitter::new(Arc::new(sf_cfg), None);
+        let sf_stats = Arc::new(EmitterStats::default());
+        assert_eq!(sf_stats.destination(), None);
+        let tail = snowflake_tail(&sf_dest, &sf_stats, &watermark, &fatal, &None);
+        assert!(tail.is_some());
+        assert_eq!(sf_stats.destination(), Some(DestinationKind::Snowflake));
+        drop(tail);
+
+        let (ack, collector) = ack::spawn(watermark.clone(), Fatal::new());
+        let mut seqs = ack.seqs(0);
+        let seq = seqs.open(100, None, ack::Publish::Commit);
+        seqs.place(seq, 1);
+        let make_batch = |seq_id| {
+            let mut per_seq = HashMap::new();
+            per_seq.insert(seq_id, 1);
+            Some(SnowflakeBatch {
+                snapshot: None,
+                schema: schema.clone(),
+                rows: vec![SnowflakeRow {
+                    values: vec![],
+                    key: "k".into(),
+                    source_identity: "s".into(),
+                    relation_incarnation: 1,
+                    load_generation: 0,
+                    commit_lsn: 100,
+                    record_lsn: 90,
+                    row_ordinal: 0,
+                    event_id: "e".into(),
+                    deleted: false,
+                }],
+                per_seq,
+                permits: vec![],
+                bytes: 16,
+                deadline: Instant::now() + Duration::from_secs(1),
+            })
+        };
+        let mut batch = make_batch(0);
+        let mut deliveries = tokio::task::JoinSet::new();
+        snowflake_start_delivery(&runtime, &sf_stats, &ack, &mut batch, &mut deliveries, 1)
+            .await
+            .unwrap();
+        snowflake_drain_deliveries(&mut deliveries).await.unwrap();
+        let after_ok_nanos = sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed);
+        assert_eq!(sf_stats.rows_emitted.load(Ordering::Relaxed), 1);
+        assert_eq!(sf_stats.blocks_sent.load(Ordering::Relaxed), 1);
+        assert!(after_ok_nanos > 0);
+        assert_eq!(sf_stats.inserter_ch_nanos.load(Ordering::Relaxed), 0);
+        assert_eq!(sf_stats.inserter_busy_nanos(), after_ok_nanos);
+
+        drop(outbox_rx);
+        let seq2 = seqs.open(200, None, ack::Publish::Commit);
+        seqs.place(seq2, 1);
+        let mut failed_batch = make_batch(1);
+        snowflake_start_delivery(
+            &runtime,
+            &sf_stats,
+            &ack,
+            &mut failed_batch,
+            &mut deliveries,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(snowflake_drain_deliveries(&mut deliveries).await.is_err());
+        assert!(sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed) > after_ok_nanos);
+        assert_eq!(sf_stats.rows_emitted.load(Ordering::Relaxed), 1);
+        assert_eq!(sf_stats.blocks_sent.load(Ordering::Relaxed), 1);
+        drop((ack, seqs));
+        collector.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snowflake_tail_observes_commit_ts_and_replication_latency() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let stats = Arc::new(EmitterStats::default());
+        let watermark = Arc::new(Monotone::<EmitterAck>::new(crate::pos::Pos::ZERO));
+        let (msg_tx, ack, parts) = spawn_snowflake_tail(
+            &EmitterConfig::default(),
+            Arc::new(runtime),
+            stats.clone(),
+            watermark.clone(),
+            Fatal::new(),
+            None,
+        );
+        let probe = ack.probe();
+        assert_eq!(probe.borrow().ack_commit_ts, None);
+
+        let now_pg_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64
+            - walrus::pg::replication::PG_EPOCH_USEC;
+        let commit_ts = now_pg_us - 2_000_000;
+
+        let mut seqs = ack.seqs(0);
+        let first = seqs.open(100, Some(commit_ts), ack::Publish::Commit);
+        seqs.place(first, 1);
+        complete_after_delivery(async { Ok(()) }, &ack, vec![(0, 1)], vec![])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ack.wait_through(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(watermark.get(), 100);
+        assert_eq!(probe.borrow().ack_commit_ts, Some(commit_ts));
+        let latency = stats.replication_latency.snapshot(1e6);
+        assert_eq!(latency.count, 1);
+        assert!(latency.sum >= 2.0);
+
+        ack.trailing(500);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let rx = watermark.watch();
+            rx.wait(crate::pos::Pos::new(500)).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(probe.borrow().ack_commit_ts, Some(commit_ts));
+        assert_eq!(stats.replication_latency.snapshot(1e6).count, 1);
+
+        drop((seqs, probe));
+        parts.close(msg_tx, ack).await;
     }
 }

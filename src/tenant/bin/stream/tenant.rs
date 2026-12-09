@@ -675,6 +675,9 @@ pub(crate) async fn open_tenant(
         .emitter
         .as_ref()
         .and_then(|c| c.snowflake.get());
+    if let Some(cfg) = db_conns[primary].emitter.as_ref() {
+        emitter_stats.set_destination_from_config(cfg);
+    }
     let pcfg = if db_conns[primary].emitter.is_some() {
         // Cluster-wide knobs come off the primary's copy: every database
         // parsed the same `[ch]`, `[memory]` and `[stream]` document
@@ -1048,6 +1051,7 @@ pub(crate) struct Supervisor {
     /// Attaches waiting on shadow replay, not retried before their instant
     retry_at: std::collections::HashMap<String, Instant>,
     pub tracker: walshadow::tenant::lifecycle::TenantTracker,
+    metrics: walshadow::tenant::metrics::TenantAggregator,
 }
 
 impl Supervisor {
@@ -1655,20 +1659,46 @@ async fn detach(
     ctx: &mut SessionRefs<'_>,
 ) {
     let routed = ctx.router.detach(id);
+    let queue_counters = routed.as_ref().map(|r| r.sink.inner.counters());
     ctx.reloader.set_tenant_resolver(id, None).await;
     let Some(at) = ctx.tenants.iter().position(|t| t.id == id) else {
+        if let Some(counters) = &queue_counters {
+            ctx.router.retire(counters.into());
+        }
         ctx.supervisor.forget(id);
         return;
     };
+    let db_names: HashMap<u32, String> = ctx
+        .tenants
+        .iter()
+        .flat_map(|t| t.db_oids.iter().map(move |&oid| (oid, t.dbname.clone())))
+        .collect();
     let t = ctx.tenants.remove(at);
     for db in &t.db_oids {
         ctx.stream.filter_mut().remove_target_db(*db);
     }
     let dbname = t.dbname.clone();
+    let xact_buffer = t.xact_buffer.clone();
+    let budget = t.pipeline.as_ref().map(|p| p.budget.clone());
+    let oracle = t.oracle.clone();
+    let decoder_stats = t.decoder_stats.clone();
+    let emitter_stats = t.emitter_stats.clone();
+    let boundary_hold_stats = t.boundary_hold_stats.clone();
     let sink = routed.map(|r| r.sink);
+    let deadline = tokio::time::Instant::now() + tcfg.stall_timeout;
+    let mut drained = false;
     if graceful {
-        match tokio::time::timeout(tcfg.stall_timeout, t.shutdown(sink)).await {
-            Ok(Ok(_)) => {}
+        let drain = async {
+            if let (Some(sink), Some(counters)) = (sink, queue_counters.as_ref()) {
+                sink.inner
+                    .close_reporting(counters)
+                    .await
+                    .with_context(|| format!("tenant {}: drain queueing decoder sink", t.id))?;
+            }
+            t.shutdown(None).await
+        };
+        match tokio::time::timeout_at(deadline, drain).await {
+            Ok(Ok(_)) => drained = true,
             Ok(Err(e)) => tracing::warn!(
                 target: "walshadow::tenant",
                 tenant = %id,
@@ -1684,6 +1714,32 @@ async fn detach(
     } else {
         drop(sink);
         t.abandon();
+    }
+    if let Some(counters) = &queue_counters {
+        ctx.router.retire(counters.into());
+    }
+    let xact_stats = if drained {
+        tokio::time::timeout_at(deadline, xact_buffer.lock())
+            .await
+            .ok()
+            .map(|b| b.stats().clone())
+    } else {
+        xact_buffer.try_lock().ok().map(|b| b.stats().clone())
+    };
+    {
+        let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
+        ctx.supervisor.metrics.retire(
+            id,
+            &walshadow::tenant::metrics::RetiredTenant {
+                xact_stats: xact_stats.as_ref(),
+                budget: budget.as_ref(),
+                oracle: oracle.as_ref().map(|o| o.stats.as_ref()),
+                decoder: decoder_stats.as_ref(),
+                emitter: emitter_stats.as_deref(),
+                boundary_hold: boundary_hold_stats.as_ref(),
+            },
+            &db_name,
+        );
     }
     let fallback;
     let decl = match tcfg.get(id) {
@@ -1775,56 +1831,146 @@ impl Supervisor {
     }
 }
 
-/// Every declared tenant as the metrics endpoint and `ctl tenant list` see it
-pub(crate) async fn metrics_view(
+pub(crate) fn single_primary<'a>(
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
+    tenants: &'a [Tenant],
+) -> Option<&'a Tenant> {
+    if tenants_cfg.is_some() {
+        return None;
+    }
+    tenants.first()
+}
+
+pub(crate) async fn status_lines(
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
     tenants: &[Tenant],
-    config: &walshadow::tenant::TenantsConfig,
-    supervisor: &Supervisor,
+    decoder_stats: &walshadow::decoder_sink::DecoderStats,
+    xact_line: String,
+    oracle_line: String,
+) -> (String, String, String) {
+    if tenants_cfg.is_none() {
+        return (decoder_stats.summary(), xact_line, oracle_line);
+    }
+    let decoder = tenants
+        .iter()
+        .map(|t| format!("{}={}", t.id, t.decoder_stats.summary()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut xacts = Vec::with_capacity(tenants.len());
+    for t in tenants {
+        let summary = t.xact_buffer.lock().await.stats().summary();
+        xacts.push(format!("{}={summary}", t.id));
+    }
+    let oracle = tenants
+        .iter()
+        .filter_map(|t| {
+            t.oracle
+                .as_ref()
+                .map(|o| format!("{}={}", t.id, o.stats.summary()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    (decoder, xacts.join(" "), oracle)
+}
+
+pub(crate) async fn stage_metrics(
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
+    metrics: &walshadow::metrics::MetricsRegistry,
+) -> Option<walshadow::metrics::MetricsRegistry> {
+    tenants_cfg?;
+    let staged = walshadow::metrics::MetricsRegistry::new();
+    staged.set(metrics.snapshot().await).await;
+    Some(staged)
+}
+
+pub(crate) async fn publish_metrics(
+    metrics: &walshadow::metrics::MetricsRegistry,
+    staged: Option<walshadow::metrics::MetricsRegistry>,
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
+    tenants: &[Tenant],
+    supervisor: &mut Supervisor,
     router: &walshadow::tenant::router::TenantRouter,
-) -> Vec<walshadow::metrics::TenantMetrics> {
+    bootstrap_oracle: Option<&walshadow::oracle::OracleStats>,
+) {
+    let (Some(config), Some(staged)) = (tenants_cfg, staged) else {
+        return;
+    };
+    let mut snap = staged.snapshot().await;
     let head = router.last_record_end();
-    let mut out = Vec::with_capacity(config.decls.len());
+    let mut entries = Vec::with_capacity(config.decls.len());
+    let mut lifecycle = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
+        let destination = decl
+            .destination_kind()
+            .expect("tenant destination validated on load");
         let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
-            out.push(supervisor.tracker.unattached_metrics(decl));
+            let view = supervisor.tracker.unattached_metrics(decl);
+            entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Inactive {
+                id: &decl.id,
+                dbname: &decl.dbname,
+                phase: view.phase,
+                destination,
+            });
+            lifecycle.push(view);
             continue;
         };
-        let (xacts_active, resume_safe) = {
-            let mut b = t.xact_buffer.lock().await;
-            let safe = b.resume_safe_lsn(t.emitter_ack.get()).get();
-            (b.stats().xacts_active, safe)
-        };
-        let emitted = t.emitter_stats.as_ref().map_or((0, 0), |s| {
-            (
-                s.rows_emitted.load(Ordering::Relaxed),
-                s.backfill_copy_rows.load(Ordering::Relaxed),
-            )
-        });
+        let sample =
+            walshadow::tenant::metrics::BufferSample::capture(&t.ack_probe, &t.xact_buffer).await;
         let queue_depth = router
             .tenants()
             .iter()
             .find(|r| r.id == t.id)
             .map_or(0, |r| r.sink.in_flight());
-        out.push(walshadow::metrics::TenantMetrics {
+        entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Attached(
+            Box::new(walshadow::tenant::metrics::AttachedTenantMetrics {
+                id: &t.id,
+                dbname: &t.dbname,
+                phase: if supervisor.is_priming(&t.id) {
+                    "priming"
+                } else {
+                    "active"
+                },
+                destination,
+                ack: sample.ack,
+                resume_safe_lsn: sample.resume_safe_lsn,
+                lag_bytes: head.saturating_sub(sample.resume_safe_lsn),
+                queue_depth,
+                xact_stats: sample.xact_stats,
+                drain_resident: sample.drain_resident,
+                budget: t.pipeline.as_ref().map(|p| &p.budget),
+                oracle: t.oracle.as_ref().map(|o| o.stats.as_ref()),
+                decoder: t.decoder_stats.as_ref(),
+                emitter: t.emitter_stats.as_deref(),
+                boundary_hold: t.boundary_hold_stats.as_ref(),
+            }),
+        ));
+        lifecycle.push(walshadow::metrics::TenantMetrics {
             id: t.id.clone(),
-            dbname: t.dbname.clone(),
-            phase: if supervisor.is_priming(&t.id) {
-                "priming"
-            } else {
-                "active"
-            },
-            ack_lsn: t.emitter_ack.get().get(),
-            resume_safe_lsn: resume_safe,
-            lag_bytes: head.saturating_sub(resume_safe),
-            queue_depth,
-            xacts_active,
-            rows_emitted: emitted.0,
-            backfill_copy_rows: emitted.1,
             evictions: supervisor.tracker.evictions(&t.id),
             ..Default::default()
         });
     }
-    out
+    let db_name = |oid: u32| {
+        tenants
+            .iter()
+            .find(|t| t.db_oids.contains(&oid))
+            .map(|t| t.dbname.clone())
+            .unwrap_or_default()
+    };
+    supervisor
+        .metrics
+        .apply(&mut snap, &entries, bootstrap_oracle, &db_name);
+    for view in &mut snap.tenants {
+        let Some(l) = lifecycle.iter_mut().find(|l| l.id == view.id) else {
+            continue;
+        };
+        view.detach_reason = l.detach_reason;
+        view.detach_detail = l.detach_detail.take();
+        view.detached_at = l.detached_at;
+        view.next_retry_at = l.next_retry_at;
+        view.evictions = l.evictions;
+    }
+    metrics.set(snap).await;
 }
 
 /// Mirror the SQL registry into its config fragment every poll, reloading

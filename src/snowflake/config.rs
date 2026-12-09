@@ -5,13 +5,39 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DestinationKind {
     #[default]
     #[serde(rename = "clickhouse")]
     ClickHouse,
     Snowflake,
+}
+
+impl DestinationKind {
+    pub fn from_table(root: &toml::Table) -> Result<Self> {
+        #[derive(Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Selection {
+            #[serde(default)]
+            kind: DestinationKind,
+        }
+        let selection: Selection = root
+            .get("destination")
+            .cloned()
+            .map(|v| v.try_into())
+            .transpose()
+            .context("[destination]")?
+            .unwrap_or_default();
+        Ok(selection.kind)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClickHouse => "clickhouse",
+            Self::Snowflake => "snowflake",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,27 +237,15 @@ impl DestinationConfig {
     }
 
     pub fn from_table(root: &toml::Table) -> Result<Self> {
-        #[derive(Default, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Selection {
-            #[serde(default)]
-            kind: DestinationKind,
-        }
-        let selection: Selection = root
-            .get("destination")
-            .cloned()
-            .map(|v| v.try_into())
-            .transpose()
-            .context("[destination]")?
-            .unwrap_or_default();
-        match selection.kind {
+        let kind = DestinationKind::from_table(root)?;
+        match kind {
             DestinationKind::ClickHouse => {
                 ensure!(
                     !root.contains_key("snowflake"),
                     "[snowflake] requires explicit destination.kind = 'snowflake'"
                 );
                 Ok(Self {
-                    kind: selection.kind,
+                    kind,
                     snowflake: None,
                 })
             }
@@ -247,7 +261,7 @@ impl DestinationConfig {
                     .try_into()?;
                 config.validate()?;
                 Ok(Self {
-                    kind: selection.kind,
+                    kind,
                     snowflake: Some(config),
                 })
             }

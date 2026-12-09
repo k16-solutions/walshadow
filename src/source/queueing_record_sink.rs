@@ -1036,3 +1036,8 @@ mod tests {
         assert!(reg.txn_span(7).is_some());
     }
 }
+
+// k16 fork: queue counter handles for detached tenant retirement (see FORK.md)
+#[path = "../tenant/ext/source/queueing_record_sink.rs"]
+mod tenant;
+pub use tenant::QueueCounters;
