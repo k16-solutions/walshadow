@@ -602,12 +602,17 @@ fn build_tenant_metrics(t: &AttachedTenantMetrics<'_>) -> TenantMetrics {
         destination: t.destination,
         attached: true,
         ack_lsn: t.ack.ack_lsn.get(),
+        ack_commit_ts: t.ack.ack_commit_ts,
         resume_safe_lsn: t.resume_safe_lsn,
         lag_bytes: t.lag_bytes,
         queue_depth: t.queue_depth,
         xacts_active: t.xact_stats.xacts_active,
         backfill_copy_rows: em(|s| &s.backfill_copy_rows),
         rows_emitted: em(|s| &s.rows_emitted),
+        replication_latency: t
+            .emitter
+            .map(|s| s.replication_latency.snapshot(1e6))
+            .unwrap_or_default(),
         decoder_commit_lsn: t.xact_stats.drain_lsn.get(),
         xact_bytes_in_memory: t.xact_stats.bytes_in_memory,
         spill_xacts_active: t.xact_stats.spill_xacts_active,
