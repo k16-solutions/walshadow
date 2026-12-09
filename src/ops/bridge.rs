@@ -363,6 +363,7 @@ pub struct Bridge {
     /// closed
     info: Hello,
     bufs: BufPool,
+    restart_wait: Duration,
     pub stats: Arc<BridgeStats>,
 }
 
@@ -408,6 +409,7 @@ impl Bridge {
             slots,
             next: AtomicUsize::new(0),
             info,
+            restart_wait: WORKER_RESTART_WAIT,
             stats,
         };
         for slot in &bridge.slots[1..] {
@@ -419,6 +421,12 @@ impl Bridge {
             .pool_size
             .store(bridge.slots.len() as u64, Ordering::Relaxed);
         Ok(bridge)
+    }
+
+    /// How long a call redials a worker that stopped listening
+    pub fn with_restart_wait(mut self, wait: Duration) -> Self {
+        self.restart_wait = wait;
+        self
     }
 
     /// `walshadow.socket_path`, ie slot 0
@@ -681,7 +689,7 @@ impl Bridge {
     /// [`dial`](Self::dial) until a restarting worker listens again. Recovery
     /// conflicts end workers too, as `ALTER DATABASE SET TABLESPACE` replay does
     async fn redial(&self, slot: &Slot) -> Result<UnixStream, BridgeError> {
-        let deadline = tokio::time::Instant::now() + WORKER_RESTART_WAIT;
+        let deadline = tokio::time::Instant::now() + self.restart_wait;
         (|| self.dial(slot))
             .retry(
                 ExponentialBuilder::default()
