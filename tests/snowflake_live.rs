@@ -3,17 +3,15 @@
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt};
 use uuid::Uuid;
-use walshadow::destination::{
-    config::DestinationConfig,
-    snowflake::{
-        http::SnowflakeHttp,
-        runtime::SnowflakeRuntime,
-        sql::{TableSqlPlan, quote_ident},
-        types::{SnowflakeColumn, SnowflakeRow, SnowflakeType, SnowflakeValue, TableSchema},
-    },
-};
 use walshadow::schema::{
     INT8OID, JSONBOID, RelAttr, RelDescriptor, RelName, ReplIdent, TEXTOID, TIMESTAMPTZOID,
+};
+use walshadow::snowflake::{
+    config::DestinationConfig,
+    http::SnowflakeHttp,
+    runtime::SnowflakeRuntime,
+    sql::{TableSqlPlan, quote_ident},
+    types::{SnowflakeColumn, SnowflakeRow, SnowflakeType, SnowflakeValue, TableSchema},
 };
 
 #[test]
@@ -216,7 +214,7 @@ async fn runtime_stream_copy_restart_snapshot_and_truncate() -> Result<()> {
 }
 
 async fn run_runtime_case(
-    config: walshadow::destination::config::SnowflakeConfig,
+    config: walshadow::snowflake::config::SnowflakeConfig,
     http: &SnowflakeHttp,
     public_schema: &str,
 ) -> Result<()> {
@@ -428,9 +426,10 @@ fn runtime_descriptor() -> RelDescriptor {
         type_name: String::new(),
         type_byval: true,
         type_len: 8,
-        type_align: 'd',
-        type_storage: 'p',
+        type_align: b'd',
+        type_storage: b'p',
         missing_default: None,
+        domain_elem: None,
     };
     let mut desc = RelDescriptor {
         ancestors: Vec::new(),
@@ -439,8 +438,8 @@ fn runtime_descriptor() -> RelDescriptor {
         toast_oid: 0,
         namespace_oid: 2200,
         rel_name: RelName::new("public", "ROWS"),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         replident: ReplIdent::Default {
             pk_attnums: Some(vec![1]),
         },

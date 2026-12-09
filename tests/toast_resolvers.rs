@@ -24,10 +24,12 @@ mod fx;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats, InstanceConfig};
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, InstanceConfig};
 use walshadow::spill::ToastDelete;
+use walshadow::toast::fetched::FetchedValue;
 use walshadow::toast::{
-    ChunkStore, ChunkStoreError, ClickHouseChunkStore, FetchedValue, ToastResolver, ToastRow,
+    ChunkStore, ChunkStoreError, ClickHouseChunkStore, ToastResolver, ToastRow,
 };
 
 fn assembled(body: &[u8]) -> FetchedValue {
@@ -442,10 +444,9 @@ async fn ch_chunk_store_fetch_many_aligns_and_splits() {
         None,
     ));
 
-    // 200 single-chunk values: past one query's id width, so a fetch has to
-    // split across the pool and merge its splits back
+    // Exceed 1024 ids per query to exercise concurrent splits
     let body = |id: u32| format!("v{id}").into_bytes();
-    let rows: Vec<ToastRow> = (1..=200)
+    let rows: Vec<ToastRow> = (1..=2050)
         .map(|id| {
             row(
                 16900,
@@ -464,7 +465,7 @@ async fn ch_chunk_store_fetch_many_aligns_and_splits() {
         .expect("stop merges");
     store.put(&[tomb(16900, (0, 6), 0x2000)]).await.unwrap();
     store
-        .put(&[row(16900, 301, 0, (0, 6), 0x3000, b"reborn")])
+        .put(&[row(16900, 3001, 0, (0, 6), 0x3000, b"reborn")])
         .await
         .unwrap();
 
@@ -474,8 +475,8 @@ async fn ch_chunk_store_fetch_many_aligns_and_splits() {
         (200, 4),
         (1, 2),
         (5, 2),
-        (301, 6),
-        (999, 3),
+        (3001, 6),
+        (9999, 3),
         (42, 3),
         (7, 9),
     ];
@@ -498,7 +499,7 @@ async fn ch_chunk_store_fetch_many_aligns_and_splits() {
     // not yet born
     assert_eq!(
         store
-            .fetch_many(SRC_DB, 16900, &[(5, 2), (301, 6)], 0x1fff)
+            .fetch_many(SRC_DB, 16900, &[(5, 2), (3001, 6)], 0x1fff)
             .await
             .unwrap(),
         vec![assembled(b"v5"), FetchedValue::Missing],
@@ -512,7 +513,7 @@ async fn ch_chunk_store_fetch_many_aligns_and_splits() {
         })
     ));
 
-    let all: Vec<(u32, usize)> = (1..=200).map(|id| (id, body(id).len())).collect();
+    let all: Vec<(u32, usize)> = (1..=2050).rev().map(|id| (id, body(id).len())).collect();
     let got = store
         .fetch_many(SRC_DB, 16900, &all, u64::MAX)
         .await
@@ -687,74 +688,6 @@ async fn ch_chunk_store_isolates_source_databases() {
     );
 }
 
-/// Rename older mirrors when following one database; reject ambiguous ownership
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_mirrors_rename_to_sole_database() {
-    if !fx::tools::clickhouse_available() {
-        return;
-    }
-    let slot = fx::Ports::alloc();
-    let ch_tmp = tempfile::tempdir().unwrap();
-    let ch = fx::ChServer::spawn(ch_tmp, slot.ch_tcp, slot.ch_http).expect("spawn ch");
-    ch.query(&format!("CREATE DATABASE IF NOT EXISTS {DB}"))
-        .expect("create db");
-    let cfg = config(ch.port);
-    let store = ClickHouseChunkStore::new(walshadow::config::DestEmitter::new(
-        std::sync::Arc::new(cfg.clone()),
-        None,
-    ));
-    store
-        .put(&[
-            row(16500, 7, 0, (1, 1), 0x1000, b"seven"),
-            row(16600, 8, 0, (1, 1), 0x1000, b"eight"),
-        ])
-        .await
-        .unwrap();
-    for relid in [16500, 16600] {
-        ch.query(&format!(
-            "RENAME TABLE {DB}.pg_toast_{SRC_DB}_{relid} TO {DB}.pg_toast_{relid}"
-        ))
-        .unwrap();
-    }
-    let err = walshadow::toast::adopt_legacy_mirrors(&cfg, None)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("pg_toast_16500, pg_toast_16600"), "{err}");
-
-    assert_eq!(
-        walshadow::toast::adopt_legacy_mirrors(&cfg, Some(SRC_DB))
-            .await
-            .unwrap(),
-        2
-    );
-    let fresh = ClickHouseChunkStore::new(walshadow::config::DestEmitter::new(
-        std::sync::Arc::new(cfg.clone()),
-        None,
-    ));
-    assert_eq!(
-        fresh.fetch(SRC_DB, 16500, 7, u64::MAX, 5).await.unwrap(),
-        assembled(b"seven")
-    );
-    assert_eq!(
-        walshadow::toast::adopt_legacy_mirrors(&cfg, Some(SRC_DB))
-            .await
-            .unwrap(),
-        0,
-        "rerun finds nothing to rename"
-    );
-
-    ch.query(&format!(
-        "CREATE TABLE {DB}.pg_toast_16500 AS {DB}.pg_toast_{SRC_DB}_16500"
-    ))
-    .unwrap();
-    let err = walshadow::toast::adopt_legacy_mirrors(&cfg, Some(SRC_DB))
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("already exists"), "{err}");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ch_resolver_put_rows_then_fetch_into() {
     if !fx::tools::clickhouse_available() {
@@ -799,4 +732,65 @@ async fn disabled_resolver_no_store_fills_on_miss() {
             .is_none()
     );
     assert_eq!(stats.toast_values_fetched.load(Ordering::Relaxed), 0);
+}
+
+/// A seed copy lists every mirror and pages through each one in TID version
+/// order, tombstones and superseded versions included
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ch_chunk_store_scans_every_mirror_row() {
+    if !fx::tools::clickhouse_available() {
+        return;
+    }
+    let slot = fx::Ports::alloc();
+    let ch_tmp = tempfile::tempdir().unwrap();
+    let ch = fx::ChServer::spawn(ch_tmp, slot.ch_tcp, slot.ch_http).expect("spawn ch");
+    ch.query(&format!("CREATE DATABASE IF NOT EXISTS {DB}"))
+        .expect("create db");
+    ch.query(&format!(
+        "CREATE TABLE {DB}.pg_toast_x (a UInt8) ENGINE = Memory"
+    ))
+    .expect("create unrelated table");
+    let store = ClickHouseChunkStore::new(walshadow::config::DestEmitter::new(
+        Arc::new(config(ch.port)),
+        None,
+    ));
+    assert_eq!(store.mirrors().await.unwrap(), Vec::new());
+
+    // Separate puts keep each version: one block collapses equal keys
+    let rows = [
+        row(16900, 7, 0, (0, 1), 0x10, &[0xff, 0]),
+        tomb(16900, (0, 1), 0x20),
+        row(16900, 8, 0, (0, 1), 0x30, b"b"),
+        row(16900, 8, 1, (0, 2), 0x31, b""),
+        row(16900, 9, 0, (2, 1), 0x40, b"c"),
+    ];
+    for r in &rows {
+        store.put(std::slice::from_ref(r)).await.unwrap();
+    }
+    store
+        .put(&[row(16901, 1, 0, (0, 1), 0x50, b"d")])
+        .await
+        .unwrap();
+    let mut mirrors = store.mirrors().await.unwrap();
+    mirrors.sort_unstable();
+    assert_eq!(mirrors, [(SRC_DB, 16900), (SRC_DB, 16901)]);
+
+    let mut got = Vec::new();
+    let mut after = None;
+    loop {
+        let page = store.scan(SRC_DB, 16900, after, 2).await.unwrap();
+        after = page.last().map(|r| (r.blkno, r.offnum, r.lsn));
+        let full = page.len() == 2;
+        got.extend(page);
+        if !full {
+            break;
+        }
+    }
+    assert_eq!(got, rows);
+    assert!(got[1].is_tombstone());
+    assert_eq!(
+        store.scan(SRC_DB, 70000, None, 2).await.unwrap(),
+        Vec::new(),
+        "absent mirror reads empty"
+    );
 }

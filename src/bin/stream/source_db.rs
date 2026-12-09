@@ -4,14 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ahash::HashSet;
 use anyhow::Context;
+use foldhash::HashSet;
 use tokio::sync::Mutex;
 use walrus::pg::backup::format_pg_lsn;
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats};
-use walshadow::config::{CliOverrides, ConfigResolver, ResolverBoot, SourceConn};
+use walshadow::config::{CliOverrides, ConfigResolver, ResolverBoot};
+use walshadow::desc_log::{ANCESTRY_VERSION, DOMAIN_ELEM_VERSION, DescriptorLog};
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, SourceConn};
+use walshadow::mapping::InitialLoadMode;
 use walshadow::pos::{Floor, Pos, RawStart};
-use walshadow::runtime_config::InitialLoadMode;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, SourceDb};
@@ -23,9 +25,11 @@ use crate::session::SessionTasks;
 pub(crate) struct SourceDbInputs<'a> {
     pub(crate) args: &'a Args,
     pub(crate) conn: &'a DbLink,
+    /// `conn`'s `[ch]` view
+    pub(crate) cfg: EmitterConfig,
     /// `[source] dbname`: the one database a cluster backup can load
     pub(crate) primary: bool,
-    pub(crate) desc_log: &'a Arc<walshadow::desc_log::DescriptorLog>,
+    pub(crate) desc_log: &'a Arc<DescriptorLog>,
     /// Backfill ledger lives here, beside this database's descriptor log
     pub(crate) spill_dir: PathBuf,
     pub(crate) source: &'a SourceConn,
@@ -51,8 +55,9 @@ pub(crate) struct SourceDbInputs<'a> {
 
 pub(crate) struct BuiltSourceDb {
     pub(crate) db: Arc<SourceDb>,
-    pub(crate) applicator: Option<walshadow::ch_ddl::DdlApplicator>,
-    pub(crate) backfiller: Option<Arc<walshadow::copy_backfill::CopyBackfiller>>,
+    pub(crate) resolver: Arc<ConfigResolver>,
+    pub(crate) applicator: walshadow::ch_ddl::DdlApplicator,
+    pub(crate) backfiller: Arc<walshadow::copy_backfill::CopyBackfiller>,
 }
 
 /// Wire one database's routing map, config resolver, DDL applicator and
@@ -62,17 +67,11 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
     let conn = input.conn;
     let desc_log = input.desc_log;
     let raw_start = input.raw_start;
-    let Some(mut cfg) = conn.emitter.clone() else {
-        return Ok(BuiltSourceDb {
-            db: Arc::new(metrics_only_db(conn, desc_log)),
-            applicator: None,
-            backfiller: None,
-        });
-    };
+    let mut cfg = input.cfg;
     // A tenant's ClickHouse scopes come from its whole file config, before
     // priming narrows the table rules
     let reserved = (input.tenant.is_some() && cfg.snowflake.is_none())
-        .then(|| Arc::new(walshadow::tenants::clickhouse_scopes(&cfg)));
+        .then(|| Arc::new(walshadow::tenant::clickhouse_scopes(&cfg)));
     let priming = input.activation.priming;
     if priming {
         // Nothing in scope until every transaction the tenant saw only
@@ -168,7 +167,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         cfg.row_budget = rc.row_budget;
         cfg.byte_budget = rc.byte_budget;
         cfg.flush_timeout = rc.flush_timeout;
-        cfg.conn.compression = rc.conn.compression;
+        cfg.compression = rc.compression;
         cfg.retry.max_attempts = rc.retry_max_attempts;
     }
     // DDL applicator owned by the reorder coordinator so ALTER /
@@ -226,8 +225,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         .with_replica(replica)
         .with_backup_loads(input.primary),
     );
-    let backfiller_effects: Option<Arc<dyn walshadow::opt_in::Backfiller>> =
-        Some(backfiller.clone() as _);
+    let backfiller_effects: Arc<dyn walshadow::opt_in::Backfiller> = backfiller.clone();
     // Re-materialise per-table opt-in scope from the seeded config_table
     // rows. Live edits arrive off WAL via the reorder coordinator, but a
     // restart replays WAL from past these rows' commit LSN, so the seed
@@ -235,7 +233,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
     // `raw_start` is the backfill boundary S for a first-seen
     // `initial_load` row: COPY covers commits before it, WAL the rest;
     // the ledger resumes/no-ops rows seen on an earlier boot.
-    prewarm_snowflake_opt_ins(
+    walshadow::snowflake::prewarm::prewarm_opt_ins(
         &cfg,
         &mut applicator,
         &conn.catalog,
@@ -253,14 +251,14 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
                 &resolver,
                 &mut applicator,
                 &conn.catalog,
-                backfiller_effects.as_ref(),
+                &backfiller_effects,
                 rel,
                 row,
                 raw_start.get(),
                 &mut deferred,
             )
             .await
-            .with_context(|| format!("seed opt-in for {rel}"))?;
+            .context(format!("seed opt-in for {rel}"))?;
         }
     }
     for (rel, row) in &cfg.table_opt_ins {
@@ -269,14 +267,14 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
                 &resolver,
                 &mut applicator,
                 &conn.catalog,
-                backfiller_effects.as_ref(),
+                &backfiller_effects,
                 rel,
                 row,
                 raw_start.get(),
                 &mut deferred,
             )
             .await
-            .with_context(|| format!("config opt-in for {rel}"))?;
+            .context(format!("config opt-in for {rel}"))?;
         }
     }
     let pattern_scoped: Vec<(RelName, walshadow::runtime_config::TableRow)> = {
@@ -292,18 +290,18 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             &resolver,
             &mut applicator,
             &conn.catalog,
-            backfiller_effects.as_ref(),
+            &backfiller_effects,
             rel,
             row,
             raw_start.get(),
             &mut deferred,
         )
         .await
-        .with_context(|| format!("pattern opt-in for {rel}"))?;
+        .context(format!("pattern opt-in for {rel}"))?;
     }
     // Every mapping is in place: start the loads without each waiting on
     // the next opt-in's mapping publication
-    deferred.start(backfiller_effects.as_ref()).await;
+    deferred.start(&backfiller_effects).await;
     let sql_scoped_tables: HashSet<RelName> = seeded_table_rows
         .iter()
         .filter(|(_, row)| row.replicate.is_some() && !row.is_pattern())
@@ -313,7 +311,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
     let active_tables: HashSet<RelName> = config_rx.borrow().tables.keys().cloned().collect();
     apply_toml_initial_loads(
         &conn.catalog,
-        Some(&backfiller),
+        &backfiller,
         &cfg.table_initial_loads,
         &active_tables,
         &sql_scoped_tables,
@@ -327,8 +325,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         let has_initial_load = cfg
             .table_initial_loads
             .get(*rel)
-            .and_then(|mode| mode.parse::<InitialLoadMode>().ok())
-            .is_some_and(|m| m != InitialLoadMode::None);
+            .is_some_and(|m| *m != InitialLoadMode::None);
         !sql_scoped_tables.contains(*rel) && !has_initial_load
     });
     let descs = conn
@@ -339,10 +336,8 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         .await
         .context("resolve descriptors for pinned mappings")?;
     for desc in descs {
-        applicator
-            .add(&desc)
-            .await
-            .with_context(|| format!("ensure CH dest for pinned mapping {}", desc.rel_name))?;
+        let what = format!("ensure CH dest for pinned mapping {}", desc.rel_name);
+        applicator.add(&desc).await.context(what)?;
     }
     Ok(BuiltSourceDb {
         db: Arc::new(SourceDb::new(
@@ -350,79 +345,16 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             desc_log.clone(),
             cfg,
             mapping,
-            Some((resolver, config_rx)),
+            Some((resolver.clone(), config_rx)),
         )),
-        applicator: Some(applicator),
-        backfiller: Some(backfiller),
+        resolver,
+        applicator,
+        backfiller,
     })
 }
 
-/// Create the Snowflake storage of every exact `replicate = true` opt-in
-/// concurrently before boot's serial opt-in seed, which then finds each
-/// table ready. Validation and publication deferral match the seed's own
-/// order, so a pending initial load stays hidden. Best effort: a failure
-/// here resurfaces, with context, from the seed.
-async fn prewarm_snowflake_opt_ins<'a>(
-    emitter_cfg: &EmitterConfig,
-    applicator: &mut walshadow::ch_ddl::DdlApplicator,
-    catalog: &Arc<Mutex<ShadowCatalog>>,
-    rows: impl Iterator<Item = (&'a RelName, &'a walshadow::runtime_config::TableRow)>,
-) {
-    use futures::StreamExt;
-    let Some(runtime) = emitter_cfg.snowflake.clone() else {
-        return;
-    };
-    let started = std::time::Instant::now();
-    let mut seen = HashSet::default();
-    let mut descs = Vec::new();
-    for (rel, row) in rows {
-        if row.replicate != Some(true) || !seen.insert(rel.clone()) {
-            continue;
-        }
-        let Ok(Some(desc)) = catalog.lock().await.descriptor_by_name(rel).await else {
-            continue;
-        };
-        let Ok(Some(_)) = applicator.snowflake_opt_in_mapping(
-            &desc,
-            row.target_database.as_deref(),
-            row.target_table.as_deref(),
-        ) else {
-            continue;
-        };
-        if row
-            .initial_load
-            .as_deref()
-            .is_some_and(|mode| mode != "none")
-            && applicator.defer_snowflake_publication(&desc).is_err()
-        {
-            continue;
-        }
-        descs.push(desc);
-    }
-    let total = descs.len();
-    let failed = futures::stream::iter(descs)
-        .map(|desc| {
-            let runtime = runtime.clone();
-            async move { runtime.ensure_table(&desc).await.is_err() }
-        })
-        .buffer_unordered(runtime.config.metadata_concurrency)
-        .filter(|failed| std::future::ready(*failed))
-        .count()
-        .await;
-    tracing::info!(
-        target: "walshadow::config",
-        tables = total,
-        failed,
-        elapsed_secs = started.elapsed().as_secs_f64(),
-        "Snowflake opt-in storage prewarmed",
-    );
-}
-
 /// Without `[ch]` a database routes nothing, so it needs no mapping or resolver
-pub(crate) fn metrics_only_db(
-    conn: &DbLink,
-    desc_log: &Arc<walshadow::desc_log::DescriptorLog>,
-) -> SourceDb {
+pub(crate) fn metrics_only_db(conn: &DbLink, desc_log: &Arc<DescriptorLog>) -> SourceDb {
     SourceDb::new(
         conn,
         desc_log.clone(),
@@ -449,7 +381,7 @@ pub(crate) struct DescLogInputs<'a> {
 /// Open one database's descriptor log, seeding a baseline when it is empty
 pub(crate) async fn open_db_desc_log(
     input: DescLogInputs<'_>,
-) -> anyhow::Result<Arc<walshadow::desc_log::DescriptorLog>> {
+) -> anyhow::Result<Arc<DescriptorLog>> {
     let args = input.args;
     let dir = input.dir;
     // A resumed manifest implies prior progress whose records the log must
@@ -472,7 +404,12 @@ pub(crate) async fn open_db_desc_log(
             let _ = tokio::fs::remove_file(dir.join(f)).await;
         }
     }
-    if walshadow::desc_log::DescriptorLog::predates_partitions(dir).await?
+    let types = if DescriptorLog::predates(dir, DOMAIN_ELEM_VERSION).await? {
+        Some(input.catalog.lock().await.type_rows().await?)
+    } else {
+        None
+    };
+    if DescriptorLog::predates(dir, ANCESTRY_VERSION).await?
         && let Some(d) = (input.catalog.lock().await.fetch_all_descriptors().await?.1)
             .into_iter()
             .find(|d| d.is_partition())
@@ -485,26 +422,12 @@ pub(crate) async fn open_db_desc_log(
         );
     }
     let desc_log = Arc::new(
-        walshadow::desc_log::DescriptorLog::open_on_branch(dir, input.identity, input.lineage)
+        DescriptorLog::open_on_branch(dir, input.identity, input.lineage, types.as_ref())
             .await
-            .with_context(|| format!("open descriptor log for database {}", input.dbname))?,
+            .context(format!("open descriptor log for database {}", input.dbname))?,
     );
     if let Some(lsn) = input.start_lsn_override {
-        anyhow::ensure!(
-            lsn.get() >= desc_log.floor_at_write().get(),
-            "--start-lsn {} below descriptor log floor {}; no shape history \
-             survives there — --ignore-cursor or re-bootstrap",
-            lsn,
-            desc_log.floor_at_write(),
-        );
-        let head = desc_log.head();
-        anyhow::ensure!(
-            head == 0 || lsn.get() <= head,
-            "--start-lsn {} beyond descriptor log head {}; boundaries in \
-             between were never captured — --ignore-cursor re-baselines",
-            lsn,
-            format_pg_lsn(head),
-        );
+        check_start_lsn(lsn, desc_log.floor_at_write(), desc_log.head())?;
     }
     if desc_log.is_empty() {
         // Baseline snapshot: every eligible rel as of shadow's position,
@@ -517,7 +440,7 @@ pub(crate) async fn open_db_desc_log(
             .await
             .fetch_all_descriptors()
             .await
-            .with_context(|| format!("descriptor log boot seed for {}", input.dbname))?;
+            .context(format!("descriptor log boot seed for {}", input.dbname))?;
         let covered_through = input.raw_start.get().max(replay_lsn);
         let entries = descs
             .into_iter()
@@ -542,7 +465,7 @@ pub(crate) async fn open_db_desc_log(
                 covered_through,
             )
             .await
-            .with_context(|| format!("seed descriptor log for {}", input.dbname))?;
+            .context(format!("seed descriptor log for {}", input.dbname))?;
         tracing::info!(
             target: "walshadow::desc_log",
             dbname = %input.dbname,
@@ -553,23 +476,36 @@ pub(crate) async fn open_db_desc_log(
     if attaching {
         tokio::fs::remove_file(dir.join(ATTACH_MARKER))
             .await
-            .with_context(|| format!("clear attach marker in {}", dir.display()))?;
+            .context(format!("clear attach marker in {}", dir.display()))?;
     }
     Ok(desc_log)
+}
+
+/// `--start-lsn` must land where the descriptor log holds shape history
+fn check_start_lsn(lsn: Pos<RawStart>, floor: Pos<Floor>, head: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        lsn.get() >= floor.get(),
+        "--start-lsn {lsn} below descriptor log floor {floor}; no shape history \
+         survives there — --ignore-cursor or re-bootstrap",
+    );
+    let head_lsn = format_pg_lsn(head);
+    anyhow::ensure!(
+        head == 0 || lsn.get() <= head,
+        "--start-lsn {lsn} beyond descriptor log head {head_lsn}; boundaries in \
+         between were never captured — --ignore-cursor re-baselines",
+    );
+    Ok(())
 }
 
 pub(crate) const ATTACH_MARKER: &str = "attach-pending";
 
 pub(crate) async fn list_databases(
     client: &tokio_postgres::Client,
-) -> anyhow::Result<ahash::HashMap<String, u32>> {
+) -> anyhow::Result<foldhash::HashMap<String, u32>> {
     let rows = client
-        .query("SELECT datname::text, oid::int8 FROM pg_database", &[])
+        .query("SELECT datname, oid FROM pg_database", &[])
         .await?;
-    Ok(rows
-        .iter()
-        .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u32))
-        .collect())
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
 /// Source sidecar connection to one database, for config seeding and COPY
@@ -581,6 +517,33 @@ pub(crate) async fn open_source_sql_client(
     cfg.database = dbname.to_string();
     let client = walshadow::source_feed::open_sql_client(&cfg)
         .await
-        .with_context(|| format!("open sql client for database {dbname}"))?;
+        .context(format!("open sql client for database {dbname}"))?;
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_lsn_must_sit_inside_descriptor_history() {
+        let (floor, head) = (Pos::new(0x100), 0x300);
+        assert!(check_start_lsn(Pos::new(0x200), floor, head).is_ok());
+        assert!(
+            check_start_lsn(Pos::new(0x400), floor, 0).is_ok(),
+            "empty log has no head"
+        );
+        let below = check_start_lsn(Pos::new(0x80), floor, head).unwrap_err();
+        assert!(
+            below.to_string().contains("below descriptor log floor"),
+            "{below}"
+        );
+        let beyond = check_start_lsn(Pos::new(0x400), floor, head).unwrap_err();
+        assert!(
+            beyond
+                .to_string()
+                .contains("beyond descriptor log head 0/300"),
+            "{beyond}"
+        );
+    }
 }

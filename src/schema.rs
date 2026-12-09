@@ -5,10 +5,14 @@ use std::sync::Arc;
 use tokio_postgres::types::Oid;
 use walrus::pg::walparser::RelFileNode;
 
-use ahash::HashMap;
+use foldhash::HashMap;
 
 /// `FirstNormalObjectId`, PG src/include/access/transam.h
 pub const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
+
+/// `pg_default` and `pg_global`, PG src/include/catalog/pg_tablespace.dat
+pub const DEFAULT_TABLESPACE_OID: u32 = 1663;
+pub const GLOBAL_TABLESPACE_OID: u32 = 1664;
 
 pub const BOOLOID: u32 = 16;
 pub const BYTEAOID: u32 = 17;
@@ -96,8 +100,8 @@ pub struct RelDescriptor {
     pub toast_oid: Oid,
     pub namespace_oid: Oid,
     pub rel_name: RelName,
-    pub kind: char,
-    pub persistence: char,
+    pub kind: u8,
+    pub persistence: u8,
     pub replident: ReplIdent,
     pub attributes: Vec<RelAttr>,
     /// Declarative partition ancestors, parent first. Each omits its own
@@ -155,25 +159,26 @@ impl ReplIdent {
     /// Build from `pg_class.relreplident` plus the `pg_index` rows it names:
     /// the primary key for `d`/`f`, the replica-identity index for `i`
     pub fn from_parts(
-        c: char,
+        c: u8,
         pk_attnums: Option<Vec<i16>>,
         using_index: Option<(Oid, Vec<i16>)>,
     ) -> Result<Self, String> {
         match c {
-            'd' => Ok(ReplIdent::Default { pk_attnums }),
-            'n' => Ok(ReplIdent::Nothing),
-            'f' => Ok(ReplIdent::Full { pk_attnums }),
-            'i' => {
-                let (index_oid, key_attnums) = using_index.ok_or_else(|| {
-                    "relreplident='i' but no pg_index row with indisreplident=true".to_owned()
-                })?;
-                Ok(ReplIdent::UsingIndex {
-                    index_oid,
-                    key_attnums,
-                })
-            }
+            b'd' => Ok(ReplIdent::Default { pk_attnums }),
+            b'n' => Ok(ReplIdent::Nothing),
+            b'f' => Ok(ReplIdent::Full { pk_attnums }),
+            // PG treats a dropped identity index as NOTHING, relreplident stays 'i'
+            b'i' => Ok(
+                using_index.map_or(ReplIdent::Nothing, |(index_oid, key_attnums)| {
+                    ReplIdent::UsingIndex {
+                        index_oid,
+                        key_attnums,
+                    }
+                }),
+            ),
             other => Err(format!(
-                "unknown relreplident {other:?} (expected one of d/n/f/i)"
+                "unknown relreplident {:?} (expected one of d/n/f/i)",
+                char::from(other)
             )),
         }
     }
@@ -199,6 +204,7 @@ pub fn replident_key_attnums(desc: &RelDescriptor) -> &[i16] {
 pub struct RelAttr {
     pub attnum: i16,
     pub name: String,
+    /// Domain base type and typmod, as PG `getBaseTypeAndTypmod`
     pub type_oid: Oid,
     pub typmod: i32,
     pub not_null: bool,
@@ -206,15 +212,27 @@ pub struct RelAttr {
     pub type_name: String,
     pub type_byval: bool,
     pub type_len: i16,
-    pub type_align: char,
-    pub type_storage: char,
+    pub type_align: u8,
+    pub type_storage: u8,
     pub missing_default: Option<MissingDefault>,
+    pub domain_elem: Option<DomainElem>,
 }
 
-/// Fast default (`attmissingval`), decoded by `missing_value_for`. Shadow
-/// catalog reads yield `Raw` on-disk bytes; `Text` (element's `anyarray_out`
-/// form) comes from source-PG SQL, which has no way to the bytes, oracle
-/// rendered DDL defaults, and descriptor logs older than raw shadow reads
+/// Element of an array over a domain. Array headers carry `oid`, values
+/// convert as `base_oid`
+#[derive(Debug, Clone, PartialEq)]
+pub struct DomainElem {
+    pub oid: Oid,
+    pub base_oid: Oid,
+    pub base_typmod: i32,
+    pub base_name: String,
+}
+
+/// Fast default (`attmissingval`), read by `missing_datum`. Shadow catalog
+/// reads yield `Raw` on-disk bytes, as do source-PG SQL reads of types whose
+/// send form converts to on-disk bytes; `Text` (element's `anyarray_out` form)
+/// covers other SQL-read types, oracle rendered DDL defaults, and descriptor
+/// logs older than raw reads
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MissingDefault {
     Raw(Vec<u8>),
@@ -306,19 +324,19 @@ pub fn compute_schema_diff(old: &RelDescriptor, new: &RelDescriptor) -> SchemaDi
 /// Build an int4 relation keyed on attribute 1. Use given attribute numbers;
 /// blank names mark dropped columns
 #[cfg(test)]
-pub(crate) fn int4_rel(oid: Oid, name: &str, kind: char, columns: &[(i16, &str)]) -> RelDescriptor {
+pub(crate) fn int4_rel(oid: Oid, name: &str, kind: u8, columns: &[(i16, &str)]) -> RelDescriptor {
     RelDescriptor {
         rfn: RelFileNode {
             spc_node: 1663,
             db_node: 5,
-            rel_node: if kind == 'p' { 0 } else { oid },
+            rel_node: if kind == b'p' { 0 } else { oid },
         },
         oid,
         toast_oid: 0,
         namespace_oid: 2200,
         rel_name: RelName::new("public", name),
         kind,
-        persistence: 'p',
+        persistence: b'p',
         replident: ReplIdent::Default {
             pk_attnums: Some(vec![1]),
         },
@@ -334,9 +352,10 @@ pub(crate) fn int4_rel(oid: Oid, name: &str, kind: char, columns: &[(i16, &str)]
                 type_name: "int4".into(),
                 type_byval: true,
                 type_len: 4,
-                type_align: 'i',
-                type_storage: 'p',
+                type_align: b'i',
+                type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             })
             .collect(),
         ancestors: Vec::new(),
@@ -347,6 +366,19 @@ pub(crate) fn int4_rel(oid: Oid, name: &str, kind: char, columns: &[(i16, &str)]
 mod tests {
     use super::*;
     use tokio_postgres::types::Oid;
+
+    #[test]
+    fn replident_missing_index_is_nothing_and_unknown_code_errors() {
+        assert_eq!(
+            ReplIdent::from_parts(b'i', None, None).unwrap(),
+            ReplIdent::Nothing
+        );
+        assert!(
+            ReplIdent::from_parts(b'x', None, None)
+                .unwrap_err()
+                .contains("'x'")
+        );
+    }
 
     fn mk_attr(attnum: i16, name: &str, oid: Oid, not_null: bool) -> RelAttr {
         RelAttr {
@@ -359,9 +391,10 @@ mod tests {
             type_name: "test".into(),
             type_byval: true,
             type_len: 4,
-            type_align: 'i',
-            type_storage: 'p',
+            type_align: b'i',
+            type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }
     }
 
@@ -376,8 +409,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", &format!("t{oid}")),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: attrs,

@@ -1,9 +1,9 @@
 //! Per-xid xact buffer + TOAST reassembly.
 //!
-//! Holds every [`DecodedHeap`] + TOAST chunk for an xid until the
-//! matching `XLOG_XACT_COMMIT` / `XLOG_XACT_ABORT` lands. Commit drains
-//! in WAL order substituting each `ColumnValue::ExternalToast` with its
-//! reassembled `Bytea` / `Text`; abort drops buffer + spill file.
+//! Holds every heap record + TOAST chunk for an xid until the matching
+//! `XLOG_XACT_COMMIT` / `XLOG_XACT_ABORT` lands. Commit drains in WAL
+//! order, planning resolves external values from buffered chunks; abort
+//! drops buffer + spill file.
 //!
 //! ## Why bundle TOAST chunks with heap tuples
 //!
@@ -48,33 +48,40 @@ use tracing::Instrument;
 use walrus::pg::walparser::{RelFileNode, RmId};
 
 use crate::catalog::desc_log::{
-    Ambiguity, DescriptorLog, DescriptorLogs, LogEntry, LogValue, LookupResult,
+    DescriptorLog, DescriptorLogs, LogEntry, LogValue, LookupMiss, RfnHistory,
 };
-use crate::catalog::pending::{PendingCatalog, PendingSlot};
+use crate::decode::datum::{Datum, DatumRef, ToastPointer};
 use crate::decode::decoder_sink::{DecoderSinkError, DecoderStats, SkipReason};
+#[cfg(any(test, feature = "test-support"))]
+use crate::decode::heap_decoder::{DecodedHeap, DescribedHeap};
 use crate::decode::heap_decoder::{
-    ColumnValue, DecodedHeap, DescribedHeap, HeapOp, Predecoded, ToastPointer, decode_heap_record,
+    HeapImages, HeapOp, TupleView, decode_heap_record, record_shape, view_heap_record,
 };
 #[cfg(test)]
 use crate::decode::wal_xact::{
     XACT_XINFO_HAS_DBINFO, XACT_XINFO_HAS_GID, XACT_XINFO_HAS_INVALS, XACT_XINFO_HAS_SUBXACTS,
-    XACT_XINFO_HAS_TWOPHASE, XLOG_XACT_HAS_INFO, parse_xact_assignment, parse_xact_payload,
+    XACT_XINFO_HAS_TWOPHASE, XLOG_XACT_HAS_INFO, parse_xact_payload,
 };
-use crate::emit::ch_emitter::EmitterStats;
+use crate::decode::wal_xact::{XLOG_XACT_ASSIGNMENT, XLOG_XACT_OPMASK, parse_xact_assignment};
+use crate::emit::stats::EmitterStats;
 use crate::ops::trace::{InflightSnapshotEntry, TxnSpanRegistry, new_txn_span};
 use crate::pos::{Commit, Drain, EmitterAck, Pos, ResumeSafe, XactFirst};
 use crate::record::{Record, RecordSink, Route, SinkError};
 use crate::runtime_config::{ConfigEvent, ConfigTableKind};
 use crate::schema::{RelDescriptor, SchemaEvent};
+use crate::toast::fetched::FetchedValue;
+use crate::toast::read_ahead::pointer_extsize;
 use crate::toast::{
-    Body, ChunkRefMap, FetchedValue, ToastResolver, ToastRowRef, ToastValueError, ValueRef,
-    check_value_caps, detoasted_sized, finish_value, pointer_extsize,
+    Body, ChunkRefMap, ToastResolver, ToastRowRef, ToastValueError, ValueRef, check_value_caps,
+    detoasted_sized, finish_value,
 };
 use crate::xact::spill::{
-    BodySpoolFile, BodySpoolWriter, RawRecord, SpillEntry, SpillError, SpillReader, SpillStore,
-    SpillWriter, ToastChunk, ToastDelete,
+    BodySpoolFile, BodySpoolWriter, DescribedInput, HeapInput, RawRecord, SpillEntry, SpillError,
+    SpillReader, SpillStore, SpillWriter, ToastChunk, ToastDelete, Truncate,
 };
-use ahash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt};
+#[cfg(any(test, feature = "test-support"))]
+use smallvec::SmallVec;
 
 use std::pin::Pin;
 
@@ -147,25 +154,74 @@ impl SubxactTracker {
 /// `source_lsn` is the WAL LSN stamped at decode; merge-drain orders by it
 fn entry_lsn(e: &SpillEntry) -> u64 {
     match e {
-        SpillEntry::Heap(h) => h.decoded.source_lsn,
+        SpillEntry::Truncate(t) => t.source_lsn,
         SpillEntry::Chunk(c) => c.source_lsn,
         SpillEntry::ToastDelete(d) => d.source_lsn,
         SpillEntry::Raw(r) => r.source_lsn,
+        SpillEntry::Input(i) => i.input.source_lsn,
     }
+}
+
+/// One drained change: a truncate, or record bytes planning encodes in place
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrainHeap {
+    Truncate(Box<Truncate>),
+    Input(Box<DescribedInput>),
+}
+
+impl DrainHeap {
+    #[cfg(any(test, feature = "test-support"))]
+    /// Owned cells per tuple, through the owned decoder
+    pub fn into_cells(self) -> std::result::Result<SmallVec<[DescribedHeap; 1]>, XactBufferError> {
+        match self {
+            Self::Truncate(t) => Ok(SmallVec::from_buf([DescribedHeap {
+                decoded: DecodedHeap {
+                    rfn: t.descriptor.rfn,
+                    xid: t.xid,
+                    source_lsn: t.source_lsn,
+                    op: HeapOp::Truncate,
+                    new: None,
+                    old: None,
+                },
+                descriptor: t.descriptor,
+                descriptor_valid_from: t.descriptor_valid_from,
+            }])),
+            Self::Input(i) => input_heaps(&i),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Cells for every tuple of a buffered input, under its pinned descriptor.
+/// Record-time scan validated the bytes, so failure means corrupt storage
+fn input_heaps(
+    i: &DescribedInput,
+) -> std::result::Result<SmallVec<[DescribedHeap; 1]>, XactBufferError> {
+    let decoded = i
+        .decode()
+        .map_err(|e| XactBufferError::OrdinaryFailClosed {
+            relid: i.descriptor.oid,
+            lsn: i.input.source_lsn,
+            rm: i.input.rm,
+            info: i.input.info,
+            reason: FailClosedReason::Malformed(e.to_string()),
+        })?;
+    Ok(decoded
+        .into_iter()
+        .map(|decoded| DescribedHeap {
+            decoded,
+            descriptor: i.descriptor.clone(),
+            descriptor_valid_from: i.descriptor_valid_from,
+        })
+        .collect())
 }
 
 /// Resident cap on one commit drain's memory-held chunk bodies; bodies
 /// past it spool to disk (`toastbody-*`), refs stay resident
 pub const TOAST_BODY_SPOOL_MEM_MAX: usize = 16 << 20;
 
-/// Cap on resident chunk-index + mirror-row-ref metadata per commit
-/// drain; breach fails the drain with a typed non-retryable error before
-/// further allocation. ~`CHUNK_REF_META`/chunk ⇒ default admits ~500k
-/// chunks ≈ 1 GB TOAST payload per xact
-pub const TOAST_INDEX_MEM_MAX: usize = 64 << 20;
-
-/// Resident approximation per indexed chunk: one `ValueRef`/tail entry or
-/// one row ref, container overhead included
+/// Resident approximation per ref entry: one `ValueRef`, tail entry or row
+/// ref, container overhead included
 const CHUNK_REF_META: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -176,8 +232,6 @@ pub struct XactBufferConfig {
     pub scratch_dir: PathBuf,
     /// Per-drain memory-held chunk body budget before body spooling
     pub toast_body_mem_max: usize,
-    /// Per-drain chunk/row-ref metadata cap
-    pub toast_index_mem_max: usize,
     /// Caller's commit-drain slice budget. A lone in-memory xact within it
     /// skips the merge, larger ones slice through it
     pub drain_batch_rows: usize,
@@ -190,9 +244,8 @@ impl XactBufferConfig {
             xact_buffer_max: DEFAULT_XACT_BUFFER_MAX,
             scratch_dir,
             toast_body_mem_max: TOAST_BODY_SPOOL_MEM_MAX,
-            toast_index_mem_max: TOAST_INDEX_MEM_MAX,
-            drain_batch_rows: crate::emit::ch_emitter::DEFAULT_DRAIN_BATCH_ROWS,
-            drain_batch_bytes: crate::emit::ch_emitter::DEFAULT_DRAIN_BATCH_BYTES,
+            drain_batch_rows: crate::emitter_config::DEFAULT_DRAIN_BATCH_ROWS,
+            drain_batch_bytes: crate::emitter_config::DEFAULT_DRAIN_BATCH_BYTES,
         }
     }
 }
@@ -219,10 +272,6 @@ pub enum XactBufferError {
     },
     #[error("toast decompression: {0}")]
     Detoast(String),
-    /// Non-retryable: replay hits the same cardinality. Raise
-    /// `toast_index_mem_max` or reduce per-xact TOAST chunk count
-    #[error("toast index metadata {bytes} bytes exceeds cap {max}")]
-    ToastIndexOverflow { bytes: usize, max: usize },
     /// Value exceeded `inline_value_max` under error policy. Replay fails again,
     /// so raise limit or remove error policy
     #[error("toast value of {rawsize} bytes exceeds inline_value_max {max}")]
@@ -264,6 +313,9 @@ pub enum XactBufferError {
         from_lsn: u64,
         through_lsn: u64,
     },
+    /// No descriptor covers this buffered record, so decoding must stop.
+    #[error("no descriptor for buffered record on filenode {rel_node} at {lsn:#X}")]
+    StashUncovered { rel_node: u32, lsn: u64 },
     /// Raw entries drained under [`StashResolved::nothing_stashed`]: the
     /// discard arm would swallow every stashed row, fence included. Fail
     /// closed, resolve_stash must run for any xact that stashed
@@ -421,8 +473,8 @@ struct XactState {
     /// WAL-order by arrival
     in_mem: Vec<SpillEntry>,
     in_mem_bytes: usize,
-    /// Every entry so far is a non-truncate heap
-    plain: bool,
+    /// Rows so far while every entry is a non-truncate heap
+    plain_rows: Option<usize>,
     /// `None` until first eviction
     spill: Option<SpillWriter>,
     spill_bytes: u64,
@@ -441,7 +493,7 @@ struct XactState {
 }
 
 impl XactState {
-    fn new(first_lsn: u64, span: tracing::Span, hasher: ahash::RandomState) -> Self {
+    fn new(first_lsn: u64, span: tracing::Span, hasher: foldhash::fast::RandomState) -> Self {
         let wait_span = trace_span!(
             !span.is_none(),
             parent: &span,
@@ -452,7 +504,7 @@ impl XactState {
             first_lsn: Pos::new(first_lsn),
             in_mem: Vec::new(),
             in_mem_bytes: 0,
-            plain: true,
+            plain_rows: Some(0),
             spill: None,
             spill_bytes: 0,
             events: Vec::new(),
@@ -481,44 +533,17 @@ impl StashMark {
     }
 }
 
-/// Approximate byte cost for in-memory accounting; estimate, not exact
-/// heap allocation. Good enough for the eviction threshold
+/// Allocated bytes of an entry and its buffer slot, excluding allocator
+/// overhead and spare slot capacity
 fn approximate_size(entry: &SpillEntry) -> usize {
-    match entry {
-        SpillEntry::Heap(h) => {
-            // size_of::<DescribedHeap> counts the retained descriptor Arc +
-            // span key (contents shared, not per-row)
-            let mut sz = std::mem::size_of::<DescribedHeap>();
-            if let Some(t) = &h.decoded.new {
-                sz += tuple_size(t);
-            }
-            if let Some(t) = &h.decoded.old {
-                sz += tuple_size(t);
-            }
-            sz
+    std::mem::size_of::<SpillEntry>()
+        + match entry {
+            SpillEntry::Truncate(_) => std::mem::size_of::<Truncate>(),
+            SpillEntry::Chunk(c) => std::mem::size_of::<ToastChunk>() + c.chunk_data.len(),
+            SpillEntry::ToastDelete(_) => 0,
+            SpillEntry::Raw(r) => r.approx_bytes(),
+            SpillEntry::Input(i) => i.approx_bytes(),
         }
-        SpillEntry::Chunk(c) => std::mem::size_of::<ToastChunk>() + c.chunk_data.len(),
-        SpillEntry::ToastDelete(_) => std::mem::size_of::<crate::xact::spill::ToastDelete>(),
-        SpillEntry::Raw(r) => r.approx_bytes(),
-    }
-}
-
-fn tuple_size(t: &crate::decode::heap_decoder::DecodedTuple) -> usize {
-    let mut sz = std::mem::size_of::<crate::decode::heap_decoder::DecodedTuple>()
-        + t.columns.capacity() * std::mem::size_of::<Option<ColumnValue>>();
-    for v in t.columns.iter().flatten() {
-        sz += value_size(v);
-    }
-    sz
-}
-
-fn value_size(v: &ColumnValue) -> usize {
-    match v {
-        ColumnValue::Bytea(b) => b.len(),
-        ColumnValue::Text(s) | ColumnValue::Name(s) => s.len(),
-        ColumnValue::Unsupported { raw, .. } => raw.len(),
-        _ => 0,
-    }
 }
 
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -566,22 +591,9 @@ const MARKER_CAP: usize = 65536;
 pub enum StashOutcome {
     /// Resolved toast heap: decode stashed records at drain
     Toast(Arc<RelDescriptor>),
-    /// Resolved ordinary heap: decode stashed records to rows at drain via
-    /// the merge's pending queue. Carries commit-resolution descriptor +
-    /// its interval's valid_from
-    Ordinary {
-        rel: Arc<RelDescriptor>,
-        valid_from: u64,
-        /// Ambiguity intervals overlapping this filenode's stashed span.
-        /// Resolution happens at the commit's `next_lsn`, past every
-        /// interval's end, so the fence is applied per record at fold
-        fence: Vec<Arc<Ambiguity>>,
-        /// Shapes this xact's own command boundaries saw, ascending. A
-        /// record inside one decodes under it rather than under the
-        /// commit-time descriptor: same-xact `ALTER` then `INSERT` is two
-        /// layouts, and only the timeline separates them
-        pending: Vec<PendingSlot>,
-    },
+    /// Decode each buffered heap record with the descriptor at its LSN.
+    /// Capture saves the descriptors and ambiguity intervals before draining.
+    Ordinary(RfnHistory),
 }
 
 /// Resolution map for a finishing tree; filenodes absent from `outcomes`
@@ -605,6 +617,22 @@ impl StashResolved {
     pub const fn nothing_stashed(top_xid: u32) -> Self {
         Self { top_xid, res: None }
     }
+
+    /// Build a result with one descriptor and no ambiguity intervals.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ordinary(top_xid: u32, rel: Arc<RelDescriptor>, valid_from: u64) -> Self {
+        let mut outcomes = HashMap::new();
+        let rfn = rel.rfn;
+        let outcome = StashOutcome::Ordinary(RfnHistory::fixture([(valid_from, rel)], Vec::new()));
+        outcomes.insert(rfn, outcome);
+        Self {
+            top_xid,
+            res: Some(StashResolution {
+                outcomes,
+                stats: None,
+            }),
+        }
+    }
 }
 
 /// Resolve the finishing tree's stashed filenodes against the descriptor
@@ -614,18 +642,11 @@ impl StashResolved {
 /// marker-proven toast generations. A toast heap without its marker fails
 /// closed ([`XactBufferError::IncompleteToastGeneration`]).
 ///
-/// Ambiguity travels with the outcome, not the lookup: resolution asks at
-/// `next_lsn`, which every interval published by this commit ends at, so
-/// each filenode's overlapping intervals ride the `Ordinary` outcome and
-/// the drain's `fold_raw_ordinary` fences the records actually inside one.
-///
-/// `pending` is this tree's command-boundary timeline, already consolidated
-/// under `top_xid` by capture. It rides the outcome for the same reason the
-/// fence does: one lookup at commit, one verdict per record at fold.
+/// Use `next_lsn` to find which filenodes survive commit. Copy each surviving
+/// heap's history so the drain can look up descriptors at each record's LSN.
 pub async fn resolve_stash(
     buffer: &Arc<Mutex<XactBuffer>>,
     log: &DescriptorLog,
-    pending: &PendingCatalog,
     top_xid: u32,
     subxids: &[u32],
     next_lsn: u64,
@@ -648,8 +669,16 @@ pub async fn resolve_stash(
     let mut barriers: Vec<(u32, u64)> = Vec::with_capacity(rfns.len());
     for (rfn, mark) in &rfns {
         let (rfn, mark) = (*rfn, *mark);
+        // Foreign db never stashes rows worth keeping; counted
+        // cluster-level, once per filenode
+        if log.refuses_db(rfn.db_node) {
+            stats
+                .stash_foreign_db_skipped
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         match log.descriptor_at_spanned(rfn, next_lsn) {
-            Ok((rel, _)) if rel.kind == 't' => {
+            Ok((rel, _)) if rel.kind == b't' => {
                 // Chunk layout is fixed, so an interval on a toast heap is an
                 // unmodelled shape; there is no per-record verdict before
                 // decode_stashed_toast either way
@@ -674,7 +703,7 @@ pub async fn resolve_stash(
                 }
                 outcomes.insert(rfn, StashOutcome::Toast(rel));
             }
-            Ok((rel, valid_from)) => {
+            Ok((rel, _)) => {
                 if mark.payload_free {
                     // Markerless records were tracked without payload before
                     // the filenode resolved decodable; documented residual,
@@ -688,22 +717,13 @@ pub async fn resolve_stash(
                          those rows are not mirrored",
                     );
                 }
-                let fence =
-                    log.ambiguities_intersecting(rfn, Some(rel.oid), mark.first_lsn, next_lsn);
-                outcomes.insert(
-                    rfn,
-                    StashOutcome::Ordinary {
-                        rel,
-                        valid_from,
-                        fence,
-                        pending: pending.chain(top_xid, rfn),
-                    },
-                );
+                let history = log.rfn_history(rfn, rel.oid, mark.first_lsn, next_lsn);
+                outcomes.insert(rfn, StashOutcome::Ordinary(history));
             }
             // Point lookup at next_lsn sits past every interval this commit
             // published, so this arm answers only for an interval a later
             // covered commit opened over the same filenode
-            Err(LookupResult::Ambiguous(a)) => {
+            Err(LookupMiss::Ambiguous(a)) => {
                 return Err(XactBufferError::StashAmbiguous {
                     rel_node: rfn.rel_node,
                     lsn: next_lsn,
@@ -716,15 +736,7 @@ pub async fn resolve_stash(
             // NotCovered = rel never reached the log: born + gone inside
             // this xact's family (capture tombstones only predecessors, a
             // commit-time survivor would be Present), so no surviving rows
-            Err(LookupResult::Dropped | LookupResult::Retired | LookupResult::NotCovered) => {}
-            // Foreign db never stashes rows worth keeping; counted
-            // cluster-level, once per filenode
-            Err(LookupResult::ForeignDb) => {
-                stats
-                    .stash_foreign_db_skipped
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            Err(LookupResult::Present(_)) => unreachable!("spanned lookup returns Present as Ok"),
+            Err(LookupMiss::Dropped | LookupMiss::Retired | LookupMiss::NotCovered) => {}
         }
     }
     let mut buf = buffer.lock().await;
@@ -796,10 +808,6 @@ pub struct XactBuffer {
     drain_row_resident: Arc<AtomicU64>,
     /// Bytes in transaction body spool files (disk, not resident)
     toast_spool_bytes: Arc<AtomicU64>,
-    /// Raw-decoded heaps queued for pending-first yield
-    /// (`raw_pending_rows` / `raw_pending_bytes` gauges)
-    raw_pending_rows: Arc<AtomicU64>,
-    raw_pending_bytes: Arc<AtomicU64>,
 }
 
 impl XactBuffer {
@@ -823,8 +831,6 @@ impl XactBuffer {
             drain_chunk_resident: Arc::new(AtomicU64::new(0)),
             drain_row_resident: Arc::new(AtomicU64::new(0)),
             toast_spool_bytes: Arc::new(AtomicU64::new(0)),
-            raw_pending_rows: Arc::new(AtomicU64::new(0)),
-            raw_pending_bytes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -850,15 +856,6 @@ impl XactBuffer {
     /// with the drain (unlink at finish, wipe on error path restart)
     pub fn toast_spool_bytes(&self) -> u64 {
         self.toast_spool_bytes.load(Ordering::Relaxed)
-    }
-
-    /// Raw-decoded heaps awaiting pending-first yield; `0` outside a drain
-    pub fn raw_pending_rows(&self) -> u64 {
-        self.raw_pending_rows.load(Ordering::Relaxed)
-    }
-
-    pub fn raw_pending_bytes(&self) -> u64 {
-        self.raw_pending_bytes.load(Ordering::Relaxed)
     }
 
     /// Monotonic high-water mark of [`Self::drain_resident_bytes`]. For a
@@ -903,10 +900,10 @@ impl XactBuffer {
                 let mut chunk_count = 0u64;
                 for e in &st.in_mem {
                     match e {
-                        SpillEntry::Heap(h) => {
+                        SpillEntry::Truncate(t) => {
                             heap_count += 1;
-                            last_lsn = last_lsn.max(h.decoded.source_lsn);
-                            rels.insert((h.decoded.rfn.db_node, h.decoded.rfn.rel_node));
+                            last_lsn = last_lsn.max(t.source_lsn);
+                            rels.insert((t.descriptor.rfn.db_node, t.descriptor.rfn.rel_node));
                         }
                         SpillEntry::Chunk(c) => {
                             chunk_count += 1;
@@ -921,9 +918,12 @@ impl XactBuffer {
                         SpillEntry::Raw(r) => {
                             chunk_count += 1;
                             last_lsn = last_lsn.max(r.source_lsn);
-                            if let Some(rfn) = r.rfn() {
-                                rels.insert((rfn.db_node, rfn.rel_node));
-                            }
+                            rels.extend(r.rfn().map(|rfn| (rfn.db_node, rfn.rel_node)));
+                        }
+                        SpillEntry::Input(i) => {
+                            heap_count += u64::from(i.input.tuples);
+                            last_lsn = last_lsn.max(i.input.source_lsn);
+                            rels.insert((i.descriptor.rfn.db_node, i.descriptor.rfn.rel_node));
                         }
                     }
                 }
@@ -953,15 +953,30 @@ impl XactBuffer {
     }
 
     /// Envelope retains the decode-time descriptor through buffer/spill;
-    /// detoast and routing read it attached, never a live lookup
-    pub async fn on_heap(
+    /// routing reads it attached, never a live lookup
+    pub async fn on_truncate(&mut self, t: Truncate) -> std::result::Result<(), XactBufferError> {
+        let (xid, first_lsn) = (t.xid, t.source_lsn);
+        self.absorb(xid, first_lsn, SpillEntry::Truncate(Box::new(t)))
+            .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    /// Buffer an owned change as its record bytes
+    pub async fn on_heap(&mut self, h: DescribedHeap) -> std::result::Result<(), XactBufferError> {
+        match DescribedInput::try_from(h) {
+            Ok(input) => self.on_input(input).await,
+            Err(truncate) => self.on_truncate(truncate).await,
+        }
+    }
+
+    /// Ordinary heap record kept undecoded until commit
+    pub async fn on_input(
         &mut self,
-        described: DescribedHeap,
+        described: DescribedInput,
     ) -> std::result::Result<(), XactBufferError> {
-        let xid = described.decoded.xid;
-        let first_lsn = described.decoded.source_lsn;
-        let entry = SpillEntry::Heap(Box::new(described));
-        self.absorb(xid, first_lsn, entry).await
+        let (xid, first_lsn) = (described.input.xid, described.input.source_lsn);
+        self.absorb(xid, first_lsn, SpillEntry::Input(Box::new(described)))
+            .await
     }
 
     /// Built from `pg_toast.pg_toast_<rel>` INSERTs by the decoder sink
@@ -1174,9 +1189,9 @@ impl XactBuffer {
     ) -> std::result::Result<(), XactBufferError> {
         let sz = approximate_size(&entry);
         let raw_sz = matches!(&entry, SpillEntry::Raw(_)).then_some(sz as u64);
-        let plain = matches!(&entry, SpillEntry::Heap(h) if h.decoded.op != HeapOp::Truncate);
+        let input_rows = entry.input().map(|i| usize::from(i.input.tuples));
         let st = self.state_for(xid, first_lsn);
-        st.plain &= plain;
+        st.plain_rows = st.plain_rows.zip(input_rows).map(|(n, rows)| n + rows);
         st.in_mem.push(entry);
         st.in_mem_bytes += sz;
         self.bytes_in_memory += sz;
@@ -1190,16 +1205,14 @@ impl XactBuffer {
     }
 
     async fn maybe_evict(&mut self) -> std::result::Result<(), XactBufferError> {
-        while self.bytes_in_memory > self.config.xact_buffer_max {
-            let largest = self
+        while self.bytes_in_memory > self.config.xact_buffer_max
+            && let Some(xid) = self
                 .inflight
                 .iter()
                 .filter(|(_, s)| !s.in_mem.is_empty())
                 .max_by_key(|(_, s)| s.in_mem_bytes)
-                .map(|(xid, _)| *xid);
-            let Some(xid) = largest else {
-                break;
-            };
+                .map(|(xid, _)| *xid)
+        {
             self.evict_xact(xid).await?;
         }
         Ok(())
@@ -1243,7 +1256,7 @@ impl XactBuffer {
         // created once memory-held chunk bytes cross `toast_body_mem_max`
         top_xid: u32,
         commit_lsn: u64,
-        allowed_xids: ahash::HashSet<u32>,
+        allowed_xids: foldhash::HashSet<u32>,
     ) -> std::result::Result<MergedDrain, XactBufferError> {
         let mut gauge = self.drain_gauge(&self.drain_head_resident);
         let mut sources = Vec::with_capacity(states.len());
@@ -1278,7 +1291,6 @@ impl XactBuffer {
             sources,
             events,
             allowed_xids,
-            pending_heaps: VecDeque::new(),
             chunks: ChunkRefMap::new(),
             chunk_bytes: 0,
             collect_rows,
@@ -1288,12 +1300,6 @@ impl XactBuffer {
             gauge,
             chunk_gauge: self.drain_gauge(&self.drain_chunk_resident),
             row_gauge: self.drain_gauge(&self.drain_row_resident),
-            pending_gauge: PendingGauge {
-                rows: self.raw_pending_rows.clone(),
-                bytes: self.raw_pending_bytes.clone(),
-                held_rows: 0,
-                held_bytes: 0,
-            },
             spool: None,
             spool_dir: self.store.dir().to_path_buf(),
             spool_xid: top_xid,
@@ -1301,8 +1307,6 @@ impl XactBuffer {
             spool_gauge: self.toast_spool_bytes.clone(),
             mem_body_bytes: 0,
             body_mem_max: self.config.toast_body_mem_max,
-            index_meta_bytes: 0,
-            index_mem_max: self.config.toast_index_mem_max,
         })
     }
 
@@ -1358,7 +1362,7 @@ impl XactBuffer {
             }
         }
         self.stats.drain_lsn = self.stats.drain_lsn.max(Pos::new(commit_lsn));
-        if states.is_empty() {
+        let Some(first) = states.iter().map(|st| st.first_lsn).min() else {
             // Read-only / filter-dropped: reorder coordinator still
             // registers a seq so the contiguous watermark passes commit_lsn
             self.stats.commits_unknown_xid += 1;
@@ -1368,11 +1372,9 @@ impl XactBuffer {
                 merged: None,
                 generations: Vec::new(),
             });
-        }
+        };
         // Preserve floor while decoded slices remain undurable
-        if let Some(first) = states.iter().map(|st| st.first_lsn).min() {
-            self.pending_durable.push(first, Pos::new(commit_lsn));
-        }
+        self.pending_durable.push(first, Pos::new(commit_lsn));
         for st in &states {
             self.stats.xacts_active = self.stats.xacts_active.saturating_sub(1);
             self.bytes_in_memory = self.bytes_in_memory.saturating_sub(st.in_mem_bytes);
@@ -1388,20 +1390,17 @@ impl XactBuffer {
         // Lone in-memory xact of plain heaps fitting one slice: arrival is
         // WAL order, nothing to merge, fold, fence or slice
         if let [st] = states.as_mut_slice()
-            && st.plain
+            && st
+                .plain_rows
+                .is_some_and(|rows| rows <= self.config.drain_batch_rows)
             && st.spill.is_none()
             && st.events.is_empty()
-            && st.in_mem.len() <= self.config.drain_batch_rows
             && st.in_mem_bytes <= self.config.drain_batch_bytes
         {
+            // Each input buffers under its own xid, one of `xids`
             let heaps = std::mem::take(&mut st.in_mem)
                 .into_iter()
-                .map(|entry| {
-                    let SpillEntry::Heap(h) = entry else {
-                        unreachable!("plain state holds heaps only");
-                    };
-                    *h
-                })
+                .map(|e| DrainHeap::Input(e.into_input().expect("plain state holds inputs only")))
                 .collect();
             self.stats.committed_xacts_total += 1;
             return Ok(CommittedDrain {
@@ -1412,16 +1411,16 @@ impl XactBuffer {
             });
         }
         let allowed_xids = xids.iter().copied().collect();
-        let merged = self
-            .open_drain(
-                states,
-                collect_rows,
-                stash,
-                top_xid,
-                commit_lsn,
-                allowed_xids,
-            )
-            .await?;
+        // Boxed: merge setup would bloat every commit future
+        let merged = Box::pin(self.open_drain(
+            states,
+            collect_rows,
+            stash,
+            top_xid,
+            commit_lsn,
+            allowed_xids,
+        ))
+        .await?;
         self.stats.committed_xacts_total += 1;
         Ok(CommittedDrain {
             commit_ts,
@@ -1582,43 +1581,10 @@ impl Drop for ResidentGauge {
     }
 }
 
-/// Pending-queue share of the raw fanout gauges; drop releases whatever
-/// an abandoned drain still held
-struct PendingGauge {
-    rows: Arc<AtomicU64>,
-    bytes: Arc<AtomicU64>,
-    held_rows: u64,
-    held_bytes: u64,
-}
-
-impl PendingGauge {
-    fn add(&mut self, bytes: usize) {
-        self.held_rows += 1;
-        self.held_bytes += bytes as u64;
-        self.rows.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    fn sub(&mut self, bytes: usize) {
-        let bytes = (bytes as u64).min(self.held_bytes);
-        self.held_rows = self.held_rows.saturating_sub(1);
-        self.held_bytes -= bytes;
-        self.rows.fetch_sub(1, Ordering::Relaxed);
-        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
-    }
-}
-
-impl Drop for PendingGauge {
-    fn drop(&mut self) {
-        self.rows.fetch_sub(self.held_rows, Ordering::Relaxed);
-        self.bytes.fetch_sub(self.held_bytes, Ordering::Relaxed);
-    }
-}
-
 /// Lazy merge source for one xid: spill-reader head (older in WAL order)
 /// chained with the in-mem tail, one decoded entry resident. `pop` refills
 /// from the reader until EOF, then drains `in_mem`. The EOF reader parks as
-/// `Spent` so the file unlinks only at [`MergedDrain::finish`],
+/// `spent` so the file unlinks only at [`MergedDrain::finish`],
 /// post-dispatch.
 struct MergeSource {
     head: Option<SpillEntry>,
@@ -1628,8 +1594,7 @@ struct MergeSource {
 
 enum SpillSide {
     Unspilled,
-    Reading(SpillReader),
-    Spent(SpillReader),
+    Spilled { reader: SpillReader, spent: bool },
 }
 
 impl MergeSource {
@@ -1659,7 +1624,10 @@ impl MergeSource {
         gauge.add(reader.buffered_bytes());
         let mut src = Self {
             head: None,
-            spill: SpillSide::Reading(reader),
+            spill: SpillSide::Spilled {
+                reader,
+                spent: false,
+            },
             in_mem: in_mem.into(),
         };
         src.head = src.next_entry(gauge).await?;
@@ -1670,15 +1638,14 @@ impl MergeSource {
         &mut self,
         gauge: &mut ResidentGauge,
     ) -> std::result::Result<Option<SpillEntry>, SpillError> {
-        if let SpillSide::Reading(r) = &mut self.spill {
-            if let Some(entry) = r.next().await? {
+        if let SpillSide::Spilled { reader, spent } = &mut self.spill
+            && !*spent
+        {
+            if let Some(entry) = reader.next().await? {
                 gauge.add(approximate_size(&entry));
                 return Ok(Some(entry));
             }
-            if let SpillSide::Reading(r) = std::mem::replace(&mut self.spill, SpillSide::Unspilled)
-            {
-                self.spill = SpillSide::Spent(r);
-            }
+            *spent = true;
         }
         // Already counted at `open`; moving to head keeps it resident
         Ok(self.in_mem.pop_front())
@@ -1688,21 +1655,21 @@ impl MergeSource {
         self.head.as_ref().map(entry_lsn)
     }
 
+    /// Caller peeked a head through [`Self::head_lsn`]
     async fn pop(
         &mut self,
         gauge: &mut ResidentGauge,
-    ) -> std::result::Result<Option<SpillEntry>, SpillError> {
-        let Some(entry) = self.head.take() else {
-            return Ok(None);
-        };
+    ) -> std::result::Result<SpillEntry, SpillError> {
+        let entry = self.head.take().expect("caller peeked head");
         gauge.sub(approximate_size(&entry));
         self.head = self.next_entry(gauge).await?;
-        Ok(Some(entry))
+        Ok(entry)
     }
 }
 
 enum MergeItem {
-    Heap(Box<DescribedHeap>),
+    Truncate(Box<Truncate>),
+    Input(Box<DescribedInput>),
     /// Boxed: a config row carries every per-relation setting, so the variant
     /// dwarfs the heap pointer the merge yields per row
     Event(Box<DrainEntry>),
@@ -1733,12 +1700,6 @@ enum MergeItem {
 struct MergedDrain {
     sources: Vec<MergeSource>,
     events: Vec<VecDeque<(u64, DrainEntry)>>,
-    /// Heaps decoded from one raw record (MULTI_INSERT fans one record out
-    /// to N tuples), yielded in tuple order before the merge advances past
-    /// the record's LSN. Event-first tie break is preserved: every event at
-    /// `lsn <= L` drained before the raw at `L` was popped. Queued bytes
-    /// charge `gauge`, released as each heap yields
-    pending_heaps: VecDeque<Box<DescribedHeap>>,
     /// Live (unsealed) generation
     chunks: ChunkRefMap,
     chunk_bytes: usize,
@@ -1751,7 +1712,7 @@ struct MergedDrain {
     /// Owning xact + subxacts: every yielded heap's writer xid must be a
     /// member (spec validation "decoded xid matches owning xact/subxact");
     /// a stranger means spill corruption or buffer-key drift, fail closed
-    allowed_xids: ahash::HashSet<u32>,
+    allowed_xids: foldhash::HashSet<u32>,
     /// Merge heads + in-mem tail
     gauge: ResidentGauge,
     /// Unsealed chunk map (memory bodies + ref metadata, never file
@@ -1759,9 +1720,6 @@ struct MergedDrain {
     chunk_gauge: ResidentGauge,
     /// Collected mirror rows; shares split off with each taken batch
     row_gauge: ResidentGauge,
-    /// Pending-queue view for the `raw_pending_*` gauges; queued bytes
-    /// still charge `gauge` for resident accounting
-    pending_gauge: PendingGauge,
     /// Lazily created at threshold crossing; None while memory-resident
     spool: Option<BodySpoolWriter>,
     spool_dir: PathBuf,
@@ -1773,23 +1731,11 @@ struct MergedDrain {
     /// Cumulative memory-held body bytes, monotone (spooling never reverts)
     mem_body_bytes: usize,
     body_mem_max: usize,
-    /// Cumulative ref metadata, checked against `index_mem_max`
-    index_meta_bytes: usize,
-    index_mem_max: usize,
 }
 
 impl MergedDrain {
     async fn next(&mut self) -> std::result::Result<Option<MergeItem>, XactBufferError> {
         loop {
-            // Pending head first: a raw record's fanned-out tuples all yield
-            // before any source or event past its LSN is considered
-            if let Some(h) = self.pending_heaps.pop_front() {
-                let sz = h.approx_bytes();
-                self.gauge.sub(sz);
-                self.pending_gauge.sub(sz);
-                self.check_owned(h.decoded.xid)?;
-                return Ok(Some(MergeItem::Heap(h)));
-            }
             enum Pick {
                 Data(usize),
                 Event(usize),
@@ -1818,18 +1764,24 @@ impl MergedDrain {
                     return Ok(Some(MergeItem::Event(Box::new(ev))));
                 }
                 Pick::Data(i) => {
-                    let entry = self.sources[i]
-                        .pop(&mut self.gauge)
-                        .await?
-                        .expect("just peeked head");
+                    let entry = self.sources[i].pop(&mut self.gauge).await?;
                     match entry {
-                        SpillEntry::Heap(h) => {
-                            self.check_owned(h.decoded.xid)?;
-                            return Ok(Some(MergeItem::Heap(h)));
+                        SpillEntry::Truncate(t) => {
+                            self.check_owned(t.xid)?;
+                            return Ok(Some(MergeItem::Truncate(t)));
                         }
                         SpillEntry::Chunk(c) => self.fold_chunk(*c)?,
-                        SpillEntry::ToastDelete(d) => self.fold_delete(*d)?,
-                        SpillEntry::Raw(raw) => self.fold_raw(&raw)?,
+                        SpillEntry::ToastDelete(d) => self.fold_delete(*d),
+                        SpillEntry::Raw(raw) => {
+                            if let Some(i) = self.fold_raw(&raw)? {
+                                self.check_owned(i.input.xid)?;
+                                return Ok(Some(MergeItem::Input(i)));
+                            }
+                        }
+                        SpillEntry::Input(i) => {
+                            self.check_owned(i.input.xid)?;
+                            return Ok(Some(MergeItem::Input(i)));
+                        }
                     }
                 }
             }
@@ -1844,19 +1796,6 @@ impl MergedDrain {
             xid,
             top: self.spool_xid,
         })
-    }
-
-    /// Cap resident ref metadata before allocating more; typed
-    /// non-retryable error fails the drain loud, replay-safe
-    fn reserve_meta(&mut self, n: usize) -> std::result::Result<(), XactBufferError> {
-        if self.index_meta_bytes + n > self.index_mem_max {
-            return Err(XactBufferError::ToastIndexOverflow {
-                bytes: self.index_meta_bytes + n,
-                max: self.index_mem_max,
-            });
-        }
-        self.index_meta_bytes += n;
-        Ok(())
     }
 
     /// Body kept memory-resident below `body_mem_max` cumulative bytes,
@@ -1883,7 +1822,6 @@ impl MergedDrain {
     fn fold_chunk(&mut self, c: ToastChunk) -> std::result::Result<(), XactBufferError> {
         // InvalidOffsetNumber cannot key mirror rows
         let collect_row = self.collect_rows && c.offnum != 0;
-        self.reserve_meta(CHUNK_REF_META * (1 + usize::from(collect_row)))?;
         let body = self.fold_body(&c.chunk_data)?;
         // File bodies live on disk, outside resident shares (M7)
         let mem_len = match &body {
@@ -1897,68 +1835,60 @@ impl MergedDrain {
             self.row_gauge.add(CHUNK_REF_META);
             self.rows.push(ToastRowRef::with_body(&c, body.clone()));
         }
-        self.chunk_bytes += mem_len + CHUNK_REF_META;
-        self.chunk_gauge.add(mem_len + CHUNK_REF_META);
-        match self.chunks.entry((c.toast_relid, c.value_id)) {
-            Entry::Occupied(mut o) => {
-                o.get_mut().push(c.chunk_seq, body);
-            }
+        let added = match self.chunks.entry((c.toast_relid, c.value_id)) {
+            Entry::Occupied(mut o) => o.get_mut().push(c.chunk_seq, body),
             Entry::Vacant(v) => {
                 v.insert(ValueRef::new(c.chunk_seq, body));
+                true
             }
-        }
+        };
+        // A run extension grows no entry
+        let meta = if added { CHUNK_REF_META } else { 0 };
+        self.chunk_bytes += mem_len + meta;
+        self.chunk_gauge.add(mem_len + meta);
         Ok(())
     }
 
-    fn fold_delete(&mut self, d: ToastDelete) -> std::result::Result<(), XactBufferError> {
+    fn fold_delete(&mut self, d: ToastDelete) {
         if !self.collect_rows {
-            return Ok(());
+            return;
         }
-        self.reserve_meta(CHUNK_REF_META)?;
         self.row_bytes += CHUNK_REF_META;
         self.row_gauge.add(CHUNK_REF_META);
         self.rows.push(ToastRowRef::tombstone(&d));
-        Ok(())
     }
 
     /// Decode a stashed record against its commit-time verdict: toast heaps
     /// fold chunks/tombstones into the same maps as live-path entries (so
     /// same-xact referrers detoast and mirror rows flow), ordinary heaps
-    /// fan out rows through the pending queue, unresolvable filenodes
-    /// (end-state-neutral verdicts only) count and drop
-    fn fold_raw(&mut self, raw: &RawRecord) -> std::result::Result<(), XactBufferError> {
-        let Some(rfn) = raw.rfn() else {
-            return Ok(());
-        };
+    /// yield one input, unresolvable filenodes (end-state-neutral verdicts
+    /// only) count and drop
+    fn fold_raw(
+        &mut self,
+        raw: &RawRecord,
+    ) -> std::result::Result<Option<Box<DescribedInput>>, XactBufferError> {
         let bump = |c: &dyn Fn(&EmitterStats) -> &AtomicU64| {
             if let Some(s) = &self.stash.stats {
                 c(s).fetch_add(1, Ordering::Relaxed);
             }
         };
-        let rel = match self.stash.outcomes.get(&rfn) {
-            Some(StashOutcome::Toast(rel)) => rel.clone(),
-            Some(StashOutcome::Ordinary {
-                rel,
-                valid_from,
-                fence,
-                pending,
-            }) => {
-                // Shape this record was written under: the xact's own
-                // timeline where it covers the position, the commit-time
-                // resolution otherwise (records before the xact's first
-                // command boundary were written under the pre-xact shape,
-                // which bias-early capture already lands there). PostgreSQL
-                // make_new_heap creates transient pg_temp_<oid>; rewrite swaps
-                // its filenode into owner resolved at commit
-                let (rel, valid_from) = pending
-                    .iter()
-                    .rev()
-                    .find(|s| s.valid_from <= raw.source_lsn && s.desc.oid == rel.oid)
-                    .map_or((rel.clone(), *valid_from), |s| {
-                        (s.desc.clone(), s.valid_from)
-                    });
-                let fence = fence.clone();
-                return self.fold_raw_ordinary(raw, rel, valid_from, &fence);
+        let outcome = raw
+            .rfn()
+            .and_then(|rfn| Some((rfn.rel_node, self.stash.outcomes.get(&rfn)?)));
+        let rel = match outcome {
+            Some((_, StashOutcome::Toast(rel))) => rel.clone(),
+            Some((rel_node, StashOutcome::Ordinary(history))) => {
+                let lsn = raw.source_lsn;
+                let (rel, valid_from) = history.at(lsn).map_err(|miss| match miss {
+                    LookupMiss::Ambiguous(a) => XactBufferError::StashAmbiguous {
+                        rel_node,
+                        lsn,
+                        from_lsn: a.from_lsn,
+                        through_lsn: a.through_lsn,
+                    },
+                    _ => XactBufferError::StashUncovered { rel_node, lsn },
+                })?;
+                return self.fold_raw_ordinary(raw, rel, valid_from);
             }
             // No outcome = the filenode resolved Dropped / Retired /
             // NotCovered: rotated or dropped by this commit or a later
@@ -1967,7 +1897,7 @@ impl MergedDrain {
             // makes this discard sound
             None => {
                 bump(&|s| &s.toast_stash_discarded);
-                return Ok(());
+                return Ok(None);
             }
         };
         bump(&|s| &s.toast_stash_decoded);
@@ -1980,33 +1910,27 @@ impl MergedDrain {
         for op in ops {
             match op {
                 StashedToastOp::Chunk(c) => self.fold_chunk(c)?,
-                StashedToastOp::Delete(d) => self.fold_delete(d)?,
+                StashedToastOp::Delete(d) => self.fold_delete(d),
             }
         }
-        Ok(())
+        Ok(None)
     }
 
-    /// Decode one ordinary raw record to zero or more heaps in tuple order,
-    /// queued for pending-first yield so a MULTI_INSERT's whole fanout
-    /// precedes anything past the record's LSN. Rebuilt header carries the
-    /// writer xid, so decoded heaps keep the source `_xid`.
+    /// Validate one ordinary raw record into an input under its resolved
+    /// descriptor, `None` when it yields no rows. Rebuilt header carries the
+    /// writer xid, so rows keep the source `_xid`.
     ///
-    /// Operation policy: admit only shapes whose logical content is provably
-    /// whole in the record, skip page maintenance, fail closed on anything
-    /// else — silent skip here is the row-loss class raw decode exists to
-    /// kill. `fence` is the filenode's overlapping ambiguity intervals; a
-    /// record inside one has no proven reader and fails closed before decode
+    /// Decode records with complete row data and skip page maintenance.
+    /// Stop on any other operation to avoid losing rows.
     fn fold_raw_ordinary(
         &mut self,
         raw: &RawRecord,
         rel: Arc<RelDescriptor>,
         valid_from: u64,
-        fence: &[Arc<Ambiguity>],
-    ) -> std::result::Result<(), XactBufferError> {
+    ) -> std::result::Result<Option<Box<DescribedInput>>, XactBufferError> {
         use crate::decode::heap_decoder::{
-            XLH_INSERT_CONTAINS_NEW_TUPLE, XLOG_HEAP_CONFIRM, XLOG_HEAP_DELETE,
-            XLOG_HEAP_HOT_UPDATE, XLOG_HEAP_INSERT, XLOG_HEAP_LOCK, XLOG_HEAP_OPMASK,
-            XLOG_HEAP_UPDATE, XLOG_HEAP2_MULTI_INSERT,
+            XLOG_HEAP_CONFIRM, XLOG_HEAP_DELETE, XLOG_HEAP_HOT_UPDATE, XLOG_HEAP_INSERT,
+            XLOG_HEAP_LOCK, XLOG_HEAP_OPMASK, XLOG_HEAP_UPDATE, XLOG_HEAP2_MULTI_INSERT,
         };
         let fail = |reason: FailClosedReason| XactBufferError::OrdinaryFailClosed {
             relid: rel.oid,
@@ -2015,17 +1939,6 @@ impl MergedDrain {
             info: raw.info,
             reason,
         };
-        if let Some(a) = fence
-            .iter()
-            .find(|a| a.from_lsn <= raw.source_lsn && raw.source_lsn < a.through_lsn)
-        {
-            return Err(XactBufferError::StashAmbiguous {
-                rel_node: rel.rfn.rel_node,
-                lsn: raw.source_lsn,
-                from_lsn: a.from_lsn,
-                through_lsn: a.through_lsn,
-            });
-        }
         let rec = raw.to_xlog_record();
         // FPI consumed the registered tuple data; wal_level=logical retains
         // it (REGBUF_KEEP_DATA), so this means a non-logical writer
@@ -2043,7 +1956,7 @@ impl MergedDrain {
                 XLOG_HEAP_INSERT | XLOG_HEAP_UPDATE | XLOG_HEAP_HOT_UPDATE | XLOG_HEAP_DELETE => {}
                 // LOCK changes no row; CONFIRM finalizes a speculative
                 // insert whose tuple decoded from its own record
-                XLOG_HEAP_LOCK | XLOG_HEAP_CONFIRM => return Ok(()),
+                XLOG_HEAP_LOCK | XLOG_HEAP_CONFIRM => return Ok(None),
                 // TRUNCATE intercepts at the sink, INPLACE never targets
                 // ordinary heaps: reaching either breaks the verdict
                 _ => return Err(fail(FailClosedReason::UnsupportedOperation)),
@@ -2052,47 +1965,38 @@ impl MergedDrain {
             if op != XLOG_HEAP2_MULTI_INSERT {
                 // PRUNE/VACUUM/FREEZE/VISIBLE/LOCK_UPDATED/NEW_CID/REWRITE:
                 // page maintenance, no logical row change
-                return Ok(());
+                return Ok(None);
             }
-            // Absent flag means a sub-logical wal_level wrote the record and
-            // an FPI may have consumed its tuple data
-            if image_only
-                || rec
-                    .main_data
-                    .first()
-                    .is_some_and(|f| f & XLH_INSERT_CONTAINS_NEW_TUPLE == 0)
-            {
+            if image_only {
                 return Err(fail(FailClosedReason::ImageOnly));
             }
         } else {
             // Sink stashes heap/heap2 only; anything else broke that invariant
             return Err(fail(FailClosedReason::UnsupportedOperation));
         }
-        let decoded_set = decode_heap_record(&rec, raw.source_lsn, &rel)
-            .map_err(|e| fail(FailClosedReason::Malformed(e.to_string())))?;
+        // Only a MULTI_INSERT lacking XLH_INSERT_CONTAINS_NEW_TUPLE has no
+        // shape: a sub-logical wal_level wrote it, and an FPI may have
+        // consumed its tuple data
+        let Some(shape) =
+            record_shape(&rec).map_err(|e| fail(FailClosedReason::Malformed(e.to_string())))?
+        else {
+            return Err(fail(FailClosedReason::ImageOnly));
+        };
         if let Some(s) = &self.stash.stats {
             s.raw_decode_ordinary_ops.bump(raw.rm, raw.info);
             s.raw_decode_rows_ops
-                .add(raw.rm, raw.info, decoded_set.len() as u64);
+                .add(raw.rm, raw.info, u64::from(shape.tuples));
         }
-        for decoded in decoded_set {
-            // New-tuple prefix/suffix elision references a same-page
-            // predecessor image this path cannot reconstruct. Replident-shaped
-            // old keys keep live-path semantics
-            if decoded.new.as_ref().is_some_and(|t| t.partial) {
-                return Err(fail(FailClosedReason::PartialUpdate));
-            }
-            let heap = DescribedHeap {
-                decoded,
-                descriptor: rel.clone(),
-                descriptor_valid_from: valid_from,
-            };
-            let sz = heap.approx_bytes();
-            self.gauge.add(sz);
-            self.pending_gauge.add(sz);
-            self.pending_heaps.push_back(Box::new(heap));
+        // New-tuple prefix/suffix elision references a same-page predecessor
+        // image this path cannot reconstruct
+        if shape.partial {
+            return Err(fail(FailClosedReason::PartialUpdate));
         }
-        Ok(())
+        Ok(Some(Box::new(DescribedInput {
+            input: HeapInput::from_parsed(&rec, raw.source_lsn, shape.tuples),
+            descriptor: rel,
+            descriptor_valid_from: valid_from,
+        })))
     }
 
     /// Make appended bodies readable through the spool handle; no-op
@@ -2131,7 +2035,7 @@ impl MergedDrain {
         ToastRowBatch {
             rows: std::mem::take(&mut self.rows),
             spool: self.spool_handle(),
-            resident: Some(resident),
+            _resident: Some(resident),
         }
     }
 
@@ -2150,8 +2054,8 @@ impl MergedDrain {
             s.unlink()?;
         }
         for s in self.sources {
-            if let SpillSide::Reading(r) | SpillSide::Spent(r) = s.spill {
-                r.unlink().await?;
+            if let SpillSide::Spilled { reader, .. } = s.spill {
+                reader.unlink().await?;
             }
         }
         Ok(())
@@ -2202,18 +2106,12 @@ impl std::ops::Deref for ChunkGeneration {
 pub struct ToastRowBatch {
     rows: Vec<ToastRowRef>,
     spool: Option<Arc<BodySpoolFile>>,
-    resident: Option<ResidentGauge>,
+    _resident: Option<ResidentGauge>,
 }
 
 impl ToastRowBatch {
     pub fn spool(&self) -> Option<&BodySpoolFile> {
         self.spool.as_deref()
-    }
-
-    /// Gauged resident bytes (ref metadata; bodies count under the
-    /// owning generation)
-    pub fn resident_bytes(&self) -> usize {
-        self.resident.as_ref().map_or(0, |g| g.held as usize)
     }
 }
 
@@ -2237,7 +2135,7 @@ pub struct OrderedEvent {
 /// slice a barrier the reorder coordinator serializes against ClickHouse.
 pub struct DrainedBatch {
     /// `source_lsn` ASC within the slice; later slices strictly follow.
-    pub heaps: Vec<DescribedHeap>,
+    pub heaps: Vec<DrainHeap>,
     pub ordered_events: Vec<OrderedEvent>,
     /// Chunk generations sealed so far, oldest first. A chunk's WAL position
     /// precedes its referrer, so every heap's value lives in exactly one
@@ -2255,6 +2153,19 @@ pub struct DrainedBatch {
     pub is_final: bool,
 }
 
+impl DrainedBatch {
+    #[cfg(any(test, feature = "test-support"))]
+    /// Owned cells of every row change, inputs decoded through the cell
+    /// adapter
+    pub fn cells(&self) -> std::result::Result<Vec<DescribedHeap>, XactBufferError> {
+        let mut out = Vec::with_capacity(self.heaps.len());
+        for h in &self.heaps {
+            out.extend(h.clone().into_cells()?);
+        }
+        Ok(out)
+    }
+}
+
 /// One step of a [`DrainedBatch`] apply plan (see [`DrainedBatch::into_walk`]).
 pub enum WalkStep {
     /// Seal store rows: put `new_rows[cursor..upto]` before the next step
@@ -2265,10 +2176,10 @@ pub enum WalkStep {
     Event(DrainEntry),
     /// Follows the `Rows` step sealing `new_rows[..upto]`
     Truncate {
-        heap: DescribedHeap,
+        truncate: Box<Truncate>,
         upto: usize,
     },
-    Heap(DescribedHeap),
+    Heap(Box<DescribedInput>),
 }
 
 /// [`DrainedBatch`] decomposed into its apply plan plus the payload fields
@@ -2304,14 +2215,15 @@ impl DrainedBatch {
                 steps.push(WalkStep::Rows { upto: e.row_idx });
                 steps.push(WalkStep::Event(e.event));
             }
-            if matches!(heap.decoded.op, HeapOp::Truncate) {
-                let upto = trunc
-                    .next()
-                    .expect("truncate_rows cursor per Truncate heap");
-                steps.push(WalkStep::Rows { upto });
-                steps.push(WalkStep::Truncate { heap, upto });
-            } else {
-                steps.push(WalkStep::Heap(heap));
+            match heap {
+                DrainHeap::Truncate(truncate) => {
+                    let upto = trunc
+                        .next()
+                        .expect("truncate_rows cursor per Truncate heap");
+                    steps.push(WalkStep::Rows { upto });
+                    steps.push(WalkStep::Truncate { truncate, upto });
+                }
+                DrainHeap::Input(input) => steps.push(WalkStep::Heap(input)),
             }
         }
         for e in events {
@@ -2340,11 +2252,75 @@ pub struct CommittedDrain {
     generations: Vec<Arc<ChunkGeneration>>,
 }
 
+/// Next slice of a merged drain, see [`CommittedDrain::next_batch_admitting`]
+async fn next_merged<E: From<XactBufferError>>(
+    m: &mut MergedDrain,
+    generations: &mut Vec<Arc<ChunkGeneration>>,
+    max_rows: usize,
+    max_bytes: usize,
+    admit: impl AsyncFnOnce(usize) -> std::result::Result<Option<crate::budget::MemoryPermit>, E>,
+) -> std::result::Result<Option<DrainedBatch>, E> {
+    let mut heaps: Vec<DrainHeap> = Vec::new();
+    let mut ordered_events: Vec<OrderedEvent> = Vec::new();
+    let mut truncate_rows: Vec<usize> = Vec::new();
+    let mut bytes = 0usize;
+    while heaps.len() < max_rows.max(1) && bytes < max_bytes.max(1) {
+        match m.next().await? {
+            None => break,
+            Some(MergeItem::Event(event)) => ordered_events.push(OrderedEvent {
+                heap_idx: heaps.len(),
+                row_idx: m.rows.len(),
+                event: *event,
+            }),
+            Some(MergeItem::Truncate(t)) => {
+                truncate_rows.push(m.rows.len());
+                heaps.push(DrainHeap::Truncate(t));
+            }
+            Some(MergeItem::Input(i)) => {
+                bytes += i.approx_bytes();
+                heaps.push(DrainHeap::Input(i));
+            }
+        }
+    }
+    let is_final = m.is_exhausted();
+    let mut sealed = m.take_chunks()?;
+    let sealed_empty = sealed.map.is_empty();
+    let new_rows = m.take_rows();
+    if !sealed_empty {
+        let bytes = sealed.resident_bytes();
+        // Waiting could need units this drain's earlier generations hold
+        let held = generations.iter().find_map(|g| g._permit.as_ref());
+        sealed._permit = if let Some(held) = held {
+            Some(held.admit_beside(bytes))
+        } else {
+            admit(bytes).await?
+        };
+        generations.push(Arc::new(sealed));
+    }
+    if heaps.is_empty() && ordered_events.is_empty() && sealed_empty && new_rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(DrainedBatch {
+        heaps,
+        ordered_events,
+        // Final slice hands over the drain's generations, so execution never
+        // waits on units they hold
+        chunks: if is_final {
+            std::mem::take(generations)
+        } else {
+            generations.clone()
+        },
+        new_rows,
+        truncate_rows,
+        is_final,
+    }))
+}
+
 enum Drained {
     /// Boxed so the commit path moves a pointer, not the merge state
     Merged(Box<MergedDrain>),
     /// WAL-ordered heaps needing no merge, within one slice's budget
-    Heaps(Vec<DescribedHeap>),
+    Heaps(Vec<DrainHeap>),
 }
 
 impl CommittedDrain {
@@ -2369,7 +2345,8 @@ impl CommittedDrain {
         .await
     }
 
-    /// [`Self::next_batch`] with caller admitting a sealed chunk generation.
+    /// [`Self::next_batch`] with caller admitting sealed chunk generations
+    /// until one holds a permit; later ones admit beside it without waiting.
     /// Caller holding admission permits must release them before waiting,
     /// else a request its own permits block never returns
     pub async fn next_batch_admitting<E: From<XactBufferError>>(
@@ -2393,46 +2370,15 @@ impl CommittedDrain {
                 }));
             }
         };
-        let mut heaps: Vec<DescribedHeap> = Vec::new();
-        let mut ordered_events: Vec<OrderedEvent> = Vec::new();
-        let mut truncate_rows: Vec<usize> = Vec::new();
-        let mut bytes = 0usize;
-        while heaps.len() < max_rows.max(1) && bytes < max_bytes.max(1) {
-            match m.next().await? {
-                None => break,
-                Some(MergeItem::Event(event)) => ordered_events.push(OrderedEvent {
-                    heap_idx: heaps.len(),
-                    row_idx: m.rows.len(),
-                    event: *event,
-                }),
-                Some(MergeItem::Heap(h)) => {
-                    if h.decoded.op == HeapOp::Truncate {
-                        truncate_rows.push(m.rows.len());
-                    }
-                    bytes += h.approx_bytes();
-                    heaps.push(*h);
-                }
-            }
-        }
-        let is_final = m.is_exhausted();
-        let mut sealed = m.take_chunks()?;
-        let sealed_empty = sealed.map.is_empty();
-        let new_rows = m.take_rows();
-        if !sealed_empty {
-            sealed._permit = admit(sealed.resident_bytes()).await?;
-            self.generations.push(Arc::new(sealed));
-        }
-        if heaps.is_empty() && ordered_events.is_empty() && sealed_empty && new_rows.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(DrainedBatch {
-            heaps,
-            ordered_events,
-            chunks: self.generations.clone(),
-            new_rows,
-            truncate_rows,
-            is_final,
-        }))
+        // Boxed: merge state would bloat every commit future
+        Box::pin(next_merged(
+            m,
+            &mut self.generations,
+            max_rows,
+            max_bytes,
+            admit,
+        ))
+        .await
     }
 
     /// Unlink spill files; call after the final slice dispatches. On an
@@ -2458,13 +2404,53 @@ impl CommittedDrain {
     }
 }
 
-/// Returns the leaf permit shrunk to the decoded bytes retained in the
-/// heap's tuples; the caller rides it with the routed row to insert ack
-/// so decoded values (and their encoder slab copy) stay covered past
-/// this call. `None` without budget or external values.
-/// Pub for the planner, gap replay, and tests.
+/// External value of one tuple image attribute
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ToastSite {
+    /// Caller's image index
+    pub image: usize,
+    /// Attribute index, attnum - 1
+    pub idx: usize,
+    pub p: ToastPointer,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// Resolve owned cells' external values in place, see [`detoast_sites`]
 pub async fn detoast_heap(
     heap: &mut DescribedHeap,
+    spool: Option<&BodySpoolFile>,
+    chunk_maps: &[&ChunkRefMap],
+    resolver: &ToastResolver,
+) -> std::result::Result<Option<crate::budget::MemoryPermit>, XactBufferError> {
+    let mut images = [heap.decoded.new.as_mut(), heap.decoded.old.as_mut()];
+    let mut sites = Vec::new();
+    for (image, t) in images.iter().enumerate() {
+        for (idx, c) in t.iter().flat_map(|t| t.columns.iter().enumerate()) {
+            if let Some(Datum::External(p)) = *c {
+                sites.push(ToastSite { image, idx, p });
+            }
+        }
+    }
+    let (lsn, db) = (heap.decoded.source_lsn, heap.decoded.rfn.db_node);
+    let (values, permit) = detoast_sites(&sites, db, lsn, spool, chunk_maps, resolver).await?;
+    for (site, value) in sites.iter().zip(values) {
+        let t = images[site.image]
+            .as_mut()
+            .expect("site of a present image");
+        t.columns[site.idx] = Some(value);
+    }
+    Ok(permit)
+}
+
+/// Resolve every site of one heap change's images, values aligned with
+/// `sites`. Returns the leaf permit shrunk to the decoded bytes retained;
+/// the caller rides it with the routed row to insert ack so decoded values
+/// (and their encoder slab copy) stay covered past this call. `None`
+/// without budget or external values
+pub async fn detoast_sites(
+    sites: &[ToastSite],
+    db: u32,
+    lsn: u64,
     // Xact body spool backing `File` refs; None while memory-resident
     spool: Option<&BodySpoolFile>,
     // Ref-map generations, oldest first; a value lives in exactly one
@@ -2472,25 +2458,21 @@ pub async fn detoast_heap(
     // parallel path)
     chunk_maps: &[&ChunkRefMap],
     resolver: &ToastResolver,
-) -> std::result::Result<Option<crate::budget::MemoryPermit>, XactBufferError> {
-    // Attached at decode: same descriptor interpretation from decode to
-    // detoast regardless of captures landing in between
-    let rel = heap.descriptor.clone();
-    let db = heap.decoded.rfn.db_node;
+) -> std::result::Result<(Vec<Datum>, Option<crate::budget::MemoryPermit>), XactBufferError> {
     // Transfer speculative values before admitting foreground resolution
-    let lsn = heap.decoded.source_lsn;
     let mut ahead = None;
-    for t in [heap.decoded.new.as_mut(), heap.decoded.old.as_mut()]
-        .into_iter()
-        .flatten()
-    {
-        resolver.fill_ahead(db, t, &rel, lsn, &mut ahead).await;
+    let mut values: Vec<Option<Datum>> = Vec::with_capacity(sites.len());
+    for site in sites {
+        values.push(resolver.take_ahead(db, &site.p, lsn, &mut ahead).await);
     }
-    let mut pointers: Vec<ToastPointer> = Vec::new();
-    collect_toast_pointers(heap.decoded.new.as_ref(), &mut pointers);
-    collect_toast_pointers(heap.decoded.old.as_ref(), &mut pointers);
+    let mut pointers: Vec<ToastPointer> = sites
+        .iter()
+        .zip(&values)
+        .filter(|(_, v)| v.is_none())
+        .map(|(site, _)| site.p)
+        .collect();
     if pointers.is_empty() {
-        return Ok(ahead);
+        return Ok((values.into_iter().flatten().collect(), ahead));
     }
     let leaf_need = check_value_caps(
         pointers.iter().copied(),
@@ -2503,59 +2485,44 @@ pub async fn detoast_heap(
     // resolution peak (every retained decoded value + the largest
     // single-value transient), shrunk to retained bytes before return
     let mut leaf = crate::budget::acquire_opt(resolver.budget(), leaf_need).await;
-    let mut uses: HashMap<(u32, u32), u32> = HashMap::with_capacity(pointers.len());
-    for p in &pointers {
-        *uses.entry((p.va_toastrelid, p.va_valueid)).or_default() += 1;
-    }
     let cache = prefetch_store_values(&pointers, chunk_maps, resolver, db, lsn).await?;
     let mut res = ValueResolution {
         spool,
         xact_maps: chunk_maps,
         resolver,
-        uses,
         cache,
         retained: 0,
     };
-    if let Some(t) = heap.decoded.new.as_mut() {
-        res.resolve_tuple(t, &rel)?;
-    }
-    if let Some(t) = heap.decoded.old.as_mut() {
-        res.resolve_tuple(t, &rel)?;
-    }
+    let values = sites
+        .iter()
+        .zip(values)
+        .map(|(site, v)| match v {
+            Some(v) => Ok(v),
+            None => res.resolve(&site.p),
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     if let Some(p) = leaf.as_mut() {
         p.shrink(res.retained as u64);
     }
     if let Some(ahead) = ahead {
         crate::budget::absorb_into(&mut leaf, ahead);
     }
-    Ok(leaf)
+    Ok((values, leaf))
 }
 
-/// Whether [`detoast_heap`] resolves anything, ie whether it reads the
-/// chunk store. Lets callers owing the read a flush skip it for
-/// inline-only heaps
-pub fn heap_reads_toast(heap: &DescribedHeap) -> bool {
-    [heap.decoded.new.as_ref(), heap.decoded.old.as_ref()]
-        .into_iter()
-        .flatten()
-        .flat_map(|t| t.columns.iter())
-        .any(|c| matches!(c, Some(ColumnValue::ExternalToast(_))))
-}
-
-/// Append every on-disk toast pointer; carries `va_extinfo`/`va_rawsize`
-/// so store fetch can cap allocation
-fn collect_toast_pointers(
-    t: Option<&crate::decode::heap_decoder::DecodedTuple>,
-    out: &mut Vec<ToastPointer>,
-) {
-    let Some(t) = t else {
-        return;
-    };
-    for c in &t.columns {
-        if let Some(ColumnValue::ExternalToast(p)) = c {
-            out.push(*p);
+/// External datums of tuple images, image index by position in `images`
+pub fn external_sites<'v, 'a: 'v>(
+    images: impl IntoIterator<Item = Option<&'v TupleView<'a>>>,
+) -> Vec<ToastSite> {
+    let mut sites = Vec::new();
+    for (image, t) in images.into_iter().enumerate() {
+        for (idx, d) in t.iter().flat_map(|t| t.datums.iter().enumerate()) {
+            if let DatumRef::External(p) = *d {
+                sites.push(ToastSite { image, idx, p });
+            }
         }
     }
+    sites
 }
 
 /// Fetch every pointer the xact's chunk maps can't cover in one round
@@ -2576,7 +2543,7 @@ async fn prefetch_store_values(
     if resolver.fill_on_miss() {
         return Ok(cache);
     }
-    let mut wanted: HashMap<u32, HashMap<u32, ToastPointer>> = HashMap::new();
+    let mut wanted: HashMap<u32, HashMap<u32, (ToastPointer, u32)>> = HashMap::new();
     for p in pointers {
         let key = (p.va_toastrelid, p.va_valueid);
         if let Some(v) = chunk_maps.iter().find_map(|m| m.get(&key)) {
@@ -2591,28 +2558,37 @@ async fn prefetch_store_values(
                 "toast value's leading chunks precede the stream start; resolving it from the store",
             );
         }
-        wanted
+        let (pointer, uses) = wanted
             .entry(p.va_toastrelid)
             .or_default()
-            .insert(p.va_valueid, *p);
+            .entry(p.va_valueid)
+            .or_insert((*p, 0));
+        *pointer = *p;
+        *uses += 1;
     }
     for (toast_relid, ptrs) in wanted {
-        let ptrs: Vec<ToastPointer> = ptrs.into_values().collect();
+        let ptrs: Vec<_> = ptrs.into_values().collect();
         let batch: Vec<(u32, usize)> = ptrs
             .iter()
-            .map(|p| (p.va_valueid, pointer_extsize(p)))
+            .map(|(p, _)| (p.va_valueid, pointer_extsize(p)))
             .collect();
         let got = resolver
             .fetch_values(db_oid, toast_relid, &batch, bound)
             .await
             .map_err(|e| XactBufferError::Detoast(format!("toast store fetch: {e}")))?
             .expect("store checked via fill_on_miss");
-        for (p, fetched) in ptrs.iter().zip(got) {
+        for ((p, uses), fetched) in ptrs.iter().zip(got) {
             let cached = match StoreMiss::split(Some(fetched)) {
                 Ok(stored) => Ok(finish_value(p, stored)?),
                 Err(miss) => Err(miss),
             };
-            cache.insert((p.va_toastrelid, p.va_valueid), cached);
+            cache.insert(
+                (p.va_toastrelid, p.va_valueid),
+                CachedValue {
+                    remaining: *uses,
+                    value: cached,
+                },
+            );
         }
     }
     Ok(cache)
@@ -2620,7 +2596,10 @@ async fn prefetch_store_values(
 
 /// Store-fetched value decoded once per key; cloned for all but the last
 /// use, which moves the buffer
-type CachedValue = std::result::Result<Vec<u8>, StoreMiss>;
+struct CachedValue {
+    remaining: u32,
+    value: std::result::Result<Vec<u8>, StoreMiss>,
+}
 
 /// Who owns chunk store contents, deciding what an unresolved value means
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2638,7 +2617,7 @@ pub(crate) enum MissPolicy {
 
 impl MissPolicy {
     pub(crate) fn bootstrap(resolver: &ToastResolver) -> Self {
-        if resolver.stores_chunks() {
+        if resolver.reads_own_chunks() {
             Self::BootstrapOwned
         } else {
             Self::BootstrapReadOnly
@@ -2680,7 +2659,7 @@ pub(crate) fn fill_store_miss(
     p: &ToastPointer,
     resolver: &ToastResolver,
     policy: MissPolicy,
-) -> std::result::Result<ColumnValue, String> {
+) -> std::result::Result<Datum, String> {
     match (miss, policy) {
         (StoreMiss::NoStore, _) => resolver.note_filled_default(),
         (StoreMiss::Generation, _) => resolver.note_filled_generation(),
@@ -2700,7 +2679,7 @@ pub(crate) fn fill_store_miss(
             ));
         }
     }
-    Ok(ColumnValue::Null)
+    Ok(Datum::Null)
 }
 
 /// Per-heap value resolution over prefetched store values, decoded bytes
@@ -2709,95 +2688,77 @@ struct ValueResolution<'a> {
     spool: Option<&'a BodySpoolFile>,
     xact_maps: &'a [&'a ChunkRefMap],
     resolver: &'a ToastResolver,
-    /// Pointer occurrences per key across both tuples, sizing cache
-    /// retention (last use moves instead of cloning)
-    uses: HashMap<(u32, u32), u32>,
     cache: HashMap<(u32, u32), CachedValue>,
     retained: usize,
 }
 
 impl ValueResolution<'_> {
-    fn resolve_tuple(
-        &mut self,
-        t: &mut crate::decode::heap_decoder::DecodedTuple,
-        rel: &RelDescriptor,
-    ) -> std::result::Result<(), XactBufferError> {
-        for (idx, col) in t.columns.iter_mut().enumerate() {
-            let Some(ColumnValue::ExternalToast(p)) = col else {
-                continue;
-            };
-            // `ToastPointer: Copy` frees the borrow on `col` before reassign
-            let p: ToastPointer = *p;
-            if self.resolver.fill_oversize(col, &p) {
-                continue;
-            }
-            let type_oid = rel.attributes.get(idx).map(|a| a.type_oid).unwrap_or(0);
-            let key = (p.va_toastrelid, p.va_valueid);
-            if let Some(v) = self.xact_maps.iter().find_map(|m| m.get(&key))
-                && !observed_mid_value(v)
-            {
-                match reassemble_value_ref(&p, self.spool, v)? {
-                    Reassembled::Bytes(raw) => {
-                        let (value, held) = detoasted_sized(raw, type_oid);
-                        self.retained += held;
-                        *col = Some(value);
-                    }
-                    // Disabled mode: surface the unresolvable value as
-                    // NULL/default downstream (`append_default`), counted,
-                    // never an error.
-                    Reassembled::Missing if self.resolver.fill_on_miss() => {
-                        self.resolver.note_filled_default();
-                        *col = Some(ColumnValue::Null);
-                    }
-                    // In-xact chunks gapped or short: decode bug, surfaced loud
-                    outcome => {
-                        self.resolver.note_fetch_miss();
-                        return Err(match outcome {
-                            Reassembled::SizeMismatch { got, want } => {
-                                XactBufferError::Detoast(format!(
-                                    "toast value {}/{}: chunks sum to {got} bytes, pointer says {want}",
-                                    p.va_toastrelid, p.va_valueid
-                                ))
-                            }
-                            _ => XactBufferError::MissingToastChunk {
-                                toast_relid: p.va_toastrelid,
-                                value_id: p.va_valueid,
-                                missing: first_missing_seq_ref(v),
-                            },
-                        });
-                    }
-                }
-                continue;
-            }
-            *col = Some(self.resolve_store(&p, type_oid)?);
+    fn resolve(&mut self, p: &ToastPointer) -> std::result::Result<Datum, XactBufferError> {
+        if self.resolver.fills_oversize(p) {
+            return Ok(Datum::Null);
         }
-        Ok(())
+        let key = (p.va_toastrelid, p.va_valueid);
+        let Some(v) = self
+            .xact_maps
+            .iter()
+            .find_map(|m| m.get(&key))
+            .filter(|v| !observed_mid_value(v))
+        else {
+            return self.resolve_store(p);
+        };
+        match reassemble_value_ref(p, self.spool, v)? {
+            Reassembled::Bytes(raw) => {
+                let (value, held) = detoasted_sized(raw);
+                self.retained += held;
+                Ok(value)
+            }
+            // Disabled mode: surface the unresolvable value as
+            // NULL/default downstream (`append_default`), counted,
+            // never an error.
+            Reassembled::Missing { .. } if self.resolver.fill_on_miss() => {
+                self.resolver.note_filled_default();
+                Ok(Datum::Null)
+            }
+            // In-xact chunks gapped or short: decode bug, surfaced loud
+            Reassembled::SizeMismatch { got, want } => {
+                self.resolver.note_fetch_miss();
+                Err(XactBufferError::Detoast(format!(
+                    "toast value {}/{}: chunks sum to {got} bytes, pointer says {want}",
+                    p.va_toastrelid, p.va_valueid
+                )))
+            }
+            Reassembled::Missing { seq } => {
+                self.resolver.note_fetch_miss();
+                Err(XactBufferError::MissingToastChunk {
+                    toast_relid: p.va_toastrelid,
+                    value_id: p.va_valueid,
+                    missing: seq,
+                })
+            }
+        }
     }
 
     /// Pre-window / bootstrap value whose chunks aren't in this xact,
     /// assembled by [`prefetch_store_values`] against the pointer's
     /// stored size
-    fn resolve_store(
-        &mut self,
-        p: &ToastPointer,
-        type_oid: u32,
-    ) -> std::result::Result<ColumnValue, XactBufferError> {
+    fn resolve_store(&mut self, p: &ToastPointer) -> std::result::Result<Datum, XactBufferError> {
         let key = (p.va_toastrelid, p.va_valueid);
         let cached = if self.resolver.fill_on_miss() {
             Err(StoreMiss::NoStore)
         } else {
-            let uses = self.uses.get_mut(&key).expect("counted in detoast_heap");
-            *uses -= 1;
-            if *uses > 0 {
-                self.cache.get(&key).cloned()
+            let Entry::Occupied(mut entry) = self.cache.entry(key) else {
+                panic!("prefetched with the sites");
+            };
+            entry.get_mut().remaining -= 1;
+            if entry.get().remaining > 0 {
+                entry.get().value.clone()
             } else {
-                self.cache.remove(&key)
+                entry.remove().value
             }
-            .expect("prefetched with the heap")
         };
         match cached {
             Ok(raw) => {
-                let (value, held) = detoasted_sized(raw, type_oid);
+                let (value, held) = detoasted_sized(raw);
                 self.retained += held;
                 Ok(value)
             }
@@ -2812,30 +2773,18 @@ fn observed_mid_value(v: &ValueRef) -> bool {
         return false;
     }
     let mut seqs = v.tail.keys().copied();
-    let Some(first) = seqs.next() else {
-        return false;
-    };
-    first > 0 && seqs.zip(first + 1..).all(|(seq, want)| seq == want)
-}
-
-/// First seq missing from a ref value's dense coverage, for the error
-/// message. Only walked on the error path.
-fn first_missing_seq_ref(v: &ValueRef) -> u32 {
-    let mut next = v.run_chunks;
-    for (&seq, _) in v.tail.range(v.run_chunks..) {
-        if seq != next {
-            return next;
-        }
-        next += 1;
-    }
-    next
+    seqs.next()
+        .is_some_and(|first| first > 0 && seqs.zip(first + 1..).all(|(seq, want)| seq == want))
 }
 
 /// Chunk coverage outcome, decompression failures remain errors
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) enum Reassembled {
     Bytes(Vec<u8>),
-    Missing,
+    /// First chunk seq absent from dense coverage
+    Missing {
+        seq: u32,
+    },
     /// Dense run failing PostgreSQL stored-size check
     SizeMismatch {
         got: usize,
@@ -2857,7 +2806,7 @@ pub(crate) fn reassemble_value_ref(
     let mut total = v.run.len as usize;
     for (next, (&seq, b)) in (v.run_chunks..).zip(v.tail.range(v.run_chunks..)) {
         if seq != next {
-            return Ok(Reassembled::Missing);
+            return Ok(Reassembled::Missing { seq: next });
         }
         total += b.len();
     }
@@ -2892,24 +2841,58 @@ pub(crate) fn reassemble_value_ref(
     Ok(Reassembled::Bytes(finish_value(p, concat)?))
 }
 
+/// Chunk births keyed by value, with count in window and newest birth xid
 #[derive(Default)]
 struct RecentToastBirths {
     order: VecDeque<(u32, u32)>,
-    counts: ahash::HashMap<(u32, u32), usize>,
+    counts: foldhash::HashMap<(u32, u32), (usize, u32)>,
+    /// Subxid → top xid, from WAL naming a subtransaction's parent. Empty
+    /// without savepoints
+    tops: foldhash::HashMap<u32, u32>,
+    tops_order: VecDeque<u32>,
 }
 
 impl RecentToastBirths {
-    fn insert(&mut self, key: (u32, u32)) {
-        if self.order.len() == 1024 {
+    const WINDOW: usize = 1024;
+
+    fn insert(&mut self, key: (u32, u32), xid: u32) {
+        if self.order.len() == Self::WINDOW {
             let oldest = self.order.pop_front().unwrap();
-            let count = self.counts.get_mut(&oldest).unwrap();
+            let (count, _) = self.counts.get_mut(&oldest).unwrap();
             *count -= 1;
             if *count == 0 {
                 self.counts.remove(&oldest);
             }
         }
         self.order.push_back(key);
-        *self.counts.entry(key).or_default() += 1;
+        let entry = self.counts.entry(key).or_default();
+        *entry = (entry.0 + 1, xid);
+    }
+
+    fn link(&mut self, sub: u32, top: u32) {
+        if self.tops.insert(sub, top).is_none() {
+            if self.tops_order.len() == Self::WINDOW
+                && let Some(oldest) = self.tops_order.pop_front()
+            {
+                self.tops.remove(&oldest);
+            }
+            self.tops_order.push_back(sub);
+        }
+    }
+
+    fn top(&self, xid: u32) -> u32 {
+        self.tops.get(&xid).copied().unwrap_or(xid)
+    }
+
+    /// Chunks born in referring transaction resolve from its own WAL. Values
+    /// born in another transaction need store. Subtransactions share their
+    /// top's WAL, recognized only once WAL links them, see PG
+    /// `XLR_BLOCK_ID_TOPLEVEL_XID` (wal_level=logical) and
+    /// `XLOG_XACT_ASSIGNMENT` (every 64 subxacts)
+    fn born_in(&self, key: (u32, u32), xid: u32) -> bool {
+        self.counts
+            .get(&key)
+            .is_some_and(|&(_, born)| born == xid || self.top(born) == self.top(xid))
     }
 }
 
@@ -2918,32 +2901,35 @@ impl RecentToastBirths {
 fn read_ahead_kept(
     ahead: &ToastResolver,
     rel: &RelDescriptor,
-    set: &crate::decode::heap_decoder::DecodedHeaps,
+    (source_lsn, xid): (u64, u32),
+    images: &[HeapImages<TupleView<'_>>],
     born: &std::sync::Mutex<RecentToastBirths>,
 ) {
-    for d in set {
-        if rel.kind == 't' {
-            if let Some(Some(ColumnValue::Oid(id))) = d.new.as_ref().and_then(|t| t.columns.first())
+    for d in images {
+        if rel.kind == b't' {
+            // `chunk_id oid` leads every toast tuple
+            if rel
+                .attributes
+                .first()
+                .is_some_and(|a| a.type_oid == crate::schema::OIDOID)
+                && let Some(DatumRef::Fixed(id)) = d.new.as_ref().and_then(|t| t.datums.first())
+                && let Ok(id) = <[u8; 4]>::try_from(*id)
             {
                 born.lock()
                     .expect("recent toast births")
-                    .insert((rel.oid, *id));
+                    .insert((rel.oid, u32::from_le_bytes(id)), xid);
             }
             continue;
         }
-        if d.op == HeapOp::Insert {
-            continue;
-        }
         for t in [&d.new, &d.old].into_iter().flatten() {
-            for (col, attr) in t.columns.iter().zip(&rel.attributes) {
-                if let &Some(ColumnValue::ExternalToast(p)) = col {
-                    let recent = born
+            for datum in &t.datums {
+                if let &DatumRef::External(p) = datum {
+                    let own = born
                         .lock()
                         .expect("recent toast births")
-                        .counts
-                        .contains_key(&(p.va_toastrelid, p.va_valueid));
-                    if !recent {
-                        ahead.read_ahead(d.rfn.db_node, p, attr.type_oid, d.source_lsn);
+                        .born_in((p.va_toastrelid, p.va_valueid), xid);
+                    if !own {
+                        ahead.read_ahead(rel.rfn.db_node, p, source_lsn);
                     }
                 }
             }
@@ -2991,42 +2977,60 @@ impl BufferingDecoderSink {
         guard
     }
 
-    /// Decode half of [`RecordSink::on_record`], for a dispatcher to run
-    /// ahead of the worker. `None` wherever the worker would not decode
-    /// against a live descriptor; the worker re-resolves and keeps the
-    /// result only on the same descriptor version
-    ///
-    /// Starts the store reads of values updated rows keep, through `ahead`
-    pub fn predecoder(
-        &self,
-        ahead: ToastResolver,
-    ) -> impl Fn(&Record<'_>) -> Option<Predecoded> + Send + Sync + 'static {
+    /// Scan half of [`RecordSink::on_record`], for a dispatcher to run ahead
+    /// of the worker: starts store reads of values updated rows keep,
+    /// through `ahead`, borrowing record bytes and building no cells
+    pub fn prescan(&self, ahead: ToastResolver) -> impl Fn(&Record<'_>) + Send + Sync + 'static {
+        use crate::decode::heap_decoder::{
+            XLOG_HEAP_INSERT, XLOG_HEAP_OPMASK, XLOG_HEAP_TRUNCATE, XLOG_HEAP2_MULTI_INSERT,
+        };
         let logs = self.logs.clone();
         let born = std::sync::Mutex::new(RecentToastBirths::default());
         move |record| {
-            let rm = record.parsed.header.resource_manager_id;
-            if rm != RmId::Heap as u8 && rm != RmId::Heap2 as u8 {
-                return None;
+            let header = &record.parsed.header;
+            if record.parsed.toplevel_xid != 0 {
+                born.lock()
+                    .expect("recent toast births")
+                    .link(header.xact_id, record.parsed.toplevel_xid);
             }
-            if rm == RmId::Heap as u8
-                && record.parsed.header.info & crate::decode::heap_decoder::XLOG_HEAP_OPMASK
-                    == crate::decode::heap_decoder::XLOG_HEAP_TRUNCATE
-            {
-                return None;
-            }
-            if !matches!(record.route, Route::ToDecoder | Route::ToBoth)
+            let rm = header.resource_manager_id;
+            let op = header.info & XLOG_HEAP_OPMASK;
+            let insert = if rm == RmId::Heap as u8 {
+                op == XLOG_HEAP_INSERT
+            } else if rm == RmId::Heap2 as u8 {
+                op == XLOG_HEAP2_MULTI_INSERT
+            } else {
+                if rm == RmId::Xact as u8
+                    && header.info & XLOG_XACT_OPMASK == XLOG_XACT_ASSIGNMENT
+                    && let Some((top, subs)) = parse_xact_assignment(&record.parsed.main_data)
+                {
+                    let mut born = born.lock().expect("recent toast births");
+                    for sub in subs {
+                        born.link(sub, top);
+                    }
+                }
+                return;
+            };
+            if rm == RmId::Heap as u8 && op == XLOG_HEAP_TRUNCATE
+                || !matches!(record.route, Route::ToDecoder | Route::ToBoth)
                 || record.defer_catalog_decode
             {
-                return None;
+                return;
             }
-            let rfn = record.parsed.blocks.first()?.header.location.rel;
-            let (rel, valid_from) = logs
-                .get(rfn.db_node)?
-                .peek_spanned(rfn, record.source_lsn)
-                .ok()?;
-            let set = decode_heap_record(&record.parsed, record.source_lsn, &rel).ok()?;
-            read_ahead_kept(&ahead, &rel, &set, &born);
-            Some(Predecoded::new(rel, valid_from, set))
+            let Some(Ok((rel, _))) = record.parsed.blocks.first().and_then(|b| {
+                let rfn = b.header.location.rel;
+                logs.get(rfn.db_node)
+                    .map(|log| log.peek_spanned(rfn, record.source_lsn))
+            }) else {
+                return;
+            };
+            // Ordinary inserts keep no older value; toast inserts are births
+            if insert && rel.kind != b't' {
+                return;
+            }
+            let images = view_heap_record(&record.parsed, &rel).unwrap_or_default();
+            let at = (record.source_lsn, record.parsed.header.xact_id);
+            read_ahead_kept(&ahead, &rel, at, &images, &born);
         }
     }
 
@@ -3142,9 +3146,6 @@ impl BufferingDecoderSink {
             let (rel, valid_from) =
                 match log.descriptor_by_oid_in_db_at_spanned(parsed.db_oid, relid, source_lsn) {
                     Ok(found) => found,
-                    // Record's whole relid array belongs to another database:
-                    // its OIDs name nothing here, whatever they collide with
-                    Err(LookupResult::ForeignDb) => break,
                     Err(_) => {
                         self.stats.skip(
                             SkipReason::TruncateRelMissing,
@@ -3158,21 +3159,14 @@ impl BufferingDecoderSink {
                 };
             // CH has no per-table internal toast; only user heap
             // ('r'/'p') TRUNCATE propagates
-            if rel.kind != 'r' && rel.kind != 'p' {
+            if rel.kind != b'r' && rel.kind != b'p' {
                 continue;
             }
-            let decoded = DecodedHeap {
-                rfn: rel.rfn,
+            self.stats.record_op(HeapOp::Truncate, 1, false);
+            let mut buf = self.lock_buffer().await;
+            buf.on_truncate(Truncate {
                 xid,
                 source_lsn,
-                op: HeapOp::Truncate,
-                new: None,
-                old: None,
-            };
-            self.stats.record(&decoded);
-            let mut buf = self.lock_buffer().await;
-            buf.on_heap(DescribedHeap {
-                decoded,
                 descriptor: rel,
                 descriptor_valid_from: valid_from,
             })
@@ -3184,11 +3178,7 @@ impl BufferingDecoderSink {
 }
 
 impl BufferingDecoderSink {
-    async fn handle(
-        &mut self,
-        record: &Record<'_>,
-        pre: Option<Predecoded>,
-    ) -> std::result::Result<(), SinkError> {
+    async fn handle(&mut self, record: &Record<'_>) -> std::result::Result<(), SinkError> {
         if !Self::wants(record) {
             return Ok(());
         }
@@ -3270,16 +3260,9 @@ impl BufferingDecoderSink {
         // hold, before successor bytes publish)
         let (rel, rel_valid_from) = match log.descriptor_at_spanned(rfn, record.source_lsn) {
             Ok(pair) => pair,
-            Err(LookupResult::Present(_)) => {
-                unreachable!("spanned lookup returns Present via Ok")
-            }
-            // Foreign db / rel that died before the coverage horizon:
-            // counted row skip, never a stash or a fatal
-            Err(LookupResult::ForeignDb) => {
-                self.skip(SkipReason::ForeignDb, record, rfn);
-                return Ok(());
-            }
-            Err(LookupResult::NotCovered)
+            // Rel that died before coverage horizon: counted row skip, never
+            // a stash or a fatal
+            Err(LookupMiss::NotCovered)
                 if record.source_lsn <= log.covered_through() || txn_xid == 0 =>
             {
                 self.skip(SkipReason::NotCovered, record, rfn);
@@ -3288,7 +3271,7 @@ impl BufferingDecoderSink {
             // Filenode invisible at record LSN: created by this
             // still-open xact (same-xact CREATE / TRUNCATE / rewrite
             // generation) or already superseded — resolve at commit
-            Err(LookupResult::NotCovered | LookupResult::Dropped) => {
+            Err(LookupMiss::NotCovered | LookupMiss::Dropped) => {
                 return Box::pin(self.stash_invisible(record, rfn)).await;
             }
             // Inside a published interval: reachable on a re-read whose
@@ -3298,7 +3281,7 @@ impl BufferingDecoderSink {
             // resolution; a markerless one would be dropped payload-free
             // there, which is the silent row loss the fence exists to
             // stop
-            Err(LookupResult::Ambiguous(a)) => {
+            Err(LookupMiss::Ambiguous(a)) => {
                 let marker = self.lock_buffer().await.marker_lsn(rfn);
                 if marker.is_none() {
                     return Err(XactBufferError::StashAmbiguous {
@@ -3314,35 +3297,51 @@ impl BufferingDecoderSink {
             // Rotated away: every record on this rfn precedes the
             // rotation (AccessExclusiveLock), so a Retired answer means
             // the row never outlives the commit — skip
-            Err(LookupResult::Retired) => {
+            Err(LookupMiss::Retired) => {
                 self.skip(SkipReason::Retired, record, rfn);
                 return Ok(());
             }
         };
-        let decoded_set = if let Some(set) = pre.and_then(|p| p.take_if(&rel, rel_valid_from)) {
-            set
-        } else {
-            let _decode = decode_parent.as_ref().map(|p| {
+        let decode_span = || {
+            decode_parent.as_ref().map(|p| {
                 tracing::info_span!(target: "walshadow::trace", parent: p, "decode").entered()
-            });
-            match decode_heap_record(&record.parsed, record.source_lsn, &rel) {
-                Ok(set) => set,
-                Err(e) => return Err(DecoderSinkError::from(e).into()),
-            }
+            })
         };
-        if decoded_set.is_empty() {
-            self.skip(SkipReason::NoTuple, record, rfn);
-            return Ok(());
-        }
         // Runtime-config overlay: config-table heap writes never reach CH.
         // Detect by resolved qualified name (rotation-proof — a rewritten
         // relfilenode still resolves to the same schema.name), interpret each
         // tuple into a ConfigEvent stamped (xid, source_lsn) so it drains in
         // WAL order and applies at its commit LSN (plan §2/§6).
-        if let Some(schema) = self.config_schema.as_deref()
-            && &*rel.rel_name.namespace == schema
-            && let Some(kind) = ConfigTableKind::from_relname(&rel.rel_name.name)
-        {
+        let config_kind = self
+            .config_schema
+            .as_deref()
+            .filter(|schema| &*rel.rel_name.namespace == *schema)
+            .and_then(|_| ConfigTableKind::from_relname(&rel.rel_name.name));
+        let Some(shape) = record_shape(&record.parsed).map_err(DecoderSinkError::from)? else {
+            self.skip(SkipReason::NoTuple, record, rfn);
+            return Ok(());
+        };
+        if rel.kind != b't' && config_kind.is_none() {
+            // Ordinary rows stay as WAL bytes until commit, tuple bytes
+            // validate where planning reads them
+            self.stats.record_op(shape.op, shape.tuples, shape.partial);
+            let input = DescribedInput {
+                input: HeapInput::from_parsed(&record.parsed, record.source_lsn, shape.tuples),
+                descriptor: rel,
+                descriptor_valid_from: rel_valid_from,
+            };
+            let buffer_span = trace_span!(sampled, "buffer", rows = shape.tuples);
+            return async { self.lock_buffer().await.on_input(input).await }
+                .instrument(buffer_span)
+                .await
+                .map_err(SinkError::from);
+        }
+        if let Some(kind) = config_kind {
+            let decoded_set = {
+                let _decode = decode_span();
+                decode_heap_record(&record.parsed, record.source_lsn, &rel)
+                    .map_err(DecoderSinkError::from)?
+            };
             let mut buf = self.lock_buffer().await;
             for decoded in &decoded_set {
                 if let Some(ev) = crate::runtime_config::interpret(kind, decoded, &rel) {
@@ -3351,86 +3350,87 @@ impl BufferingDecoderSink {
             }
             return Ok(());
         }
-        let n_decoded = decoded_set.len();
+        let images = {
+            let _decode = decode_span();
+            view_heap_record(&record.parsed, &rel).map_err(DecoderSinkError::from)?
+        };
+        let n_decoded = images.len();
         let buffer_span = trace_span!(sampled, "buffer", rows = n_decoded);
         // TID for the toast branch: single-tuple INSERT/DELETE only
         // (toast_save_datum never multi-inserts). blkno rides block ref
         // 0; offnum sits in xl_heap_insert[0..2] / xl_heap_delete[4..6].
-        let tid = (rel.kind == 't' && n_decoded == 1)
+        let tid = (n_decoded == 1)
             .then(|| toast_record_tid(&record.parsed))
             .flatten();
         async move {
-            // Lock once per record (not per tuple); on_heap/on_toast_chunk
-            // never touch the catalog, so no buffer→catalog inversion.
+            // Lock once per record (not per tuple); on_toast_chunk never
+            // touches the catalog, so no buffer→catalog inversion.
             let mut buf = self.lock_buffer().await;
-            for decoded in decoded_set {
-                self.stats.record(&decoded);
-                if rel.kind == 't' {
-                    let xid = decoded.xid;
-                    if decoded.op == HeapOp::Delete
-                        && let Some((blkno, offnum)) = tid
-                    {
-                        // heap_toast_delete's DELETE: TID-keyed. Buffered
-                        // as a store tombstone row applied at commit drain
-                        self.stats
-                            .toast_chunk_deletes
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        buf.on_toast_delete(
-                            crate::xact::spill::ToastDelete {
-                                db_oid: rel.rfn.db_node,
-                                toast_relid: rel.oid,
-                                blkno,
-                                offnum,
-                                source_lsn: decoded.source_lsn,
-                            },
-                            xid,
-                        )
-                        .await
-                        .map_err(SinkError::from)?;
-                    } else if decoded.op != HeapOp::Insert {
-                        // Non-delete non-insert (TRUNCATE fan-out never
-                        // reaches here — kind 't' is filtered there):
-                        // nothing to apply against the store
-                        self.stats
-                            .toast_chunk_deletes
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else if let Some(chunk) = toast_chunk_from_decoded(decoded, &rel, tid) {
-                        if tid.is_none() {
-                            // No TID → no store row key: the chunk still
-                            // serves same-xact resolution, but its birth
-                            // never reaches the mirror (a later referrer
-                            // superseded-fills). toast_save_datum never
-                            // multi-inserts, so this shape is unexpected.
-                            tracing::warn!(
-                                target: "walshadow::xact_buffer",
-                                toast_relid = chunk.toast_relid,
-                                value_id = chunk.value_id,
-                                chunk_seq = chunk.chunk_seq,
-                                "toast chunk without TID; not mirrored",
-                            );
-                            self.stats
-                                .toast_chunks_malformed
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        self.stats
-                            .toast_chunks_buffered
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        buf.on_toast_chunk(chunk, xid)
-                            .await
-                            .map_err(SinkError::from)?;
-                    } else {
+            for img in &images {
+                let partial = [&img.new, &img.old]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t.partial);
+                self.stats.record_op(img.op, 1, partial);
+                if img.op == HeapOp::Delete
+                    && let Some((blkno, offnum)) = tid
+                {
+                    // heap_toast_delete's DELETE: TID-keyed. Buffered
+                    // as a store tombstone row applied at commit drain
+                    self.stats
+                        .toast_chunk_deletes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    buf.on_toast_delete(
+                        crate::xact::spill::ToastDelete {
+                            db_oid: rel.rfn.db_node,
+                            toast_relid: rel.oid,
+                            blkno,
+                            offnum,
+                            source_lsn: record.source_lsn,
+                        },
+                        txn_xid,
+                    )
+                    .await
+                    .map_err(SinkError::from)?;
+                } else if img.op != HeapOp::Insert {
+                    // Non-delete non-insert (TRUNCATE fan-out never
+                    // reaches here — kind 't' is filtered there):
+                    // nothing to apply against the store
+                    self.stats
+                        .toast_chunk_deletes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else if let Some(chunk) = img
+                    .new
+                    .as_ref()
+                    .and_then(|t| toast_chunk(t, &rel, record.source_lsn, tid))
+                {
+                    if tid.is_none() {
+                        // No TID → no store row key: the chunk still
+                        // serves same-xact resolution, but its birth
+                        // never reaches the mirror (a later referrer
+                        // superseded-fills). toast_save_datum never
+                        // multi-inserts, so this shape is unexpected.
+                        tracing::warn!(
+                            target: "walshadow::xact_buffer",
+                            toast_relid = chunk.toast_relid,
+                            value_id = chunk.value_id,
+                            chunk_seq = chunk.chunk_seq,
+                            "toast chunk without TID; not mirrored",
+                        );
                         self.stats
                             .toast_chunks_malformed
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
+                    self.stats
+                        .toast_chunks_buffered
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    buf.on_toast_chunk(chunk, txn_xid)
+                        .await
+                        .map_err(SinkError::from)?;
                 } else {
-                    buf.on_heap(DescribedHeap {
-                        decoded,
-                        descriptor: rel.clone(),
-                        descriptor_valid_from: rel_valid_from,
-                    })
-                    .await
-                    .map_err(SinkError::from)?;
+                    self.stats
+                        .toast_chunks_malformed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             Ok::<(), SinkError>(())
@@ -3471,19 +3471,17 @@ impl RecordSink for BufferingDecoderSink {
         record: &'a Record<'a>,
     ) -> Pin<Box<dyn std::future::Future<Output = std::result::Result<(), SinkError>> + Send + 'a>>
     {
-        Box::pin(self.handle(record, None))
+        Box::pin(self.handle(record))
     }
 
     fn on_records<'a>(
         &'a mut self,
         batch: &'a [Record<'a>],
-        pre: &'a mut [Option<Predecoded>],
     ) -> Pin<Box<dyn std::future::Future<Output = std::result::Result<(), SinkError>> + Send + 'a>>
     {
         Box::pin(async move {
-            for (i, record) in batch.iter().enumerate().filter(|(_, r)| Self::wants(r)) {
-                let pre = pre.get_mut(i).and_then(Option::take);
-                self.handle(record, pre).await?;
+            for record in batch.iter().filter(|r| Self::wants(r)) {
+                self.handle(record).await?;
             }
             Ok(())
         })
@@ -3539,16 +3537,20 @@ fn decode_stashed_toast(
     {
         return decode_image_insert(raw, rel);
     }
-    let decoded_set = decode_heap_record(&rec, raw.source_lsn, rel)
+    let images = view_heap_record(&rec, rel)
         .map_err(|e| XactBufferError::Detoast(format!("stashed record decode: {e}")))?;
-    let tid = (decoded_set.len() == 1)
+    let tid = (images.len() == 1)
         .then(|| toast_record_tid(&rec))
         .flatten();
-    let mut out = Vec::with_capacity(decoded_set.len());
-    for decoded in decoded_set {
-        match decoded.op {
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        match img.op {
             HeapOp::Insert => {
-                if let Some(chunk) = toast_chunk_from_decoded(decoded, rel, tid) {
+                if let Some(chunk) = img
+                    .new
+                    .as_ref()
+                    .and_then(|t| toast_chunk(t, rel, raw.source_lsn, tid))
+                {
                     if tid.is_none() {
                         tracing::warn!(
                             target: "walshadow::xact_buffer",
@@ -3592,21 +3594,19 @@ fn decode_image_insert(
     let block = rec.blocks.first().expect("image checked by caller");
     let page = crate::decode::fpi::restore_block_image(block, raw.page_magic)
         .map_err(|e| XactBufferError::Detoast(format!("stashed FPI restore: {e}")))?;
-    let Some(tuple) = crate::backfill::backup_page_walk::page_tuple_bytes(&page, offnum) else {
+    let Some(tuple) = crate::decode::page::page_tuple_bytes(&page, offnum) else {
         return Err(XactBufferError::Detoast(format!(
             "stashed image insert: no LP_NORMAL tuple at ({blkno},{offnum})"
         )));
     };
-    let Some((_, _, _, mut columns)) =
-        crate::backfill::backup_page_walk::decode_on_page_tuple(tuple, rel)
+    let Some(view) = crate::backfill::backup_page_walk::on_page_tuple(tuple, rel)
+        .and_then(|(_, data)| crate::decode::heap_decoder::view_block_data(data, rel).ok())
     else {
         return Err(XactBufferError::Detoast(format!(
             "stashed image insert: malformed tuple at ({blkno},{offnum})"
         )));
     };
-    let Some((value_id, chunk_seq, chunk_data)) =
-        crate::decode::heap_decoder::take_toast_chunk_columns(&mut columns)
-    else {
+    let Some(chunk) = toast_chunk(&view, rel, raw.source_lsn, Some((blkno, offnum))) else {
         tracing::warn!(
             target: "walshadow::xact_buffer",
             toast_relid = rel.oid,
@@ -3616,44 +3616,32 @@ fn decode_image_insert(
         );
         return Ok(Vec::new());
     };
-    Ok(vec![StashedToastOp::Chunk(ToastChunk {
-        db_oid: rel.rfn.db_node,
-        toast_relid: rel.oid,
-        value_id,
-        chunk_seq,
-        source_lsn: raw.source_lsn,
-        blkno,
-        offnum,
-        chunk_data: bytes::Bytes::from(chunk_data),
-    })])
+    Ok(vec![StashedToastOp::Chunk(chunk)])
 }
 
-/// Repack a TOAST table INSERT into a [`ToastChunk`]; `None` for shapes
-/// that don't fit.
+/// [`ToastChunk`] of a TOAST table tuple; `None` for shapes that don't fit
 ///
 /// Keyed on the toast rel's pg_class OID ([`RelDescriptor::oid`]), not
 /// `rel_node`: the referring tuple's `va_toastrelid` is the OID. They
 /// diverge after `VACUUM FULL` / `CLUSTER` on the toast rel.
-fn toast_chunk_from_decoded(
-    mut d: DecodedHeap,
+fn toast_chunk(
+    view: &TupleView<'_>,
     rel: &RelDescriptor,
+    source_lsn: u64,
     tid: Option<(u32, u16)>,
 ) -> Option<ToastChunk> {
-    if d.op != HeapOp::Insert {
-        return None;
-    }
     let (value_id, chunk_seq, chunk_data) =
-        crate::decode::heap_decoder::take_toast_chunk_columns(&mut d.new.as_mut()?.columns)?;
+        crate::decode::heap_decoder::toast_chunk_datums(&view.datums)?;
     let (blkno, offnum) = tid.unwrap_or((0, 0));
     Some(ToastChunk {
         db_oid: rel.rfn.db_node,
         toast_relid: rel.oid,
         value_id,
         chunk_seq,
-        source_lsn: d.source_lsn,
+        source_lsn,
         blkno,
         offnum,
-        chunk_data: bytes::Bytes::from(chunk_data),
+        chunk_data: bytes::Bytes::copy_from_slice(chunk_data),
     })
 }
 
@@ -3674,8 +3662,8 @@ pub(crate) mod raw_fixtures {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: crate::schema::RelName::new("public", "copy_t"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: crate::schema::ReplIdent::Full { pk_attnums: None },
             attributes: vec![crate::schema::RelAttr {
@@ -3688,9 +3676,10 @@ pub(crate) mod raw_fixtures {
                 type_name: "int4".into(),
                 type_byval: true,
                 type_len: 4,
-                type_align: 'i',
-                type_storage: 'p',
+                type_align: b'i',
+                type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             }],
         })
     }
@@ -3739,15 +3728,6 @@ pub(crate) mod raw_fixtures {
         }
     }
 
-    /// `Ordinary` verdict for top xid 1, injected directly (no descriptor
-    /// log in these fixtures)
-    pub(crate) fn inject_ordinary(
-        rfn: RelFileNode,
-        rel: Arc<crate::schema::RelDescriptor>,
-    ) -> StashResolved {
-        inject_ordinary_with_stats(rfn, rel, None)
-    }
-
     pub(crate) fn inject_ordinary_with_stats(
         rfn: RelFileNode,
         rel: Arc<crate::schema::RelDescriptor>,
@@ -3765,38 +3745,22 @@ pub(crate) mod raw_fixtures {
         fence: Vec<Arc<crate::catalog::desc_log::Ambiguity>>,
     ) -> StashResolved {
         let mut outcomes = HashMap::new();
-        outcomes.insert(
-            rfn,
-            StashOutcome::Ordinary {
-                rel,
-                valid_from: 0x50,
-                fence,
-                pending: Vec::new(),
-            },
-        );
+        let history = RfnHistory::fixture([(0x50, rel)], fence);
+        outcomes.insert(rfn, StashOutcome::Ordinary(history));
         StashResolved {
             top_xid: 1,
             res: Some(StashResolution { outcomes, stats }),
         }
     }
 
-    /// `Ordinary` verdict carrying this xact's own command-boundary shapes,
-    /// as `resolve_stash` reads them off the pending catalog
-    pub(crate) fn inject_ordinary_pending(
+    /// Build a result for a filenode with several recorded descriptors.
+    pub(crate) fn inject_ordinary_shapes(
         rfn: RelFileNode,
-        rel: Arc<crate::schema::RelDescriptor>,
-        pending: Vec<PendingSlot>,
+        shapes: Vec<(u64, Arc<crate::schema::RelDescriptor>)>,
     ) -> StashResolved {
         let mut outcomes = HashMap::new();
-        outcomes.insert(
-            rfn,
-            StashOutcome::Ordinary {
-                rel,
-                valid_from: 0x50,
-                fence: Vec::new(),
-                pending,
-            },
-        );
+        let history = RfnHistory::fixture(shapes, Vec::new());
+        outcomes.insert(rfn, StashOutcome::Ordinary(history));
         StashResolved {
             top_xid: 1,
             res: Some(StashResolution {
@@ -3832,8 +3796,9 @@ mod tests {
 
     use super::raw_fixtures::*;
     use super::*;
+    use crate::decode::datum::{Datum, build};
     use crate::decode::heap_decoder::{DecodedTuple, HeapOp, VARLENA_EXTSIZE_BITS};
-    use crate::emit::ch_emitter::InlineValueOverflow;
+    use crate::emitter_config::InlineValueOverflow;
     use tempfile::tempdir;
     use walrus::pg::walparser::RelFileNode;
 
@@ -3852,6 +3817,7 @@ mod tests {
         reg.open(0, 1);
         reg.note_shipped(0);
         assert!(!reg.note_popped(0));
+        assert!(!reg.note_popped(7), "unopened xid");
         assert!(!reg.is_sampled(0));
 
         reg.open(42, 100);
@@ -3892,7 +3858,7 @@ mod tests {
                 source_lsn: lsn,
                 op: HeapOp::Insert,
                 new: Some(DecodedTuple {
-                    columns: vec![Some(ColumnValue::Bytea(vec![0u8; payload_size]))],
+                    columns: vec![Some(build::bytes(vec![0u8; payload_size]))],
                     partial: false,
                 }),
                 old: None,
@@ -3913,8 +3879,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: crate::schema::RelName::new("public", "buf_t"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: crate::schema::ReplIdent::Full { pk_attnums: None },
             attributes: vec![],
@@ -3957,6 +3923,38 @@ mod tests {
     }
 
     #[test]
+    fn fail_closed_reasons_and_stats_render() {
+        let rendered = [
+            FailClosedReason::Malformed("short".into()),
+            FailClosedReason::UnsupportedOperation,
+            FailClosedReason::PartialUpdate,
+        ]
+        .map(|r| r.to_string());
+        assert_eq!(
+            rendered,
+            [
+                "malformed payload: short",
+                "unsupported operation with user-row effects",
+                "partial update without reconstructable predecessor",
+            ]
+        );
+        let err = XactBufferError::from(ToastValueError::Detoast("bad lz4".into()));
+        assert!(
+            matches!(&err, XactBufferError::Detoast(d) if d == "bad lz4"),
+            "{err}"
+        );
+        let stats = XactBufferStats {
+            aborts_unknown_xid: 3,
+            ..Default::default()
+        };
+        assert!(
+            stats.summary().ends_with(" abort_unk=3"),
+            "{}",
+            stats.summary()
+        );
+    }
+
+    #[test]
     fn inflight_snapshot_empty_when_nothing_buffered() {
         let tmp = tempdir().unwrap();
         let b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
@@ -3968,13 +3966,17 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         b.on_heap(heap_with_value(7, 100, 16)).await.unwrap();
+        let mut trunc = heap_with_value(7, 105, 16);
+        trunc.decoded.op = HeapOp::Truncate;
+        trunc.decoded.new = None;
+        b.on_heap(trunc).await.unwrap();
         let snap = b.inflight_snapshot();
         assert_eq!(snap.len(), 1);
         let e = &snap[0];
         assert_eq!(e.xid, 7);
         assert_eq!(e.first_lsn, 100);
-        assert_eq!(e.last_lsn, 100);
-        assert_eq!(e.heap_count, 1);
+        assert_eq!(e.last_lsn, 105);
+        assert_eq!(e.heap_count, 2);
         assert_eq!(e.chunk_count, 0);
         assert!(e.in_mem_bytes > 0);
         assert!(
@@ -3982,6 +3984,62 @@ mod tests {
             "16-byte tuple stays in memory under the 1 KiB cap"
         );
         assert_eq!(e.rels, "5/16385");
+    }
+
+    /// Chunks and tombstones count as toast ops under rel 0; events extend
+    /// the LSN span; a blockless raw names no filenode, so stashes nothing
+    #[tokio::test(flavor = "current_thread")]
+    async fn inflight_snapshot_counts_toast_ops_and_events() {
+        let tmp = tempdir().unwrap();
+        let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
+        b.on_toast_chunk(chunk(55, 0, 100, b"ab"), 7).await.unwrap();
+        let delete = crate::xact::spill::ToastDelete {
+            db_oid: 0,
+            toast_relid: 16401,
+            blkno: 0,
+            offnum: 1,
+            source_lsn: 110,
+        };
+        b.on_toast_delete(delete, 7).await.unwrap();
+        b.on_schema_event(7, 130, dropped_event(9));
+        let mut blockless = multi_insert_raw(7, 140, 16420, &[1]);
+        blockless.blocks.clear();
+        b.stash_raw(7, blockless).await.unwrap();
+        let snap = b.inflight_snapshot();
+        let [e] = &snap[..] else { panic!() };
+        assert_eq!((e.heap_count, e.chunk_count, e.catalog_events), (0, 2, 1));
+        assert_eq!((e.first_lsn, e.last_lsn), (100, 130));
+        assert_eq!(e.rels, "0/16400,0/16401");
+    }
+
+    /// Sampled xact opens its own span off the registry; abort prunes it
+    #[tokio::test(flavor = "current_thread")]
+    async fn abort_prunes_sampled_xact_span() {
+        let _g = crate::ops::trace::SAMPLE_TEST_GUARD.lock().await;
+        crate::ops::trace::set_sample_ratio(1.0);
+        let reg = TxnSpanRegistry::new();
+        reg.open(7, 100);
+        let tmp = tempdir().unwrap();
+        let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf()))
+            .unwrap()
+            .with_span_registry(reg.clone());
+        b.on_heap(heap_with_value(7, 100, 16)).await.unwrap();
+        assert!(reg.is_sampled(7));
+        b.abort(7, Pos::new(200), &[]).await.unwrap();
+        assert!(!reg.is_sampled(7));
+    }
+
+    #[test]
+    fn repeated_smgr_create_queues_once_and_candidates_skip_unknown_xids() {
+        let tmp = tempdir().unwrap();
+        let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
+        let a = rfn_of(90_000);
+        b.note_smgr_create(7, a, 10);
+        b.note_smgr_create(7, a, 10);
+        assert_eq!(b.marker_order.len(), 1);
+        let marks = b.stash_candidates(&[7, 99]);
+        assert_eq!(marks.len(), 1);
+        assert_eq!((marks[0].0, marks[0].1.first_lsn), (a, 10));
     }
 
     #[test]
@@ -4021,7 +4079,9 @@ mod tests {
     async fn repeated_eviction_preserves_spilled_prefix_and_memory_tail() {
         let tmp = tempdir().unwrap();
         let mut config = cfg(tmp.path().to_path_buf());
-        let row_bytes = approximate_size(&SpillEntry::Heap(Box::new(heap_with_value(7, 1, 128))));
+        let row_bytes = approximate_size(&SpillEntry::Input(Box::new(
+            heap_with_value(7, 1, 128).try_into().unwrap(),
+        )));
         config.xact_buffer_max = 4 * row_bytes;
         let mut buffer = XactBuffer::new(config).unwrap();
         for lsn in 1..=12 {
@@ -4047,7 +4107,13 @@ mod tests {
         assert_eq!(buffer.stats().bytes_in_memory, 0);
         let mut lsns = Vec::new();
         while let Some(batch) = drain.next_batch(3, usize::MAX, None).await.unwrap() {
-            lsns.extend(batch.heaps.into_iter().map(|heap| heap.decoded.source_lsn));
+            lsns.extend(
+                batch
+                    .cells()
+                    .unwrap()
+                    .into_iter()
+                    .map(|heap| heap.decoded.source_lsn),
+            );
         }
         assert_eq!(lsns, (2..=25).collect::<Vec<_>>());
         drain.finish().await.unwrap();
@@ -4066,12 +4132,8 @@ mod tests {
         let before: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().collect();
         assert!(!before.is_empty(), "spill file present");
         b.abort(11, Pos::new(200), &[]).await.unwrap();
-        let after: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("xid-"))
-            .collect();
-        assert!(after.is_empty(), "abort must remove spill file");
+        let after = std::fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(after, 0, "abort must remove spill file");
         assert_eq!(b.stats().aborted_xacts_total, 1);
         assert_eq!(b.stats().spill_xacts_active, 0);
     }
@@ -4219,8 +4281,7 @@ mod tests {
     }
 
     #[test]
-    fn toast_chunk_from_decoded_recognises_three_col_shape() {
-        use crate::decode::heap_decoder::{DecodedTuple, HeapOp};
+    fn toast_chunk_recognises_three_col_shape() {
         use crate::schema::{RelAttr, RelName, ReplIdent};
         let rel = RelDescriptor {
             rfn: RelFileNode {
@@ -4232,8 +4293,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 99,
             rel_name: RelName::new("pg_toast", "pg_toast_16385"),
-            kind: 't',
-            persistence: 'p',
+            kind: b't',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: vec![
@@ -4247,9 +4308,10 @@ mod tests {
                     type_name: "oid".into(),
                     type_byval: true,
                     type_len: 4,
-                    type_align: 'i',
-                    type_storage: 'p',
+                    type_align: b'i',
+                    type_storage: b'p',
                     missing_default: None,
+                    domain_elem: None,
                 },
                 RelAttr {
                     attnum: 2,
@@ -4261,9 +4323,10 @@ mod tests {
                     type_name: "int4".into(),
                     type_byval: true,
                     type_len: 4,
-                    type_align: 'i',
-                    type_storage: 'p',
+                    type_align: b'i',
+                    type_storage: b'p',
                     missing_default: None,
+                    domain_elem: None,
                 },
                 RelAttr {
                     attnum: 3,
@@ -4275,125 +4338,53 @@ mod tests {
                     type_name: "bytea".into(),
                     type_byval: false,
                     type_len: -1,
-                    type_align: 'i',
-                    type_storage: 'x',
+                    type_align: b'i',
+                    type_storage: b'x',
                     missing_default: None,
+                    domain_elem: None,
                 },
             ],
         };
-        let d = DecodedHeap {
-            rfn: rel.rfn,
-            xid: 5,
-            source_lsn: 0x1234,
-            op: HeapOp::Insert,
-            new: Some(DecodedTuple {
-                columns: vec![
-                    Some(ColumnValue::Oid(55)),
-                    Some(ColumnValue::Int4(2)),
-                    Some(ColumnValue::Bytea(b"hello".to_vec())),
-                ],
-                partial: false,
-            }),
-            old: None,
-        };
-        let chunk = toast_chunk_from_decoded(d.clone(), &rel, Some((7, 3)))
-            .expect("recognised toast shape");
+        use crate::decode::heap_decoder::{form_block_data, view_block_data};
+        let full = form_block_data(
+            &rel.attributes,
+            &[
+                Some(build::oid(55)),
+                Some(build::int4(2)),
+                Some(build::bytes(b"hello")),
+            ],
+        );
+        let view = view_block_data(&full, &rel).unwrap();
+        let chunk = toast_chunk(&view, &rel, 0x1234, Some((7, 3))).expect("recognised toast shape");
         assert_eq!(chunk.toast_relid, 99); // pg_class.oid, not rel_node
         assert_eq!(chunk.value_id, 55);
         assert_eq!(chunk.chunk_seq, 2);
         assert_eq!(&chunk.chunk_data[..], b"hello");
         assert_eq!((chunk.blkno, chunk.offnum), (7, 3));
-        let mut d2 = d.clone();
-        d2.op = HeapOp::Update;
-        assert!(toast_chunk_from_decoded(d2, &rel, None).is_none());
-        let mut d3 = d.clone();
-        d3.new.as_mut().unwrap().columns.pop();
-        assert!(toast_chunk_from_decoded(d3, &rel, None).is_none());
+        let short = form_block_data(
+            &rel.attributes,
+            &[Some(build::oid(55)), Some(build::int4(2))],
+        );
+        let view = view_block_data(&short, &rel).unwrap();
+        assert!(toast_chunk(&view, &rel, 0, None).is_none());
     }
 
+    /// Detoasted bodies stay stored bytes, whatever their type, and hold
+    /// exactly their length
     #[test]
-    fn detoasted_sized_routes_tier3_like_inline() {
-        use crate::schema::{BYTEAOID, TEXTOID};
-        /// Fringe varlena type with no local codec
-        const TSVECTOROID: u32 = 3614;
-        assert!(
-            matches!(detoasted_sized(b"raw".to_vec(), BYTEAOID), (ColumnValue::Bytea(b), 3) if b == b"raw")
-        );
-        assert!(
-            matches!(detoasted_sized(b"hi".to_vec(), TEXTOID), (ColumnValue::Text(s), 2) if s == "hi")
-        );
-        // Tier 3 lands as PgPending carrying the body so the oracle resolves
-        // it like an inline value, not Unsupported
+    fn detoasted_values_stay_stored() {
+        assert_eq!(detoasted_sized(b"raw".to_vec()), (build::bytes(b"raw"), 3));
+        let jsonb = 0x2000_0000u32.to_le_bytes().to_vec();
         assert_eq!(
-            detoasted_sized(b"\x01body".to_vec(), TSVECTOROID),
-            (
-                ColumnValue::PgPending {
-                    type_oid: TSVECTOROID,
-                    raw: b"\x01body".to_vec(),
-                },
-                5
-            )
-        );
-    }
-
-    /// Numeric text outgrows its base-10000 digits, so admission sees text size
-    #[test]
-    fn detoasted_numeric_admits_its_text() {
-        use crate::schema::NUMERICOID;
-        // 10^12: long form, weight 3, one digit group
-        let raw = vec![0, 0, 3, 0, 1, 0];
-        let text = "1000000000000";
-        assert_eq!(
-            crate::toast::detoasted_within(raw.clone(), NUMERICOID, |peak| {
-                assert_eq!(peak, text.len());
+            crate::toast::detoasted_within(jsonb.clone(), |held| {
+                assert_eq!(held, 4);
                 false
             }),
             None
         );
         assert_eq!(
-            detoasted_sized(raw, NUMERICOID),
-            (
-                ColumnValue::Numeric(crate::decode::codecs::NumericKind::Finite(text.into())),
-                text.len()
-            )
-        );
-    }
-
-    /// A detoasted jsonb renders through its codec, same as an inline one,
-    /// holding exactly its text
-    #[test]
-    fn detoasted_jsonb_renders_its_document() {
-        use crate::schema::JSONBOID;
-        let empty = 0x2000_0000u32.to_le_bytes().to_vec();
-        assert_eq!(
-            detoasted_sized(empty, JSONBOID),
-            (ColumnValue::Json("{}".into()), 2)
-        );
-        let mut escaped = 0x5000_0001u32.to_le_bytes().to_vec();
-        escaped.extend_from_slice(&4u32.to_le_bytes());
-        escaped.extend_from_slice(&[1; 4]);
-        let text = r#""\u0001\u0001\u0001\u0001""#;
-        assert_eq!(
-            detoasted_sized(escaped.clone(), JSONBOID),
-            (ColumnValue::Json(text.into()), text.len())
-        );
-        assert_eq!(
-            crate::toast::detoasted_within(escaped, JSONBOID, |peak| {
-                assert_eq!(peak, text.len(), "text outgrows its 12 raw bytes");
-                false
-            }),
-            None
-        );
-        let malformed = vec![0u8; 3];
-        assert_eq!(
-            detoasted_sized(malformed.clone(), JSONBOID),
-            (
-                ColumnValue::Unsupported {
-                    type_oid: JSONBOID,
-                    raw: malformed
-                },
-                3
-            )
+            crate::toast::detoasted_within(jsonb.clone(), |_| true),
+            Some((build::bytes(&jsonb), 4))
         );
     }
 
@@ -4409,8 +4400,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", "t"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: vec![crate::schema::RelAttr {
@@ -4423,21 +4414,26 @@ mod tests {
                 type_name: "bytea".into(),
                 type_byval: false,
                 type_len: -1,
-                type_align: 'i',
-                type_storage: 'x',
+                type_align: b'i',
+                type_storage: b'x',
                 missing_default: None,
+                domain_elem: None,
             }],
+        }
+    }
+
+    fn toast_ptr(value_id: u32) -> ToastPointer {
+        ToastPointer {
+            va_rawsize: 8,
+            va_extinfo: 4, // 4 bytes, uncompressed
+            va_valueid: value_id,
+            va_toastrelid: 16500,
         }
     }
 
     fn toast_ptr_tuple(value_id: u32) -> DecodedTuple {
         DecodedTuple {
-            columns: vec![Some(ColumnValue::ExternalToast(ToastPointer {
-                va_rawsize: 8,
-                va_extinfo: 4, // 4 bytes, uncompressed
-                va_valueid: value_id,
-                va_toastrelid: 16500,
-            }))],
+            columns: vec![Some(Datum::External(toast_ptr(value_id)))],
             partial: false,
         }
     }
@@ -4459,16 +4455,13 @@ mod tests {
             }])
             .await
             .unwrap();
-        let stats = Arc::new(crate::emit::ch_emitter::EmitterStats::default());
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
         let budget = crate::budget::MemoryBudget::with_leaf_reserve(2048, 1024);
         let resolver = ToastResolver::with_store(store, stats.clone())
             .with_budget(budget.clone())
             .with_read_ahead();
-        let tuple = toast_ptr_tuple(55);
-        let Some(ColumnValue::ExternalToast(p)) = tuple.columns[0] else {
-            panic!("pointer")
-        };
-        resolver.read_ahead(5, p, crate::schema::BYTEAOID, 0x100);
+        let p = toast_ptr(55);
+        resolver.read_ahead(5, p, 0x100);
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while stats.toast_values_fetched.load(Ordering::Relaxed) == 0 {
                 tokio::task::yield_now().await;
@@ -4479,7 +4472,7 @@ mod tests {
         let held = budget.acquire(1024).await;
         let mut heap = heap_with_value(1, 0x100, 0);
         heap.descriptor = Arc::new(bytea_rel());
-        heap.decoded.new = Some(tuple);
+        heap.decoded.new = Some(toast_ptr_tuple(55));
         let resolve = tokio::spawn(async move {
             let permit = detoast_heap(&mut heap, None, &[], &resolver).await.unwrap();
             (heap, permit)
@@ -4487,7 +4480,7 @@ mod tests {
         let (heap, permit) = resolve.await.unwrap();
         assert_eq!(
             heap.decoded.new.as_ref().unwrap().columns[0],
-            Some(ColumnValue::Bytea(b"abcd".to_vec()))
+            Some(build::bytes(b"abcd"))
         );
         assert!(budget.resident_bytes() >= 1024 + 4);
         assert_eq!(budget.waits_total(), 0);
@@ -4496,6 +4489,104 @@ mod tests {
         drop(heap);
         drop(permit);
         assert_eq!(budget.resident_bytes(), 0);
+    }
+
+    /// Foreground fetch of a value read-ahead missed keeps the read-ahead
+    /// permit in the one it returns
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_ahead_permit_joins_foreground_fetch() {
+        use crate::toast::{ChunkStore, MemChunkStore, ToastRow};
+        let store = Arc::new(MemChunkStore::new());
+        let row = |chunk_id, data| ToastRow {
+            db_oid: 5,
+            toast_relid: 16500,
+            blkno: 1,
+            offnum: chunk_id as u16,
+            chunk_id,
+            chunk_seq: 0,
+            chunk_data: bytes::Bytes::from_static(data),
+            lsn: 1,
+        };
+        store
+            .put(&[row(55, b"abcd"), row(56, b"efgh")])
+            .await
+            .unwrap();
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
+        let budget = crate::budget::MemoryBudget::with_leaf_reserve(2048, 1024);
+        let resolver = ToastResolver::with_store(store, stats.clone())
+            .with_budget(budget.clone())
+            .with_read_ahead();
+        resolver.read_ahead(5, toast_ptr(55), 0x100);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while stats.toast_values_fetched.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut heap = heap_with_value(1, 0x100, 0);
+        heap.descriptor = Arc::new(bytea_rel());
+        heap.decoded.new = Some(toast_ptr_tuple(55));
+        heap.decoded.old = Some(toast_ptr_tuple(56));
+        let permit = detoast_heap(&mut heap, None, &[], &resolver).await.unwrap();
+        let value = |t: &Option<DecodedTuple>| t.as_ref().unwrap().columns[0].clone();
+        assert_eq!(
+            [value(&heap.decoded.new), value(&heap.decoded.old)],
+            [Some(build::bytes(b"abcd")), Some(build::bytes(b"efgh"))]
+        );
+        assert_eq!(stats.toast_values_fetched.load(Ordering::Relaxed), 2);
+        assert!(budget.resident_bytes() >= 8);
+        drop(heap);
+        drop(permit);
+        assert_eq!(budget.resident_bytes(), 0);
+    }
+
+    /// Read-ahead declines without a store, a budget, or an inline-sized
+    /// pointer; a stored miss yields no value, leaving the pointer for
+    /// foreground resolution
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_ahead_declines_and_miss_leaves_pointer() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let p = toast_ptr(55);
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
+        let budget = crate::budget::MemoryBudget::with_leaf_reserve(1 << 20, 64 << 10);
+        let store = Arc::new(crate::toast::MemChunkStore::new());
+        let other = crate::toast::ToastRow {
+            db_oid: 5,
+            toast_relid: 16500,
+            blkno: 1,
+            offnum: 1,
+            chunk_id: 99,
+            chunk_seq: 0,
+            chunk_data: bytes::Bytes::from_static(b"abcd"),
+            lsn: 1,
+        };
+        crate::toast::ChunkStore::put(store.as_ref(), &[other])
+            .await
+            .unwrap();
+        let stored = || ToastResolver::with_store(store.clone(), stats.clone());
+        let declining = [
+            ToastResolver::disabled()
+                .with_budget(budget.clone())
+                .with_read_ahead(),
+            stored().with_read_ahead(),
+            stored()
+                .with_budget(budget.clone())
+                .with_read_ahead()
+                .with_inline_value_max(1),
+        ];
+        for r in &declining {
+            r.read_ahead(5, p, 0x100);
+        }
+        assert_eq!(stats.toast_values_read_ahead.load(Relaxed), 0);
+        let r = stored().with_budget(budget).with_read_ahead();
+        r.read_ahead(5, p, 0x100);
+        while stats.toast_values_read_ahead.load(Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut permit = None;
+        let miss = r.take_ahead(5, &p, 0x100, &mut permit);
+        assert_eq!(miss.await, None);
     }
 
     /// Ref map of memory bodies for one value's `(seq, body)` chunks
@@ -4513,19 +4604,6 @@ mod tests {
             }
         }
         map
-    }
-
-    /// Callers owing a store read a flush gate on this, so an inline-only
-    /// heap must answer false whichever tuple carries the pointer
-    #[test]
-    fn heap_reads_toast_tracks_external_pointers() {
-        let mut heap = heap_with_value(1, 0x100, 8);
-        assert!(!heap_reads_toast(&heap));
-        heap.decoded.old = Some(toast_ptr_tuple(9));
-        assert!(heap_reads_toast(&heap));
-        heap.decoded.new = Some(toast_ptr_tuple(9));
-        heap.decoded.old = None;
-        assert!(heap_reads_toast(&heap));
     }
 
     /// V3 cap fires before allocation with a typed non-retryable error;
@@ -4578,7 +4656,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn oversize_pointer_fills_null_under_null_overflow() {
         use std::sync::atomic::Ordering::Relaxed;
-        let stats = Arc::new(crate::emit::ch_emitter::EmitterStats::default());
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
         let key = (16500u32, 55u32);
         let whole = mem_refs(key, &[(0, b"ab"), (1, b"cd")]);
         let maps = [&whole];
@@ -4596,7 +4674,7 @@ mod tests {
             .await
             .expect("fills instead of failing");
         for t in [&heap.decoded.new, &heap.decoded.old] {
-            assert_eq!(t.as_ref().unwrap().columns[0], Some(ColumnValue::Null));
+            assert_eq!(t.as_ref().unwrap().columns[0], Some(Datum::Null));
         }
         assert_eq!(stats.toast_values_filled_oversize.load(Relaxed), 2);
         assert_eq!(stats.toast_values_filled_default.load(Relaxed), 0);
@@ -4639,24 +4717,54 @@ mod tests {
     }
 
     /// One-key resolution scope with cache pre-seeded to a store outcome
+    impl ValueResolution<'_> {
+        /// Resolve every external cell of `t` in place
+        fn resolve_tuple(
+            &mut self,
+            t: &mut crate::decode::heap_decoder::DecodedTuple,
+        ) -> std::result::Result<(), XactBufferError> {
+            for col in t.columns.iter_mut() {
+                if let Some(Datum::External(p)) = *col {
+                    *col = Some(self.resolve(&p)?);
+                }
+            }
+            Ok(())
+        }
+    }
+
     fn seeded<'a>(
         resolver: &'a ToastResolver,
         spool: Option<&'a BodySpoolFile>,
         xact_maps: &'a [&'a ChunkRefMap],
-        cache: HashMap<(u32, u32), CachedValue>,
+        cache: HashMap<(u32, u32), std::result::Result<Vec<u8>, StoreMiss>>,
     ) -> ValueResolution<'a> {
         ValueResolution {
             spool,
             xact_maps,
             resolver,
-            uses: HashMap::from_iter([((16500u32, 55u32), 1)]),
-            cache,
+            cache: cache
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        CachedValue {
+                            remaining: 1,
+                            value,
+                        },
+                    )
+                })
+                .collect(),
             retained: 0,
         }
     }
 
     /// One miss matrix for streaming and both bootstrap store owners: each
     /// cell's fill counter, or fail-closed detail plus fetch-miss count
+    #[test]
+    fn store_less_fetch_splits_as_no_store() {
+        assert_eq!(StoreMiss::split(None), Err(StoreMiss::NoStore));
+    }
+
     #[test]
     fn fill_store_miss_policy_matrix() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -4679,12 +4787,12 @@ mod tests {
             (MissPolicy::BootstrapOwned, [1, 0, 0, 1, 2]),
         ];
         for (policy, want) in cases {
-            let stats = Arc::new(crate::emit::ch_emitter::EmitterStats::default());
+            let stats = Arc::new(crate::emit::stats::EmitterStats::default());
             let resolver = ToastResolver::disabled().with_stats(stats.clone());
             let mut errs = Vec::new();
             for miss in misses {
                 match fill_store_miss(miss, &p, &resolver, policy) {
-                    Ok(v) => assert_eq!(v, ColumnValue::Null),
+                    Ok(v) => assert_eq!(v, Datum::Null),
                     Err(detail) => errs.push(detail),
                 }
             }
@@ -4712,8 +4820,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn value_observed_mid_write_resolves_from_store() {
-        let rel = bytea_rel();
-        let stats = Arc::new(crate::emit::ch_emitter::EmitterStats::default());
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
         let resolver =
             ToastResolver::with_store(Arc::new(crate::toast::MemChunkStore::new()), stats.clone());
         let key = (16500u32, 55u32);
@@ -4723,15 +4830,15 @@ mod tests {
         let mut t = toast_ptr_tuple(55);
         let cache = HashMap::from_iter([(key, Ok(b"abcd".to_vec()))]);
         seeded(&resolver, None, &maps, cache)
-            .resolve_tuple(&mut t, &rel)
+            .resolve_tuple(&mut t)
             .unwrap();
-        assert_eq!(t.columns[0], Some(ColumnValue::Bytea(b"abcd".to_vec())));
+        assert_eq!(t.columns[0], Some(build::bytes(b"abcd")));
 
         let gapped_tail = mem_refs(key, &[(1, b"c"), (3, b"d")]);
         let maps = [&gapped_tail];
         let mut t = toast_ptr_tuple(55);
         let err = seeded(&resolver, None, &maps, HashMap::new())
-            .resolve_tuple(&mut t, &rel)
+            .resolve_tuple(&mut t)
             .expect_err("a gap after the first observed chunk stays loud");
         assert!(
             matches!(err, XactBufferError::MissingToastChunk { .. }),
@@ -4746,6 +4853,12 @@ mod tests {
         assert!(observed_mid_value(&v(&[(2, b"a"), (3, b"b")])));
         assert!(!observed_mid_value(&v(&[(0, b"a"), (1, b"b")])));
         assert!(!observed_mid_value(&v(&[(2, b"a"), (4, b"b")])));
+        let tmp = tempdir().unwrap();
+        let (_w, run) = file_refs(tmp.path(), 0x10, key, &[(0, b"a"), (1, b"b")]);
+        assert!(
+            !observed_mid_value(&run[&key]),
+            "spooled run starts at seq 0"
+        );
     }
 
     /// Miss policy split: in-xact gap stays a hard error; a store-side miss
@@ -4753,9 +4866,8 @@ mod tests {
     /// disabled mode NULL-fills + counts default.
     #[tokio::test(flavor = "current_thread")]
     async fn resolve_tuple_splits_in_xact_gap_from_store_miss() {
-        let rel = bytea_rel();
         let tmp = tempdir().unwrap();
-        let stats = Arc::new(crate::emit::ch_emitter::EmitterStats::default());
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
         let store_resolver =
             ToastResolver::with_store(Arc::new(crate::toast::MemChunkStore::new()), stats.clone());
 
@@ -4765,8 +4877,8 @@ mod tests {
         let mut t = toast_ptr_tuple(55);
         let cache = HashMap::from_iter([(key, Err(StoreMiss::Missing))]);
         let mut r = seeded(&store_resolver, None, &[], cache);
-        r.resolve_tuple(&mut t, &rel).unwrap();
-        assert_eq!(t.columns[0], Some(ColumnValue::Null));
+        r.resolve_tuple(&mut t).unwrap();
+        assert_eq!(t.columns[0], Some(Datum::Null));
         assert_eq!(r.retained, 0, "fills retain nothing");
         assert_eq!(
             stats
@@ -4780,7 +4892,7 @@ mod tests {
         let maps = [&gapped];
         let mut t = toast_ptr_tuple(55);
         let err = seeded(&store_resolver, None, &maps, HashMap::new())
-            .resolve_tuple(&mut t, &rel)
+            .resolve_tuple(&mut t)
             .expect_err("in-xact gap surfaces");
         assert!(matches!(
             err,
@@ -4793,13 +4905,17 @@ mod tests {
             1
         );
 
-        // In-xact memory refs resolve without spool
+        // In-xact memory refs resolve without spool, inline cells kept
         let whole = mem_refs(key, &[(0, b"ab"), (1, b"cd")]);
         let maps = [&whole];
         let mut t = toast_ptr_tuple(55);
+        t.columns.push(Some(build::int4(7)));
         let mut r = seeded(&store_resolver, None, &maps, HashMap::new());
-        r.resolve_tuple(&mut t, &rel).unwrap();
-        assert_eq!(t.columns[0], Some(ColumnValue::Bytea(b"abcd".to_vec())));
+        r.resolve_tuple(&mut t).unwrap();
+        assert_eq!(
+            t.columns,
+            [Some(build::bytes(b"abcd")), Some(build::int4(7))]
+        );
         assert_eq!(r.retained, 4, "decoded bytes tally for the permit shrink");
 
         // In-xact file refs resolve through the spool
@@ -4812,16 +4928,31 @@ mod tests {
             &maps,
             HashMap::new(),
         )
-        .resolve_tuple(&mut t, &rel)
+        .resolve_tuple(&mut t)
         .unwrap();
-        assert_eq!(t.columns[0], Some(ColumnValue::Bytea(b"abcd".to_vec())));
+        assert_eq!(t.columns[0], Some(build::bytes(b"abcd")));
+
+        // Out-of-order file refs land in the tail, read one by one
+        let (w, tail) = file_refs(tmp.path(), 0x20, key, &[(1, b"cd"), (0, b"ab")]);
+        assert_eq!(tail[&key].run_chunks, 0);
+        let maps = [&tail];
+        let mut t = toast_ptr_tuple(55);
+        seeded(
+            &store_resolver,
+            Some(w.shared().as_ref()),
+            &maps,
+            HashMap::new(),
+        )
+        .resolve_tuple(&mut t)
+        .unwrap();
+        assert_eq!(t.columns[0], Some(build::bytes(b"abcd")));
 
         // Store-resolved hit lands assembled bytes
         let mut t = toast_ptr_tuple(55);
         let cache = HashMap::from_iter([(key, Ok(b"abcd".to_vec()))]);
         let mut r = seeded(&store_resolver, None, &[], cache);
-        r.resolve_tuple(&mut t, &rel).unwrap();
-        assert_eq!(t.columns[0], Some(ColumnValue::Bytea(b"abcd".to_vec())));
+        r.resolve_tuple(&mut t).unwrap();
+        assert_eq!(t.columns[0], Some(build::bytes(b"abcd")));
         assert_eq!(r.retained, 4);
         assert!(r.cache.is_empty(), "last use moves the buffer out");
 
@@ -4830,9 +4961,9 @@ mod tests {
         let mut t = toast_ptr_tuple(55);
         let cache = HashMap::from_iter([(key, Err(StoreMiss::Mismatch { got: 3 }))]);
         seeded(&store_resolver, None, &[], cache)
-            .resolve_tuple(&mut t, &rel)
+            .resolve_tuple(&mut t)
             .unwrap();
-        assert_eq!(t.columns[0], Some(ColumnValue::Null));
+        assert_eq!(t.columns[0], Some(Datum::Null));
         assert_eq!(
             stats
                 .toast_values_filled_mismatch
@@ -4853,17 +4984,50 @@ mod tests {
         let maps = [&xact_short];
         let mut t = toast_ptr_tuple(55);
         let err = seeded(&store_resolver, None, &maps, HashMap::new())
-            .resolve_tuple(&mut t, &rel)
+            .resolve_tuple(&mut t)
             .expect_err("in-xact size mismatch surfaces");
         assert!(matches!(err, XactBufferError::Detoast(_)));
 
-        // Disabled mode: any miss NULL-fills as before, counted default
-        let disabled = ToastResolver::disabled();
+        // Disabled mode: any miss NULL-fills as before, counted default,
+        // in-xact gap included
+        let disabled_stats = Arc::new(crate::emit::stats::EmitterStats::default());
+        let disabled = ToastResolver::disabled().with_stats(disabled_stats.clone());
         let mut t = toast_ptr_tuple(55);
         seeded(&disabled, None, &[], HashMap::new())
-            .resolve_tuple(&mut t, &rel)
+            .resolve_tuple(&mut t)
             .unwrap();
-        assert_eq!(t.columns[0], Some(ColumnValue::Null));
+        assert_eq!(t.columns[0], Some(Datum::Null));
+        let maps = [&gapped];
+        let mut t = toast_ptr_tuple(55);
+        seeded(&disabled, None, &maps, HashMap::new())
+            .resolve_tuple(&mut t)
+            .unwrap();
+        assert_eq!(t.columns[0], Some(Datum::Null));
+        let filled = &disabled_stats.toast_values_filled_default;
+        assert_eq!(filled.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    /// Store-bound pointer resolved without prefetch breaks caller contract
+    #[test]
+    #[should_panic(expected = "prefetched with the sites")]
+    fn resolve_store_without_prefetch_panics() {
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
+        let resolver =
+            ToastResolver::with_store(Arc::new(crate::toast::MemChunkStore::new()), stats);
+        let mut r = ValueResolution {
+            spool: None,
+            xact_maps: &[],
+            resolver: &resolver,
+            cache: HashMap::new(),
+            retained: 0,
+        };
+        let p = ToastPointer {
+            va_rawsize: 8,
+            va_extinfo: 4,
+            va_valueid: 55,
+            va_toastrelid: 16500,
+        };
+        let _ = r.resolve_store(&p);
     }
 
     /// Store fetch runs once per key in one round trip: decode once,
@@ -4886,7 +5050,7 @@ mod tests {
             }])
             .await
             .unwrap();
-        let stats = Arc::new(crate::emit::ch_emitter::EmitterStats::default());
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
         let resolver = ToastResolver::with_store(store, stats.clone());
         let p = ToastPointer {
             va_rawsize: 8,
@@ -4897,19 +5061,21 @@ mod tests {
         let cache = prefetch_store_values(&[p, p], &[], &resolver, 0, 10)
             .await
             .unwrap();
+        let stored = cache[&(16500, 55)].value.as_ref().unwrap().as_ptr();
         let mut r = ValueResolution {
             spool: None,
             xact_maps: &[],
             resolver: &resolver,
-            uses: HashMap::from_iter([((16500u32, 55u32), 2)]),
             cache,
             retained: 0,
         };
-        let first = r.resolve_store(&p, 17).unwrap();
+        let first = r.resolve_store(&p).unwrap();
         assert!(!r.cache.is_empty(), "pending duplicate use stays cached");
-        let second = r.resolve_store(&p, 17).unwrap();
-        assert_eq!(first, ColumnValue::Bytea(b"abcd".to_vec()));
-        assert_eq!(second, ColumnValue::Bytea(b"abcd".to_vec()));
+        let second = r.resolve_store(&p).unwrap();
+        assert_eq!(first, build::bytes(b"abcd"));
+        assert_eq!(second, build::bytes(b"abcd"));
+        assert!(matches!(&first, Datum::Varlena(b) if b.as_ptr() != stored));
+        assert!(matches!(&second, Datum::Varlena(b) if b.as_ptr() == stored));
         assert!(r.cache.is_empty(), "last use moves the buffer out");
         assert_eq!(r.retained, 8, "both uses retain their copy");
         assert_eq!(
@@ -4929,7 +5095,8 @@ mod tests {
     }
 
     /// Every store-bound pointer of a heap gathers into one round trip;
-    /// keys the xact's chunk map already holds never reach the store
+    /// keys the xact's chunk map holds whole never reach the store, keys it
+    /// saw only past seq 0 still do
     #[tokio::test(flavor = "current_thread")]
     async fn prefetch_gathers_store_values_and_skips_in_xact_keys() {
         use crate::toast::{ChunkStore, MemChunkStore, ToastRow};
@@ -4945,7 +5112,7 @@ mod tests {
             lsn: 1,
         };
         store.put(&[row(55, 1), row(56, 2)]).await.unwrap();
-        let stats = Arc::new(crate::emit::ch_emitter::EmitterStats::default());
+        let stats = Arc::new(crate::emit::stats::EmitterStats::default());
         let resolver = ToastResolver::with_store(store, stats.clone());
         let ptr = |va_valueid| ToastPointer {
             va_rawsize: 8,
@@ -4954,10 +5121,11 @@ mod tests {
             va_toastrelid: 16500,
         };
         let in_xact = mem_refs((16500, 57), &[(0, b"abcd")]);
-        let cache =
-            prefetch_store_values(&[ptr(55), ptr(56), ptr(57)], &[&in_xact], &resolver, 0, 10)
-                .await
-                .unwrap();
+        let mid = mem_refs((16500, 56), &[(1, b"cd")]);
+        let ptrs = [ptr(55), ptr(56), ptr(57)];
+        let cache = prefetch_store_values(&ptrs, &[&in_xact, &mid], &resolver, 0, 10)
+            .await
+            .unwrap();
         assert_eq!(cache.len(), 2, "in-xact key stays out of the cache");
         assert_eq!(
             stats
@@ -4979,6 +5147,8 @@ mod tests {
     #[test]
     fn subxact_tracker_round_trip() {
         let mut t = SubxactTracker::new();
+        t.assign(100, &[]);
+        assert!(t.children.is_empty(), "empty assignment adds no edge");
         t.assign(100, &[101, 102]);
         assert_eq!(t.top_for(101), 100);
         assert_eq!(t.top_for(102), 100);
@@ -5136,7 +5306,7 @@ mod tests {
         let label = |e: &DrainEntry| format!("{e:?}");
         let mut out = Vec::new();
         let mut ev = 0usize;
-        for (i, h) in batch.heaps.iter().enumerate() {
+        for (i, h) in batch.cells().unwrap().iter().enumerate() {
             while ev < batch.ordered_events.len() && batch.ordered_events[ev].heap_idx <= i {
                 out.push(label(&batch.ordered_events[ev].event));
                 ev += 1;
@@ -5182,13 +5352,12 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         let rel = int4_descriptor(16410);
-        let rfn = rel.rfn;
         b.stash_raw(8, multi_insert_raw(8, 100, 16410, &[100, 200, 300]))
             .await
             .unwrap();
         b.on_heap(heap_with_value(1, 200, 16)).await.unwrap();
         b.on_schema_event(1, 100, dropped_event(7));
-        let stash = inject_ordinary(rfn, rel);
+        let stash = StashResolved::ordinary(1, rel, 0x50);
 
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[8], false)
@@ -5205,23 +5374,30 @@ mod tests {
             batch.ordered_events[0].heap_idx, 0,
             "same-LSN event precedes the fanout"
         );
-        assert_eq!(batch.heaps.len(), 4, "3 fanned-out tuples + later heap");
+        assert_eq!(
+            batch.cells().unwrap().len(),
+            4,
+            "3 fanned-out tuples + later heap"
+        );
         for (i, expected) in [100i32, 200, 300].iter().enumerate() {
-            let h = &batch.heaps[i];
+            let h = &batch.cells().unwrap()[i];
             assert_eq!(h.decoded.source_lsn, 100);
             assert_eq!(h.decoded.xid, 8, "writer xid survives subxact merge");
             assert_eq!(h.descriptor_valid_from, 0x50);
             let new = h.decoded.new.as_ref().unwrap();
-            assert_eq!(new.columns[0], Some(ColumnValue::Int4(*expected)));
+            assert_eq!(new.columns[0], Some(build::int4(*expected)));
         }
-        assert_eq!(batch.heaps[3].decoded.source_lsn, 200, "fanout first");
+        assert_eq!(
+            batch.cells().unwrap()[3].decoded.source_lsn,
+            200,
+            "fanout first"
+        );
         drain.finish().await.unwrap();
     }
 
-    /// Decode counters label the record's op; pending gauges track the
-    /// fanout queue and return to zero once every tuple yields
+    /// Decode counters label the record's op; one record drains as one input
     #[tokio::test(flavor = "current_thread")]
-    async fn raw_fanout_counts_decode_and_pending_gauges() {
+    async fn raw_fanout_counts_decode_ops() {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         let rel = int4_descriptor(16415);
@@ -5239,22 +5415,13 @@ mod tests {
             .next_batch(2, usize::MAX, None)
             .await
             .unwrap()
-            .expect("first slice");
-        assert_eq!(batch.heaps.len(), 2);
-        assert_eq!(b.raw_pending_rows(), 1, "third fanned tuple still queued");
-        assert!(b.raw_pending_bytes() > 0);
+            .expect("one slice");
+        assert!(batch.is_final);
+        assert_eq!(batch.heaps.len(), 1);
+        assert_eq!(batch.cells().unwrap().len(), 3);
         let ops = stats.raw_decode_ordinary_ops.load();
         assert_eq!(ops[5], 1, "one multi_insert record decoded");
         assert_eq!(stats.raw_decode_rows_ops.load()[5], 3, "three rows fanned");
-        let batch = drain
-            .next_batch(8, usize::MAX, None)
-            .await
-            .unwrap()
-            .expect("final slice");
-        assert!(batch.is_final);
-        assert_eq!(batch.heaps.len(), 1);
-        assert_eq!(b.raw_pending_rows(), 0);
-        assert_eq!(b.raw_pending_bytes(), 0);
         drain.finish().await.unwrap();
     }
 
@@ -5265,11 +5432,10 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         let rel = int4_descriptor(16411);
-        let rfn = rel.rfn;
         let mut raw = multi_insert_raw(1, 100, 16411, &[1]);
         raw.main_data[0] = 0;
         b.stash_raw(1, raw).await.unwrap();
-        let stash = inject_ordinary(rfn, rel);
+        let stash = StashResolved::ordinary(1, rel, 0x50);
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[], false)
             .await
@@ -5329,15 +5495,13 @@ mod tests {
         );
     }
 
-    /// `resolve_stash`'s Ordinary edge against a real log, the way capture
-    /// leaves it after a physical in-place verdict: `Present` at the commit's
-    /// `next_lsn`, siblings fencing `[first_touch, next_lsn)`. Resolution
-    /// queries at `next_lsn`, which no interval covers, so the fence has to
-    /// travel with the verdict for the drain to see it
+    /// Keep earlier ambiguity intervals in the history even when the
+    /// descriptor lookup at commit succeeds.
     #[tokio::test(flavor = "current_thread")]
     async fn resolve_stash_attaches_fence_from_log() {
         use crate::catalog::desc_log::{
-            AmbiguityReason, AmbiguityScope, BatchRecord, DescLogIdentity, LogEntry, LogValue,
+            Ambiguity, AmbiguityReason, AmbiguityScope, BatchRecord, DescLogIdentity, LogEntry,
+            LogValue,
         };
         let log_dir = tempdir().unwrap();
         let log = DescriptorLog::open(
@@ -5388,7 +5552,6 @@ mod tests {
         let stash = resolve_stash(
             &buffer,
             &log,
-            &PendingCatalog::default(),
             1,
             &[],
             0x300,
@@ -5636,7 +5799,11 @@ mod tests {
             .await
             .unwrap()
             .expect("one slice");
-        assert_eq!(batch.heaps.len(), 2, "record at through_lsn decodes");
+        assert_eq!(
+            batch.cells().unwrap().len(),
+            2,
+            "record at through_lsn decodes"
+        );
         drain.finish().await.unwrap();
     }
 
@@ -5664,34 +5831,82 @@ mod tests {
     /// a silent skip
     #[tokio::test(flavor = "current_thread")]
     async fn raw_unsupported_op_fails_closed() {
+        use crate::decode::heap_decoder::{XLOG_HEAP_INPLACE, XLOG_HEAP_INSERT};
+        let rel = int4_descriptor(16412);
+        let heap = |info| RawRecord {
+            rm: RmId::Heap as u8,
+            info,
+            ..multi_insert_raw(1, 100, 16412, &[1])
+        };
+        let mut image_only = heap(XLOG_HEAP_INSERT);
+        image_only.blocks[0].fork_flags = 0x10;
+        let foreign_rm = RawRecord {
+            rm: RmId::Btree as u8,
+            ..multi_insert_raw(1, 100, 16412, &[1])
+        };
+        let mut multi_image_only = multi_insert_raw(1, 100, 16412, &[1]);
+        multi_image_only.blocks[0].fork_flags = 0x10;
+        let cases = [
+            (
+                heap(XLOG_HEAP_INPLACE),
+                FailClosedReason::UnsupportedOperation,
+            ),
+            (foreign_rm, FailClosedReason::UnsupportedOperation),
+            (image_only, FailClosedReason::ImageOnly),
+            (multi_image_only, FailClosedReason::ImageOnly),
+        ];
+        for (raw, want) in cases {
+            let tmp = tempdir().unwrap();
+            let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
+            b.stash_raw(1, raw).await.unwrap();
+            let stash = StashResolved::ordinary(1, rel.clone(), 0x50);
+            let mut drain = b
+                .drain_committed(stash, 42, 0x2000, &[], false)
+                .await
+                .unwrap();
+            let err = drain.next_batch(8, usize::MAX, None).await.err().unwrap();
+            assert!(
+                matches!(&err, XactBufferError::OrdinaryFailClosed { reason, .. } if *reason == want),
+                "{want}: {err}"
+            );
+        }
+    }
+
+    /// Stashed toast-heap DELETE folds into a tombstone row at commit
+    #[tokio::test(flavor = "current_thread")]
+    async fn raw_toast_delete_folds_tombstone() {
+        use crate::decode::heap_decoder::XLOG_HEAP_DELETE;
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
-        let rel = int4_descriptor(16412);
-        let rfn = rel.rfn;
-        let mut raw = multi_insert_raw(1, 100, 16412, &[1]);
-        raw.rm = RmId::Heap as u8;
-        raw.info = crate::decode::heap_decoder::XLOG_HEAP_INPLACE;
-        b.stash_raw(1, raw).await.unwrap();
-        let stash = inject_ordinary(rfn, rel);
-        let mut drain = b
-            .drain_committed(stash, 42, 0x2000, &[], false)
-            .await
-            .unwrap();
-        let err = drain
+        let rel = Arc::new(crate::backfill::backup_page_walk::toast_chunk_rel());
+        let block = toast_block(0x20, Vec::new(), Vec::new());
+        let main_data = vec![0, 0, 0, 0, 6, 0, 0, 0];
+        let raw = toast_raw(RmId::Heap, XLOG_HEAP_DELETE, main_data, block);
+        let rfn = raw.rfn().unwrap();
+        b.stash_raw(7, raw).await.unwrap();
+        let mut outcomes = HashMap::new();
+        outcomes.insert(rfn, StashOutcome::Toast(rel.clone()));
+        let res = StashResolution {
+            outcomes,
+            stats: None,
+        };
+        let stash = StashResolved {
+            top_xid: 7,
+            res: Some(res),
+        };
+        let mut drain = b.drain_committed(stash, 0, 0x300, &[], true).await.unwrap();
+        let batch = drain
             .next_batch(8, usize::MAX, None)
             .await
-            .err()
-            .expect("fail-closed error");
-        assert!(
-            matches!(
-                err,
-                XactBufferError::OrdinaryFailClosed {
-                    reason: FailClosedReason::UnsupportedOperation,
-                    ..
-                }
-            ),
-            "{err}"
+            .unwrap()
+            .unwrap();
+        assert!(batch.heaps.is_empty());
+        let [row] = &batch.new_rows[..] else { panic!() };
+        assert_eq!(
+            (row.toast_relid, row.blkno, row.offnum, row.lsn),
+            (rel.oid, 9, 6, 0x200)
         );
+        drain.finish().await.unwrap();
     }
 
     /// Raw record whose writer xid is outside the owning xact + subxacts
@@ -5702,11 +5917,10 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         let rel = int4_descriptor(16417);
-        let rfn = rel.rfn;
         b.stash_raw(1, multi_insert_raw(99, 100, 16417, &[5]))
             .await
             .unwrap();
-        let stash = inject_ordinary(rfn, rel);
+        let stash = StashResolved::ordinary(1, rel, 0x50);
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[], false)
             .await
@@ -5729,7 +5943,6 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         let rel = int4_descriptor(16413);
-        let rfn = rel.rfn;
         let mut prune = multi_insert_raw(1, 90, 16413, &[1]);
         prune.info = 0x10; // XLOG_HEAP2_PRUNE*
         let mut lock = multi_insert_raw(1, 95, 16413, &[1]);
@@ -5740,7 +5953,7 @@ mod tests {
         b.stash_raw(1, multi_insert_raw(1, 100, 16413, &[7]))
             .await
             .unwrap();
-        let stash = inject_ordinary(rfn, rel);
+        let stash = StashResolved::ordinary(1, rel, 0x50);
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[], false)
             .await
@@ -5751,9 +5964,14 @@ mod tests {
             .unwrap()
             .expect("one slice");
         assert!(batch.is_final);
-        assert_eq!(batch.heaps.len(), 1, "maintenance skipped, row kept");
-        let new = batch.heaps[0].decoded.new.as_ref().unwrap();
-        assert_eq!(new.columns[0], Some(ColumnValue::Int4(7)));
+        assert_eq!(
+            batch.cells().unwrap().len(),
+            1,
+            "maintenance skipped, row kept"
+        );
+        let cells = batch.cells().unwrap();
+        let new = cells[0].decoded.new.as_ref().unwrap();
+        assert_eq!(new.columns[0], Some(build::int4(7)));
         drain.finish().await.unwrap();
     }
 
@@ -5768,7 +5986,6 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         let rel = int4_descriptor(16414);
-        let rfn = rel.rfn;
         let mut main_data = vec![0u8; SIZE_OF_HEAP_UPDATE];
         main_data[7] = XLH_UPDATE_PREFIX_FROM_OLD;
         // block 0: [prefixlen=4 covers the whole int4][xl_heap_header][pad]
@@ -5802,7 +6019,7 @@ mod tests {
             }],
         };
         b.stash_raw(1, raw).await.unwrap();
-        let stash = inject_ordinary(rfn, rel);
+        let stash = StashResolved::ordinary(1, rel, 0x50);
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[], false)
             .await
@@ -5831,12 +6048,11 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         let rel = int4_descriptor(16415);
-        let rfn = rel.rfn;
         b.stash_raw(1, multi_insert_raw(1, 100, 16415, &[1, 2, 3]))
             .await
             .unwrap();
         b.stash_raw(1, update_raw(1, 150, 16415, 9)).await.unwrap();
-        let stash = inject_ordinary(rfn, rel);
+        let stash = StashResolved::ordinary(1, rel, 0x50);
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[], false)
             .await
@@ -5848,7 +6064,8 @@ mod tests {
             .expect("one slice");
         assert!(batch.is_final);
         let ops: Vec<_> = batch
-            .heaps
+            .cells()
+            .unwrap()
             .iter()
             .map(|h| (h.decoded.source_lsn, h.decoded.op))
             .collect();
@@ -5862,17 +6079,20 @@ mod tests {
             ],
         );
         assert_eq!(
-            batch.heaps[3].decoded.new.as_ref().unwrap().columns[0],
-            Some(ColumnValue::Int4(9)),
+            batch.cells().unwrap()[3]
+                .decoded
+                .new
+                .as_ref()
+                .unwrap()
+                .columns[0],
+            Some(build::int4(9)),
         );
         drain.finish().await.unwrap();
     }
 
-    /// Records fold under the shape their own position had: the xact's
-    /// command-boundary slot where one covers, the commit-time resolution
-    /// before the first boundary
+    /// Decode buffered records using the descriptor in effect at each LSN.
     #[tokio::test(flavor = "current_thread")]
-    async fn raw_records_fold_against_the_pending_timeline() {
+    async fn raw_records_fold_under_the_shape_at_their_lsn() {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         // Commit shape has a second column the boundary shape lacks, so
@@ -5890,14 +6110,9 @@ mod tests {
         b.stash_raw(1, multi_insert_raw(1, 300, 16417, &[2]))
             .await
             .unwrap();
-        let stash = inject_ordinary_pending(
+        let stash = inject_ordinary_shapes(
             rfn,
-            Arc::new(commit_shape),
-            vec![PendingSlot {
-                valid_from: 200,
-                writer_xid: 1,
-                desc: boundary_shape,
-            }],
+            vec![(0x50, boundary_shape), (200, Arc::new(commit_shape))],
         );
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[], false)
@@ -5909,7 +6124,8 @@ mod tests {
             .unwrap()
             .expect("one slice");
         let shapes: Vec<(u64, usize, u64)> = batch
-            .heaps
+            .cells()
+            .unwrap()
             .iter()
             .map(|h| {
                 (
@@ -5921,47 +6137,41 @@ mod tests {
             .collect();
         assert_eq!(
             shapes,
-            vec![(100, 2, 0x50), (300, 1, 200)],
-            "record before the first boundary keeps the commit resolution",
+            vec![(100, 1, 0x50), (300, 2, 200)],
+            "each record uses the descriptor at its LSN",
         );
         drain.finish().await.unwrap();
     }
 
-    /// PostgreSQL rewriting ALTER transfers transient heap's filenode to owner
+    /// Stop if a buffered record predates the first known descriptor.
     #[tokio::test(flavor = "current_thread")]
-    async fn raw_rewrite_rows_fold_under_owner() {
+    async fn raw_record_before_any_shape_fails_closed() {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
-        let owner = int4_descriptor(16418);
-        let mut transient = (*owner).clone();
-        transient.oid = 16500;
-        transient.rel_name = crate::schema::RelName::new("public", "pg_temp_16418");
-        let rfn = owner.rfn;
-        b.stash_raw(1, multi_insert_raw(1, 100, 16418, &[7]))
+        let rel = int4_descriptor(16418);
+        b.stash_raw(1, multi_insert_raw(1, 0x40, 16418, &[7]))
             .await
             .unwrap();
-        let stash = inject_ordinary_pending(
-            rfn,
-            owner.clone(),
-            vec![PendingSlot {
-                valid_from: 60,
-                writer_xid: 1,
-                desc: Arc::new(transient),
-            }],
-        );
+        let stash = StashResolved::ordinary(1, rel, 0x50);
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[], false)
             .await
             .unwrap();
-        let batch = drain
+        let err = drain
             .next_batch(8, usize::MAX, None)
             .await
-            .unwrap()
-            .expect("one slice");
-        assert_eq!(batch.heaps.len(), 1);
-        assert_eq!(batch.heaps[0].descriptor.rel_name, owner.rel_name);
-        assert_eq!(batch.heaps[0].descriptor_valid_from, 0x50);
-        drain.finish().await.unwrap();
+            .err()
+            .expect("record before the first descriptor must fail");
+        assert!(
+            matches!(
+                err,
+                XactBufferError::StashUncovered {
+                    rel_node: 16418,
+                    lsn: 0x40
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     /// Writer xid reaches fanned-out heaps identically whether the raw
@@ -5972,7 +6182,6 @@ mod tests {
         let tmp = tempdir().unwrap();
         let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
         let rel = int4_descriptor(16416);
-        let rfn = rel.rfn;
         // ~3.6 KiB of tuple data blows the 1 KiB budget: subxact 8 spills
         let big: Vec<i32> = (0..300).collect();
         b.stash_raw(8, multi_insert_raw(8, 100, 16416, &big))
@@ -5988,7 +6197,7 @@ mod tests {
             .collect();
         assert!(spilled.contains(&(8, true)), "{spilled:?}");
         assert!(spilled.contains(&(9, false)), "{spilled:?}");
-        let stash = inject_ordinary(rfn, rel);
+        let stash = StashResolved::ordinary(1, rel, 0x50);
         let mut drain = b
             .drain_committed(stash, 42, 0x2000, &[8, 9], false)
             .await
@@ -5997,13 +6206,11 @@ mod tests {
         while let Some(batch) = drain.next_batch(64, usize::MAX, None).await.unwrap() {
             heaps.extend(
                 batch
-                    .heaps
+                    .cells()
+                    .unwrap()
                     .iter()
                     .map(|h| (h.decoded.source_lsn, h.decoded.xid)),
             );
-            if batch.is_final {
-                break;
-            }
         }
         assert_eq!(heaps.len(), 301);
         assert!(heaps[..300].iter().all(|&(l, x)| l == 100 && x == 8));
@@ -6172,6 +6379,13 @@ mod tests {
         assert_eq!(batch.ordered_events.len(), 1);
         let ev = &batch.ordered_events[0];
         assert_eq!((ev.heap_idx, ev.row_idx), (1, 2));
+        let ops: Vec<HeapOp> = batch
+            .cells()
+            .unwrap()
+            .iter()
+            .map(|h| h.decoded.op)
+            .collect();
+        assert_eq!(ops, [HeapOp::Truncate, HeapOp::Insert]);
         drain.finish().await.unwrap();
     }
 
@@ -6236,7 +6450,7 @@ mod tests {
             .await
             .unwrap()
             .expect("one slice");
-        assert_eq!(batch.heaps.len(), 2);
+        assert_eq!(batch.cells().unwrap().len(), 2);
         assert!(!drain.spilled());
         drop(drain);
         assert!(spill_files(tmp.path()).is_empty());
@@ -6273,7 +6487,7 @@ mod tests {
         let mut lsns = Vec::new();
         let mut finals = Vec::new();
         while let Some(batch) = drain.next_batch(4, usize::MAX, None).await.unwrap() {
-            lsns.extend(batch.heaps.iter().map(|h| h.decoded.source_lsn));
+            lsns.extend(batch.cells().unwrap().iter().map(|h| h.decoded.source_lsn));
             finals.push(batch.is_final);
             if batch.is_final {
                 break;
@@ -6300,24 +6514,21 @@ mod tests {
             .drain_committed(StashResolved::nothing_stashed(4), 0, 0x9000, &[], false)
             .await
             .unwrap();
-        let Some(Drained::Merged(merged)) = &drain.merged else {
-            panic!("spilled xact drains through the merge");
-        };
-        let read_buffers = merged
+        use SpillSide::Spilled;
+        let merged = drain.merged.as_ref().unwrap();
+        let Drained::Merged(m) = merged else { panic!() };
+        let read_buffers = m
             .sources
             .iter()
-            .filter_map(|s| {
-                if let SpillSide::Reading(r) = &s.spill {
-                    Some(r)
-                } else {
-                    None
-                }
+            .map(|src| {
+                let s = &src.spill;
+                let Spilled { reader, .. } = s else { panic!() };
+                reader.buffered_bytes() as u64
             })
-            .map(|r| r.buffered_bytes() as u64)
             .sum::<u64>();
         let mut rows = 0usize;
         while let Some(batch) = drain.next_batch(4, usize::MAX, None).await.unwrap() {
-            rows += batch.heaps.len();
+            rows += batch.cells().unwrap().len();
             let resident = b.drain_resident_bytes();
             assert!(
                 resident < read_buffers + total / 4,
@@ -6410,12 +6621,20 @@ mod tests {
             .drain_committed(StashResolved::nothing_stashed(9), 0, 0x9000, &[], true)
             .await
             .unwrap();
+        let err = drain
+            .next_batch_admitting(2, usize::MAX, async |_| {
+                Err(SinkError::Other("pool closed".into()))
+            })
+            .await
+            .err()
+            .expect("admission error ignored");
+        assert!(matches!(err, SinkError::Other(m) if m == "pool closed"));
         let budget = crate::budget::MemoryBudget::new(1 << 20);
         let mut asked = Vec::new();
         let batch = drain
             .next_batch_admitting(2, usize::MAX, async |bytes| {
                 asked.push(bytes);
-                Ok::<_, XactBufferError>(Some(budget.admit(bytes).await))
+                Ok::<_, SinkError>(Some(budget.admit(bytes).await))
             })
             .await
             .unwrap()
@@ -6423,15 +6642,77 @@ mod tests {
         assert_eq!(batch.chunks.len(), 1);
         assert_eq!(asked, [2 * (512 + CHUNK_REF_META)]);
         assert_eq!(budget.resident_bytes(), asked[0] as u64);
-        let Err(err) = drain
-            .next_batch_admitting(2, usize::MAX, async |_| {
-                Err(SinkError::Other("pool closed".into()))
-            })
+    }
+
+    /// Generations past the pool admit beside the drain's own permits
+    /// instead of waiting on them, and the final slice takes them so
+    /// execution never waits on units the drain holds
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_never_waits_on_its_own_generations() {
+        let tmp = tempdir().unwrap();
+        let mut b = XactBuffer::new(cfg(tmp.path().to_path_buf())).unwrap();
+        let body = [7u8; 512];
+        for i in 0..8u32 {
+            let lsn = 100 + 2 * u64::from(i);
+            b.on_toast_chunk(chunk(50 + i, 0, lsn, &body), 9)
+                .await
+                .unwrap();
+            b.on_heap(heap_with_value(9, lsn + 1, 16)).await.unwrap();
+        }
+        let mut drain = b
+            .drain_committed(StashResolved::nothing_stashed(9), 0, 0x9000, &[], true)
             .await
-        else {
-            panic!("admission error ignored");
-        };
-        assert!(matches!(err, SinkError::Other(m) if m == "pool closed"));
+            .unwrap();
+        let budget = crate::budget::MemoryBudget::new(4096);
+        let mut last = None;
+        while let Some(batch) = drain
+            .next_batch(2, usize::MAX, Some(&budget))
+            .await
+            .unwrap()
+        {
+            let is_final = batch.is_final;
+            last = Some(batch);
+            if is_final {
+                break;
+            }
+        }
+        let last = last.unwrap();
+        assert_eq!(last.chunks.len(), 4);
+        assert_eq!(budget.resident_bytes(), 8 * (512 + CHUNK_REF_META) as u64);
+        assert!(budget.overshoots_total() > 0);
+        drop(last);
+        assert_eq!(budget.resident_bytes(), 0, "drain kept no generation");
+        drain.finish().await.unwrap();
+    }
+
+    /// A spooled value's dense chunk run is one entry, charged once
+    #[tokio::test(flavor = "current_thread")]
+    async fn drain_charges_spooled_run_as_one_entry() {
+        let tmp = tempdir().unwrap();
+        let mut c = cfg(tmp.path().to_path_buf());
+        c.toast_body_mem_max = 0;
+        let mut b = XactBuffer::new(c).unwrap();
+        let body = [7u8; 512];
+        for seq in 0..4u32 {
+            b.on_toast_chunk(chunk(50, seq, 100 + u64::from(seq), &body), 9)
+                .await
+                .unwrap();
+        }
+        b.on_heap(heap_with_value(9, 110, 16)).await.unwrap();
+        let mut drain = b
+            .drain_committed(StashResolved::nothing_stashed(9), 0, 0x9000, &[], true)
+            .await
+            .unwrap();
+        let batch = drain
+            .next_batch(usize::MAX, usize::MAX, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let v = batch.chunks[0].get(&(16400, 50)).unwrap();
+        assert_eq!((v.run_chunks, v.tail.len()), (4, 0));
+        assert_eq!(b.drain_chunk_resident_bytes(), CHUNK_REF_META as u64);
+        drop(batch);
+        drain.finish().await.unwrap();
     }
 
     fn toastbody_files(dir: &std::path::Path) -> Vec<String> {
@@ -6513,6 +6794,10 @@ mod tests {
             reassemble_value_ref(&p(50 + n - 1), spool, file_v).unwrap(),
             whole
         );
+        let mut past_end = file_v.clone();
+        past_end.run.offset += 1 << 20;
+        let e = reassemble_value_ref(&p(50 + n - 1), spool, &past_end).unwrap_err();
+        assert!(e.to_string().contains("body spool read: "), "{e}");
         // Mirror row refs materialize from the same spool
         let rows = &held.last().unwrap().new_rows;
         for r in rows.iter() {
@@ -6540,32 +6825,6 @@ mod tests {
         assert_eq!(b.drain_row_resident_bytes(), 0);
         assert_eq!(b.drain_resident_bytes(), 0);
         assert_eq!(b.toast_spool_bytes(), 0, "gauge drops with the last reader");
-    }
-
-    /// Metadata cap: typed non-retryable error before further allocation
-    #[tokio::test(flavor = "current_thread")]
-    async fn drain_fails_loud_past_index_meta_cap() {
-        let tmp = tempdir().unwrap();
-        let mut c = cfg(tmp.path().to_path_buf());
-        // Chunk + row ref cost 2×CHUNK_REF_META per fold; second fold trips
-        c.toast_index_mem_max = 3 * CHUNK_REF_META;
-        let mut b = XactBuffer::new(c).unwrap();
-        b.on_toast_chunk(chunk(50, 0, 100, b"aa"), 9).await.unwrap();
-        b.on_toast_chunk(chunk(51, 0, 102, b"bb"), 9).await.unwrap();
-        b.on_heap(heap_with_value(9, 110, 16)).await.unwrap();
-        let mut drain = b
-            .drain_committed(StashResolved::nothing_stashed(9), 0, 0x1000, &[], true)
-            .await
-            .unwrap();
-        let err = drain
-            .next_batch(usize::MAX, usize::MAX, None)
-            .await
-            .err()
-            .expect("cap breach surfaces");
-        assert!(matches!(
-            err,
-            XactBufferError::ToastIndexOverflow { max, .. } if max == 3 * CHUNK_REF_META
-        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -6621,7 +6880,7 @@ mod tests {
         assert_eq!(live.load(Ordering::Relaxed), 3, "top abort");
 
         let mut drain = b
-            .drain_committed(inject_ordinary(rel_rfn, rel), 0, 0x300, &[], false)
+            .drain_committed(StashResolved::ordinary(1, rel, 0x50), 0, 0x300, &[], false)
             .await
             .unwrap();
         let batch = drain
@@ -6629,7 +6888,7 @@ mod tests {
             .await
             .unwrap()
             .expect("stashed rows drain");
-        assert_eq!(batch.heaps.len(), 2);
+        assert_eq!(batch.cells().unwrap().len(), 2);
         drain.finish().await.unwrap();
         assert_eq!(live.load(Ordering::Relaxed), 1, "commit");
 
@@ -6650,37 +6909,56 @@ mod tests {
     #[test]
     fn recent_toast_births_keep_duplicate_until_last_entry_evicted() {
         let mut born = RecentToastBirths::default();
-        born.insert((1, 1));
-        born.insert((1, 1));
+        born.insert((1, 1), 7);
+        born.insert((1, 1), 8);
         for id in 2..=1024 {
-            born.insert((1, id));
+            born.insert((1, id), 8);
         }
-        assert!(born.counts.contains_key(&(1, 1)));
+        assert!(born.born_in((1, 1), 8));
+        assert!(!born.born_in((1, 1), 7), "newest birth xid decides");
         assert_eq!(born.order.len(), 1024);
-        born.insert((2, 1));
+        born.insert((2, 1), 8);
         assert!(!born.counts.contains_key(&(1, 1)));
         assert!(born.counts.contains_key(&(2, 1)));
         assert_eq!(born.counts.len(), 1024);
     }
 
-    /// Predecode reads the log off the worker, so a result for another
-    /// descriptor generation is discarded and the record decodes again
+    /// Savepoint's value stays own for its top and siblings once WAL links
+    /// them, unlinked xids keep exact match
+    #[test]
+    fn recent_toast_births_follow_subxact_links() {
+        let mut born = RecentToastBirths::default();
+        born.insert((1, 1), 8);
+        assert!(!born.born_in((1, 1), 9), "unlinked sibling");
+        born.link(8, 7);
+        born.link(9, 7);
+        born.link(9, 7);
+        assert!(born.born_in((1, 1), 9) && born.born_in((1, 1), 7));
+        assert!(!born.born_in((1, 1), 10), "other transaction");
+        for sub in 100..100 + 1023 {
+            born.link(sub, 50);
+        }
+        assert_eq!(born.tops_order.len(), 1024);
+        assert!(!born.born_in((1, 1), 9), "link left window");
+        assert_eq!(born.tops.len(), 1024);
+    }
+
+    /// Ordinary rows buffer as WAL bytes and decode at commit against the
+    /// descriptor version covering them at record time
     #[tokio::test(flavor = "current_thread")]
-    async fn predecoded_set_used_only_for_same_descriptor() {
+    async fn ordinary_records_buffer_undecoded() {
         use crate::record::Route;
 
         let log_dir = tempdir().unwrap();
         let rel = int4_descriptor(16480);
         let log = single_rel_log(log_dir.path(), &rel).await;
-        let (logged, valid_from) = log.descriptor_at_spanned(rel.rfn, 0x200).unwrap();
         let spill_dir = tempdir().unwrap();
         let buffer = Arc::new(Mutex::new(
             XactBuffer::new(cfg(spill_dir.path().to_path_buf())).unwrap(),
         ));
         let mut sink = BufferingDecoderSink::new(DescriptorLogs::single(log), buffer.clone());
-
-        let raws: Vec<RawRecord> = (1..=4)
-            .map(|v| multi_insert_raw(1, 0x200 + v as u64, 16480, &[v]))
+        let raws: Vec<RawRecord> = (1..=3)
+            .map(|v| multi_insert_raw(1, 0x200 + v as u64, 16480, &[v, v * 10]))
             .collect();
         let batch: Vec<Record<'_>> = raws
             .iter()
@@ -6691,22 +6969,52 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        assert!(
-            sink.predecoder(ToastResolver::disabled())(&batch[0]).is_some(),
-            "covered heap record predecodes"
-        );
-        let decoy_raw = multi_insert_raw(1, 0x200, 16480, &[99]);
-        let decoy = |rel: &Arc<RelDescriptor>, valid_from| {
-            let set = decode_heap_record(&decoy_raw.to_xlog_record(), 0x200, rel).unwrap();
-            Some(Predecoded::new(rel.clone(), valid_from, set))
-        };
-        let mut pre = vec![
-            decoy(&logged, valid_from),
-            decoy(&Arc::new((*logged).clone()), valid_from),
-            decoy(&logged, valid_from + 1),
-            None,
-        ];
-        sink.on_records(&batch, &mut pre).await.unwrap();
+        let prescan = sink.prescan(ToastResolver::disabled());
+        prescan(&batch[0]);
+        let mut truncate = raws[0].to_xlog_record();
+        truncate.header.resource_manager_id = RmId::Heap as u8;
+        truncate.header.info = crate::decode::heap_decoder::XLOG_HEAP_TRUNCATE;
+        prescan(&Record {
+            parsed: truncate,
+            route: Route::ToDecoder,
+            ..Default::default()
+        });
+        let mut linked = raws[0].to_xlog_record();
+        linked.header.xact_id = 2;
+        linked.toplevel_xid = 1;
+        prescan(&Record {
+            parsed: linked,
+            route: Route::ToDecoder,
+            ..Default::default()
+        });
+        let mut assignment = walrus::pg::walparser::XLogRecord::default();
+        assignment.header.resource_manager_id = RmId::Xact as u8;
+        assignment.header.info = XLOG_XACT_ASSIGNMENT;
+        let md = [1u32.to_le_bytes(), 1i32.to_le_bytes(), 3u32.to_le_bytes()].concat();
+        assignment.main_data = md.into();
+        prescan(&Record {
+            parsed: assignment,
+            ..Default::default()
+        });
+        let uncovered_raw = multi_insert_raw(1, 0x201, 16999, &[1]);
+        prescan(&Record {
+            parsed: uncovered_raw.to_xlog_record(),
+            source_lsn: uncovered_raw.source_lsn,
+            route: Route::ToDecoder,
+            ..Default::default()
+        });
+        sink.on_records(&batch).await.unwrap();
+        assert_eq!(sink.stats().inserts.load(Ordering::Relaxed), 6);
+        {
+            let buf = buffer.lock().await;
+            let st = &buf.inflight[&1];
+            assert!(
+                st.in_mem
+                    .iter()
+                    .all(|e| matches!(e, SpillEntry::Input(i) if i.input.tuples == 2))
+            );
+            assert_eq!(buf.inflight_snapshot()[0].heap_count, 6);
+        }
 
         let mut drain = buffer
             .lock()
@@ -6720,12 +7028,821 @@ mod tests {
             .unwrap()
             .expect("one slice");
         let values: Vec<_> = out
-            .heaps
+            .cells()
+            .unwrap()
             .iter()
             .map(|h| h.decoded.new.as_ref().unwrap().columns[0].clone())
             .collect();
-        let int4 = |v| Some(ColumnValue::Int4(v));
-        assert_eq!(values, [int4(99), int4(2), int4(3), int4(4)]);
+        let int4 = |v| Some(build::int4(v));
+        assert_eq!(
+            values,
+            [int4(1), int4(10), int4(2), int4(20), int4(3), int4(30)]
+        );
+        assert!(
+            out.cells()
+                .unwrap()
+                .iter()
+                .all(|h| Arc::ptr_eq(&h.descriptor, &out.cells().unwrap()[0].descriptor))
+        );
         drain.finish().await.unwrap();
+    }
+
+    fn rfn_of(rel_node: u32) -> RelFileNode {
+        RelFileNode {
+            spc_node: 1663,
+            db_node: 5,
+            rel_node,
+        }
+    }
+
+    fn heap_record(
+        rm: RmId,
+        info: u8,
+        xid: u32,
+        rel_node: u32,
+        main_data: Vec<u8>,
+        data: Vec<u8>,
+    ) -> Record<'static> {
+        use crate::record::Route;
+        use walrus::pg::walparser::{
+            BlockLocation, XLogRecord, XLogRecordBlock, XLogRecordBlockHeader, XLogRecordHeader,
+        };
+        Record {
+            parsed: XLogRecord {
+                header: XLogRecordHeader {
+                    resource_manager_id: rm as u8,
+                    info,
+                    xact_id: xid,
+                    ..Default::default()
+                },
+                blocks: vec![XLogRecordBlock {
+                    header: XLogRecordBlockHeader {
+                        location: BlockLocation {
+                            rel: rfn_of(rel_node),
+                            block_no: 3,
+                        },
+                        ..Default::default()
+                    },
+                    data: std::borrow::Cow::Owned(data),
+                    ..Default::default()
+                }],
+                main_data: std::borrow::Cow::Owned(main_data),
+                ..Default::default()
+            },
+            source_lsn: 0x200,
+            route: Route::ToDecoder,
+            ..Default::default()
+        }
+    }
+
+    fn smgr_create(xid: u32, rel_node: u32, fork: i32) -> Record<'static> {
+        use walrus::pg::walparser::{XLogRecord, XLogRecordHeader};
+        let mut md = Vec::new();
+        for v in [1663u32, 5, rel_node] {
+            md.extend_from_slice(&v.to_le_bytes());
+        }
+        md.extend_from_slice(&fork.to_le_bytes());
+        Record {
+            parsed: XLogRecord {
+                header: XLogRecordHeader {
+                    resource_manager_id: RmId::Smgr as u8,
+                    info: crate::filter::main_data::XLOG_SMGR_CREATE,
+                    xact_id: xid,
+                    ..Default::default()
+                },
+                main_data: std::borrow::Cow::Owned(md),
+                ..Default::default()
+            },
+            source_lsn: 0x180,
+            ..Default::default()
+        }
+    }
+
+    /// Encode `xl_heap_header`, alignment padding, and one int4
+    fn int4_tuple(v: i32) -> Vec<u8> {
+        let mut t = vec![1, 0, 0, 0, 24, 0];
+        t.extend_from_slice(&v.to_le_bytes());
+        t
+    }
+
+    /// Encode `xl_heap_header`, null bitmap, and TOAST chunk columns
+    fn chunk_tuple(value_id: u32, seq: i32, body: Option<&[u8]>) -> Vec<u8> {
+        use crate::decode::heap_decoder::{HEAP_HASNULL, short_varlena};
+        let infomask = if body.is_some() { 0 } else { HEAP_HASNULL };
+        let mut t = 3u16.to_le_bytes().to_vec();
+        t.extend_from_slice(&infomask.to_le_bytes());
+        t.extend_from_slice(&[24, 0b011]);
+        t.extend_from_slice(&value_id.to_le_bytes());
+        t.extend_from_slice(&seq.to_le_bytes());
+        if let Some(body) = body {
+            t.extend_from_slice(&short_varlena(body));
+        }
+        t
+    }
+
+    /// Use INIT_PAGE to omit MULTI_INSERT's offsets array
+    fn multi_insert_parts(flags: u8, tuples: &[Vec<u8>]) -> (u8, Vec<u8>, Vec<u8>) {
+        use crate::decode::heap_decoder::{XLOG_HEAP_INIT_PAGE, XLOG_HEAP2_MULTI_INSERT};
+        let mut md = vec![flags, 0];
+        md.extend_from_slice(&(tuples.len() as u16).to_le_bytes());
+        let mut data = Vec::new();
+        for t in tuples {
+            data.resize(data.len().next_multiple_of(2), 0);
+            let body = &t[5..];
+            data.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            data.extend_from_slice(&t[..5]);
+            data.extend_from_slice(body);
+        }
+        (XLOG_HEAP2_MULTI_INSERT | XLOG_HEAP_INIT_PAGE, md, data)
+    }
+
+    async fn open_log(
+        dir: &std::path::Path,
+        batches: Vec<crate::catalog::desc_log::BatchRecord>,
+    ) -> Arc<DescriptorLog> {
+        use crate::catalog::desc_log::DescLogIdentity;
+        let log = Arc::new(
+            DescriptorLog::open(
+                dir,
+                DescLogIdentity {
+                    pg_major: 17,
+                    system_id: "7".into(),
+                    timeline: 1,
+                    db_oid: 5,
+                    wal_seg_size: 16 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        for batch in batches {
+            log.append_batch(batch).await.unwrap();
+        }
+        log
+    }
+
+    fn log_entry(
+        valid_from: u64,
+        rel: &Arc<RelDescriptor>,
+        value: crate::catalog::desc_log::LogValue,
+    ) -> Arc<crate::catalog::desc_log::LogEntry> {
+        Arc::new(crate::catalog::desc_log::LogEntry {
+            valid_from,
+            oid: rel.oid,
+            rfn: rel.rfn,
+            value,
+        })
+    }
+
+    fn skip_count(sink: &BufferingDecoderSink, rel_node: u32, reason: SkipReason) -> u64 {
+        sink.stats()
+            .skipped_by_rel
+            .snapshot()
+            .into_iter()
+            .filter(|(k, _)| k.rel_node == rel_node && k.reason == reason)
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sink_admits_stash_by_lookup_outcome() {
+        use crate::catalog::desc_log::{
+            Ambiguity, AmbiguityReason, AmbiguityScope, BatchRecord, LogValue,
+        };
+        use crate::decode::heap_decoder::{XLH_INSERT_CONTAINS_NEW_TUPLE, XLOG_HEAP_INSERT};
+        let (live, dropped, retired) = (16510, 16511, 16512);
+        let (fenced_bare, fenced_marked, created, unknown) = (16513, 16514, 16515, 16516);
+        let rels = [live, dropped, retired].map(int4_descriptor);
+        let batch = |captured_at, entries, ambiguities| BatchRecord {
+            captured_at,
+            commit_lsn: captured_at - 0x10,
+            observations: Vec::new(),
+            ambiguities,
+            entries,
+        };
+        let fence = |rel_node| {
+            Arc::new(Ambiguity {
+                scope: AmbiguityScope::Rfn(rfn_of(rel_node)),
+                from_lsn: 0x150,
+                through_lsn: 0x300,
+                reason: AmbiguityReason::UnknownMutationPosition,
+            })
+        };
+        let log_dir = tempdir().unwrap();
+        let log = open_log(
+            log_dir.path(),
+            vec![
+                batch(
+                    0x100,
+                    rels.iter()
+                        .map(|r| log_entry(0x100, r, LogValue::Present(r.clone())))
+                        .collect(),
+                    Vec::new(),
+                ),
+                batch(
+                    0x140,
+                    vec![
+                        log_entry(0x140, &rels[1], LogValue::Dropped),
+                        log_entry(0x140, &rels[2], LogValue::Retired),
+                    ],
+                    Vec::new(),
+                ),
+                batch(
+                    0x300,
+                    Vec::new(),
+                    vec![fence(fenced_bare), fence(fenced_marked)],
+                ),
+            ],
+        )
+        .await;
+        let spill_dir = tempdir().unwrap();
+        let buffer = Arc::new(Mutex::new(
+            XactBuffer::new(cfg(spill_dir.path().to_path_buf())).unwrap(),
+        ));
+        let mut sink = BufferingDecoderSink::new(DescriptorLogs::single(log), buffer.clone());
+        sink.stats().attribute_skips.store(true, Ordering::Relaxed);
+        let insert = |rel_node| {
+            heap_record(
+                RmId::Heap,
+                XLOG_HEAP_INSERT,
+                7,
+                rel_node,
+                vec![1, 0, 0],
+                int4_tuple(1),
+            )
+        };
+
+        sink.on_record(&smgr_create(7, created, 0)).await.unwrap();
+        sink.on_record(&smgr_create(0, fenced_marked, 0))
+            .await
+            .unwrap();
+        sink.on_record(&smgr_create(7, unknown, 1)).await.unwrap();
+        {
+            let buf = buffer.lock().await;
+            assert_eq!(buf.marker_lsn(rfn_of(created)), Some(0x180));
+            assert_eq!(
+                buf.marker_lsn(rfn_of(unknown)),
+                None,
+                "fsm fork marks nothing"
+            );
+            assert!(buf.is_stash_candidate(7, rfn_of(created)));
+            assert!(!buf.is_stash_candidate(7, rfn_of(fenced_marked)));
+        }
+
+        for rel_node in [created, fenced_marked, unknown, dropped, retired] {
+            sink.on_record(&insert(rel_node)).await.unwrap();
+        }
+        let err = sink.on_record(&insert(fenced_bare)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("inside ambiguity [0x150, 0x300)"),
+            "{err}"
+        );
+        let stats = sink.stats_handle();
+        assert_eq!(stats.toast_stash_buffered.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            stats.raw_stash_marker_ops.load()[0],
+            2,
+            "both stashes are inserts"
+        );
+        assert_eq!(skip_count(&sink, unknown, SkipReason::Unresolvable), 1);
+        assert_eq!(skip_count(&sink, dropped, SkipReason::Unresolvable), 1);
+        assert_eq!(skip_count(&sink, retired, SkipReason::Retired), 1);
+        {
+            let buf = buffer.lock().await;
+            for rel_node in [created, fenced_marked, unknown, dropped] {
+                assert!(buf.is_stash_candidate(7, rfn_of(rel_node)), "{rel_node}");
+            }
+            assert!(!buf.is_stash_candidate(7, rfn_of(retired)));
+            let marks: HashMap<_, _> = buf.stash_candidates(&[7]).into_iter().collect();
+            assert!(!marks[&rfn_of(created)].payload_free);
+            assert!(!marks[&rfn_of(fenced_marked)].payload_free);
+            assert!(marks[&rfn_of(unknown)].payload_free);
+            assert!(marks[&rfn_of(dropped)].payload_free);
+        }
+
+        let mut blockless = insert(live);
+        blockless.parsed.blocks.clear();
+        sink.on_record(&blockless).await.unwrap();
+        assert_eq!(stats.skipped_no_block.load(Ordering::Relaxed), 1);
+
+        let (info, md, data) = multi_insert_parts(0, &[int4_tuple(1)]);
+        sink.on_record(&heap_record(RmId::Heap2, info, 7, live, md, data))
+            .await
+            .unwrap();
+        assert_eq!(skip_count(&sink, live, SkipReason::NoTuple), 1);
+        // Sink reads headers only, tuple bytes are checked at decode
+        let (info, md, data) = multi_insert_parts(XLH_INSERT_CONTAINS_NEW_TUPLE, &[int4_tuple(1)]);
+        let err = sink
+            .on_record(&heap_record(
+                RmId::Heap2,
+                info,
+                7,
+                live,
+                md[..2].to_vec(),
+                data,
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("truncated"), "{err}");
+        assert_eq!(stats.decoded.load(Ordering::Relaxed), 0);
+    }
+
+    /// Sampled txn decodes under its decode parent span; config-table
+    /// tuples the overlay cannot interpret buffer nothing
+    #[tokio::test(flavor = "current_thread")]
+    async fn sink_decodes_under_span_and_drops_uninterpretable_config() {
+        use crate::catalog::desc_log::{BatchRecord, LogValue};
+        use crate::decode::heap_decoder::XLOG_HEAP_INSERT;
+        let _g = crate::ops::trace::SAMPLE_TEST_GUARD.lock().await;
+        crate::ops::trace::set_sample_ratio(1.0);
+        let live = int4_descriptor(16530);
+        let mut config = (*int4_descriptor(16531)).clone();
+        config.rel_name =
+            crate::schema::RelName::new("walshadow", crate::runtime_config::CONFIG_NAMESPACE);
+        let config = Arc::new(config);
+        let entries = [&live, &config]
+            .map(|r| log_entry(0x100, r, LogValue::Present(r.clone())))
+            .to_vec();
+        let batch = BatchRecord {
+            captured_at: 0x100,
+            commit_lsn: 0xF0,
+            observations: Vec::new(),
+            ambiguities: Vec::new(),
+            entries,
+        };
+        let log_dir = tempdir().unwrap();
+        let log = open_log(log_dir.path(), vec![batch]).await;
+        let spill_dir = tempdir().unwrap();
+        let buffer = Arc::new(Mutex::new(
+            XactBuffer::new(cfg(spill_dir.path().to_path_buf())).unwrap(),
+        ));
+        let reg = TxnSpanRegistry::new();
+        reg.open(7, 0x200);
+        reg.note_shipped(7);
+        assert!(reg.note_popped(7));
+        let mut sink = BufferingDecoderSink::new(DescriptorLogs::single(log), buffer.clone())
+            .with_span_registry(reg)
+            .with_config_schema("walshadow".into());
+        let insert = |rel_node| {
+            heap_record(
+                RmId::Heap,
+                XLOG_HEAP_INSERT,
+                7,
+                rel_node,
+                vec![1, 0, 0],
+                int4_tuple(1),
+            )
+        };
+        sink.on_record(&insert(16531)).await.unwrap();
+        assert!(buffer.lock().await.inflight_snapshot().is_empty());
+        sink.on_record(&insert(16530)).await.unwrap();
+        let snap = buffer.lock().await.inflight_snapshot();
+        let [e] = &snap[..] else { panic!() };
+        assert_eq!((e.xid, e.heap_count), (7, 1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sink_toast_heap_odd_shapes_count() {
+        use crate::catalog::desc_log::{BatchRecord, LogValue};
+        use crate::decode::heap_decoder::{
+            SIZE_OF_HEAP_UPDATE, XLH_INSERT_CONTAINS_NEW_TUPLE, XLOG_HEAP_DELETE, XLOG_HEAP_INSERT,
+            XLOG_HEAP_UPDATE,
+        };
+        let toast = Arc::new(crate::backfill::backup_page_walk::toast_chunk_rel());
+        let node = toast.rfn.rel_node;
+        let log_dir = tempdir().unwrap();
+        let log = open_log(
+            log_dir.path(),
+            vec![BatchRecord {
+                captured_at: 0x100,
+                commit_lsn: 0xF0,
+                observations: Vec::new(),
+                ambiguities: Vec::new(),
+                entries: vec![log_entry(0x100, &toast, LogValue::Present(toast.clone()))],
+            }],
+        )
+        .await;
+        let spill_dir = tempdir().unwrap();
+        let buffer = Arc::new(Mutex::new(
+            XactBuffer::new(cfg(spill_dir.path().to_path_buf())).unwrap(),
+        ));
+        let mut sink = BufferingDecoderSink::new(DescriptorLogs::single(log), buffer.clone());
+        let stats = sink.stats_handle();
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+
+        let (info, md, data) = multi_insert_parts(
+            XLH_INSERT_CONTAINS_NEW_TUPLE,
+            &[
+                chunk_tuple(900, 0, Some(b"ab")),
+                chunk_tuple(900, 1, Some(b"cd")),
+            ],
+        );
+        sink.on_record(&heap_record(RmId::Heap2, info, 7, node, md, data))
+            .await
+            .unwrap();
+        assert_eq!(load(&stats.toast_chunks_buffered), 2);
+        assert_eq!(
+            load(&stats.toast_chunks_malformed),
+            2,
+            "no TID, not mirrored"
+        );
+
+        let update = heap_record(
+            RmId::Heap,
+            XLOG_HEAP_UPDATE,
+            7,
+            node,
+            vec![0; SIZE_OF_HEAP_UPDATE],
+            chunk_tuple(900, 0, Some(b"zz")),
+        );
+        sink.on_record(&update).await.unwrap();
+        assert_eq!(load(&stats.toast_chunk_deletes), 1);
+
+        let null_chunk = heap_record(
+            RmId::Heap,
+            XLOG_HEAP_INSERT,
+            7,
+            node,
+            vec![1, 0, 0],
+            chunk_tuple(901, 0, None),
+        );
+        sink.on_record(&null_chunk).await.unwrap();
+        assert_eq!(load(&stats.toast_chunks_malformed), 3);
+        assert_eq!(load(&stats.toast_chunks_buffered), 2);
+
+        let delete = heap_record(
+            RmId::Heap,
+            XLOG_HEAP_DELETE,
+            7,
+            node,
+            vec![0, 0, 0, 0, 4, 0, 0, 0],
+            Vec::new(),
+        );
+        sink.on_record(&delete).await.unwrap();
+        assert_eq!(load(&stats.toast_chunk_deletes), 2);
+        assert_eq!(load(&stats.decoded), 5);
+
+        let snap = buffer.lock().await.inflight_snapshot();
+        let [e] = snap.as_slice() else { panic!() };
+        assert_eq!(
+            (
+                e.xid,
+                e.heap_count,
+                e.chunk_count,
+                e.last_lsn,
+                e.rels.as_str()
+            ),
+            (7, 0, 3, 0x200, "0/16401")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn truncate_skips_unparsed_missing_and_toast() {
+        use crate::catalog::desc_log::{BatchRecord, LogValue};
+        use crate::decode::heap_decoder::XLOG_HEAP_TRUNCATE;
+        use walrus::pg::walparser::{XLogRecord, XLogRecordHeader};
+        let toast = Arc::new(crate::backfill::backup_page_walk::toast_chunk_rel());
+        let plain = int4_descriptor(16520);
+        let log_dir = tempdir().unwrap();
+        let log = open_log(
+            log_dir.path(),
+            vec![BatchRecord {
+                captured_at: 0x100,
+                commit_lsn: 0xF0,
+                observations: Vec::new(),
+                ambiguities: Vec::new(),
+                entries: [&toast, &plain]
+                    .into_iter()
+                    .map(|r| log_entry(0x100, r, LogValue::Present(r.clone())))
+                    .collect(),
+            }],
+        )
+        .await;
+        let truncate = |md: Vec<u8>| Record {
+            parsed: XLogRecord {
+                header: XLogRecordHeader {
+                    resource_manager_id: RmId::Heap as u8,
+                    info: XLOG_HEAP_TRUNCATE,
+                    xact_id: 7,
+                    ..Default::default()
+                },
+                main_data: std::borrow::Cow::Owned(md),
+                ..Default::default()
+            },
+            source_lsn: 0x200,
+            ..Default::default()
+        };
+        let spill_dir = tempdir().unwrap();
+        let buffer = Arc::new(Mutex::new(
+            XactBuffer::new(cfg(spill_dir.path().to_path_buf())).unwrap(),
+        ));
+        let mut sink = BufferingDecoderSink::new(DescriptorLogs::single(log), buffer);
+        sink.stats().attribute_skips.store(true, Ordering::Relaxed);
+
+        sink.on_record(&truncate(vec![5, 0])).await.unwrap();
+        assert_eq!(skip_count(&sink, 0, SkipReason::TruncateUnparsed), 1);
+
+        let relids = [16599, toast.oid, plain.oid];
+        let mut md = 5u32.to_le_bytes().to_vec();
+        md.extend_from_slice(&(relids.len() as u32).to_le_bytes());
+        md.extend_from_slice(&[0u8; 4]);
+        for relid in relids {
+            md.extend_from_slice(&relid.to_le_bytes());
+        }
+        sink.on_record(&truncate(md)).await.unwrap();
+        assert_eq!(skip_count(&sink, 16599, SkipReason::TruncateRelMissing), 1);
+        assert_eq!(
+            sink.stats().truncates.load(Ordering::Relaxed),
+            1,
+            "only the plain heap propagates"
+        );
+    }
+
+    fn toast_raw(
+        rm: RmId,
+        info: u8,
+        main_data: Vec<u8>,
+        block: crate::xact::spill::RawBlock,
+    ) -> RawRecord {
+        RawRecord {
+            xid: 7,
+            rm: rm as u8,
+            info,
+            source_lsn: 0x200,
+            page_magic: 0xD114,
+            main_data,
+            blocks: vec![block],
+        }
+    }
+
+    fn toast_block(fork_flags: u8, data: Vec<u8>, image: Vec<u8>) -> crate::xact::spill::RawBlock {
+        crate::xact::spill::RawBlock {
+            block_id: 0,
+            fork_flags,
+            data_length: data.len() as u16,
+            image_length: image.len() as u16,
+            hole_offset: 0,
+            hole_length: 0,
+            bimg_info: 0,
+            spc_node: 1663,
+            db_node: 5,
+            rel_node: 16401,
+            block_no: 9,
+            image,
+            data,
+        }
+    }
+
+    fn chunk_of(op: &StashedToastOp) -> &ToastChunk {
+        use StashedToastOp::Chunk;
+        let Chunk(c) = op else { panic!() };
+        c
+    }
+
+    /// PostgreSQL rewrites can store inserted tuples solely in full-page images
+    #[test]
+    fn stashed_toast_image_insert_reads_page_tuple() {
+        use crate::backfill::backup_page_walk::{
+            make_rel, synth_toast_chunk_page, toast_chunk_rel,
+        };
+        use crate::decode::heap_decoder::XLOG_HEAP_INSERT;
+        const HAS_IMAGE: u8 = 0x10;
+        let rel = Arc::new(toast_chunk_rel());
+        let page = synth_toast_chunk_page(&[(900, 0, b"ab"), (900, 1, b"cdef")], 0x100);
+        let image_insert = |offnum: u16, image: Vec<u8>| {
+            let mut md = offnum.to_le_bytes().to_vec();
+            md.push(0);
+            toast_raw(
+                RmId::Heap,
+                XLOG_HEAP_INSERT,
+                md,
+                toast_block(HAS_IMAGE, Vec::new(), image),
+            )
+        };
+
+        let ops = decode_stashed_toast(&image_insert(2, page.to_vec()), &rel).unwrap();
+        assert_eq!(ops.len(), 1);
+        let c = chunk_of(&ops[0]);
+        assert_eq!(
+            (
+                c.toast_relid,
+                c.value_id,
+                c.chunk_seq,
+                c.blkno,
+                c.offnum,
+                c.source_lsn
+            ),
+            (16401, 900, 1, 9, 2, 0x200)
+        );
+        assert_eq!(&c.chunk_data[..], b"cdef");
+
+        let plain = Arc::new(make_rel());
+        assert!(
+            decode_stashed_toast(&image_insert(1, page.to_vec()), &plain)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut bad_hoff = page;
+        let lp = u32::from_le_bytes(bad_hoff[24..28].try_into().unwrap());
+        bad_hoff[(lp & 0x7FFF) as usize + 22] = 8;
+        let mut no_offnum = image_insert(1, page.to_vec());
+        no_offnum.main_data.clear();
+        let cases = [
+            (no_offnum, "lacks offnum"),
+            (image_insert(1, vec![0; 100]), "FPI restore"),
+            (
+                image_insert(3, page.to_vec()),
+                "no LP_NORMAL tuple at (9,3)",
+            ),
+            (
+                image_insert(1, bad_hoff.to_vec()),
+                "malformed tuple at (9,1)",
+            ),
+        ];
+        for (raw, want) in cases {
+            let err = decode_stashed_toast(&raw, &rel).err().expect(want);
+            assert!(matches!(err, XactBufferError::Detoast(_)), "{err}");
+            assert!(err.to_string().contains(want), "{want}: {err}");
+        }
+    }
+
+    #[test]
+    fn stashed_toast_data_records_by_op() {
+        use crate::backfill::backup_page_walk::{make_rel, toast_chunk_rel};
+        use crate::decode::heap_decoder::{
+            SIZE_OF_HEAP_UPDATE, XLH_INSERT_CONTAINS_NEW_TUPLE, XLOG_HEAP_DELETE, XLOG_HEAP_INSERT,
+            XLOG_HEAP_UPDATE,
+        };
+        const HAS_DATA: u8 = 0x20;
+        let rel = Arc::new(toast_chunk_rel());
+        let data_raw =
+            |rm, info, md, data| toast_raw(rm, info, md, toast_block(HAS_DATA, data, Vec::new()));
+
+        // xl_heap_delete: xmax, offnum 6, infobits, flags
+        let delete = data_raw(
+            RmId::Heap,
+            XLOG_HEAP_DELETE,
+            vec![0, 0, 0, 0, 6, 0, 0, 0],
+            Vec::new(),
+        );
+        let ops = decode_stashed_toast(&delete, &rel).unwrap();
+        use StashedToastOp::Delete;
+        let [Delete(d)] = &ops[..] else { panic!() };
+        assert_eq!(
+            (d.db_oid, d.toast_relid, d.blkno, d.offnum, d.source_lsn),
+            (5, 16401, 9, 6, 0x200)
+        );
+
+        let (info, md, data) = multi_insert_parts(
+            XLH_INSERT_CONTAINS_NEW_TUPLE,
+            &[
+                chunk_tuple(900, 0, Some(b"ab")),
+                chunk_tuple(900, 1, Some(b"cd")),
+            ],
+        );
+        let ops = decode_stashed_toast(&data_raw(RmId::Heap2, info, md, data), &rel).unwrap();
+        let chunks: Vec<_> = ops
+            .iter()
+            .map(|op| {
+                let c = chunk_of(op);
+                (c.chunk_seq, c.blkno, c.offnum, c.chunk_data.to_vec())
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            [(0, 0, 0, b"ab".to_vec()), (1, 0, 0, b"cd".to_vec())]
+        );
+        // MULTI_INSERT omits tuple offsets on INIT_PAGE, even for one tuple
+        let (info, md, data) = multi_insert_parts(
+            XLH_INSERT_CONTAINS_NEW_TUPLE,
+            &[chunk_tuple(900, 2, Some(b"ef"))],
+        );
+        let ops = decode_stashed_toast(&data_raw(RmId::Heap2, info, md, data), &rel).unwrap();
+        assert_eq!((chunk_of(&ops[0]).blkno, chunk_of(&ops[0]).offnum), (0, 0));
+        let mut blockless = delete;
+        blockless.blocks.clear();
+        assert!(decode_stashed_toast(&blockless, &rel).unwrap().is_empty());
+
+        let insert = data_raw(
+            RmId::Heap,
+            XLOG_HEAP_INSERT,
+            vec![1, 0, 0],
+            chunk_tuple(900, 0, Some(b"ab")),
+        );
+        assert!(
+            decode_stashed_toast(&insert, &Arc::new(make_rel()))
+                .unwrap()
+                .is_empty()
+        );
+        let update = data_raw(
+            RmId::Heap,
+            XLOG_HEAP_UPDATE,
+            vec![0; SIZE_OF_HEAP_UPDATE],
+            chunk_tuple(900, 0, Some(b"ab")),
+        );
+        assert!(decode_stashed_toast(&update, &rel).unwrap().is_empty());
+
+        let (info, md, _) =
+            multi_insert_parts(XLH_INSERT_CONTAINS_NEW_TUPLE, &[chunk_tuple(1, 0, None)]);
+        let raw = data_raw(RmId::Heap2, info, md, vec![0; 3]);
+        let err = decode_stashed_toast(&raw, &rel).err().expect("truncated");
+        assert!(err.to_string().contains("stashed record decode"), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_stash_fail_closed_verdicts() {
+        use crate::catalog::desc_log::{
+            Ambiguity, AmbiguityReason, AmbiguityScope, BatchRecord, LogValue,
+        };
+        let toast_at = |oid, rel_node| {
+            let mut rel = crate::backfill::backup_page_walk::toast_chunk_rel();
+            rel.oid = oid;
+            rel.rfn.rel_node = rel_node;
+            Arc::new(rel)
+        };
+        let (rotated, fenced) = (toast_at(16401, 16401), toast_at(16700, 16700));
+        let rotated_next = toast_at(16401, 16601);
+        let (ambiguous, payload_free) = (int4_descriptor(16800), int4_descriptor(16900));
+        let fence = |rel_node, from_lsn, through_lsn| {
+            Arc::new(Ambiguity {
+                scope: AmbiguityScope::Rfn(rfn_of(rel_node)),
+                from_lsn,
+                through_lsn,
+                reason: AmbiguityReason::UnknownMutationPosition,
+            })
+        };
+        let batch = |captured_at, entries, ambiguities| BatchRecord {
+            captured_at,
+            commit_lsn: captured_at - 0x10,
+            observations: Vec::new(),
+            ambiguities,
+            entries,
+        };
+        let present = |at, r: &Arc<RelDescriptor>| log_entry(at, r, LogValue::Present(r.clone()));
+        let log_dir = tempdir().unwrap();
+        let log = open_log(
+            log_dir.path(),
+            vec![
+                batch(
+                    0x100,
+                    [&rotated, &fenced, &ambiguous, &payload_free]
+                        .into_iter()
+                        .map(|r| present(0x100, r))
+                        .collect(),
+                    Vec::new(),
+                ),
+                batch(
+                    0x300,
+                    vec![present(0x300, &rotated_next)],
+                    vec![fence(16700, 0x150, 0x250)],
+                ),
+                batch(0x500, Vec::new(), vec![fence(16800, 0x350, 0x500)]),
+            ],
+        )
+        .await;
+        let spill_dir = tempdir().unwrap();
+        let buffer = Arc::new(Mutex::new(
+            XactBuffer::new(cfg(spill_dir.path().to_path_buf())).unwrap(),
+        ));
+        {
+            let mut b = buffer.lock().await;
+            for (xid, rel_node) in [(1, 16601), (2, 16700), (3, 16800), (4, 16900)] {
+                b.track_unresolvable(xid, 0x200, rfn_of(rel_node));
+            }
+        }
+        let stats = Arc::new(EmitterStats::default());
+        let resolve = |xid| resolve_stash(&buffer, &log, xid, &[], 0x400, stats.clone());
+
+        let err = resolve(1).await.err().expect("rotated toast generation");
+        assert!(
+            matches!(
+                err,
+                XactBufferError::IncompleteToastGeneration { relid: 16401 }
+            ),
+            "{err}"
+        );
+        for (xid, from, through) in [(2, 0x150, 0x250), (3, 0x350, 0x500)] {
+            let err = resolve(xid).await.err().expect("fenced filenode");
+            assert!(
+                matches!(
+                    err,
+                    XactBufferError::StashAmbiguous { lsn: 0x400, from_lsn, through_lsn, .. }
+                        if from_lsn == from && through_lsn == through
+                ),
+                "xid {xid}: {err}"
+            );
+        }
+        let resolved = resolve(4).await.unwrap();
+        let outcomes = &resolved.res.as_ref().unwrap().outcomes;
+        assert!(
+            matches!(
+                outcomes.get(&rfn_of(16900)),
+                Some(StashOutcome::Ordinary(history))
+                    if history.at(0x200).is_ok_and(|(rel, at)| rel.oid == 16900 && at == 0x100)
+            ),
+            "{:?}",
+            outcomes.keys().collect::<Vec<_>>()
+        );
     }
 }

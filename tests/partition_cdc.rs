@@ -7,12 +7,13 @@ mod fx;
 
 use std::time::Duration;
 
-use walshadow::ch_emitter::EmitterConfig;
+use walshadow::emitter_config::EmitterConfig;
 use walshadow::mapping::{
     ColumnMapping, DropTableStrategy, NamespaceMapping, SystemColumnNames, TableTarget, Tee,
 };
+use walshadow::runtime_config::MatchKind;
 use walshadow::schema::RelName;
-use walshadow::table_rules::{MatchKind, PartitionRoute, TableRule};
+use walshadow::table_rules::{PartitionRoute, TableRule};
 
 struct Run {
     source: fx::ClusterGuard,
@@ -136,10 +137,6 @@ async fn start_in(
     })
 }
 
-fn skip_gate() -> bool {
-    !fx::tools::requirements_available()
-}
-
 fn rule(cfg: &mut EmitterConfig, ns: &str, rel: &str, rule: TableRule) {
     cfg.table_entries
         .push((RelName::new(ns, rel), MatchKind::Exact, rule));
@@ -187,7 +184,7 @@ const LIVE_IDS: &str = "SELECT groupArray(id) FROM \
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partition_rows_land_in_root_destination() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_route";
@@ -246,7 +243,7 @@ async fn partition_rows_land_in_root_destination() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partition_truncate_tombstones_only_its_rows() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_trunc";
@@ -280,7 +277,7 @@ async fn partition_truncate_tombstones_only_its_rows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn detach_and_drop_follow_their_policies() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_leave";
@@ -343,8 +340,66 @@ async fn detach_and_drop_follow_their_policies() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_add_column_carries_partition_fast_default() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ns = "pt_default";
+    let mut stmts = root(ns);
+    stmts.extend([
+        format!("INSERT INTO {ns}.m VALUES (1, 'eu', 'a'), (2, 'us', 'b')"),
+        "SELECT pg_switch_wal()".into(),
+        format!(
+            "ALTER TABLE {ns}.m ADD COLUMN n int NOT NULL DEFAULT 7, \
+             ADD COLUMN s text DEFAULT 'x', ADD COLUMN bare text"
+        ),
+        format!("INSERT INTO {ns}.m VALUES (3, 'eu', 'c', 9, 'y', 'z')"),
+        "SELECT pg_switch_wal()".into(),
+    ]);
+    let run = start(ns, stmts, 2, |_| {}).await.expect("pipeline runs");
+    let _src = fx::StopOnDrop { sh: &run.source };
+    let _shd = fx::StopOnDrop { sh: &run.shadow };
+
+    assert_eq!(
+        run.ch(&format!(
+            "SELECT groupArray((id, n, s, bare)) FROM (SELECT * {LIVE} ORDER BY id)"
+        )),
+        "[(1,7,'x',NULL),(2,7,'x',NULL),(3,9,'y','z')]",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_add_column_takes_default_from_partition_detached_with_it() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ns = "pt_default_detach";
+    let mut stmts = root(ns);
+    stmts.extend([
+        format!("INSERT INTO {ns}.m VALUES (1, 'eu', 'a'), (2, 'us', 'b')"),
+        "SELECT pg_switch_wal()".into(),
+        format!(
+            "ALTER TABLE {ns}.m ADD COLUMN n int NOT NULL DEFAULT 7; \
+             ALTER TABLE {ns}.m DETACH PARTITION {ns}.m_eu; \
+             ALTER TABLE {ns}.m DETACH PARTITION {ns}.m_us"
+        ),
+        "SELECT pg_switch_wal()".into(),
+    ]);
+    let run = start(ns, stmts, 2, |_| {}).await.expect("pipeline runs");
+    let _src = fx::StopOnDrop { sh: &run.source };
+    let _shd = fx::StopOnDrop { sh: &run.shadow };
+
+    assert_eq!(
+        run.ch(&format!(
+            "SELECT groupArray((id, n)) FROM (SELECT * {LIVE} ORDER BY id)"
+        )),
+        "[(1,7),(2,7)]",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attached_partition_maps_columns_by_name() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_attach";
@@ -374,7 +429,7 @@ async fn attached_partition_maps_columns_by_name() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn route_self_keeps_partition_destination() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_self";
@@ -420,7 +475,7 @@ async fn route_self_keeps_partition_destination() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unlogged_partition_stops_replication() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_unlogged";
@@ -440,7 +495,7 @@ async fn unlogged_partition_stops_replication() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn attach_loads_existing_rows_into_root() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_load";
@@ -500,7 +555,7 @@ async fn attach_loads_existing_rows_into_root() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partitioned_opt_in_loads_each_partition() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_optin";
@@ -553,7 +608,7 @@ async fn partitioned_opt_in_loads_each_partition() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn partition_removal_needs_partition_column() {
-    if skip_gate() {
+    if !fx::tools::requirements_available() {
         return;
     }
     let ns = "pt_noleaf";

@@ -5,22 +5,27 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use crate::ch::CompressionChoice;
-use crate::emit::ch_emitter::{EmitterConfig, InstanceConfig, RetryConfig};
+use crate::emitter_config::{EmitterConfig, InstanceConfig, RetryConfig};
 
+/// Server expecting `sql` then `blocks` one-row Data blocks per attempt.
+/// First attempt drops connection without reply, after `cut` blocks when set.
+/// `ddl` expects settings `ch::exec_drain` sends
 pub(crate) async fn retry_server(
     max_attempts: u32,
     sql: &str,
-    insert: bool,
+    ddl: bool,
+    blocks: usize,
     idle: bool,
+    cut: Option<usize>,
 ) -> (EmitterConfig, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = EmitterConfig {
         conn: InstanceConfig {
             host: "127.0.0.1".into(),
             port: listener.local_addr().unwrap().port(),
-            compression: CompressionChoice::None,
             ..Default::default()
         },
+        compression: CompressionChoice::None,
         retry: RetryConfig {
             max_attempts,
             initial_backoff: Duration::from_millis(1),
@@ -30,7 +35,7 @@ pub(crate) async fn retry_server(
         ..EmitterConfig::default()
     };
     assert!(sql.len() < 128);
-    // Empty query ID, clickhouse-c ClientInfo, no settings or interserver secret,
+    // Empty query ID, clickhouse-c ClientInfo, settings, no interserver secret,
     // complete stage, no compression
     let mut expected = vec![1, 0, 1, 0, 0, 20];
     expected.extend_from_slice(b"[::ffff:127.0.0.1]:0");
@@ -38,17 +43,27 @@ pub(crate) async fn retry_server(
     expected.extend_from_slice(&[1, 0, 0, 19]);
     expected.extend_from_slice(b"clickhouse-c client");
     expected.extend_from_slice(&[0, 0, 0xc1, 0xa9, 0x03, 0, 0, 0, 0, 0, 0, 0]);
+    if ddl {
+        expected.push(23);
+        expected.extend_from_slice(b"enable_time_time64_type");
+        expected.extend_from_slice(&[0, 1, b'1']);
+    }
     expected.extend_from_slice(&[0, 0, 2, 0, sql.len() as u8]);
     expected.extend_from_slice(sql.as_bytes());
     // Empty params, then empty Data block with BlockInfo
     const EMPTY_DATA: &[u8] = &[2, 0, 1, 0, 2, 0xff, 0xff, 0xff, 0xff, 0, 0, 0];
     expected.push(0);
     expected.extend_from_slice(EMPTY_DATA);
-    if insert {
-        // One UInt8 column x without custom serialization, one row 42
-        expected.extend_from_slice(
-            b"\x02\x00\x01\x00\x02\xff\xff\xff\xff\x00\x01\x01\x01x\x05UInt8\x00\x2a",
-        );
+    // One UInt8 column x without custom serialization, one row 42
+    const BLOCK: &[u8] = b"\x02\x00\x01\x00\x02\xff\xff\xff\xff\x00\x01\x01\x01x\x05UInt8\x00\x2a";
+    let cut_at = cut.map(|n| {
+        assert!(n < blocks);
+        expected.len() + n * BLOCK.len()
+    });
+    for _ in 0..blocks {
+        expected.extend_from_slice(BLOCK);
+    }
+    if blocks > 0 {
         expected.extend_from_slice(EMPTY_DATA);
     }
     let server = tokio::spawn(async move {
@@ -72,6 +87,12 @@ pub(crate) async fn retry_server(
                 assert_eq!(stream.read_u16().await.unwrap(), 0x0004);
                 stream.write_all(&[4]).await.unwrap();
                 if idle && connection == 0 {
+                    continue;
+                }
+                if let Some(at) = cut_at.filter(|_| connection == 0) {
+                    let mut request = vec![0; at];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request, expected[..at]);
                     continue;
                 }
                 let mut request = vec![0; expected.len()];

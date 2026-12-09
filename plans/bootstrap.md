@@ -13,24 +13,32 @@ See [initial-load architecture](../architecture/bootstrap.md),
 
 Define recovery when required transaction status ages out. Pending copies receive
 neither vacuum's frozen hints nor removal of aborted tuples, so missing status
-leaves rows unpublished indefinitely. Include pending rows in
-[TOAST reclamation](shadow_toast.md) safety accounting
+leaves rows unpublished indefinitely. Keep value history available until pending
+rows settle, including across restart
 
-`XLOG_RUNNING_XACTS` could bound outstanding xids, as in PostgreSQL hot standby.
-Extend `parse_running_xacts_next_xid` to read xid array and respect
-`subxid_overflow`. Records arrive from bgwriter and checkpoints; do not depend on
-forcing one
+Investigate using `XLOG_RUNNING_XACTS` to bound outstanding xids. Extend
+[`parse_running_xacts`](../src/filter/main_data.rs) to read the xid array and
+respect `subxid_overflow`. Absence from a snapshot cannot distinguish commit
+from abort. Records arrive from bgwriter and checkpoints
 
 Coordinate [parallel bootstrap decode](performance.md) completion with pending
 rows and deferred TOAST. Scratch writes alone cannot acknowledge deferred tuples
 
 ## Completion
 
-Extend [pending-row settlement test](../tests/bootstrap_pending_settle_ch.rs)
-beyond direct-bootstrap INSERT commit and rollback. Cover UPDATE and DELETE,
-multixact updaters, subtransactions, deferred external values, and transactions
-begun inside backup window. Repeat for object-store bootstrap and per-table
-backup loads with explicit retained-history assumptions
+[Pending-row tests](../tests/bootstrap_pending_shapes_ch.rs) cover updates,
+deletes, multixact updaters, subtransactions, and external values during direct
+bootstrap. Add transactions begun during backup. Repeat for object-store
+bootstrap and per-table backup loads, stating which WAL history must remain
+available
+
+Hold one row under two concurrent lockers across backup and resolution, so its
+xmax is a lock-only multixact, and assert row reaches ClickHouse. Add
+counter-boundary drills for multixact wraparound, truncated or unwritten
+multixact members, and pending xids crossing an epoch. Derive segment geometry
+from PostgreSQL major and isolate each reset in a fresh stopped cluster.
+[Truncated pg_xact](../tests/pending_wraparound_ch.rs) covers pending xids whose
+status segment shadow removed
 
 Restart before settlement and after promotion but before ledger persistence.
 Interrupt pending-table cleanup and staged publication. Cover outcomes arriving
@@ -46,11 +54,9 @@ convergence boundaries
 
 Backup-based initial loads issue no source SQL scans for user rows. Explicit
 `initial_load = "copy"` still scans selected table and remains `init`'s default.
-Baseline external values in backup modes resolve from walked chunk mirrors,
-so reused TOAST generations need a physical proof of age: backup transaction
-logs and tuple-location order do not
-establish it, and no source read compensates. Keep WAL replay ordered behind
-required chunk history
+Backup rows read external values from chunk mirrors populated during page walk
+and window replay. [Bootstrap ordering](bootstrap_ordering.md) covers read
+bounds and replacement evidence. Keep WAL replay behind required chunk writes
 
 To remove all source SQL, also build descriptors from copied catalogs, convert
 types while preserving source OIDs without reading source catalogs, and replace

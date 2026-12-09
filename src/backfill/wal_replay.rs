@@ -15,34 +15,38 @@ use walrus::pg::walparser::{Oid, RelFileNode, RmId};
 use crate::budget::{MemoryBudget, MemoryPermit, acquire_opt};
 use crate::catalog::desc_log::{DescriptorLog, DescriptorLogs};
 use crate::config::ResolvedConfig;
+use crate::decode::datum::Datum;
 use crate::decode::heap_decoder::{
-    CommittedTuple, XLH_DELETE_IS_SUPER, XLOG_HEAP_DELETE, XLOG_HEAP_HOT_UPDATE, XLOG_HEAP_INSERT,
-    XLOG_HEAP_OPMASK, XLOG_HEAP_UPDATE, take_key_change_tombstone,
+    HeapOp, XLH_DELETE_IS_SUPER, XLOG_HEAP_DELETE, XLOG_HEAP_HOT_UPDATE, XLOG_HEAP_INSERT,
+    XLOG_HEAP_OPMASK, XLOG_HEAP_UPDATE, view_heap_record,
 };
 use crate::decode::visibility::PgXactPatch;
 use crate::decode::wal_xact::{
     XLOG_XACT_ABORT, XLOG_XACT_ABORT_PREPARED, XLOG_XACT_ASSIGNMENT, XLOG_XACT_COMMIT,
     XLOG_XACT_COMMIT_PREPARED, XLOG_XACT_OPMASK, parse_xact_assignment, parse_xact_payload,
 };
-use crate::emit::ch_emitter::EmitterStats;
 use crate::emit::pipeline::ack::{AckHandle, BufferedRowSender, OpenSeq, Publish, SeqAlloc};
-use crate::emit::pipeline::batcher::{BatcherClosed, BatcherMsg, RowBuffer};
+use crate::emit::pipeline::batcher::{
+    BatcherClosed, BatcherMsg, DECODE_CHUNK_BYTES, PlacedSegment,
+};
+use crate::emit::pipeline::plan_spool::{ChunkBuilder, ViewChange};
 use crate::emit::route::{RouteSnapshot, freeze_routes};
+use crate::emit::stats::EmitterStats;
 use crate::mapping::MappingSnapshot;
 use crate::pos::Pos;
 use crate::record::{Record, RecordSink, SegmentSink, SinkError, WAL_SEG_SIZE};
 use crate::schema::{FIRST_NORMAL_OBJECT_ID, RelDescriptor};
 use crate::source::wal_stream::WalStream;
 use crate::toast::{ChunkRefMap, ToastResolver, ToastRow, ToastRowRef};
-use crate::xact::spill::BodySpoolFile;
+use crate::xact::spill::{BodySpoolFile, DescribedInput};
 use crate::xact::xact_buffer::{
     BufferingDecoderSink, DrainEntry, DrainedBatch, SubxactTracker, WalkStep, XactBuffer,
-    detoast_heap, heap_reads_toast, resolve_stash,
+    detoast_sites, external_sites, resolve_stash,
 };
-use ahash::{HashMap, HashSet};
+use foldhash::{HashMap, HashSet};
 
 /// Per-filenode descriptor and exclusive replay ceiling
-pub type ReplayTargets = HashMap<(Oid, Oid), (Arc<RelDescriptor>, u64)>;
+pub type ReplayTargets = HashMap<RelFileNode, (Arc<RelDescriptor>, u64)>;
 
 /// Replay inputs shared across records
 pub struct WalReplayInputs {
@@ -50,7 +54,7 @@ pub struct WalReplayInputs {
     pub buffer: Arc<Mutex<XactBuffer>>,
     pub resolver: ToastResolver,
     /// Rfns whose heap records reach the decoder: targets plus their toast rels
-    pub filter_rfns: HashSet<(Oid, Oid)>,
+    pub filter_rfns: HashSet<RelFileNode>,
     pub targets: ReplayTargets,
     /// Walk-coverage floor; commits at or below it drop
     pub from_lsn: u64,
@@ -59,7 +63,7 @@ pub struct WalReplayInputs {
     pub mapping: MappingSnapshot,
     pub stats: Arc<EmitterStats>,
     pub budget: Option<MemoryBudget>,
-    pub row_policy: crate::emit::route::RowPolicy,
+    pub row_policy: crate::mapping::RowPolicy,
     pub config: Option<Arc<ResolvedConfig>>,
     pub batch_rows: usize,
     pub batch_bytes: usize,
@@ -167,12 +171,10 @@ pub struct WalReplaySink {
     decoder: BufferingDecoderSink,
     buffer: Arc<Mutex<XactBuffer>>,
     log: Arc<DescriptorLog>,
-    /// Empty because replay applies committed history
-    pending: crate::catalog::pending::PendingCatalog,
     subxact_tracker: SubxactTracker,
     resolver: ToastResolver,
-    filter_rfns: HashSet<(Oid, Oid)>,
-    targets: Arc<HashMap<(Oid, Oid), ReplayTarget>>,
+    filter_rfns: HashSet<RelFileNode>,
+    targets: Arc<HashMap<RelFileNode, ReplayTarget>>,
     from_lsn: u64,
     /// See [`WalReplayInputs::whole_db_filter`]
     whole_db_filter: bool,
@@ -182,8 +184,11 @@ pub struct WalReplaySink {
     batch_rows: usize,
     batch_bytes: usize,
     msg_tx: mpsc::Sender<BatcherMsg>,
-    /// Rows not yet on the batcher channel, shipped with held seq events
-    row_buffer: RowBuffer,
+    /// Open commit's encoded rows, keyed by descriptor identity
+    chunks: ChunkBuilder<usize>,
+    /// Segments not yet on the batcher channel, shipped with held seq events
+    staged: Vec<PlacedSegment>,
+    staged_rows: usize,
     patch: Option<Arc<std::sync::Mutex<PgXactPatch>>>,
     seqs: SeqAlloc,
     /// Current seq and its routed rows, registered on first row
@@ -198,6 +203,12 @@ pub struct WalReplaySink {
     pending_cap: usize,
     replay: ReplayStats,
     replaced: Option<ReplacedTids>,
+    /// Insert LSN of each filtered TOAST slot a replayed insert filled, the
+    /// version its birth row mirrors at. One entry per slot, reuse
+    /// overwrites, about 32 bytes each, held until the sink drops
+    toast_births: HashMap<(RelFileNode, u32, u16), u64>,
+    /// k16 fork: records staged for a Snowflake tail
+    snowflake: Option<snowflake::SnowflakeReplay>,
 }
 
 /// Relation and route captured at replay start
@@ -210,6 +221,21 @@ struct ReplayTarget {
 
 fn tail_closed(_: BatcherClosed) -> SinkError {
     SinkError::Other("wal_replay: tail closed".into())
+}
+
+fn encode_err(e: crate::ch::EmitterError) -> SinkError {
+    SinkError::Other(format!("wal_replay: encode: {e}"))
+}
+
+/// Rows staged before a channel hop
+const STAGED_ROWS: usize = 65536;
+
+/// Commit a drained batch belongs to, with its TOAST sources
+struct Commit<'a> {
+    ts: i64,
+    lsn: u64,
+    spool: Option<&'a BodySpoolFile>,
+    ref_maps: &'a [&'a ChunkRefMap],
 }
 
 impl WalReplaySink {
@@ -245,7 +271,6 @@ impl WalReplaySink {
             ),
             buffer: inputs.buffer,
             log: inputs.log,
-            pending: Default::default(),
             subxact_tracker: SubxactTracker::new(),
             resolver: inputs.resolver,
             filter_rfns: inputs.filter_rfns,
@@ -257,7 +282,9 @@ impl WalReplaySink {
             batch_rows: inputs.batch_rows,
             batch_bytes: inputs.batch_bytes,
             msg_tx: inputs.msg_tx,
-            row_buffer: RowBuffer::default(),
+            chunks: ChunkBuilder::new(STAGED_ROWS, DECODE_CHUNK_BYTES),
+            staged: Vec::new(),
+            staged_rows: 0,
             patch: inputs.patch,
             seqs: inputs.ack.seqs(inputs.next_seq).buffer_events(),
             open: None,
@@ -267,6 +294,8 @@ impl WalReplaySink {
             pending_cap,
             replay: ReplayStats::default(),
             replaced: inputs.track_replaced.then(ReplacedTids::default),
+            toast_births: HashMap::default(),
+            snowflake: None,
         }
     }
 
@@ -279,6 +308,29 @@ impl WalReplaySink {
             .unwrap_or_default()
     }
 
+    /// Record where replay filled filtered TOAST slots. PG writes chunks
+    /// only through `heap_insert` (PG
+    /// `src/backend/access/common/toast_internals.c`) and never updates
+    /// them, so an image tuple dates from its slot's last replayed insert,
+    /// or predates replay when there is none
+    fn note_toast_birth(&mut self, record: &Record<'_>) {
+        if !self.resolver.stores_chunks() {
+            return;
+        }
+        let (Some(offnum), Some(block)) = (inserted_offnum(record), record.parsed.blocks.first())
+        else {
+            return;
+        };
+        let rfn = block.header.location.rel;
+        if !self.targets.contains_key(&rfn) {
+            // Same version the birth row mirrors at on commit
+            self.toast_births.insert(
+                (rfn, block.header.location.block_no, offnum),
+                record.source_lsn,
+            );
+        }
+    }
+
     fn note_ended(&mut self, record: &Record<'_>) {
         let Some(replaced) = self.replaced.as_mut() else {
             return;
@@ -286,7 +338,7 @@ impl WalReplaySink {
         let Some(tid @ (rfn, _, _)) = ended_tid(record) else {
             return;
         };
-        let Some(target) = self.targets.get(&(rfn.db_node, rfn.rel_node)) else {
+        let Some(target) = self.targets.get(&rfn) else {
             return;
         };
         if target.rel.toast_oid != 0 && target.route.as_ref().is_some_and(|r| !r.drops_deletes()) {
@@ -299,7 +351,7 @@ impl WalReplaySink {
     }
 
     /// Transactions needing replay below `lsn` to rebuild buffered prefix
-    pub async fn xacts_opened_below(&self, lsn: u64) -> Vec<(u32, u64)> {
+    pub async fn xacts_opened_below(&mut self, lsn: u64) -> Vec<(u32, u64)> {
         self.buffer
             .lock()
             .await
@@ -322,12 +374,16 @@ impl WalReplaySink {
     pub async fn segment_boundary(&mut self) -> std::result::Result<u64, SinkError> {
         self.flush_pending().await?;
         self.flush_rows().await?;
+        self.resolver
+            .sync_store()
+            .await
+            .map_err(SinkError::ctx("sync TOAST store"))?;
         Ok(self.seqs.next())
     }
 
     /// Lowest first-record LSN still buffered. A resume above it would drop
     /// the prefix of a transaction that commits later
-    pub async fn oldest_inflight(&self) -> Option<u64> {
+    pub async fn oldest_inflight(&mut self) -> Option<u64> {
         self.buffer
             .lock()
             .await
@@ -339,22 +395,55 @@ impl WalReplaySink {
 
     /// Flush pending rows and finish replay
     pub async fn finish(mut self) -> std::result::Result<ReplayStats, SinkError> {
-        self.flush_pending().await?;
-        self.flush_rows().await?;
+        self.segment_boundary().await?;
         Ok(self.stats())
     }
 
-    async fn emit(
+    /// Seq of the open commit, registered on its first routed row; counts
+    /// `rows` against it
+    fn place_rows(&mut self, commit_lsn: u64, rows: usize) -> u64 {
+        let (open, placed) = self
+            .open
+            .get_or_insert_with(|| (self.seqs.open(commit_lsn, None, Publish::Commit), 0));
+        *placed += rows as u64;
+        open.seq()
+    }
+
+    /// Stage encoded rows as a segment of `seq` once due, or at once when a
+    /// leaf permit rides them: ship it before another acquisition can
+    /// wait on it
+    async fn encoded(
         &mut self,
         seq: u64,
-        table: (&Arc<RelDescriptor>, &Arc<RouteSnapshot>),
-        committed: CommittedTuple,
-        value_permit: Option<Arc<MemoryPermit>>,
+        permit: Option<MemoryPermit>,
     ) -> std::result::Result<(), SinkError> {
-        if self.row_buffer.stage(seq, table, committed, value_permit) {
+        if permit.is_none() && !self.chunks.due() {
+            return Ok(());
+        }
+        let ship = permit.is_some();
+        self.stage(seq, permit.map(Arc::new));
+        self.ship_staged(ship).await
+    }
+
+    /// Ship staged segments once they reach [`STAGED_ROWS`], or at once on `now`
+    async fn ship_staged(&mut self, now: bool) -> std::result::Result<(), SinkError> {
+        if now || self.staged_rows >= STAGED_ROWS {
             self.flush_pending().await?;
         }
         Ok(())
+    }
+
+    fn stage(&mut self, seq: u64, permit: Option<Arc<MemoryPermit>>) {
+        let chunks: Vec<_> = self.chunks.take().into_iter().map(|(_, c)| c).collect();
+        if chunks.is_empty() {
+            return;
+        }
+        self.staged_rows += chunks.iter().map(|c| c.rows()).sum::<usize>();
+        self.staged.push(PlacedSegment {
+            seq,
+            chunks,
+            permit,
+        });
     }
 
     /// Mirror all chunks from restored TOAST page image. Bypass transaction
@@ -381,16 +470,30 @@ impl WalReplaySink {
             let Ok((rel, _)) = self.log.descriptor_at_spanned(rfn, record.next_lsn) else {
                 continue;
             };
-            if rel.kind != 't' {
+            if rel.kind != b't' {
                 continue;
             }
             let page = crate::decode::fpi::restore_block_image(block, record.page_magic)
-                .map_err(|e| SinkError::Other(format!("wal_replay: toast image restore: {e}")))?;
+                .map_err(SinkError::ctx("wal_replay: toast image restore"))?;
+            let page_lsn = crate::decode::page::page_pd_lsn(&page);
+            let blkno = block.header.location.block_no;
+            // Date each tuple at its slot's birth, capped by `page_lsn`: a
+            // replayed insert's LSN, else `from_lsn`, before which the slot
+            // already held it. Dating at `page_lsn` alone lets a mirror
+            // merge collapse the walked or birth row into a version above
+            // referrers' bounds
+            let walked = self.filter_rfns.contains(&rfn);
             let mut harvested = crate::backfill::backup_page_walk::toast_rows_from_page(
                 &page,
                 &rel,
-                block.header.location.block_no,
-                crate::backfill::backup_page_walk::page_pd_lsn(&page),
+                blkno,
+                |offnum| {
+                    if !walked {
+                        return page_lsn;
+                    }
+                    let birth = self.toast_births.get(&(rfn, blkno, offnum));
+                    page_lsn.min(birth.copied().unwrap_or(self.from_lsn))
+                },
             );
             // Insert reaches mirror at its own LSN on commit
             if block.header.block_id == 0
@@ -450,15 +553,12 @@ impl WalReplaySink {
         spool: Option<&BodySpoolFile>,
         rows: &[ToastRowRef],
     ) -> std::result::Result<(), SinkError> {
-        if !self.resolver.stores_chunks() {
-            return Ok(());
-        }
         for r in rows {
             // Permit before the read: the body is resident from here
             let permit = self.reserve_pending(r.chunk_data.len()).await?;
             let row = r
                 .materialize(spool)
-                .map_err(|e| SinkError::Other(format!("wal_replay: toast body load: {e}")))?;
+                .map_err(SinkError::ctx("wal_replay: toast body load"))?;
             let floor = (!row.is_tombstone()).then(|| slot_floor(&row));
             self.push_pending(row, permit);
             self.pending_rows.extend(floor);
@@ -478,7 +578,7 @@ impl WalReplaySink {
         self.resolver
             .put_batched(&rows)
             .await
-            .map_err(|e| SinkError::Other(format!("wal_replay: write toast rows: {e}")))
+            .map_err(SinkError::ctx("wal_replay: write toast rows"))
     }
 
     async fn on_commit(
@@ -489,7 +589,7 @@ impl WalReplaySink {
     ) -> std::result::Result<(), SinkError> {
         // Require subxact list to preserve buffered rows
         let payload = parse_xact_payload(info, &record.parsed.main_data, record.page_magic)
-            .map_err(|e| SinkError::Other(format!("wal_replay: commit payload: {e}")))?;
+            .map_err(SinkError::ctx("wal_replay: commit payload"))?;
         // Prepared xid owns buffered work and visibility verdict
         let xid = payload.twophase_xid.unwrap_or(xid);
         if let Some(patch) = &self.patch {
@@ -507,7 +607,6 @@ impl WalReplaySink {
         let stash = resolve_stash(
             &self.buffer,
             &self.log,
-            &self.pending,
             xid,
             &payload.subxacts,
             record.next_lsn,
@@ -538,7 +637,9 @@ impl WalReplaySink {
         }
         drain.finish().await.map_err(SinkError::from)?;
         if let Some((seq, rows)) = self.open.take() {
+            self.stage(seq.seq(), None);
             self.seqs.place(seq, rows);
+            self.ship_staged(false).await?;
         }
         self.subxact_tracker.forget_tree(xid);
         Ok(())
@@ -579,77 +680,114 @@ impl WalReplaySink {
                     self.resolver
                         .rewrite_barrier(self.log.db_oid(), toast_relid, marker_lsn, commit_lsn)
                         .await
-                        .map_err(|e| SinkError::Other(format!("toast rewrite barrier: {e}")))?;
+                        .map_err(SinkError::ctx("toast rewrite barrier"))?;
                 }
-                WalkStep::Heap(mut heap) => {
-                    let rfn = heap.decoded.rfn;
+                WalkStep::Heap(input) => {
+                    let rfn = input.descriptor.rfn;
+                    let rows = u64::from(input.input.tuples);
                     // Decode TOAST chunks, route through parent row
-                    let Some(target) = targets.get(&(rfn.db_node, rfn.rel_node)) else {
+                    let Some(target) = targets.get(&rfn) else {
                         continue;
                     };
                     if commit_lsn <= self.from_lsn {
                         // Walked pages cover commits through from_lsn
-                        self.replay.commits_below_from += 1;
+                        self.replay.commits_below_from += rows;
                         continue;
                     }
                     if commit_lsn > target.through {
-                        self.replay.commits_past_through += 1;
+                        self.replay.commits_past_through += rows;
                         continue;
                     }
                     let Some(route) = &target.route else {
                         self.stats
                             .unsupported_relations
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
                         continue;
                     };
-                    // Skip deletes for append-only destinations
-                    if route.drops_deletes()
-                        && matches!(heap.decoded.op, crate::decode::heap_decoder::HeapOp::Delete)
-                    {
-                        self.stats
-                            .deletes_discarded
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        continue;
-                    }
-                    let rel = &target.rel;
-                    // Make earlier commits available before resolving values.
-                    // Inline-only heaps read nothing: flushing for them
-                    // shreds the batch on a row-heavy segment. Gate stays
-                    // as wide as detoast's leaf acquire: narrowing it to
-                    // store-bound pointers would hold pending leaf permits
-                    // across that acquire, which can wait on them
-                    if heap_reads_toast(&heap) {
-                        self.flush_rows().await?;
-                    }
-                    let value_permit = detoast_heap(&mut heap, spool, &ref_maps, &self.resolver)
-                        .await
-                        .map_err(SinkError::from)?;
-                    let (open, rows) = self
-                        .open
-                        .get_or_insert_with(|| (self.seqs.open(commit_lsn, Publish::Commit), 0));
-                    *rows += 1;
-                    let seq = open.seq();
-                    if !route.drops_deletes()
-                        && let Some(tomb) = take_key_change_tombstone(&mut heap.decoded, rel)
-                    {
-                        *rows += 1;
-                        let tomb = CommittedTuple {
-                            decoded: tomb,
-                            commit_ts,
-                            commit_lsn,
-                        };
-                        self.emit(seq, (rel, route), tomb, None).await?;
-                    }
-                    let committed = CommittedTuple {
-                        decoded: heap.decoded,
-                        commit_ts,
-                        commit_lsn,
+                    let at = Commit {
+                        ts: commit_ts,
+                        lsn: commit_lsn,
+                        spool,
+                        ref_maps: &ref_maps,
                     };
-                    self.emit(seq, (rel, route), committed, value_permit.map(Arc::new))
-                        .await?;
-                    self.replay.rows_replayed += 1;
+                    // k16 fork: Snowflake takes records whole
+                    let Some(input) = self.replay_snowflake(input, route, &at).await? else {
+                        continue;
+                    };
+                    self.replay_views(&input, route, &at).await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Whether `op` lands; append-only destinations drop deletes
+    fn lands(&self, route: &RouteSnapshot, op: HeapOp) -> bool {
+        let dropped = route.drops_deletes() && op == HeapOp::Delete;
+        if dropped {
+            self.stats
+                .deletes_discarded
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        !dropped
+    }
+
+    /// Encode an input's tuple images in place, external values resolved
+    /// into per-image patches
+    async fn replay_views(
+        &mut self,
+        input: &DescribedInput,
+        route: &Arc<RouteSnapshot>,
+        at: &Commit<'_>,
+    ) -> std::result::Result<(), SinkError> {
+        let rel = &input.descriptor;
+        let lsn = input.input.source_lsn;
+        let images = view_heap_record(input.input.record_bytes(), rel)
+            .map_err(|e| SinkError::Other(format!("wal_replay: decode at {lsn:#X}: {e}")))?;
+        for h in &images {
+            if h.new.as_ref().is_some_and(|t| t.partial) {
+                return Err(SinkError::Other(format!(
+                    "wal_replay: partial update at {lsn:#X}"
+                )));
+            }
+            if !self.lands(route, h.op) {
+                continue;
+            }
+            let sites = external_sites([h.new.as_ref(), h.old.as_ref()]);
+            let mut patches: [Vec<(usize, Datum)>; 2] = Default::default();
+            let mut permit = None;
+            if !sites.is_empty() {
+                // Make earlier commits available before resolving values.
+                // Inline-only heaps read nothing: flushing for them shreds
+                // the batch on a row-heavy segment
+                self.flush_rows().await?;
+                let db = rel.rfn.db_node;
+                let (values, leaf) =
+                    detoast_sites(&sites, db, lsn, at.spool, at.ref_maps, &self.resolver)
+                        .await
+                        .map_err(SinkError::from)?;
+                for (site, v) in sites.iter().zip(values) {
+                    patches[site.image].push((site.idx, v));
+                }
+                permit = leaf;
+            }
+            let change = ViewChange {
+                op: h.op,
+                xid: input.input.xid,
+                source_lsn: lsn,
+                new: h.new.as_ref(),
+                old: h.old.as_ref(),
+                new_patch: &patches[0],
+                old_patch: &patches[1],
+            };
+            let key = Arc::as_ptr(rel) as usize;
+            let rows = self
+                .chunks
+                .push_views(key, rel, route, change, at.ts)
+                .map_err(encode_err)?;
+            let seq = self.place_rows(at.lsn, rows);
+            self.replay.rows_replayed += 1;
+            self.encoded(seq, permit).await?;
         }
         Ok(())
     }
@@ -662,7 +800,8 @@ impl WalReplaySink {
         }
         if rm == RmId::Heap as u8 || rm == RmId::Heap2 as u8 {
             if let Some(rel) = record.parsed.blocks.first().map(|b| b.header.location.rel) {
-                if self.filter_rfns.contains(&(rel.db_node, rel.rel_node)) {
+                if self.filter_rfns.contains(&rel) {
+                    self.note_toast_birth(record);
                     self.harvest_toast_images(record).await?;
                     self.decoder.on_record(record).await?;
                     self.note_ended(record);
@@ -727,10 +866,23 @@ impl BufferedRowSender for WalReplaySink {
     }
 
     async fn send_rows(&mut self) -> std::result::Result<(), SinkError> {
-        self.row_buffer
-            .flush(&self.msg_tx)
+        if let Some(msg) = self.snowflake_rows() {
+            self.staged_rows = 0;
+            return self
+                .msg_tx
+                .send(msg)
+                .await
+                .map_err(|_| tail_closed(BatcherClosed));
+        }
+        if self.staged.is_empty() {
+            return Ok(());
+        }
+        self.staged_rows = 0;
+        let staged = std::mem::take(&mut self.staged);
+        self.msg_tx
+            .send(BatcherMsg::Segments(staged))
             .await
-            .map_err(tail_closed)
+            .map_err(|_| tail_closed(BatcherClosed))
     }
 }
 
@@ -744,6 +896,7 @@ impl RecordSink for WalReplaySink {
                 return Ok(());
             };
             // Failed commit's seq stays unplaced, pinning ack below it
+            let _ = self.chunks.take();
             self.flush_pending().await?;
             Err(e)
         })
@@ -785,7 +938,7 @@ impl SegmentPump {
             WAL_SEG_SIZE,
             Pos::new(first.start_lsn(WAL_SEG_SIZE)),
         )
-        .map_err(|e| anyhow::anyhow!("wal_replay: WalStream: {e}"))?;
+        .context("wal_replay: WalStream")?;
         stream.filter_mut().set_target_db(target_db_oid);
         Ok(Self {
             stream: stream.start(),
@@ -842,6 +995,7 @@ pub async fn pump_segments_through(
 mod tests {
     use super::*;
     use crate::catalog::desc_log::DescLogIdentity;
+    use crate::decode::datum::build;
     use crate::decode::heap_decoder::SIZE_OF_HEAP_UPDATE;
     use crate::decode::visibility::{PgXactAccum, PgXactView, SealedPatch, XidStatus};
     use crate::decode::wal_xact::{
@@ -1023,7 +1177,8 @@ mod tests {
     #[tokio::test]
     async fn image_harvest_mirrors_every_chunk_on_the_page() {
         use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
-        use crate::toast::{ChunkStore, FetchedValue, MemChunkStore};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
 
         let dir = tempfile::tempdir().unwrap();
         let rel = Arc::new(toast_chunk_rel());
@@ -1067,7 +1222,8 @@ mod tests {
     #[tokio::test]
     async fn image_harvest_batches_rows_across_records() {
         use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
-        use crate::toast::{ChunkStore, FetchedValue, MemChunkStore};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
         use std::sync::atomic::Ordering;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1134,7 +1290,8 @@ mod tests {
     #[tokio::test]
     async fn image_harvest_skips_the_slot_its_insert_fills() {
         use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
-        use crate::toast::{ChunkStore, FetchedValue, MemChunkStore};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
 
         let dir = tempfile::tempdir().unwrap();
         let rel = Arc::new(toast_chunk_rel());
@@ -1167,7 +1324,8 @@ mod tests {
     /// insert see old value alone, not old chunk 0 spliced onto new chunk 1
     #[tokio::test]
     async fn committed_birth_hides_walked_copy_of_its_slot_below_insert() {
-        use crate::toast::{ChunkStore, FetchedValue, MemChunkStore};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
 
         let dir = tempfile::tempdir().unwrap();
         let rel = Arc::new(crate::backfill::backup_page_walk::toast_chunk_rel());
@@ -1220,6 +1378,148 @@ mod tests {
         assert_eq!(
             fetch(0x7000, 4).await.unwrap(),
             FetchedValue::Assembled(b"XYZW".to_vec())
+        );
+    }
+
+    /// Chunk walked from the backup copy, and dated below every bootstrap read
+    fn walked_chunk(rel: &RelDescriptor, tid: (u32, u16), body: &'static [u8]) -> ToastRow {
+        ToastRow {
+            db_oid: rel.rfn.db_node,
+            toast_relid: rel.oid,
+            blkno: tid.0,
+            offnum: tid.1,
+            chunk_id: 7,
+            chunk_seq: 0,
+            chunk_data: bytes::Bytes::from_static(body),
+            lsn: 0,
+        }
+    }
+
+    /// Unchanged pre-backup chunk on a page an image re-logs inside the
+    /// window. A merge keeps only the image's row for the slot, which must
+    /// stay readable at backup start for a referrer on an older heap page,
+    /// above the floor a later insert into the slot lays over walked rows
+    #[tokio::test]
+    async fn image_of_pre_window_chunk_survives_mirror_merge() {
+        use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Arc::new(toast_chunk_rel());
+        let mut catalog = crate::backfill::backup_page_walk::CatalogMap::new();
+        catalog.insert(rel.clone());
+        let log = seed_test_log(dir.path(), &catalog).await;
+        let store = Arc::new(MemChunkStore::new());
+        let resolver = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()));
+        let mut sink = walked_image_sink(dir.path(), log, resolver, &rel, 0x6800).await;
+
+        let walked = walked_chunk(&rel, (3, 1), b"kept");
+        store.put(&[slot_floor(&walked), walked]).await.unwrap();
+        let page = synth_toast_chunk_page(&[(7, 0, b"kept".as_slice())], 0x7000);
+        sink.harvest_toast_images(&image_record(&page, rel.rfn.rel_node, 3))
+            .await
+            .unwrap();
+        sink.finish().await.unwrap();
+        store.merge();
+
+        assert_eq!(
+            store
+                .fetch(rel.rfn.db_node, rel.oid, 7, 0x6800, 4)
+                .await
+                .unwrap(),
+            FetchedValue::Assembled(b"kept".to_vec())
+        );
+    }
+
+    /// TOAST insert into `tid` at `lsn`
+    fn toast_insert(rel: &RelDescriptor, (blkno, offnum): (u32, u16), lsn: u64) -> Record<'static> {
+        let page = crate::backfill::backup_page_walk::synth_toast_chunk_page(&[], 0);
+        let mut record = image_record(&page, rel.rfn.rel_node, blkno);
+        record.parsed.main_data =
+            std::borrow::Cow::Owned([&offnum.to_le_bytes()[..], &[0]].concat());
+        record.source_lsn = lsn;
+        record
+    }
+
+    /// Chunk born inside the window at 0x6c00, its page re-logged at 0x7000.
+    /// A merge keeps only the image's row for the slot, which must stay
+    /// readable for referrers bounded between the two
+    #[tokio::test]
+    async fn image_of_window_birth_survives_mirror_merge() {
+        use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Arc::new(toast_chunk_rel());
+        let mut catalog = crate::backfill::backup_page_walk::CatalogMap::new();
+        catalog.insert(rel.clone());
+        let log = seed_test_log(dir.path(), &catalog).await;
+        let store = Arc::new(MemChunkStore::new());
+        let resolver = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()));
+        let mut sink = walked_image_sink(dir.path(), log, resolver, &rel, 0x6800).await;
+
+        sink.note_toast_birth(&toast_insert(&rel, (3, 1), 0x6c00));
+        let birth = ToastRow {
+            lsn: 0x6c00,
+            ..walked_chunk(&rel, (3, 1), b"born")
+        };
+        store.put(&[birth]).await.unwrap();
+        let page = synth_toast_chunk_page(&[(7, 0, b"born".as_slice())], 0x7000);
+        sink.harvest_toast_images(&image_record(&page, rel.rfn.rel_node, 3))
+            .await
+            .unwrap();
+        sink.finish().await.unwrap();
+        store.merge();
+
+        assert_eq!(
+            store
+                .fetch(rel.rfn.db_node, rel.oid, 7, 0x6e00, 4)
+                .await
+                .unwrap(),
+            FetchedValue::Assembled(b"born".to_vec())
+        );
+    }
+
+    /// Value ID reused inside window: an image holds the new generation a
+    /// replayed insert wrote. It stays invisible below that insert, so reads
+    /// there still see the walked old generation
+    #[tokio::test]
+    async fn image_of_window_birth_stays_invisible_below_its_insert() {
+        use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
+        use crate::toast::fetched::FetchedValue;
+        use crate::toast::{ChunkStore, MemChunkStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Arc::new(toast_chunk_rel());
+        let mut catalog = crate::backfill::backup_page_walk::CatalogMap::new();
+        catalog.insert(rel.clone());
+        let log = seed_test_log(dir.path(), &catalog).await;
+        let store = Arc::new(MemChunkStore::new());
+        let resolver = ToastResolver::with_store(store.clone(), Arc::new(EmitterStats::default()));
+        let mut sink = walked_image_sink(dir.path(), log, resolver, &rel, 0x6800).await;
+
+        store
+            .put(&[walked_chunk(&rel, (2, 1), b"old!")])
+            .await
+            .unwrap();
+        sink.note_toast_birth(&toast_insert(&rel, (3, 1), 0x6c00));
+        let page = synth_toast_chunk_page(&[(7, 0, b"new!".as_slice())], 0x7000);
+        sink.harvest_toast_images(&image_record(&page, rel.rfn.rel_node, 3))
+            .await
+            .unwrap();
+        sink.finish().await.unwrap();
+        store.merge();
+
+        let fetch = |bound| store.fetch(rel.rfn.db_node, rel.oid, 7, bound, 4);
+        assert_eq!(
+            fetch(0x6bff).await.unwrap(),
+            FetchedValue::Assembled(b"old!".to_vec())
+        );
+        assert_eq!(
+            fetch(0x6c00).await.unwrap(),
+            FetchedValue::Assembled(b"new!".to_vec())
         );
     }
 
@@ -1280,7 +1580,7 @@ mod tests {
         let (msg_tx, _msg_rx) = mpsc::channel(8);
         let (ack, _collector) = ack::spawn(
             Arc::new(Monotone::<EmitterAck>::default()),
-            crate::emit::pipeline::Fatal::new(),
+            crate::emit::pipeline::fatal::Fatal::new(),
         );
         WalReplaySink::new(WalReplayInputs {
             log,
@@ -1305,6 +1605,20 @@ mod tests {
         })
     }
 
+    /// Image sink replaying from `from_lsn` with walked TOAST relation `rel`
+    async fn walked_image_sink(
+        dir: &Path,
+        log: Arc<DescriptorLog>,
+        resolver: ToastResolver,
+        rel: &RelDescriptor,
+        from_lsn: u64,
+    ) -> WalReplaySink {
+        let mut sink = image_sink(dir, log, resolver).await;
+        sink.filter_rfns.insert(rel.rfn);
+        sink.from_lsn = from_lsn;
+        sink
+    }
+
     /// Sink with no targets: the xact records under test carry no rows, so
     /// only the patch and the buffer see them
     async fn patch_sink(dir: &Path, patch: &Arc<std::sync::Mutex<PgXactPatch>>) -> WalReplaySink {
@@ -1313,6 +1627,7 @@ mod tests {
             ReplayTargets::default(),
             Arc::default(),
             Some(patch.clone()),
+            |_| {},
         )
         .await
         .0
@@ -1323,6 +1638,7 @@ mod tests {
         targets: ReplayTargets,
         mapping: MappingSnapshot,
         patch: Option<Arc<std::sync::Mutex<PgXactPatch>>>,
+        tune: impl FnOnce(&mut WalReplayInputs),
     ) -> (
         WalReplaySink,
         Arc<Mutex<XactBuffer>>,
@@ -1350,9 +1666,9 @@ mod tests {
         let (msg_tx, msg_rx) = mpsc::channel(8);
         let (ack, _collector) = ack::spawn(
             Arc::new(Monotone::<EmitterAck>::default()),
-            crate::emit::pipeline::Fatal::new(),
+            crate::emit::pipeline::fatal::Fatal::new(),
         );
-        let sink = WalReplaySink::new(WalReplayInputs {
+        let mut inputs = WalReplayInputs {
             log: Arc::new(log),
             buffer: buffer.clone(),
             resolver: ToastResolver::disabled(),
@@ -1372,8 +1688,9 @@ mod tests {
             next_seq: 0,
             patch,
             track_replaced: true,
-        });
-        (sink, buffer, msg_rx)
+        };
+        tune(&mut inputs);
+        (WalReplaySink::new(inputs), buffer, msg_rx)
     }
 
     fn status(patch: &SealedPatch, xid: u32) -> XidStatus {
@@ -1535,9 +1852,7 @@ mod tests {
 
     #[tokio::test]
     async fn error_between_commits_ships_committed_rows() {
-        use crate::decode::heap_decoder::{
-            ColumnValue, DecodedHeap, DecodedTuple, DescribedHeap, HeapOp,
-        };
+        use crate::decode::heap_decoder::{DecodedHeap, DecodedTuple, DescribedHeap, HeapOp};
         use crate::mapping::{ColumnMapping, TableMapping, TableTarget};
         use crate::schema::{RelName, ReplIdent};
         use walrus::pg::walparser::RelFileNode;
@@ -1553,8 +1868,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", "t"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: Vec::new(),
@@ -1571,35 +1886,30 @@ mod tests {
         };
         let (mut sink, buffer, mut msg_rx) = replay_sink(
             tmp.path(),
-            [((DB, 16385), (rel.clone(), u64::MAX))]
-                .into_iter()
-                .collect(),
+            [(rel.rfn, (rel.clone(), u64::MAX))].into_iter().collect(),
             Arc::new(crate::mapping::shared(
                 [(rel.rel_name.clone(), table)].into_iter().collect(),
             )),
             None,
+            |_| {},
         )
         .await;
-        buffer
-            .lock()
-            .await
-            .on_heap(DescribedHeap {
-                decoded: DecodedHeap {
-                    rfn: rel.rfn,
-                    xid: 900,
-                    source_lsn: 10,
-                    op: HeapOp::Insert,
-                    new: Some(DecodedTuple {
-                        columns: vec![Some(ColumnValue::Int4(1))],
-                        partial: false,
-                    }),
-                    old: None,
-                },
-                descriptor: rel,
-                descriptor_valid_from: 1,
-            })
-            .await
-            .unwrap();
+        let insert = |xid, source_lsn| DescribedHeap {
+            decoded: DecodedHeap {
+                rfn: rel.rfn,
+                xid,
+                source_lsn,
+                op: HeapOp::Insert,
+                new: Some(DecodedTuple {
+                    columns: vec![Some(build::int4(1))],
+                    partial: false,
+                }),
+                old: None,
+            },
+            descriptor: rel.clone(),
+            descriptor_valid_from: 1,
+        };
+        buffer.lock().await.on_heap(insert(900, 10)).await.unwrap();
         let mut commit = xact_record(XLOG_XACT_COMMIT, 900, &[], None);
         commit.source_lsn = 20;
         sink.on_record(&commit).await.unwrap();
@@ -1608,9 +1918,322 @@ mod tests {
         let mut abort = xact_record(XLOG_XACT_ABORT, 901, &[902], None);
         abort.parsed.main_data = std::borrow::Cow::Owned(vec![0u8; 10]);
         assert!(sink.on_record(&abort).await.is_err());
-        let Ok(BatcherMsg::Rows(chunk)) = msg_rx.try_recv() else {
-            panic!("committed row not shipped");
+        let shipped = msg_rx.try_recv();
+        assert!(matches!(
+            &shipped,
+            Ok(BatcherMsg::Segments(s)) if crate::emit::pipeline::batcher::segment_rows(s).len() == 1
+        ));
+
+        // Rows staged past a closed tail fail the replay
+        buffer.lock().await.on_heap(insert(903, 30)).await.unwrap();
+        let mut commit = xact_record(XLOG_XACT_COMMIT, 903, &[], None);
+        commit.source_lsn = 40;
+        sink.on_record(&commit).await.unwrap();
+        drop(msg_rx);
+        let err = sink.finish().await.unwrap_err();
+        assert!(err.to_string().contains("tail closed"), "{err}");
+    }
+
+    fn int_rel(rel_node: Oid, name: &str) -> Arc<RelDescriptor> {
+        crate::backfill::backup_page_walk::make_rel_named(
+            rel_node,
+            rel_node,
+            0,
+            crate::schema::RelName::new("public", name),
+        )
+    }
+
+    fn mapping_of(rel: &RelDescriptor) -> MappingSnapshot {
+        typed_mapping_of(rel, "Int32")
+    }
+
+    /// `rel`'s id column mapped to CH type `target_type`
+    fn typed_mapping_of(rel: &RelDescriptor, target_type: &str) -> MappingSnapshot {
+        use crate::mapping::{ColumnMapping, TableMapping, TableTarget};
+        let table = TableMapping {
+            target: TableTarget::new("db", &rel.rel_name.name),
+            columns: vec![ColumnMapping {
+                src_attnum: 1,
+                target_name: "id".into(),
+                target_type: target_type.into(),
+                type_pinned: false,
+            }],
+            tees: Vec::new(),
         };
-        assert_eq!(chunk.rows.len(), 1);
+        Arc::new(crate::mapping::shared(
+            [(rel.rel_name.clone(), table)].into_iter().collect(),
+        ))
+    }
+
+    fn targets_of(rels: &[&Arc<RelDescriptor>]) -> ReplayTargets {
+        rels.iter()
+            .map(|r| (r.rfn, ((*r).clone(), u64::MAX)))
+            .collect()
+    }
+
+    fn described(
+        rel: &Arc<RelDescriptor>,
+        xid: u32,
+        source_lsn: u64,
+        op: crate::decode::heap_decoder::HeapOp,
+    ) -> crate::decode::heap_decoder::DescribedHeap {
+        use crate::decode::datum::build;
+        use crate::decode::heap_decoder::{DecodedHeap, DecodedTuple, HeapOp};
+        let tuple = Some(DecodedTuple {
+            columns: vec![Some(build::int4(1))],
+            partial: false,
+        });
+        let deletes = matches!(op, HeapOp::Delete);
+        crate::decode::heap_decoder::DescribedHeap {
+            decoded: DecodedHeap {
+                rfn: rel.rfn,
+                xid,
+                source_lsn,
+                op,
+                new: tuple.clone().filter(|_| !deletes),
+                old: tuple.filter(|_| deletes),
+            },
+            descriptor: rel.clone(),
+            descriptor_valid_from: 1,
+        }
+    }
+
+    async fn commit(sink: &mut WalReplaySink, xid: u32, source_lsn: u64) {
+        let mut record = xact_record(XLOG_XACT_COMMIT, xid, &[], None);
+        record.source_lsn = source_lsn;
+        sink.on_record(&record).await.unwrap();
+    }
+
+    fn assert_one_row_shipped(msg_rx: &mut mpsc::Receiver<BatcherMsg>) {
+        let shipped = msg_rx.try_recv();
+        assert!(matches!(
+            &shipped,
+            Ok(BatcherMsg::Segments(s)) if crate::emit::pipeline::batcher::segment_rows(s).len() == 1
+        ));
+        assert!(msg_rx.try_recv().is_err(), "nothing else ships");
+    }
+
+    /// Rows of unrouted relations never reach the batcher; catalog events
+    /// and rewrite barriers ride the drain without emitting
+    #[tokio::test]
+    async fn replay_emits_only_routed_rows() {
+        use crate::decode::heap_decoder::HeapOp;
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let routed = int_rel(16385, "routed");
+        let unmapped = int_rel(16386, "unmapped");
+        let untargeted = int_rel(16387, "untargeted");
+        let (mut sink, buffer, mut msg_rx) = replay_sink(
+            tmp.path(),
+            targets_of(&[&routed, &unmapped]),
+            mapping_of(&routed),
+            None,
+            |_| {},
+        )
+        .await;
+        {
+            let mut buffer = buffer.lock().await;
+            for (lsn, rel) in [(10, &untargeted), (11, &unmapped), (12, &routed)] {
+                buffer
+                    .on_heap(described(rel, 900, lsn, HeapOp::Insert))
+                    .await
+                    .unwrap();
+            }
+            buffer.on_schema_event(
+                900,
+                13,
+                crate::schema::SchemaEvent::Dropped {
+                    oid: 16399,
+                    rel_name: crate::schema::RelName::new("public", "gone"),
+                    partition: None,
+                },
+            );
+            buffer.on_toast_barrier(900, 20, 16390, 5);
+        }
+        commit(&mut sink, 900, 20).await;
+        let emitter = sink.stats.clone();
+        assert_eq!(sink.finish().await.unwrap().rows_replayed, 1);
+        assert_one_row_shipped(&mut msg_rx);
+        assert_eq!(emitter.unsupported_relations.load(Ordering::Relaxed), 1);
+    }
+
+    /// Images replay cannot decode or encode fail the commit, naming the
+    /// record or the destination type
+    #[tokio::test]
+    async fn replay_rejects_undecodable_and_partial_images() {
+        use crate::decode::heap_decoder::HeapOp;
+        let rel = int_rel(16385, "t");
+        let insert =
+            || DescribedInput::try_from(described(&rel, 900, 10, HeapOp::Insert)).expect("insert");
+        let mut torn = insert();
+        // Insert body read as an update falls short of its main data
+        torn.input.info = XLOG_HEAP_UPDATE;
+        let mut update = described(&rel, 900, 10, HeapOp::Update);
+        update.decoded.new.as_mut().unwrap().partial = true;
+        let partial = DescribedInput::try_from(update).expect("update");
+        for (input, ty, want) in [
+            (torn, "Int32", "wal_replay: decode at 0xA"),
+            (partial, "Int32", "wal_replay: partial update at 0xA"),
+            (insert(), "NoSuchType", "wal_replay: encode: "),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut sink, buffer, _msg_rx) = replay_sink(
+                tmp.path(),
+                targets_of(&[&rel]),
+                typed_mapping_of(&rel, ty),
+                None,
+                |_| {},
+            )
+            .await;
+            buffer.lock().await.on_input(input).await.unwrap();
+            let mut record = xact_record(XLOG_XACT_COMMIT, 900, &[], None);
+            record.source_lsn = 20;
+            let err = sink.on_record(&record).await.unwrap_err();
+            assert!(err.to_string().contains(want), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn append_only_replay_discards_deletes() {
+        use crate::decode::heap_decoder::HeapOp;
+        use std::sync::atomic::Ordering;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rel = int_rel(16385, "log");
+        let (mut sink, buffer, mut msg_rx) = replay_sink(
+            tmp.path(),
+            targets_of(&[&rel]),
+            mapping_of(&rel),
+            None,
+            |inputs| {
+                inputs.row_policy.system = Arc::new(crate::mapping::SystemColumns {
+                    is_deleted: None,
+                    ..Default::default()
+                });
+            },
+        )
+        .await;
+        for (lsn, op) in [(10, HeapOp::Insert), (11, HeapOp::Delete)] {
+            buffer
+                .lock()
+                .await
+                .on_heap(described(&rel, 900, lsn, op))
+                .await
+                .unwrap();
+        }
+        commit(&mut sink, 900, 20).await;
+        let emitter = sink.stats.clone();
+        assert_eq!(sink.finish().await.unwrap().rows_replayed, 1);
+        assert_one_row_shipped(&mut msg_rx);
+        assert_eq!(emitter.deletes_discarded.load(Ordering::Relaxed), 1);
+    }
+
+    /// Whole-database filter counts user filenodes it does not follow;
+    /// untracked aborts and malformed assignments leave no state behind
+    #[tokio::test]
+    async fn whole_db_replay_counts_unknown_filenodes() {
+        use crate::decode::heap_decoder::{HeapOp, XLOG_HEAP_INSERT};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut sink, buffer, _msg_rx) = replay_sink(
+            tmp.path(),
+            ReplayTargets::default(),
+            Arc::default(),
+            None,
+            |inputs| {
+                inputs.whole_db_filter = true;
+                inputs.track_replaced = false;
+            },
+        )
+        .await;
+        sink.on_record(&heap_record(XLOG_HEAP_INSERT, 0, 1, &[(0, 0)]))
+            .await
+            .unwrap();
+        assert_eq!(sink.stats().unknown_rfns, 1);
+
+        let rel = int_rel(16385, "t");
+        buffer
+            .lock()
+            .await
+            .on_heap(described(&rel, 901, 30, HeapOp::Insert))
+            .await
+            .unwrap();
+        assert_eq!(sink.oldest_inflight().await, Some(30));
+        sink.on_record(&xact_record(XLOG_XACT_ABORT, 901, &[], None))
+            .await
+            .unwrap();
+        assert_eq!(sink.oldest_inflight().await, None);
+
+        let mut assignment = xact_record(XLOG_XACT_ASSIGNMENT, 902, &[], None);
+        assignment.parsed.main_data = std::borrow::Cow::Owned(vec![0u8; 2]);
+        sink.on_record(&assignment).await.unwrap();
+        assert_eq!(sink.subxact_tracker.top_for(903), 903);
+    }
+
+    /// A full put batch writes before the next row queues
+    #[tokio::test]
+    async fn image_harvest_writes_once_put_batch_fills() {
+        use crate::backfill::backup_page_walk::{synth_toast_chunk_page, toast_chunk_rel};
+        use crate::toast::MemChunkStore;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Arc::new(toast_chunk_rel());
+        let mut catalog = crate::backfill::backup_page_walk::CatalogMap::new();
+        catalog.insert(rel.clone());
+        let log = seed_test_log(dir.path(), &catalog).await;
+        let stats = Arc::new(EmitterStats::default());
+        let resolver = ToastResolver::with_store(Arc::new(MemChunkStore::new()), stats.clone())
+            .with_put_batch_rows(1);
+        let mut sink = image_sink(dir.path(), log, resolver).await;
+
+        for (block_no, value_id) in [(3u32, 7u32), (4, 8)] {
+            let page = synth_toast_chunk_page(&[(value_id, 0, b"body".as_slice())], 0x6000);
+            let record = image_record(&page, rel.rfn.rel_node, block_no);
+            sink.harvest_toast_images(&record).await.unwrap();
+        }
+        assert_eq!(stats.toast_chunk_puts.load(Ordering::Relaxed), 1);
+        sink.finish().await.unwrap();
+        assert_eq!(stats.toast_chunk_puts.load(Ordering::Relaxed), 2);
+    }
+
+    struct IdleFails;
+
+    impl RecordSink for IdleFails {
+        fn on_record<'a>(
+            &'a mut self,
+            _record: &'a Record<'a>,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<(), SinkError>> + Send + 'a>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn on_idle<'a>(
+            &'a mut self,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<(), SinkError>> + Send + 'a>> {
+            Box::pin(std::future::ready(Err(SinkError::Other("idle".into()))))
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_names_the_segment_whose_idle_flush_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seg = SegmentName {
+            timeline: 1,
+            log_id: 0,
+            seg_no: 1,
+        };
+        let path = write_segment(tmp.path(), seg).await;
+        let err = pump_segments_through(&[(seg, path)], DB, &mut IdleFails)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "wal_replay: 000000010000000000000001: idle"
+        );
     }
 }
+
+// k16 fork: Snowflake's backup-window replay (see FORK.md)
+#[path = "../snowflake/ext/backfill/wal_replay.rs"]
+mod snowflake;

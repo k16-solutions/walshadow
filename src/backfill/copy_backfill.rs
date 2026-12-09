@@ -34,13 +34,14 @@
 //! ## Field decode
 //!
 //! Binary COPY carries each field in `typsend` wire form (big-endian), not
-//! the on-disk datum form the WAL heap decoder reads. Fixed-width types and
-//! byte/text strings decode natively into the same [`ColumnValue`] variants
-//! the WAL path produces; `numeric` and `jsonb` select as `::text`
-//! (`numeric_out` and `jsonb_out` are the forms the WAL path renders too);
-//! every out-of-matrix type also selects
-//! as `::text` and ships as [`ColumnValue::PgPendingText`], so the oracle
-//! converts it through `typinput` exactly as it does a WAL-path default
+//! the on-disk datum form the WAL heap decoder reads. Each row converts to
+//! on-disk form as it arrives: fixed-width fields byte-swap, `name` pads to
+//! `NAMEDATALEN`, `numeric_send` rebuilds the stored `numeric` body, and
+//! byte/text strings pass unchanged. Types only the oracle converts keep
+//! their `typsend` bytes, which the oracle reads through `typreceive`.
+//! `jsonb`, other types the local matrix renders, and types lacking binary
+//! I/O select as `::text` and stay `typoutput` text, which the oracle
+//! converts through `typinput` exactly as it does a WAL-path default
 //! (architecture/values.md).
 //!
 //! ## Resume ledger
@@ -59,8 +60,10 @@
 //! read at COPY EOF (the replay position when COPY reads a standby); nothing
 //! is gated on it.
 
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -68,7 +71,6 @@ use std::time::Duration;
 use anyhow::Context as _;
 use async_trait::async_trait;
 use futures::StreamExt as _;
-use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_postgres::binary_copy::BinaryCopyOutStream;
 use tokio_postgres::types::Type;
@@ -76,33 +78,26 @@ use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 
 use crate::backfill::backfill_staging::{self, StagingPlan, StagingRel, StagingSession};
-use crate::backfill::backfill_types::{BackupRequest, PassContext, PassOutcome};
+use crate::backfill::backfill_types::BackupRequest;
 use crate::backfill::backup_checkpoint::BackupCheckpoint;
-use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, BackfillTuple, CatalogMap};
+use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap};
 use crate::backfill::opt_in::Backfiller;
+use crate::backfill::pass::{PassContext, PassError, PassOutcome};
+use crate::backfill::tuple::{BackfillTuple, TupleData};
+use crate::backfill::tuple::{CopyRow, WireKind, wire_kind};
 use crate::backfill::visibility_pending::{self, SharedPendingLedger};
 use crate::catalog::shadow_catalog::ShadowCatalog;
 use crate::config::{DestEmitter, ResolvedConfig};
-use crate::decode::codecs::NumericKind;
-use crate::decode::heap_decoder::ColumnValue;
-use crate::destination::snowflake::runtime::SnowflakeRuntime;
-use crate::destination::snowflake::state::GenerationPhase;
-use crate::destination::snowflake::types::{SnowflakeRow, TableSchema};
-use crate::emit::ch_emitter::{EmitterConfig, EmitterStats, ToastMode};
+use crate::emit::pipeline::bootstrap;
+use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::tail::OwnedTail;
-use crate::emit::pipeline::{Fatal, bootstrap};
-use crate::emit::route::{RouteSnapshot, Routing, freeze_routes, routing};
-use crate::mapping::{MappingHandle, TableTarget};
+use crate::emit::route::{Routing, freeze_routes, routing};
+use crate::emit::stats::EmitterStats;
+use crate::mapping::{InitialLoadMode, MappingHandle, TableTarget};
 use crate::ops::oracle::Oracle;
-use crate::pg::{await_replay, is_recovery_conflict, quote_ident, snapshot_wal_lsn};
+use crate::pg::{await_replay, quote_ident, snapshot_wal_lsn};
 use crate::pos::{Pos, Snapshot};
-use crate::runtime_config::InitialLoadMode;
-use crate::schema::{
-    BOOLOID, BPCHAROID, BYTEAOID, CHAROID, CIDOID, DATEOID, FLOAT4OID, FLOAT8OID, INT2OID, INT4OID,
-    INT8OID, JSONBOID, JSONOID, MONEYOID, NAMEOID, NUMERICOID, OID8OID, OIDOID, PG_LSNOID,
-    RelDescriptor, RelName, TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID,
-    XID8OID, XIDOID,
-};
+use crate::schema::{RelAttr, RelDescriptor, RelName};
 use crate::source::source_feed::open_sql_client;
 use crate::toast::{ToastResolver, ToastRow};
 
@@ -112,15 +107,9 @@ const COPY_SLAB_ROWS: usize = 1024;
 /// Decoded value bytes per hop. With
 /// [`BOOTSTRAP_TUPLE_CHANNEL_CAP`] this is the resident payload ceiling
 pub const COPY_SLAB_BYTES: usize = 1 << 20;
-use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 const LEDGER_FILENAME: &str = "backfills.toml";
-/// COPY initial loads in flight when `[bootstrap] copy_concurrency` is unset
-const DEFAULT_COPY_CONCURRENCY: usize = 8;
-/// A standby this far behind `S` is not one to load from
-const REPLICA_REPLAY_WAIT: Duration = Duration::from_secs(600);
-/// Loads a standby's recovery conflicts cancel, re-run in place
-const RECOVERY_CONFLICT_ATTEMPTS: u32 = 5;
 const LEDGER_VERSION: u32 = 1;
 
 /// Output settings `pgext/worker.c` pins for typoutput, plus row security:
@@ -139,21 +128,12 @@ const XID_STATUS_SQL: &str = "SELECT x, pg_xact_status((n - ((n - x) & 429496729
 /// an opt-in burst (several rows in one xact, or a boot seed) coalesces into
 /// one cluster-sized backup pass instead of one per table.
 const BACKUP_COALESCE_WINDOW: Duration = Duration::from_millis(1000);
+const PREFLIGHT_RETRY_FIRST: Duration = Duration::from_secs(30);
+const PREFLIGHT_RETRY_MAX: Duration = Duration::from_secs(600);
 
 // ---------------------------------------------------------------------------
 // Resume ledger
 // ---------------------------------------------------------------------------
-
-/// Record relations a completed greenfield bootstrap loaded at `s_lsn` as
-/// finished initial loads. Returns how many new ledger entries were written.
-pub async fn record_bootstrap_loaded(
-    spill_dir: &Path,
-    system_id: u64,
-    rels: impl IntoIterator<Item = RelName>,
-    s_lsn: u64,
-) -> std::io::Result<usize> {
-    Ledger::record_bootstrap_loaded(spill_dir, system_id, rels, s_lsn).await
-}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LedgerFile {
@@ -231,13 +211,21 @@ impl LedgerRec {
 }
 
 /// Ledger durably records the swap for `rel`, so EXCHANGE may run
-pub struct SwapPermit<'a> {
+struct SwapPermit<'a> {
     rel: &'a StagingRel,
 }
 
-impl<'a> SwapPermit<'a> {
-    pub fn rel(&self) -> &'a StagingRel {
-        self.rel
+impl StagingSession {
+    /// Atomic publish; requires an Atomic/Replicated database engine
+    async fn exchange(&mut self, permit: SwapPermit<'_>) -> anyhow::Result<()> {
+        let rel = permit.rel;
+        self.select(rel.target.instance.as_deref())?;
+        self.exec_once(&format!(
+            "EXCHANGE TABLES {} AND {}",
+            rel.real_sql(),
+            rel.staging_sql()
+        ))
+        .await
     }
 }
 
@@ -257,6 +245,14 @@ struct Ledger {
 }
 
 impl Ledger {
+    /// k16 fork: whether `r` is still the load `mode` owes: the table was
+    /// neither opted out nor selected again under another mode or S
+    fn still_requested(&self, mode: InitialLoadMode, r: &BackupRequest) -> bool {
+        self.entries
+            .get(&r.desc.rel_name)
+            .is_some_and(|rec| rec.mode == mode && rec.s_lsn.get() == r.s_lsn)
+    }
+
     /// Absent file is an empty ledger. An unreadable one is an error: its
     /// entries name staging tables and swap phases nothing else records
     async fn load(spill_dir: &Path, system_id: u64) -> std::io::Result<Self> {
@@ -364,32 +360,23 @@ impl Ledger {
         crate::fs::write_atomic(&self.dir, LEDGER_FILENAME, text.as_bytes()).await
     }
 
-    /// Mark relations a greenfield bootstrap already loaded at `s_lsn` as
-    /// done, so boot's opt-in seed does not load them a second time. An
-    /// existing entry is newer intent and stays untouched.
-    pub(crate) async fn record_bootstrap_loaded(
-        spill_dir: &Path,
-        system_id: u64,
-        rels: impl IntoIterator<Item = RelName>,
-        s_lsn: u64,
-    ) -> std::io::Result<usize> {
-        let mut ledger = Self::load(spill_dir, system_id).await?;
-        let mut added = 0;
-        for rel in rels {
-            ledger.entries.entry(rel).or_insert_with(|| {
-                added += 1;
-                LedgerRec {
-                    s_lsn: Pos::new(s_lsn),
-                    mode: InitialLoadMode::BaseBackup,
-                    phase: Phase::Done,
-                    toast_seeded: false,
-                }
-            });
+    /// `false` when persist failed; entry stays swapped
+    async fn clear_swapped(&mut self, name: &RelName) -> bool {
+        let Some(rec) = self.entries.get_mut(name) else {
+            return true;
+        };
+        let prior = std::mem::replace(&mut rec.phase, Phase::Pending { copy: None });
+        let persisted = self.persist().await;
+        if let Err(e) = &persisted {
+            tracing::warn!(
+                target: "walshadow::backfill",
+                qname = %name,
+                error = %e,
+                "backfill ledger persist failed on swap clear",
+            );
+            self.entries.get_mut(name).expect("just present").phase = prior;
         }
-        if added > 0 {
-            ledger.persist().await?;
-        }
-        Ok(added)
+        persisted.is_ok()
     }
 
     async fn fallback_to_copy(
@@ -429,6 +416,13 @@ impl Ledger {
         self.persist().await
     }
 
+    fn copy_cursor(&self, rel: &RelName) -> Option<CopyCursor> {
+        let Phase::Pending { copy } = self.entries.get(rel)?.phase else {
+            return None;
+        };
+        copy
+    }
+
     fn pending_count(&self) -> u64 {
         self.entries.values().filter(|r| !r.done()).count() as u64
     }
@@ -441,104 +435,151 @@ impl Ledger {
     }
 }
 
+pub async fn record_bootstrap_loads(
+    spill_dir: &Path,
+    system_id: u64,
+    mode: InitialLoadMode,
+    end_lsn: u64,
+    rels: impl IntoIterator<Item = RelName>,
+) -> std::io::Result<usize> {
+    let mut ledger = Ledger::load(spill_dir, system_id).await?;
+    let mut recorded = 0;
+    for rel in rels {
+        if let Some(rec) = ledger.entries.get(&rel)
+            && matches!(rec.phase, Phase::Swapped { .. })
+        {
+            continue;
+        }
+        ledger.entries.insert(
+            rel,
+            LedgerRec {
+                s_lsn: Pos::new(end_lsn),
+                mode,
+                phase: Phase::Done,
+                toast_seeded: false,
+            },
+        );
+        recorded += 1;
+    }
+    if recorded > 0 {
+        ledger.persist().await?;
+    }
+    Ok(recorded)
+}
+
 // ---------------------------------------------------------------------------
 // Per-column decode plan
 // ---------------------------------------------------------------------------
 
-/// How one selected column decodes from the wire. Native kinds read `typsend`
-/// output; `NumericText`/`CastText` columns were cast to `text` in the SELECT.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WireKind {
-    Bool,
-    Char,
-    Int2,
-    Int4,
-    Int8,
-    Oid,
-    Oid8,
-    Float4,
-    Float8,
-    Date,
-    Time,
-    Timestamp,
-    TimestampTz,
-    Uuid,
-    Bytea,
-    Text,
-    Name,
-    Json,
-    NumericText,
-    CastText,
-}
-
 struct ColPlan {
     attnum: i16,
-    kind: WireKind,
-    type_oid: u32,
 }
 
 struct CopyPlan {
     select: String,
     cols: Vec<ColPlan>,
-    natts: usize,
+    /// Indexed by attnum - 1
+    kinds: Vec<WireKind>,
 }
 
-fn wire_kind(type_oid: u32) -> Option<WireKind> {
-    Some(match type_oid {
-        BOOLOID => WireKind::Bool,
-        CHAROID => WireKind::Char,
-        INT2OID => WireKind::Int2,
-        INT4OID => WireKind::Int4,
-        INT8OID | MONEYOID => WireKind::Int8,
-        OIDOID | XIDOID | CIDOID => WireKind::Oid,
-        OID8OID | XID8OID | PG_LSNOID => WireKind::Oid8,
-        FLOAT4OID => WireKind::Float4,
-        FLOAT8OID => WireKind::Float8,
-        DATEOID => WireKind::Date,
-        TIMEOID => WireKind::Time,
-        TIMESTAMPOID => WireKind::Timestamp,
-        TIMESTAMPTZOID => WireKind::TimestampTz,
-        UUIDOID => WireKind::Uuid,
-        BYTEAOID => WireKind::Bytea,
-        TEXTOID | VARCHAROID | BPCHAROID => WireKind::Text,
-        NAMEOID => WireKind::Name,
-        JSONOID => WireKind::Json,
-        _ => return None,
-    })
+/// Types no local reader converts, so their values always reach the oracle
+fn oracle_only(att: &RelAttr) -> bool {
+    wire_kind(att.type_oid).is_none()
+        && !crate::decode::heap_decoder::local_matrix_covers(att.type_oid, att.type_len)
 }
 
-fn column_plan(desc: &RelDescriptor) -> CopyPlan {
+/// Find seed types whose binary I/O works. `array_send`, `record_send`,
+/// `range_send` and `domain_recv` call component types' functions per value,
+/// so array elements, domain bases, composite fields and range subtypes all
+/// need `typsend` and `typreceive` too, eg aclitem[] fails where aclitem lacks them
+const BINARY_IO_TYPES: &str = "\
+WITH RECURSIVE ty(seed, oid) AS (
+    SELECT s, s FROM unnest($1::oid[]) s
+  UNION
+    SELECT ty.seed, d.oid FROM ty
+    JOIN pg_catalog.pg_type t ON t.oid = ty.oid
+    CROSS JOIN LATERAL (
+        SELECT t.typelem
+        UNION ALL SELECT t.typbasetype
+        UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute a
+            WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL SELECT r.rngsubtype FROM pg_catalog.pg_range r WHERE r.rngtypid = t.oid
+        UNION ALL SELECT r.rngtypid FROM pg_catalog.pg_range r WHERE r.rngmultitypid = t.oid
+    ) d(oid)
+    WHERE d.oid <> 0
+)
+SELECT ty.seed FROM ty JOIN pg_catalog.pg_type t ON t.oid = ty.oid
+GROUP BY ty.seed
+HAVING bool_and(t.typsend::oid <> 0 AND t.typreceive::oid <> 0)";
+
+/// Oracle-only types of `desc` with binary I/O. Shadow replays source's
+/// catalog, so one source catalog read covers `typsend` and the oracle's
+/// `typreceive`
+async fn binary_io_types(
+    client: &tokio_postgres::Client,
+    desc: &RelDescriptor,
+) -> anyhow::Result<HashSet<u32>> {
+    let oids: Vec<u32> = desc
+        .attributes
+        .iter()
+        .filter(|a| !a.dropped && oracle_only(a))
+        .map(|a| a.type_oid)
+        .collect();
+    if oids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows = client
+        .query(BINARY_IO_TYPES, &[&oids])
+        .await
+        .context("backfill: binary I/O types")?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
+/// Wire form each attribute selects as, attnum - 1 indexed. Oracle-only
+/// types in `binary` keep `typsend` bytes, the rest cast to `text`. jsonb's
+/// send form is its text behind a version byte, so cast it too
+pub(crate) fn wire_kinds(desc: &RelDescriptor, binary: &HashSet<u32>) -> Vec<WireKind> {
+    let natts = desc
+        .attributes
+        .iter()
+        .map(|a| a.attnum.max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let mut kinds = vec![WireKind::Cast; natts];
+    for a in desc.attributes.iter().filter(|a| a.attnum >= 1) {
+        kinds[a.attnum as usize - 1] = match wire_kind(a.type_oid) {
+            Some(kind) => kind,
+            None if oracle_only(a) && binary.contains(&a.type_oid) => WireKind::Send,
+            None => WireKind::Cast,
+        };
+    }
+    kinds
+}
+
+fn column_plan(desc: &RelDescriptor, binary: &HashSet<u32>) -> CopyPlan {
+    let kinds = wire_kinds(desc, binary);
     let mut select = String::new();
     let mut cols = Vec::with_capacity(desc.attributes.len());
-    let mut natts = 0usize;
     for a in &desc.attributes {
-        natts = natts.max(a.attnum.max(0) as usize);
         if a.dropped {
             continue;
         }
         let ident = quote_ident(&a.name);
-        let (expr, kind) = match wire_kind(a.type_oid) {
-            Some(k) => (ident, k),
-            // jsonb's send form prefixes a version byte; its text is the
-            // document the WAL path renders, so take that instead
-            None if a.type_oid == JSONBOID => (format!("{ident}::text"), WireKind::Json),
-            None if a.type_oid == NUMERICOID => (format!("{ident}::text"), WireKind::NumericText),
-            None => (format!("{ident}::text"), WireKind::CastText),
+        let expr = if kinds[(a.attnum - 1).max(0) as usize] == WireKind::Cast {
+            format!("{ident}::text")
+        } else {
+            ident
         };
         if !select.is_empty() {
             select.push_str(", ");
         }
         select.push_str(&expr);
-        cols.push(ColPlan {
-            attnum: a.attnum,
-            kind,
-            type_oid: a.type_oid,
-        });
+        cols.push(ColPlan { attnum: a.attnum });
     }
     CopyPlan {
         select,
         cols,
-        natts,
+        kinds,
     }
 }
 
@@ -582,7 +623,7 @@ pub async fn copy_rows_into(
     stats: &EmitterStats,
     range: BlockRange,
 ) -> anyhow::Result<u64> {
-    let plan = column_plan(desc);
+    let plan = column_plan(desc, &binary_io_types(client, desc).await?);
     let sql = format!(
         "COPY (SELECT {} FROM ONLY {}.{}{}) TO STDOUT (FORMAT binary)",
         plan.select,
@@ -599,23 +640,14 @@ pub async fn copy_rows_into(
     let mut slab_bytes = 0usize;
     while let Some(row) = stream.next().await {
         let row = row.context("backfill: COPY stream")?;
-        let mut payload_bytes = 0u64;
-        let mut columns: Vec<Option<ColumnValue>> = vec![None; plan.natts];
+        let mut fields: Vec<Option<&[u8]>> = vec![None; plan.kinds.len()];
         for (i, cp) in plan.cols.iter().enumerate() {
-            let raw: Option<&[u8]> = row.try_get(i).context("backfill: COPY field")?;
-            payload_bytes += raw.map_or(0, |bytes| bytes.len() as u64);
-            let v = raw
-                .map(|raw| decode_field(cp.kind, cp.type_oid, raw))
-                .transpose()
-                .map_err(anyhow::Error::msg)?
-                .unwrap_or(ColumnValue::Null);
-            columns[(cp.attnum - 1).max(0) as usize] = Some(v);
+            fields[(cp.attnum - 1).max(0) as usize] =
+                row.try_get(i).context("backfill: COPY field")?;
         }
-        slab_bytes += columns
-            .iter()
-            .flatten()
-            .map(ColumnValue::approx_bytes)
-            .sum::<usize>();
+        let payload_bytes = fields.iter().flatten().map(|f| f.len() as u64).sum::<u64>();
+        let data = CopyRow::from_send(&plan.kinds, &fields).map_err(anyhow::Error::msg)?;
+        slab_bytes += data.bytes().len();
         slab.push(BackfillTuple {
             rfn: desc.rfn,
             xid: 0,
@@ -626,7 +658,8 @@ pub async fn copy_rows_into(
             // COPY rows have no on-page TID
             blkno: 0,
             offnum: 0,
-            columns,
+            data: TupleData::Copy(data),
+            pending: None,
         });
         rows += 1;
         stats.backfill_copy_rows.fetch_add(1, Ordering::Relaxed);
@@ -637,13 +670,13 @@ pub async fn copy_rows_into(
             slab_bytes = 0;
             tx.send(std::mem::take(&mut slab))
                 .await
-                .map_err(|_| anyhow::anyhow!("backfill: drain closed early"))?;
+                .context("backfill: drain closed early")?;
         }
     }
     if !slab.is_empty() {
         tx.send(slab)
             .await
-            .map_err(|_| anyhow::anyhow!("backfill: drain closed early"))?;
+            .context("backfill: drain closed early")?;
     }
     Ok(rows)
 }
@@ -673,25 +706,53 @@ pub async fn copy_toast_into(
     else {
         return Ok(0);
     };
-    let toast_relid: u32 = row.get(0);
-    let (nsp, rel): (String, String) = (row.get(1), row.get(2));
+    let heap = ToastHeap {
+        db_oid: desc.rfn.db_node,
+        toast_relid: row.get(0),
+        nsp: row.get(1),
+        rel: row.get(2),
+    };
+    copy_toast_heap(client, resolver, &heap, &desc.rel_name, lsn).await
+}
+
+/// TOAST heap named in source catalog
+pub struct ToastHeap {
+    pub db_oid: u32,
+    pub toast_relid: u32,
+    pub nsp: String,
+    pub rel: String,
+}
+
+/// [`copy_toast_into`] for a resolved heap, `owner` names it in errors
+pub async fn copy_toast_heap(
+    client: &tokio_postgres::Client,
+    resolver: &ToastResolver,
+    heap: &ToastHeap,
+    owner: &(dyn std::fmt::Display + Sync),
+    lsn: u64,
+) -> anyhow::Result<u64> {
+    let ToastHeap {
+        db_oid,
+        toast_relid,
+        nsp,
+        rel,
+    } = heap;
     let sql = format!(
         "COPY (SELECT ctid, chunk_id, chunk_seq, chunk_data FROM {}.{}) TO STDOUT (FORMAT binary)",
-        quote_ident(&nsp),
-        quote_ident(&rel),
+        quote_ident(nsp),
+        quote_ident(rel),
     );
-    let copy = client.copy_out(&sql).await.map_err(|e| {
-        if e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) {
-            anyhow::anyhow!(
+    let copy = match client.copy_out(&sql).await {
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) => {
+            anyhow::bail!(
                 "backfill: source role cannot read {nsp}.{rel} of {}: seeding the chunk mirror \
                  needs USAGE on schema pg_toast and SELECT on its TOAST heaps; grant \
                  pg_read_all_data to the source role: {e}",
-                desc.rel_name,
+                owner,
             )
-        } else {
-            anyhow::Error::new(e).context("backfill: TOAST COPY out")
         }
-    })?;
+        copy => copy.context("backfill: TOAST COPY out")?,
+    };
     let stream = BinaryCopyOutStream::new(copy, &[Type::BYTEA; 4]);
     futures::pin_mut!(stream);
     let mut chunks = 0u64;
@@ -705,8 +766,8 @@ pub async fn copy_toast_into(
         };
         let tid = fixed::<6>(field(0)?, "ctid").map_err(anyhow::Error::msg)?;
         puts.push(ToastRow {
-            db_oid: desc.rfn.db_node,
-            toast_relid,
+            db_oid: *db_oid,
+            toast_relid: *toast_relid,
             blkno: u32::from_be_bytes(tid[..4].try_into().expect("4 bytes")),
             offnum: u16::from_be_bytes(tid[4..].try_into().expect("2 bytes")),
             chunk_id: u32::from_be_bytes(fixed(field(1)?, "chunk_id").map_err(anyhow::Error::msg)?),
@@ -728,56 +789,6 @@ fn fixed<const N: usize>(raw: &[u8], what: &str) -> Result<[u8; N], String> {
         .map_err(|_| format!("{what}: expected {N} bytes, got {}", raw.len()))
 }
 
-fn text_or_bytea(raw: &[u8], wrap: fn(String) -> ColumnValue) -> ColumnValue {
-    simdutf8::basic::from_utf8(raw)
-        .map_or_else(|_| ColumnValue::Bytea(raw.to_vec()), |s| wrap(s.into()))
-}
-
-/// Decode non-NULL wire field into heap-decoder value shape
-fn decode_field(kind: WireKind, type_oid: u32, raw: &[u8]) -> Result<ColumnValue, String> {
-    Ok(match kind {
-        WireKind::Bool => ColumnValue::Bool(fixed::<1>(raw, "bool")?[0] != 0),
-        WireKind::Char => ColumnValue::Char(fixed::<1>(raw, "char")?[0] as i8),
-        WireKind::Int2 => ColumnValue::Int2(i16::from_be_bytes(fixed(raw, "int2")?)),
-        WireKind::Int4 => ColumnValue::Int4(i32::from_be_bytes(fixed(raw, "int4")?)),
-        WireKind::Int8 => ColumnValue::Int8(i64::from_be_bytes(fixed(raw, "int8")?)),
-        WireKind::Oid => ColumnValue::Oid(u32::from_be_bytes(fixed(raw, "oid")?)),
-        WireKind::Oid8 => ColumnValue::Oid8(u64::from_be_bytes(fixed(raw, "oid8")?)),
-        WireKind::Float4 => ColumnValue::Float4(f32::from_be_bytes(fixed(raw, "float4")?)),
-        WireKind::Float8 => ColumnValue::Float8(f64::from_be_bytes(fixed(raw, "float8")?)),
-        WireKind::Date => ColumnValue::Date(i32::from_be_bytes(fixed(raw, "date")?)),
-        WireKind::Time => ColumnValue::Time(i64::from_be_bytes(fixed(raw, "time")?)),
-        WireKind::Timestamp => ColumnValue::Timestamp(i64::from_be_bytes(fixed(raw, "timestamp")?)),
-        WireKind::TimestampTz => {
-            ColumnValue::TimestampTz(i64::from_be_bytes(fixed(raw, "timestamptz")?))
-        }
-        WireKind::Uuid => ColumnValue::Uuid(fixed(raw, "uuid")?),
-        WireKind::Bytea => ColumnValue::Bytea(raw.to_vec()),
-        WireKind::Text => text_or_bytea(raw, ColumnValue::Text),
-        // Preserve source type for typinput
-        WireKind::CastText => match simdutf8::basic::from_utf8(raw) {
-            Ok(s) => ColumnValue::PgPendingText {
-                type_oid,
-                text: s.to_owned(),
-            },
-            Err(_) => ColumnValue::Bytea(raw.to_vec()),
-        },
-        WireKind::Name => text_or_bytea(raw, ColumnValue::Name),
-        WireKind::Json => text_or_bytea(raw, ColumnValue::Json),
-        // numeric_out text form; specials carry their flag
-        WireKind::NumericText => {
-            let s = simdutf8::basic::from_utf8(raw)
-                .map_err(|_| "numeric::text not utf8".to_string())?;
-            ColumnValue::Numeric(match s {
-                "NaN" => NumericKind::NaN,
-                "Infinity" => NumericKind::PInf,
-                "-Infinity" => NumericKind::NInf,
-                _ => NumericKind::Finite(s.into()),
-            })
-        }
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Backfiller
 // ---------------------------------------------------------------------------
@@ -791,6 +802,8 @@ struct Inner {
     /// Backup-mode opt-ins awaiting their coalesce window; a mode's first
     /// enqueue spawns the pass runner, later ones ride the same pass.
     queued: HashMap<InitialLoadMode, Vec<BackupRequest>>,
+    preflight_retry: (Duration, Duration),
+    preflight_backoff: HashMap<InitialLoadMode, Duration>,
 }
 
 /// Owns the resume ledger and dispatches per-mode backfills: `'copy'` spawns
@@ -899,12 +912,14 @@ impl CopyBackfiller {
                 ledger,
                 active: HashSet::new(),
                 queued: HashMap::new(),
+                preflight_retry: (PREFLIGHT_RETRY_FIRST, PREFLIGHT_RETRY_MAX),
+                preflight_backoff: HashMap::new(),
             }),
             pending,
             pending_by_mode,
             coalesce_window: BACKUP_COALESCE_WINDOW,
             copy_slots: tokio::sync::Semaphore::new(
-                emitter_copy_concurrency.unwrap_or(DEFAULT_COPY_CONCURRENCY),
+                emitter_copy_concurrency.unwrap_or(tenant::DEFAULT_COPY_CONCURRENCY),
             ),
             pending_rows,
         })
@@ -932,19 +947,6 @@ impl CopyBackfiller {
         match live {
             Some(conn) if !conn.host.is_empty() => conn.to_pg_config(),
             _ => self.pg.clone(),
-        }
-    }
-
-    /// Endpoint COPY reads from: the live `[source]` replica when one is set,
-    /// else the boot replica, else [`Self::source_pg`]
-    fn copy_pg(&self) -> PgConfig {
-        let live = self.config_rx.as_ref().map(|rx| rx.borrow().source.clone());
-        match live {
-            Some(conn) if !conn.host.is_empty() => conn
-                .replica_pg_config()
-                .or_else(|| self.replica_pg.clone())
-                .unwrap_or_else(|| conn.to_pg_config()),
-            _ => self.replica_pg.clone().unwrap_or_else(|| self.pg.clone()),
         }
     }
 
@@ -988,14 +990,14 @@ impl CopyBackfiller {
         if mode == InitialLoadMode::None {
             return;
         }
-        if desc.kind == 'p' {
+        if desc.kind == b'p' {
             // No rows of its own: load each partition routed to it
             let rules = self.table_rules();
             let partitions: Vec<_> = self
                 .log
                 .active_present_at(opt_in_lsn)
                 .into_iter()
-                .filter(|d| d.kind != 'p')
+                .filter(|d| d.kind != b'p')
                 .filter(|d| {
                     matches!(routing(d, rules.as_deref()), Routing::Ancestor(r) if r.oid == desc.oid)
                 })
@@ -1093,46 +1095,37 @@ impl CopyBackfiller {
             });
             return;
         }
-        match mode {
-            InitialLoadMode::None => {}
-            InitialLoadMode::Copy => {
-                // Caller releases live apply past `S` once this returns
-                if let Err(e) = self.seed_toast(desc, s_lsn).await {
-                    tracing::error!(
-                        target: "walshadow::backfill",
-                        qname = %rel,
-                        error = %format!("{e:#}"),
-                        "backfill failed; entry stays pending (re-COPY on next boot)",
-                    );
-                    let mut inner = self.inner.lock().await;
-                    inner.active.remove(&rel);
-                    self.refresh_gauges(&inner.ledger);
-                    return;
-                }
-                let this = self.clone();
-                let desc = desc.clone();
-                tokio::spawn(async move { this.run(desc, s_lsn).await });
+        if spawn_pass {
+            let this = self.clone();
+            tokio::spawn(async move { this.run_backup_pass(mode).await });
+        } else if mode == InitialLoadMode::Copy {
+            // Caller releases live apply past `S` once this returns
+            if let Err(e) = self.seed_toast(desc, s_lsn).await {
+                tracing::error!(
+                    target: "walshadow::backfill",
+                    qname = %rel,
+                    error = %format!("{e:#}"),
+                    "backfill failed; entry stays pending (re-COPY on next boot)",
+                );
+                let mut inner = self.inner.lock().await;
+                inner.active.remove(&rel);
+                self.refresh_gauges(&inner.ledger);
+                return;
             }
-            InitialLoadMode::BaseBackup | InitialLoadMode::ObjectStore => {
-                if spawn_pass {
-                    let this = self.clone();
-                    tokio::spawn(async move { this.run_backup_pass(mode).await });
-                }
-            }
+            let this = self.clone();
+            let desc = desc.clone();
+            tokio::spawn(async move { this.run(desc, s_lsn).await });
         }
-    }
-
-    /// COPY reads this standby instead of the primary: `[source]
-    /// replica_host` / `replica_user` for this backfiller's database
-    pub fn with_replica(mut self, replica: Option<PgConfig>) -> Self {
-        self.replica_pg = replica;
-        self
     }
 
     /// A cluster backup covers one database, so every other one loads by COPY
     pub fn with_backup_loads(mut self, allowed: bool) -> Self {
         self.backup_loads = allowed;
         self
+    }
+
+    pub async fn set_preflight_retry(&self, first: Duration, max: Duration) {
+        self.inner.lock().await.preflight_retry = (first, max);
     }
 
     /// Opt-out / row removal: drop the ledger entry so a later re-insert
@@ -1166,7 +1159,14 @@ impl CopyBackfiller {
     /// run one cluster-sized pass for every queued rel. Regime A: a failed
     /// pass falls back to COPY when enabled, otherwise stays pending.
     /// Failure never poisons the pump.
-    async fn run_backup_pass(self: Arc<Self>, mode: InitialLoadMode) {
+    fn run_backup_pass(
+        self: Arc<Self>,
+        mode: InitialLoadMode,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(self.backup_pass(mode))
+    }
+
+    async fn backup_pass(self: Arc<Self>, mode: InitialLoadMode) {
         tokio::time::sleep(self.coalesce_window).await;
         let reqs: Vec<BackupRequest> = {
             let mut inner = self.inner.lock().await;
@@ -1181,6 +1181,7 @@ impl CopyBackfiller {
         };
         match outcome {
             Ok(outcome) => {
+                self.inner.lock().await.preflight_backoff.remove(&mode);
                 tracing::info!(
                     target: "walshadow::backfill",
                     mode = mode.as_str(),
@@ -1200,7 +1201,34 @@ impl CopyBackfiller {
                     "backup backfill pass complete",
                 );
             }
-            Err(e) => {
+            Err(PassError::Preflight(e)) => {
+                let tables = reqs.len();
+                let (delay, reselected) = self.requeue_after_preflight(mode, reqs).await;
+                tracing::error!(
+                    target: "walshadow::backfill",
+                    mode = mode.as_str(),
+                    tables,
+                    retry_in = ?delay,
+                    error = %format!("{e:#}"),
+                    "backup backfill pass failed before reading the backup; tables stay pending",
+                );
+                // k16 fork: start the loads the `active` guard turned away
+                // while this pass held them (see `requeue_after_preflight`)
+                for (rel, mode, s_lsn) in reselected {
+                    let current = self.log.active_present_at(s_lsn);
+                    if let Some(desc) = current.iter().find(|d| d.rel_name == rel) {
+                        CopyBackfiller::note_opt_in(&self, desc, mode, s_lsn).await;
+                    }
+                }
+                let this = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    this.run_backup_pass(mode).await
+                });
+                return;
+            }
+            Err(PassError::Load(e)) => {
+                self.inner.lock().await.preflight_backoff.remove(&mode);
                 tracing::error!(
                     target: "walshadow::backfill",
                     mode = mode.as_str(),
@@ -1231,6 +1259,36 @@ impl CopyBackfiller {
             }
         }
         self.refresh_gauges(&inner.ledger);
+    }
+
+    /// Queue a failed preflight's requests for the retry, returning its
+    /// delay. k16 fork: a table opted out while the pass ran had already left
+    /// `queued`, so `note_opt_out` could neither withdraw it nor release
+    /// `active`. Requeue only requests the ledger still holds, and release
+    /// the rest. Tables selected again in the meantime come back with the
+    /// ledger's mode and S: their opt-in hit the `active` guard
+    async fn requeue_after_preflight(
+        &self,
+        mode: InitialLoadMode,
+        reqs: Vec<BackupRequest>,
+    ) -> (Duration, Vec<(RelName, InitialLoadMode, u64)>) {
+        let mut inner = self.inner.lock().await;
+        let (first, max) = inner.preflight_retry;
+        let delay = inner.preflight_backoff.get(&mode).copied().unwrap_or(first);
+        inner.preflight_backoff.insert(mode, (delay * 2).min(max));
+        let (keep, released): (Vec<_>, Vec<_>) = reqs
+            .into_iter()
+            .partition(|r| inner.ledger.still_requested(mode, r));
+        let mut reselected = Vec::new();
+        for r in released {
+            inner.active.remove(&r.desc.rel_name);
+            if let Some(rec) = inner.ledger.entries.get(&r.desc.rel_name) {
+                reselected.push((r.desc.rel_name.clone(), rec.mode, rec.s_lsn.get()));
+            }
+        }
+        inner.queued.entry(mode).or_default().extend(keep);
+        self.refresh_gauges(&inner.ledger);
+        (delay, reselected)
     }
 
     async fn prepare_copy_fallback(&self, mode: InitialLoadMode, req: &BackupRequest) -> bool {
@@ -1268,13 +1326,39 @@ impl CopyBackfiller {
         &self,
         mode: InitialLoadMode,
         reqs: &[BackupRequest],
-    ) -> anyhow::Result<PassOutcome> {
+    ) -> Result<PassOutcome, PassError> {
         let emitter = self.dest.current();
-        if let Some(runtime) = emitter.snowflake.clone() {
+        if let Some(runtime) = emitter.snowflake.get() {
+            // Snowflake failures keep the copy fallback they had before the
+            // preflight/load split
             return self
                 .staged_pass_snowflake(mode, reqs, emitter, runtime)
-                .await;
+                .await
+                .map_err(PassError::Load);
         }
+        let (staging, ctx) = self
+            .prepare_staged(mode, reqs)
+            .await
+            .map_err(PassError::Preflight)?;
+        let outcome = crate::backfill::backup_backfill::run_pass(&ctx, mode, reqs).await?;
+        self.hold_pending(&outcome).await;
+        self.publish_staged(&staging, reqs).await;
+        self.release_pending(&outcome).await;
+        BackupCheckpoint::discard(&ctx.scratch_dir)
+            .await
+            .map_err(PassError::Load)?;
+        tokio::fs::remove_file(ctx.scratch_dir.join("bootstrap_deferred.bin"))
+            .await
+            .ok();
+        Ok(outcome)
+    }
+
+    async fn prepare_staged(
+        &self,
+        mode: InitialLoadMode,
+        reqs: &[BackupRequest],
+    ) -> anyhow::Result<(StagingPlan, PassContext)> {
+        let emitter = self.dest.current();
         let scratch_dir = self.spill_dir.join("backup_backfill");
         let config = self.config_rx.as_ref().map(|rx| rx.borrow().clone());
         let mut checkpoint = BackupCheckpoint::new(
@@ -1321,117 +1405,9 @@ impl CopyBackfiller {
             oracle: self.oracle.clone(),
             source_major: self.source_major,
             checkpoint,
+            checkpoint_period: crate::backfill::walk_barrier::WALK_CHECKPOINT_PERIOD,
         };
-        let outcome = crate::backfill::backup_backfill::run_pass(&ctx, mode, reqs).await?;
-        self.hold_pending(&outcome).await;
-        self.publish_staged(&staging, reqs).await;
-        self.release_pending(&outcome).await;
-        BackupCheckpoint::discard(&ctx.scratch_dir).await?;
-        tokio::fs::remove_file(ctx.scratch_dir.join("bootstrap_deferred.bin"))
-            .await
-            .ok();
-        Ok(outcome)
-    }
-
-    async fn staged_pass_snowflake(
-        &self,
-        mode: InitialLoadMode,
-        reqs: &[BackupRequest],
-        dest: Arc<EmitterConfig>,
-        runtime: Arc<SnowflakeRuntime>,
-    ) -> anyhow::Result<PassOutcome> {
-        let config = self.config_rx.as_ref().map(|rx| rx.borrow().clone());
-        let plan = backfill_staging::prepare_snowflake(
-            &runtime,
-            &dest,
-            &self.mapping,
-            reqs,
-            mode,
-            config.as_ref(),
-            self.config_rx.as_ref(),
-        )
-        .await?;
-        let mut outcome = PassOutcome::default();
-        if !plan.operations.is_empty() {
-            let active_reqs: Vec<BackupRequest> = reqs
-                .iter()
-                .filter(|r| plan.operations.contains_key(&r.desc.rel_name))
-                .cloned()
-                .collect();
-            let mut pass_emitter = (*dest).clone();
-            pass_emitter.snowflake_snapshots = Arc::new(plan.operations.clone());
-            // Snowflake generations make a rerun idempotent, so the pass
-            // never resumes from a backup checkpoint
-            let scratch_dir = self.spill_dir.join("backup_backfill");
-            BackupCheckpoint::discard(&scratch_dir).await?;
-            let checkpoint = BackupCheckpoint::new(
-                mode,
-                &active_reqs,
-                &plan.mapping.snapshot(),
-                &pass_emitter,
-                config.as_deref(),
-            );
-            let ctx = PassContext {
-                pg: self.source_pg(),
-                dest: DestEmitter::new(Arc::new(pass_emitter), None),
-                mapping: plan.mapping,
-                published: self.mapping.clone(),
-                stats: self.stats.clone(),
-                catalog: self.catalog.clone(),
-                log: self.log.clone(),
-                scratch_dir,
-                config_rx: self.config_rx.clone(),
-                history_rx: self.history_rx.clone(),
-                budget: self.budget.clone(),
-                oracle: self.oracle.clone(),
-                source_major: self.source_major,
-                checkpoint,
-            };
-            outcome = crate::backfill::backup_backfill::run_pass(&ctx, mode, &active_reqs).await?;
-            BackupCheckpoint::discard(&ctx.scratch_dir).await?;
-        }
-        // Pending visibility rows are durable before publication. Their xid
-        // manifest must be durable too, so a crash after a view swap cannot
-        // leave undecided rows with no settlement path.
-        self.pending_rows
-            .lock()
-            .await
-            .reconcile_snowflake(&runtime)
-            .await
-            .map_err(anyhow::Error::msg)
-            .context("Snowflake pending visibility reconciliation")?;
-        let selected = plan
-            .rels
-            .iter()
-            .map(|r| r.desc.rel_name.clone())
-            .collect::<Vec<_>>();
-        let _mapping_guard = self
-            .mapping
-            .guard_matches(&plan.source_mapping, &selected)
-            .await
-            .context("Snowflake snapshot mapping changed before publication")?;
-        if let (Some(expected), Some(rx)) = (&config, &self.config_rx) {
-            let current = rx.borrow();
-            anyhow::ensure!(
-                plan.rels
-                    .iter()
-                    .all(|r| backfill_staging::route_config_matches(expected, &current, &r.desc)),
-                "Snowflake snapshot routing config changed before publication"
-            );
-        }
-        crate::backfill::backfill_bootstrap::publish_snapshot_rels(&runtime, &plan.rels).await?;
-        let mut ledger = self.pending_rows.lock().await;
-        if !ledger.is_empty() {
-            let mut session = StagingSession::connect(self.dest.clone()).await?;
-            crate::backfill::visibility_pending::settle(&mut ledger, &mut session, &self.stats)
-                .await
-                .map_err(anyhow::Error::msg)?;
-        }
-        drop(ledger);
-        for rel in &plan.rels {
-            self.mark_done_entry(&rel.desc.rel_name).await;
-        }
-        Ok(outcome)
+        Ok((staging, ctx))
     }
 
     /// Record before EXCHANGE so a swap failing past `mark_swapped` leaves
@@ -1604,10 +1580,9 @@ impl CopyBackfiller {
         if swapped.is_empty() {
             return;
         }
-        // In-flight live INSERTs that resolved the pre-swap storage finish
-        // within one attempt cap (later attempts re-resolve the name to the
-        // swapped-in table); copy-back may start only once they've landed
-        tokio::time::sleep(self.dest.current().insert_timeout).await;
+        // Copy-back may start only once live INSERTs that resolved the
+        // pre-swap storage have landed; later attempts resolve the swapped-in table
+        crate::ch::INSERT_GATE.settle().await;
         for rel in swapped {
             if let Err(e) = self.finish_swapped(&mut sess, rel).await {
                 tracing::error!(
@@ -1750,11 +1725,15 @@ impl CopyBackfiller {
                     .schema_fingerprint(&rel.target.database, &rel.staging_table())
                     .await?;
                 if real_fp != staging_fp {
+                    // Swapped entry over missing staging reads as published
+                    anyhow::ensure!(
+                        self.inner.lock().await.ledger.clear_swapped(name).await,
+                        "swap clear unrecorded; staging kept for next boot"
+                    );
                     sess.drop_staging(&rel).await?;
                     if self.pending_rows.lock().await.discard_held(name) {
                         self.persist_pending().await;
                     }
-                    self.clear_swapped(name).await;
                     anyhow::bail!(
                         "destination schema changed before exchange; load discarded, entry re-pends"
                     );
@@ -1765,7 +1744,7 @@ impl CopyBackfiller {
             Some(_) => {}
         }
         self.activate_pending(name).await;
-        tokio::time::sleep(self.dest.current().insert_timeout).await;
+        crate::ch::INSERT_GATE.settle().await;
         sess.copy_back(&rel).await?;
         sess.drop_staging(&rel).await?;
         self.mark_done_entry(name).await;
@@ -1805,31 +1784,24 @@ impl CopyBackfiller {
     }
 
     async fn mark_done_entry(&self, name: &RelName) {
-        let mut inner = self.inner.lock().await;
-        if let Some(rec) = inner.ledger.entries.get_mut(name) {
+        self.update_entry(name, "next boot resumes (idempotent)", |rec| {
             rec.phase = Phase::Done;
-            if let Err(e) = inner.ledger.persist().await {
-                tracing::warn!(
-                    target: "walshadow::backfill",
-                    qname = %name,
-                    error = %e,
-                    "backfill ledger persist failed; next boot resumes (idempotent)",
-                );
-            }
-        }
-        self.refresh_gauges(&inner.ledger);
+        })
+        .await;
     }
 
-    async fn clear_swapped(&self, name: &RelName) {
+    /// Persist `update` of an entry opt-out has not removed; `lost` names
+    /// what a failed persist costs
+    async fn update_entry(&self, name: &RelName, lost: &str, update: impl FnOnce(&mut LedgerRec)) {
         let mut inner = self.inner.lock().await;
         if let Some(rec) = inner.ledger.entries.get_mut(name) {
-            rec.phase = Phase::Pending { copy: None };
+            update(rec);
             if let Err(e) = inner.ledger.persist().await {
                 tracing::warn!(
                     target: "walshadow::backfill",
                     qname = %name,
                     error = %e,
-                    "backfill ledger persist failed on swap clear",
+                    "backfill ledger persist failed; {lost}",
                 );
             }
         }
@@ -1837,30 +1809,7 @@ impl CopyBackfiller {
     }
 
     async fn run(self: Arc<Self>, desc: Arc<RelDescriptor>, s_lsn: Pos<Snapshot>) {
-        let res = match self.copy_slots.acquire().await {
-            Ok(_slot) => {
-                let mut attempt = 1;
-                loop {
-                    match self.copy_once(&desc, s_lsn).await {
-                        Err(e)
-                            if attempt < RECOVERY_CONFLICT_ATTEMPTS && is_recovery_conflict(&e) =>
-                        {
-                            tracing::warn!(
-                                target: "walshadow::backfill",
-                                qname = %desc.rel_name,
-                                attempt,
-                                error = %format!("{e:#}"),
-                                "standby cancelled COPY for replay; re-running the load",
-                            );
-                            attempt += 1;
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                        res => break res,
-                    }
-                }
-            }
-            Err(e) => Err(anyhow::anyhow!("COPY slots closed: {e}")),
-        };
+        let res = self.copy_in_slot(&desc, s_lsn).await;
         let dropped = res.is_err() && self.source_dropped(desc.oid).await;
         let mut inner = self.inner.lock().await;
         inner.active.remove(&desc.rel_name);
@@ -1939,7 +1888,7 @@ impl CopyBackfiller {
         self.seed_toast(desc, s_lsn).await?;
         let client = self.open_copy_client(s_lsn).await?;
 
-        if let Some(runtime) = self.dest.current().snowflake.clone() {
+        if let Some(runtime) = self.dest.current().snowflake.get() {
             return self
                 .copy_once_snowflake(&client, desc, s_lsn, runtime)
                 .await;
@@ -2074,7 +2023,6 @@ impl CopyBackfiller {
             ToastResolver::disabled(),
             bootstrap::Deferral::Rejected,
             HashSet::new(),
-            false,
             None,
         ));
 
@@ -2107,131 +2055,6 @@ impl CopyBackfiller {
         Ok(rows)
     }
 
-    async fn copy_once_snowflake(
-        &self,
-        client: &tokio_postgres::Client,
-        desc: &Arc<RelDescriptor>,
-        s_lsn: Pos<Snapshot>,
-        runtime: Arc<SnowflakeRuntime>,
-    ) -> anyhow::Result<CopyOutcome> {
-        let mapping = self.mapping.snapshot();
-        let table = mapping.get(&desc.rel_name).with_context(|| {
-            format!(
-                "Snowflake COPY relation {} is no longer mapped",
-                desc.rel_name
-            )
-        })?;
-        let config = self.config_rx.as_ref().map(|rx| rx.borrow().clone());
-        let route = RouteSnapshot::freeze(
-            table.clone(),
-            config
-                .as_ref()
-                .map_or_else(Arc::default, |rc| rc.column_rules.clone()),
-            self.dest
-                .current()
-                .row_policy()
-                .for_rel(config.as_deref(), &desc.rel_name),
-        );
-        let preparation_guard = self
-            .mapping
-            .guard_matches(&mapping, std::slice::from_ref(&desc.rel_name))
-            .await
-            .context("Snowflake COPY mapping changed before preparation")?;
-        if let (Some(expected), Some(rx)) = (&config, &self.config_rx) {
-            let current = rx.borrow();
-            anyhow::ensure!(
-                backfill_staging::route_config_matches(expected, &current, desc),
-                "Snowflake COPY routing config changed before preparation"
-            );
-        }
-        runtime.defer_publication(desc)?;
-        let schema = runtime.schema_for(desc, &route).await?;
-        let logical_id = snowflake_copy_operation_id(&runtime.source_identity, desc, s_lsn.get());
-        let generation = runtime
-            .begin_snapshot_attempt(desc, s_lsn.get(), &logical_id)
-            .await?;
-        drop(preparation_guard);
-        if generation.phase == GenerationPhase::Replayed {
-            return Ok(CopyOutcome {
-                rows: 0,
-                skipped_empty: false,
-                p_hi: snapshot_wal_lsn(client).await?,
-            });
-        }
-        anyhow::ensure!(
-            generation.phase == GenerationPhase::Prepared,
-            "Snowflake snapshot attempt is not prepared"
-        );
-        let operation_id = generation.operation_id;
-        let (incarnation, _) = runtime.lineage(desc)?;
-
-        let qtable = format!(
-            "{}.{}",
-            quote_ident(&desc.rel_name.namespace),
-            quote_ident(&desc.rel_name.name)
-        );
-        let nonempty: bool = client
-            .query_one(&format!("SELECT EXISTS (SELECT 1 FROM ONLY {qtable})"), &[])
-            .await
-            .context("Snowflake COPY emptiness probe")?
-            .get(0);
-        let (rows, batch_ids) = if nonempty {
-            let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(BOOTSTRAP_TUPLE_CHANNEL_CAP);
-            let copy = async {
-                let result = crate::ops::stages::COPY
-                    .measure(copy_rows_into(
-                        client,
-                        desc,
-                        s_lsn.get(),
-                        &tx,
-                        &self.stats,
-                        BlockRange {
-                            start: 0,
-                            end: None,
-                        },
-                    ))
-                    .await;
-                drop(tx);
-                result
-            };
-            let drain = drain_snowflake_copy(
-                rx,
-                runtime.clone(),
-                schema,
-                desc.clone(),
-                self.oracle.clone(),
-                operation_id.clone(),
-                generation.generation_id,
-                incarnation,
-            );
-            tokio::try_join!(copy, drain)?
-        } else {
-            (0, Vec::new())
-        };
-        let _mapping_guard = self
-            .mapping
-            .guard_matches(&mapping, std::slice::from_ref(&desc.rel_name))
-            .await
-            .context("Snowflake COPY mapping changed before publication")?;
-        if let (Some(expected), Some(rx)) = (&config, &self.config_rx) {
-            let current = rx.borrow();
-            anyhow::ensure!(
-                backfill_staging::route_config_matches(expected, &current, desc),
-                "Snowflake COPY routing config changed before publication"
-            );
-        }
-        runtime
-            .mark_snapshot_loaded(desc, &operation_id, &batch_ids, rows == 0)
-            .await?;
-        runtime.publish_snapshot(desc, &operation_id).await?;
-        let p_hi = snapshot_wal_lsn(client).await?;
-        Ok(CopyOutcome {
-            rows,
-            skipped_empty: rows == 0,
-            p_hi,
-        })
-    }
-
     /// Session for one load's reads. On a standby it first waits for replay
     /// to pass `S`: the load's rows stand in for every change at or below it
     async fn open_copy_client(
@@ -2245,18 +2068,18 @@ impl CopyBackfiller {
             .batch_execute(COPY_SESSION_SETUP)
             .await
             .context("backfill: source session setup")?;
-        await_replay(&client, s_lsn.get(), REPLICA_REPLAY_WAIT)
+        await_replay(&client, s_lsn.get(), standby::REPLICA_REPLAY_WAIT)
             .await
             .context("backfill: standby replay")?;
         Ok(client)
     }
 
     /// Copy the TOAST heap into the chunk mirror once per load, in
-    /// `clickhouse` value mode only: shadow mode reads values from shadow,
-    /// disabled mode keeps none
+    /// `clickhouse` and `local` value modes only: shadow mode reads values
+    /// from shadow, disabled mode keeps none
     async fn seed_toast(&self, desc: &RelDescriptor, s_lsn: Pos<Snapshot>) -> anyhow::Result<()> {
         let emitter = self.dest.current();
-        if emitter.toast.mode != ToastMode::Clickhouse || desc.toast_oid == 0 {
+        if !emitter.toast.mode.mirrors_chunks() || desc.toast_oid == 0 {
             return Ok(());
         }
         let seeded = {
@@ -2270,7 +2093,8 @@ impl CopyBackfiller {
         if seeded {
             return Ok(());
         }
-        let resolver = ToastResolver::from_config(self.dest.clone(), self.stats.clone());
+        let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
+            .map_err(anyhow::Error::msg)?;
         let client = self.open_copy_client(s_lsn).await?;
         let chunks = copy_toast_into(&client, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(
@@ -2279,28 +2103,16 @@ impl CopyBackfiller {
             chunks,
             "chunk mirror seeded from source TOAST heap",
         );
-        let mut inner = self.inner.lock().await;
-        if let Some(rec) = inner.ledger.entries.get_mut(&desc.rel_name) {
+        // Loss only repeats the seed, idempotent at equal TID and version
+        self.update_entry(&desc.rel_name, "restart re-seeds the chunk mirror", |rec| {
             rec.toast_seeded = true;
-            // Loss only repeats the seed, idempotent at equal TID and version
-            if let Err(e) = inner.ledger.persist().await {
-                tracing::warn!(
-                    target: "walshadow::backfill",
-                    qname = %desc.rel_name,
-                    error = %e,
-                    "backfill ledger persist failed; restart re-seeds the chunk mirror",
-                );
-            }
-        }
+        })
+        .await;
         Ok(())
     }
 
     async fn copy_cursor(&self, rel: &RelName) -> Option<CopyCursor> {
-        let inner = self.inner.lock().await;
-        let Phase::Pending { copy } = inner.ledger.entries.get(rel)?.phase else {
-            return None;
-        };
-        copy
+        self.inner.lock().await.ledger.copy_cursor(rel)
     }
 
     /// Cursor loss only costs a repeated chunk, so a failed persist logs
@@ -2362,119 +2174,6 @@ async fn relation_extent(client: &tokio_postgres::Client, oid: u32) -> anyhow::R
     ))
 }
 
-fn snowflake_copy_operation_id(source_identity: &str, desc: &RelDescriptor, s_lsn: u64) -> String {
-    snowflake_snapshot_logical_id("copy", source_identity, desc, s_lsn)
-}
-
-pub(super) fn snowflake_snapshot_logical_id(
-    kind: &str,
-    source_identity: &str,
-    desc: &RelDescriptor,
-    s_lsn: u64,
-) -> String {
-    let mut digest = Sha256::new();
-    for part in [
-        b"snowflake-snapshot-v1".as_slice(),
-        kind.as_bytes(),
-        source_identity.as_bytes(),
-        &desc.oid.to_be_bytes(),
-        &desc.rfn.spc_node.to_be_bytes(),
-        &desc.rfn.db_node.to_be_bytes(),
-        &desc.rfn.rel_node.to_be_bytes(),
-        &s_lsn.to_be_bytes(),
-    ] {
-        digest.update((part.len() as u64).to_be_bytes());
-        digest.update(part);
-    }
-    format!("{kind}-{}", hex::encode(digest.finalize()))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drain_snowflake_copy(
-    mut rx: mpsc::Receiver<Vec<BackfillTuple>>,
-    runtime: Arc<SnowflakeRuntime>,
-    schema: TableSchema,
-    desc: Arc<RelDescriptor>,
-    oracle: Option<Arc<Oracle>>,
-    operation_id: String,
-    generation_id: u64,
-    incarnation: u64,
-) -> anyhow::Result<Vec<String>> {
-    // Snapshot batches land as Parquet through COPY INTO, which favors larger
-    // files than live streaming, and several stay in flight so verified
-    // batches of the generation share one grouped MERGE instead of each
-    // paying a full round trip before the next seals
-    let row_limit = runtime.config.batch_rows.max(SNAPSHOT_BATCH_ROWS);
-    let byte_limit = runtime.config.batch_bytes.max(SNAPSHOT_BATCH_BYTES);
-    let in_flight = runtime.config.channels_per_table.clamp(1, 4);
-    let mut deliveries = tokio::task::JoinSet::new();
-    let mut batch = Vec::new();
-    let mut batch_bytes = 0usize;
-    let mut ids = Vec::new();
-    let send = |batch: Vec<SnowflakeRow>,
-                deliveries: &mut tokio::task::JoinSet<anyhow::Result<String>>| {
-        let runtime = runtime.clone();
-        let schema = schema.clone();
-        let operation_id = operation_id.clone();
-        deliveries
-            .spawn(async move { runtime.deliver_snapshot(schema, batch, &operation_id).await });
-    };
-    while let Some(slab) = rx.recv().await {
-        for tuple in slab {
-            let mut committed = tuple.into_committed_insert();
-            if let Some(oracle) = &oracle {
-                crate::destination::snowflake::types::render_source_text(
-                    oracle,
-                    &mut committed,
-                    &desc,
-                )
-                .await?;
-            }
-            batch_bytes = batch_bytes.saturating_add(committed.decoded.approx_bytes());
-            batch.push(
-                SnowflakeRow::from_committed_with_lineage(
-                    &schema,
-                    &committed,
-                    0,
-                    false,
-                    &runtime.source_identity,
-                    incarnation,
-                    generation_id,
-                )
-                .map_err(anyhow::Error::msg)?,
-            );
-            if batch.len() >= row_limit || batch_bytes >= byte_limit {
-                while deliveries.len() >= in_flight {
-                    ids.push(joined(deliveries.join_next().await)?);
-                }
-                send(std::mem::take(&mut batch), &mut deliveries);
-                batch_bytes = 0;
-            }
-        }
-    }
-    if !batch.is_empty() {
-        send(batch, &mut deliveries);
-    }
-    while let Some(done) = deliveries.join_next().await {
-        ids.push(joined(Some(done))?);
-    }
-    Ok(ids)
-}
-
-/// Snapshot batch floors; live batches keep `[snowflake] batch_rows/bytes`
-const SNAPSHOT_BATCH_ROWS: usize = 200_000;
-const SNAPSHOT_BATCH_BYTES: usize = 32 << 20;
-
-fn joined(
-    done: Option<Result<anyhow::Result<String>, tokio::task::JoinError>>,
-) -> anyhow::Result<String> {
-    match done {
-        Some(Ok(result)) => result,
-        Some(Err(e)) => Err(anyhow::anyhow!("snapshot delivery task failed: {e}")),
-        None => Err(anyhow::anyhow!("snapshot delivery task disappeared")),
-    }
-}
-
 #[async_trait]
 impl Backfiller for CopyBackfiller {
     async fn note_opt_in(
@@ -2510,6 +2209,9 @@ struct CopyOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backfill::tuple::copy_slot;
+    use crate::decode::datum::DatumRef;
+    use crate::schema::{INT8OID, JSONBOID, NUMERICOID, TEXTOID};
 
     use crate::schema::{RelAttr, RelName, ReplIdent};
     use walrus::pg::walparser::RelFileNode;
@@ -2525,9 +2227,10 @@ mod tests {
             type_name: String::new(),
             type_byval: true,
             type_len: 8,
-            type_align: 'd',
-            type_storage: 'p',
+            type_align: b'd',
+            type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }
     }
 
@@ -2542,109 +2245,118 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("app", "orders"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: attrs,
         }
     }
 
-    #[test]
-    fn snowflake_copy_operation_is_stable_and_source_qualified() {
-        let d = desc(vec![attr(1, "id", INT8OID, false)]);
-        let id = snowflake_copy_operation_id("source-a", &d, 42);
-        assert_eq!(id, snowflake_copy_operation_id("source-a", &d, 42));
-        assert_ne!(id, snowflake_copy_operation_id("source-b", &d, 42));
-        assert_ne!(id, snowflake_copy_operation_id("source-a", &d, 43));
-        let mut reincarnated = d;
-        reincarnated.rfn.rel_node += 1;
-        assert_ne!(
-            id,
-            snowflake_copy_operation_id("source-a", &reincarnated, 42)
-        );
+    fn varlena(attnum: i16, name: &str, type_oid: u32) -> RelAttr {
+        RelAttr {
+            type_len: -1,
+            type_byval: false,
+            type_align: b'i',
+            type_storage: b'x',
+            ..attr(attnum, name, type_oid, false)
+        }
+    }
+
+    /// numeric[], aclitem, and a user enum: none has a local reader
+    const NUMERICARRAYOID: u32 = 1231;
+    const ACLITEMOID: u32 = 1033;
+    const ENUM_OID: u32 = 16_500;
+
+    fn mixed_desc() -> RelDescriptor {
+        desc(vec![
+            attr(1, "id", INT8OID, false),
+            attr(2, "gone", TEXTOID, true),
+            varlena(3, "price", NUMERICOID),
+            varlena(4, "tags", NUMERICARRAYOID),
+            varlena(5, "doc", JSONBOID),
+            RelAttr {
+                type_len: 12,
+                ..attr(6, "acl", ACLITEMOID, false)
+            },
+            RelAttr {
+                type_len: 4,
+                ..attr(7, "mood", ENUM_OID, false)
+            },
+        ])
     }
 
     #[test]
     fn plan_casts_out_of_matrix_and_skips_dropped() {
-        let d = desc(vec![
-            attr(1, "id", INT8OID, false),
-            attr(2, "gone", TEXTOID, true),
-            attr(3, "price", NUMERICOID, false),
-            attr(4, "tags", 1009, false), // text[] — out of matrix
-            attr(5, "doc", JSONBOID, false),
-        ]);
-        let plan = column_plan(&d);
+        let plan = column_plan(&mixed_desc(), &HashSet::new());
         assert_eq!(
             plan.select,
-            "\"id\", \"price\"::text, \"tags\"::text, \"doc\"::text"
+            "\"id\", \"price\", \"tags\"::text, \"doc\"::text, \"acl\"::text, \"mood\"::text"
         );
-        assert_eq!(plan.natts, 5);
-        assert_eq!(plan.cols.len(), 4, "dropped column not selected");
-        assert_eq!(plan.cols[0].kind, WireKind::Int8);
-        assert_eq!(plan.cols[1].kind, WireKind::NumericText);
-        assert_eq!(plan.cols[2].kind, WireKind::CastText);
+        assert_eq!(plan.kinds.len(), 7);
+        assert_eq!(plan.cols.len(), 6, "dropped column not selected");
         assert_eq!(plan.cols[2].attnum, 4);
+        assert_eq!(plan.kinds[0], WireKind::Int8);
+        assert_eq!(plan.kinds[2], WireKind::Numeric);
+        assert_eq!(plan.kinds[3], WireKind::Cast);
         // jsonb_out text, the document shape the WAL path yields
-        assert_eq!(plan.cols[3].kind, WireKind::Json);
+        assert_eq!(plan.kinds[4], WireKind::Cast);
     }
 
+    /// Oracle-only types with binary I/O select bare; local-matrix types and
+    /// types lacking `typsend`/`typreceive` keep their text cast
     #[test]
-    fn decode_matches_wal_variants() {
+    fn plan_keeps_send_form_of_binary_io_types() {
+        // jsonb has binary I/O but a local reader, aclitem lacks it
+        let binary = HashSet::from_iter([NUMERICARRAYOID, ENUM_OID, JSONBOID]);
+        let plan = column_plan(&mixed_desc(), &binary);
         assert_eq!(
-            decode_field(WireKind::Int8, 0, &7i64.to_be_bytes()).unwrap(),
-            ColumnValue::Int8(7),
+            plan.select,
+            "\"id\", \"price\", \"tags\", \"doc\"::text, \"acl\"::text, \"mood\""
         );
         assert_eq!(
-            decode_field(WireKind::Bool, 0, &[1]).unwrap(),
-            ColumnValue::Bool(true),
+            plan.kinds[3..],
+            [
+                WireKind::Send,
+                WireKind::Cast,
+                WireKind::Cast,
+                WireKind::Send
+            ]
         );
+    }
+
+    /// Send fields keep their bytes and mark, NULLs stay NULL, and the row
+    /// reads back the same from its spooled bytes
+    #[test]
+    fn send_fields_round_trip_as_send_datums() {
+        let d = mixed_desc();
+        let plan = column_plan(&d, &HashSet::from_iter([NUMERICARRAYOID, ENUM_OID]));
+        let tags = b"\x00\x00\x00\x01array-send";
+        let fields: [Option<&[u8]>; 7] = [
+            Some(&7i64.to_be_bytes()),
+            None,
+            None,
+            Some(tags),
+            Some(br#"{"a": 1}"#),
+            Some(b"=r/postgres"),
+            None,
+        ];
+        let row = CopyRow::from_send(&plan.kinds, &fields).unwrap();
+        let row = CopyRow::from_bytes(row.bytes().into()).expect("spooled bytes parse");
+        let slots: Vec<_> = (0..7).map(|i| copy_slot(&row, &d, i)).collect();
         assert_eq!(
-            decode_field(WireKind::Date, 0, &8000i32.to_be_bytes()).unwrap(),
-            ColumnValue::Date(8000),
+            slots,
+            [
+                DatumRef::Fixed(&7i64.to_le_bytes()),
+                DatumRef::Null,
+                DatumRef::Null,
+                DatumRef::Send(tags),
+                DatumRef::Text(br#"{"a": 1}"#),
+                DatumRef::Text(b"=r/postgres"),
+                DatumRef::Null,
+            ]
         );
-        assert_eq!(
-            decode_field(WireKind::Text, 0, b"abc").unwrap(),
-            ColumnValue::Text("abc".into()),
-        );
-        assert_eq!(
-            decode_field(WireKind::Name, 0, b"orders").unwrap(),
-            ColumnValue::Name("orders".into()),
-        );
-        assert_eq!(
-            decode_field(WireKind::Json, 0, b"{\"a\": 1}").unwrap(),
-            ColumnValue::Json("{\"a\": 1}".into()),
-        );
-        assert_eq!(
-            decode_field(WireKind::NumericText, 0, b"12.50").unwrap(),
-            ColumnValue::Numeric(NumericKind::Finite("12.50".into())),
-        );
-        assert_eq!(
-            decode_field(WireKind::NumericText, 0, b"NaN").unwrap(),
-            ColumnValue::Numeric(NumericKind::NaN),
-        );
-        assert_eq!(
-            decode_field(WireKind::NumericText, 0, b"Infinity").unwrap(),
-            ColumnValue::Numeric(NumericKind::PInf),
-        );
-        assert_eq!(
-            decode_field(WireKind::NumericText, 0, b"-Infinity").unwrap(),
-            ColumnValue::Numeric(NumericKind::NInf),
-        );
-        assert_eq!(
-            decode_field(WireKind::CastText, 1007, b"{1,2}").unwrap(),
-            ColumnValue::PgPendingText {
-                type_oid: 1007,
-                text: "{1,2}".into(),
-            },
-        );
-        // Wrong width is an error, not a silent misread
-        assert!(decode_field(WireKind::Int4, 0, &[0, 1]).is_err());
-        // Invalid UTF-8 degrades to Bytea like the heap decoder
-        assert_eq!(
-            decode_field(WireKind::Text, 0, &[0xFF, 0xFE]).unwrap(),
-            ColumnValue::Bytea(vec![0xFF, 0xFE]),
-        );
+        assert_eq!(row.field(3), Some(&tags[..]), "mark stays off the bytes");
     }
 
     #[tokio::test]
@@ -2702,6 +2414,130 @@ mod tests {
         assert_eq!(resumed.entries[&rel].mode, InitialLoadMode::Copy);
         assert_eq!(resumed.entries[&rel].s_lsn.get(), 100);
         assert!(!resumed.entries[&rel].done());
+    }
+
+    /// k16 fork: a preflight retry keeps only the loads the ledger still owes
+    #[tokio::test]
+    async fn preflight_retry_keeps_only_requests_the_ledger_owes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = InitialLoadMode::ObjectStore;
+        let mut ledger = Ledger::load(tmp.path(), 7).await.unwrap();
+        let req = |name: &str| BackupRequest {
+            desc: Arc::new(RelDescriptor {
+                rel_name: RelName::new("app", name),
+                ..desc(Vec::new())
+            }),
+            s_lsn: 100,
+        };
+        let rec = |mode, s_lsn: u64| LedgerRec {
+            s_lsn: s_lsn.into(),
+            mode,
+            phase: Phase::Pending { copy: None },
+            toast_seeded: false,
+        };
+        ledger
+            .entries
+            .insert(RelName::new("app", "kept"), rec(mode, 100));
+        ledger.entries.insert(
+            RelName::new("app", "reselected"),
+            rec(InitialLoadMode::Copy, 200),
+        );
+        assert!(ledger.still_requested(mode, &req("kept")));
+        assert!(
+            !ledger.still_requested(mode, &req("withdrawn")),
+            "opted out"
+        );
+        assert!(
+            !ledger.still_requested(mode, &req("reselected")),
+            "selected again under another mode and S"
+        );
+        assert!(!ledger.still_requested(InitialLoadMode::BaseBackup, &req("kept")));
+    }
+
+    #[tokio::test]
+    async fn clear_swap_after_opt_out_leaves_ledger_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::load(tmp.path(), 7).await.unwrap();
+        let name = RelName::new("app", "orders");
+        ledger.entries.insert(
+            name.clone(),
+            LedgerRec {
+                s_lsn: 100.into(),
+                mode: InitialLoadMode::BaseBackup,
+                phase: Phase::Swapped {
+                    staging_uuid: "uuid".into(),
+                    staging_target: None,
+                },
+                toast_seeded: false,
+            },
+        );
+        ledger.entries.remove(&name);
+        ledger.persist().await.unwrap();
+        assert!(ledger.clear_swapped(&name).await);
+        assert!(
+            Ledger::load(tmp.path(), 7)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_loads_record_done_entries_and_keep_swaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let orders = RelName::new("app", "orders");
+        let users = RelName::new("app", "users");
+        let swapped = RelName::new("app", "swapped");
+        let mut ledger = Ledger::load(tmp.path(), 7).await.unwrap();
+        ledger.entries.insert(
+            orders.clone(),
+            LedgerRec {
+                s_lsn: 50.into(),
+                mode: InitialLoadMode::Copy,
+                phase: Phase::Pending { copy: None },
+                toast_seeded: false,
+            },
+        );
+        ledger.entries.insert(
+            swapped.clone(),
+            LedgerRec {
+                s_lsn: 50.into(),
+                mode: InitialLoadMode::ObjectStore,
+                phase: Phase::Swapped {
+                    staging_target: None,
+                    staging_uuid: "uuid".into(),
+                },
+                toast_seeded: false,
+            },
+        );
+        ledger.persist().await.unwrap();
+        let recorded = record_bootstrap_loads(
+            tmp.path(),
+            7,
+            InitialLoadMode::ObjectStore,
+            100,
+            [orders.clone(), users.clone(), swapped.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(recorded, 2);
+        let again = Ledger::load(tmp.path(), 7).await.unwrap();
+        for rel in [&orders, &users] {
+            assert!(again.entries[rel].done());
+            assert_eq!(again.entries[rel].s_lsn.get(), 100);
+            assert_eq!(again.entries[rel].mode, InitialLoadMode::ObjectStore);
+        }
+        assert!(matches!(
+            again.entries[&swapped].phase,
+            Phase::Swapped { .. }
+        ));
+        assert_eq!(
+            record_bootstrap_loads(tmp.path(), 7, InitialLoadMode::ObjectStore, 100, [])
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -2825,6 +2661,67 @@ mod tests {
             corrupt.to_string().contains("orphan `__wsstg`"),
             "corrupt ledger stops boot rather than orphaning staging: {corrupt}"
         );
+
+        tokio::fs::write(
+            tmp.path().join(LEDGER_FILENAME),
+            "version = 99\nsystem_id = 7\n",
+        )
+        .await
+        .unwrap();
+        let future = Ledger::load(tmp.path(), 7).await.err().unwrap();
+        assert!(
+            future.to_string().contains("unsupported version 99"),
+            "{future}"
+        );
+
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable.path().join(LEDGER_FILENAME)).unwrap();
+        let unreadable = Ledger::load(unreadable.path(), 7).await.err().unwrap();
+        assert_eq!(unreadable.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn copy_cursor_advances_only_pending_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::load(tmp.path(), 7).await.unwrap();
+        let cursor = CopyCursor {
+            relfilenode: 16400,
+            next_block: 8,
+        };
+        let pending = RelName::new("app", "orders");
+        let done = RelName::new("app", "done");
+        ledger
+            .note_copy(&RelName::new("app", "absent"), cursor)
+            .await
+            .unwrap();
+        assert!(
+            !tmp.path().join(LEDGER_FILENAME).exists(),
+            "absent entry writes nothing"
+        );
+        for (rel, phase) in [
+            (&pending, Phase::Pending { copy: None }),
+            (&done, Phase::Done),
+        ] {
+            ledger.entries.insert(
+                rel.clone(),
+                LedgerRec {
+                    s_lsn: 100.into(),
+                    mode: InitialLoadMode::Copy,
+                    phase,
+                    toast_seeded: false,
+                },
+            );
+        }
+        ledger.note_copy(&pending, cursor).await.unwrap();
+        ledger.note_copy(&done, cursor).await.unwrap();
+        assert_eq!(ledger.copy_cursor(&pending), Some(cursor));
+        assert_eq!(ledger.copy_cursor(&done), None);
+        let again = Ledger::load(tmp.path(), 7).await.unwrap();
+        assert_eq!(
+            again.entries[&pending].phase,
+            Phase::Pending { copy: Some(cursor) }
+        );
+        assert_eq!(again.entries[&done].phase, Phase::Done);
     }
 
     #[tokio::test]
@@ -2844,4 +2741,22 @@ mod tests {
         assert!(text.contains("system_id = 7"), "{text}");
         assert!(Ledger::load(tmp.path(), 8).await.is_err());
     }
+
+    #[test]
+    fn fixed_names_a_short_field() {
+        assert_eq!(
+            fixed::<6>(&[0; 4], "ctid"),
+            Err("ctid: expected 6 bytes, got 4".into())
+        );
+    }
 }
+
+// k16 fork: Snowflake COPY, standby reads and COPY concurrency (see FORK.md)
+#[path = "../snowflake/ext/backfill/copy_backfill.rs"]
+mod snowflake;
+pub use snowflake::record_bootstrap_loaded;
+pub(super) use snowflake::snowflake_snapshot_logical_id;
+#[path = "../standby/ext/backfill/copy_backfill.rs"]
+mod standby;
+#[path = "../tenant/ext/backfill/copy_backfill.rs"]
+mod tenant;

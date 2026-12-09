@@ -46,6 +46,55 @@ databases, tables and destinations. It needs `--metrics-bind` and `--config`
 
 ## Monitor with Prometheus and Grafana
 
+WAL positions are one family, `walshadow_position_lsn{at}`, all from
+walshadow's own view and all written in one status tick:
+
+| `at` | Meaning |
+|---|---|
+| `source_head` | newest `server_wal_end` heard from the source socket; present only while `walshadow_source_mode{mode="streaming"}` is 1: archive catch-up, reconnects, pauses and timeline crossings leave it out, and so does a fresh connection until its first message. After a pause or a crossing on the same connection it shows the previous head until the next message |
+| `received` | the further of the reported source head and the pump's dispatch frontier (what the pump has pushed into the decode queue), not WAL held locally |
+| `filter`, `decoder_commit`, `ack` | filter dispatch, highest drained commit, and ClickHouse ack positions |
+| `shadow_replay`, `floor` | shadow Postgres replay position and the durable resume floor |
+| `pause_consumed`, `pause_received`, `promotion_target_replay`, `promotion_target_receive`, `timeline_switch` | present only during a pause, a promotion check, or after a timeline crossing |
+| `catalog_boundary_stalled` | replay target of a catalog boundary the shadow has not reached; present only while one is stalled |
+
+A member is absent while its position is unknown. Because every member comes
+from the same tick, `walshadow_position_lsn{at="source_head"} - ignoring(at)
+walshadow_position_lsn{at="ack"}` has no scrape skew, while subtracting the ack from a
+primary LSN scraped elsewhere shows a sawtooth at high WAL rates. A gap in
+`source_head` means walshadow cannot see the source head, not that it has
+caught up.
+
+Lag in time rather than bytes:
+
+| `walshadow_commit_timestamp_seconds{at}` | Meaning |
+|---|---|
+| `at="source"` | commit time of the newest source transaction the pump has read; absent until the first commit |
+| `at="ack"` | commit time of the newest transaction ClickHouse has acknowledged; advances when `position_lsn{at="ack"}` passes a commit and holds while the ack moves over idle WAL, absent until the first acked commit |
+
+`commit_timestamp_seconds{at="source"} - ignoring(at) commit_timestamp_seconds{at="ack"}`
+is how far ClickHouse is behind what the pump has read, and stays correct while
+the source is idle. It does not include WAL the pump has yet to read, so it
+under-reports during archive catch-up or a restart catch-up.
+`time() - commit_timestamp_seconds{at="ack"}` covers that too, and also counts
+source idleness as lag. The two views answer different questions: bytes say how
+much WAL is still to process, seconds say how stale the destination is.
+
+`walshadow_replication_latency_seconds` is a histogram of the delay of each
+transaction: the time from its commit on the source to ClickHouse confirming
+it, observed once per confirmed commit. Read it as quantiles:
+
+```promql
+histogram_quantile(0.99, sum by (le) (rate(walshadow_replication_latency_seconds_bucket[5m])))
+```
+
+Buckets run from 1 ms doubling to 131 s. The commit time comes from the
+source's clock and the confirmation time from the walshadow host's, so clock
+skew between the two shifts every sample by the same amount. Commits delivered
+during an archive catch-up are counted at their true delay, which lands in the
+top buckets. Initial loads and table backfills are not counted. It has no
+samples while the source commits nothing.
+
 Set `--metrics-bind` to expose OpenMetrics text metrics at `/metrics`, which
 Prometheus scrapes directly. Counter series carry `_total`. Docker deployment
 uses port 9484 and includes optional provisioned dashboard
@@ -68,6 +117,28 @@ Watch:
 If decoder queue stays deep, check `walshadow_queue_records_out_total` for
 progress. Use rate of `walshadow_decoder_buffer_lock_wait_seconds_total` to
 measure time spent waiting for transaction buffer lock
+
+An initial load reports its phase through `walshadow_stage_active{stage}`:
+`bootstrap` spans the whole load, and inside it `bootstrap_walk` (page walk
+off the backup), `bootstrap_window` (replay of the backup window's WAL,
+streamed live beside the walk or read back from the landed WAL after it),
+`bootstrap_deferred` (TOAST referrers resolved against the chunk store) and
+`bootstrap_gate` (undecided tuples resolved against pg_xact) light up in
+turn. `walshadow_stage_seconds_total` and `_completed_total` carry the same
+labels. Every bootstrap gauge keeps updating until the load hands off to
+streaming, so a frozen `bootstrap_pages_walked_total` under an active
+`bootstrap_gate` is expected: the walk is over, the gate pass is running.
+Gate pass progress is `walshadow_stage_progress{measure="work_done"}` against
+`{measure="work_total"}` for `stage="bootstrap_gate"`, and its decisions
+accrue live in `walshadow_bootstrap_gate_tuples_total{verdict}`.
+
+The daemon also logs its replication scope once at start and every hour
+after, on target `walshadow::config`: per source database one
+`event="shadow config"` line with the source endpoint, version, system id and
+table count, then one `event="table config"` line per replicated table with
+its destination. Log
+pipelines can render the current table list from the newest of these lines
+without a per-table metric series.
 
 Metrics for work a source database owns carry a `database=` label: bridge
 requests, descriptor log and capture counters, and config overlay counters.

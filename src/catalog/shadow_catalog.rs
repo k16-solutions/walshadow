@@ -17,7 +17,6 @@
 //! Single-database model: instance bound to one DB.
 
 use std::collections::BTreeSet;
-use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -34,7 +33,7 @@ use crate::ops::bridge::{
 #[cfg(test)]
 use crate::pg::socket_conninfo;
 use crate::schema::{FIRST_NORMAL_OBJECT_ID, RelDescriptor, RelName, ReplIdent};
-use ahash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt};
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
@@ -50,12 +49,6 @@ pub enum CatalogError {
     ForeignDatabase(RelFileNode),
     #[error("relation not found by oid {0}")]
     NotFoundByOid(Oid),
-    #[error("timeout after {elapsed:?} waiting for replay ≥ {target:#X} (last observed: {last:?})")]
-    ReplayTimeout {
-        target: u64,
-        last: Option<u64>,
-        elapsed: Duration,
-    },
     #[error("parse: {0}")]
     Parse(String),
 }
@@ -83,51 +76,20 @@ impl ParkedAt {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ShadowCatalogConfig {
-    /// `pg_last_wal_replay_lsn()` poll interval
-    pub replay_poll: Duration,
-    /// [`ShadowCatalog::wait_for_replay`] gives up after this; also bounds
-    /// [`with_transient_retry`]'s window
-    pub replay_timeout: Duration,
-    pub reconnect_backoff_initial: Duration,
-    pub reconnect_backoff_max: Duration,
-}
-
-impl Default for ShadowCatalogConfig {
-    fn default() -> Self {
-        Self {
-            // 1 ms, not 50 ms: at 50 ms the fixed tick dominated worker
-            // throughput in `pgbench_acceptance` when shadow apply lagged
-            // pump dispatch by O(records); 1 ms keeps each wait_for_replay
-            // miss bounded by SQL round-trip cost instead
-            replay_poll: Duration::from_millis(1),
-            replay_timeout: Duration::from_secs(30),
-            reconnect_backoff_initial: Duration::from_millis(100),
-            reconnect_backoff_max: Duration::from_secs(1),
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub struct ShadowCatalogStats {
     pub fetches: u64,
     /// Committed reads answered off the mirroring statement, not the worker
     pub mirror_fetches: u64,
-    pub replay_waits: u64,
     pub reconnects: u64,
 }
 
 pub struct ShadowCatalog {
     client: Client,
     conninfo: String,
-    config: ShadowCatalogConfig,
-    last_replay_lsn: Option<u64>,
     /// DB oid this client is connected to; survives `reconnect` since
     /// `conninfo` pins the DB
     current_db_oid: Option<Oid>,
-    /// `pg_database.dattablespace`, memoized for the same reason
-    default_tablespace: Option<Oid>,
     bridge: Arc<Bridge>,
     stats: ShadowCatalogStats,
 }
@@ -164,11 +126,7 @@ impl ShadowCatalog {
     /// Connect over a libpq key=value conninfo. One-shot; wrap in
     /// [`with_transient_retry`] for retry-on-PG-coming-up. `conninfo` is stashed
     /// so the client can be rebuilt when shadow PG bounces.
-    pub async fn connect(
-        conninfo: &str,
-        config: ShadowCatalogConfig,
-        bridge: Arc<Bridge>,
-    ) -> Result<Self> {
+    pub async fn connect(conninfo: &str, bridge: Arc<Bridge>) -> Result<Self> {
         let (client, conn) = tokio_postgres::connect(conninfo, NoTls).await?;
         tokio::spawn(async move {
             let _ = conn.await;
@@ -176,10 +134,7 @@ impl ShadowCatalog {
         Ok(Self {
             client,
             conninfo: conninfo.to_string(),
-            config,
-            last_replay_lsn: None,
             current_db_oid: None,
-            default_tablespace: None,
             bridge,
             stats: ShadowCatalogStats::default(),
         })
@@ -261,8 +216,7 @@ impl ShadowCatalog {
     }
 
     /// Rebuild the client from stashed `conninfo`. One-shot; retry via
-    /// [`with_transient_retry`]. Resets `last_replay_lsn` since a restarted
-    /// instance's replay LSN starts fresh.
+    /// [`with_transient_retry`].
     async fn reconnect(&mut self) -> Result<()> {
         let (client, conn) = tokio_postgres::connect(&self.conninfo, NoTls).await?;
         tokio::spawn(async move {
@@ -270,7 +224,6 @@ impl ShadowCatalog {
         });
         self.client = client;
         self.stats.reconnects += 1;
-        self.last_replay_lsn = None;
         Ok(())
     }
 
@@ -297,46 +250,6 @@ impl ShadowCatalog {
         query_with_reconnect!(self, query, statement, params)
     }
 
-    /// Wait until shadow's replay LSN ≥ `target`, returning the deciding poll's
-    /// LSN. `target = 0` returns on the first non-zero LSN.
-    ///
-    /// Polls the bridge worker, not SQL. `SELECT pg_last_wal_replay_lsn()`
-    /// needs no lock of its own but its *parse* opens `pg_type`, so it blocks
-    /// whenever replay is holding an AccessExclusiveLock on a catalog — and the
-    /// release for such a lock can be in WAL this very wait is what unblocks.
-    /// The worker reads the position out of shared memory instead, and it is
-    /// long-lived, so it parses nothing here.
-    pub async fn wait_for_replay(&mut self, target: u64) -> Result<u64> {
-        if let Some(seen) = self.last_replay_lsn
-            && seen >= target
-            && target != 0
-        {
-            return Ok(seen);
-        }
-        self.stats.replay_waits += 1;
-        let start = Instant::now();
-        let bridge = self.bridge.clone();
-        loop {
-            // Worker reports 0 off a standby, same as the SQL function's NULL
-            let lsn = NonZeroU64::new(bridge.replay_lsn().await?).map(NonZeroU64::get);
-            if let Some(lsn) = lsn {
-                self.last_replay_lsn = Some(self.last_replay_lsn.map_or(lsn, |old| old.max(lsn)));
-                if lsn >= target {
-                    return Ok(lsn);
-                }
-            }
-            let elapsed = start.elapsed();
-            if elapsed >= self.config.replay_timeout {
-                return Err(CatalogError::ReplayTimeout {
-                    target,
-                    last: self.last_replay_lsn,
-                    elapsed,
-                });
-            }
-            tokio::time::sleep(self.config.replay_poll).await;
-        }
-    }
-
     /// Batched descriptor fetch: N oids plus the shadow's replay position.
     /// Oids absent from pg_class are absent from the result (dropped rels).
     /// Zero-column rels yield empty attribute vecs.
@@ -353,7 +266,8 @@ impl ShadowCatalog {
     }
 
     /// [`fetch_descriptors_batch`](Self::fetch_descriptors_batch) pinned at
-    /// a [`ParkedAt`] position.
+    /// a [`ParkedAt`] position. Worker answers for that position or fails
+    /// with `ReplayMismatch`, so no replay position comes back.
     ///
     /// Parking is what keeps the read out of the deadlock: the worker checks
     /// the position on both sides and may then read a catalog whose lock replay
@@ -363,18 +277,27 @@ impl ShadowCatalog {
         &mut self,
         oids: &[Oid],
         at: &ParkedAt,
-    ) -> Result<(u64, Vec<RelDescriptor>)> {
-        self.fetch_committed(Scope::Oids(oids), Some(at.lsn()))
-            .await
+    ) -> Result<Vec<RelDescriptor>> {
+        let (_, descs) = self
+            .fetch_committed(Scope::Oids(oids), Some(at.lsn()))
+            .await?;
+        Ok(descs)
     }
 
     /// [`fetch_all_descriptors`](Self::fetch_all_descriptors), pinned as in
     /// [`fetch_descriptors_batch_at`](Self::fetch_descriptors_batch_at).
-    pub async fn fetch_all_descriptors_at(
-        &mut self,
-        at: &ParkedAt,
-    ) -> Result<(u64, Vec<RelDescriptor>)> {
-        self.fetch_committed(Scope::Eligible, Some(at.lsn())).await
+    pub async fn fetch_all_descriptors_at(&mut self, at: &ParkedAt) -> Result<Vec<RelDescriptor>> {
+        let (_, descs) = self
+            .fetch_committed(Scope::Eligible, Some(at.lsn()))
+            .await?;
+        Ok(descs)
+    }
+
+    /// Every pg_type row
+    pub async fn type_rows(&mut self) -> Result<HashMap<Oid, TypeRow>> {
+        Ok(crate::pg::type_rows(
+            &self.query_retry(crate::pg::TYPE_SQL, &[]).await?,
+        ))
     }
 
     /// Committed catalog at one replay position.
@@ -507,19 +430,14 @@ impl ShadowCatalog {
                 },
             )
             .await?;
-        // DROP COLUMN zeroes atttypid, and no pg_type row for it is what leaves
-        // the slot's type_name empty
         let types = self
-            .resolve_names(
+            .resolve_types(
                 bridge,
-                "SELECT oid::oid, typname::text FROM pg_type \
-                 WHERE oid = ANY($1::oid[])",
                 &attrs
                     .iter()
                     .map(|a| a.atttypid)
                     .filter(|oid| *oid != 0)
                     .collect(),
-                |r: TypeRow| (r.oid, r.typname),
                 top_xid,
                 NamePin {
                     lsn: pinned,
@@ -548,7 +466,7 @@ impl ShadowCatalog {
             Scope::Oids(oids) => self.query_retry(&MIRROR_BATCH_SQL, &[&oids]).await?,
             Scope::Eligible => self.query_retry(&MIRROR_ALL_SQL, &[]).await?,
         };
-        let mut out = DescriptorRows::from_mirror(&rows)?;
+        let mut out = DescriptorRows::from_mirror(rows.iter().map(|r| (r.get(0), r.get(1))))?;
         if let Scope::Oids(oids) = scope {
             out.requested = Some(oids.iter().copied().collect());
         }
@@ -580,26 +498,39 @@ impl ShadowCatalog {
         top_xid: u32,
         pin: NamePin,
     ) -> Result<HashMap<Oid, String>> {
-        if wanted.is_empty() {
-            return Ok(HashMap::new());
-        }
         let mut names: HashMap<Oid, String> = HashMap::new();
         if !pin.by_caller {
             let list: Vec<Oid> = wanted.iter().copied().collect();
             let rows = self.query_retry(sql, &[&list]).await?;
             names.extend(rows.iter().map(|r| (r.get(0), r.get(1))));
-            if names.len() == wanted.len() {
-                return Ok(names);
-            }
         }
-        let scan = bridge.scan_at(R::CATALOG, top_xid, &[], pin.lsn).await?;
-        for row in scan.parse::<R>()? {
-            let (oid, name) = name_of(row);
-            if wanted.contains(&oid) {
-                names.insert(oid, name);
-            }
+        complete_names(bridge, wanted, names, name_of, top_xid, pin.lsn).await
+    }
+
+    /// Type rows for `wanted` and their domain bases, read in
+    /// [`Self::resolve_names`] order
+    async fn resolve_types(
+        &mut self,
+        bridge: &Bridge,
+        wanted: &BTreeSet<Oid>,
+        top_xid: u32,
+        pin: NamePin,
+    ) -> Result<HashMap<Oid, TypeRow>> {
+        let types = if pin.by_caller || wanted.is_empty() {
+            HashMap::new()
+        } else {
+            let list: Vec<Oid> = wanted.iter().copied().collect();
+            crate::pg::type_rows(&self.query_retry(&TYPE_CLOSURE_SQL, &[&list]).await?)
+        };
+        if wanted.iter().all(|oid| types.contains_key(oid)) {
+            return Ok(types);
         }
-        Ok(names)
+        let scan = bridge.scan_at(Catalog::Type, top_xid, &[], pin.lsn).await?;
+        Ok(scan
+            .parse::<TypeRow>()?
+            .into_iter()
+            .map(|row| (row.oid, row))
+            .collect())
     }
 
     pub async fn current_database_oid(&mut self) -> Result<Oid> {
@@ -624,30 +555,21 @@ impl ShadowCatalog {
     }
 
     /// What `pg_class.reltablespace = 0` means, and what WAL locators carry.
-    /// Memoized alongside [`Self::current_db_oid`].
+    /// Read per fetch: `ALTER DATABASE SET TABLESPACE` moves it
     async fn default_tablespace_oid(&mut self) -> Result<Oid> {
-        if let Some(oid) = self.default_tablespace {
-            return Ok(oid);
-        }
         let row = self
             .query_one_retry(
                 "SELECT dattablespace::oid FROM pg_database WHERE datname = current_database()",
                 &[],
             )
             .await?;
-        let oid = row.get(0);
-        self.default_tablespace = Some(oid);
-        Ok(oid)
+        Ok(row.get(0))
     }
 }
 
 /// Exponential-backoff retry on transient PG errors (closed connection, "system
-/// is starting up", connect refused). Non-PG errors (parse, not-found, replay
-/// timeout) surface immediately.
-///
-/// Outside `ShadowCatalog` on purpose: the catalog's invalidation and
-/// replay-LSN bookkeeping stay unaware of in-flight retries, seeing only the
-/// final outcome.
+/// is starting up", connect refused). Non-PG errors (parse, not-found) surface
+/// immediately.
 pub async fn with_transient_retry<R, F>(
     timeout: Duration,
     initial_backoff: Duration,
@@ -724,7 +646,7 @@ fn mirror_sql(scope_pred: &str) -> String {
          ), att AS MATERIALIZED (\
              SELECT a.* FROM pg_attribute a JOIN scoped s ON s.oid = a.attrelid \
              WHERE a.attnum >= 1\
-         ) \
+         ), {types} \
          SELECT {position}, ARRAY[coalesce(pg_last_wal_replay_lsn()::text, '{no_replay}')] \
          UNION ALL SELECT {class}, ARRAY[\
              format('%s', c.oid), format('%s', c.relnamespace), format('%s', c.relname), \
@@ -750,8 +672,9 @@ fn mirror_sql(scope_pred: &str) -> String {
            FROM pg_inherits i JOIN scoped s ON s.oid = i.inhrelid AND s.relispartition \
          UNION ALL SELECT {namespace}, ARRAY[format('%s', n.oid), format('%s', n.nspname)] \
            FROM pg_namespace n WHERE n.oid IN (SELECT relnamespace FROM scoped) \
-         UNION ALL SELECT {typ}, ARRAY[format('%s', t.oid), format('%s', t.typname)] \
-           FROM pg_type t WHERE t.oid IN (SELECT atttypid FROM att)",
+         UNION ALL SELECT {typ}, ARRAY[format('%s', t.oid), format('%s', t.typname), \
+             format('%s', t.typbasetype), format('%s', t.typtypmod), \
+             format('%s', t.typelem)] FROM types t",
         position = MIRROR_POSITION,
         no_replay = NO_REPLAY,
         class = Catalog::Class as u8,
@@ -760,8 +683,31 @@ fn mirror_sql(scope_pred: &str) -> String {
         inherits = Catalog::Inherits as u8,
         namespace = Catalog::Namespace as u8,
         typ = Catalog::Type as u8,
+        types = type_closure("SELECT atttypid FROM att"),
     )
 }
+
+/// `types` CTE over `seed` oids plus their domain bases and array elements,
+/// enough for [`crate::pg::RawAttr::build`]
+fn type_closure(seed: &str) -> String {
+    format!(
+        "types AS (\
+             SELECT oid, typname, typbasetype, typtypmod, typelem \
+             FROM pg_type WHERE oid IN ({seed}) \
+             UNION \
+             SELECT t.oid, t.typname, t.typbasetype, t.typtypmod, t.typelem \
+             FROM types d JOIN pg_type t ON t.oid IN (d.typbasetype, d.typelem)\
+         )"
+    )
+}
+
+static TYPE_CLOSURE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH RECURSIVE {} \
+         SELECT oid, typname::text, typbasetype, typtypmod, typelem FROM types",
+        type_closure("SELECT unnest($1::oid[])")
+    )
+});
 
 static MIRROR_BATCH_SQL: LazyLock<String> = LazyLock::new(|| mirror_sql("c.oid = ANY($1::oid[])"));
 
@@ -773,6 +719,28 @@ static MIRROR_ALL_SQL: LazyLock<String> = LazyLock::new(|| {
         "c.oid >= {FIRST_NORMAL_OBJECT_ID} AND c.relkind IN ('r', 'p', 'm', 't')"
     ))
 });
+
+/// Fill names the committed read lacks from one worker scan at `lsn`
+async fn complete_names<R: ScanRow>(
+    bridge: &Bridge,
+    wanted: &BTreeSet<Oid>,
+    mut names: HashMap<Oid, String>,
+    name_of: fn(R) -> (Oid, String),
+    top_xid: u32,
+    lsn: u64,
+) -> Result<HashMap<Oid, String>> {
+    if names.len() == wanted.len() {
+        return Ok(names);
+    }
+    let scan = bridge.scan_at(R::CATALOG, top_xid, &[], lsn).await?;
+    for row in scan.parse::<R>()? {
+        let (oid, name) = name_of(row);
+        if wanted.contains(&oid) {
+            names.insert(oid, name);
+        }
+    }
+    Ok(names)
+}
 
 /// Swap each fast default the statement marked present for its on-disk bytes
 /// off the worker, the one encoding decode reads. The bytes hold still while
@@ -820,7 +788,7 @@ enum Scope<'a> {
 /// (heap, partitioned parent, matview, toast). Indexes, sequences and views
 /// never decode.
 fn eligible(class: &ClassRow) -> bool {
-    class.oid >= FIRST_NORMAL_OBJECT_ID && matches!(class.relkind, 'r' | 'p' | 'm' | 't')
+    class.oid >= FIRST_NORMAL_OBJECT_ID && matches!(class.relkind, b'r' | b'p' | b'm' | b't')
 }
 
 /// One catalog's projection rows off the worker. First scan of a read fixes
@@ -901,7 +869,7 @@ struct DescriptorRows {
     indexes: Vec<IndexRow>,
     inherits: Vec<InheritsRow>,
     namespaces: HashMap<Oid, String>,
-    types: HashMap<Oid, String>,
+    types: HashMap<Oid, TypeRow>,
     /// Requested relations. Other `class` rows supply ancestor information.
     /// Use `None` to keep every row
     requested: Option<BTreeSet<Oid>>,
@@ -911,12 +879,10 @@ struct DescriptorRows {
 impl DescriptorRows {
     /// Rows off [`mirror_sql`], keyed by the catalog ids `SCAN` requests carry
     /// in their own header.
-    fn from_mirror(rows: &[Row]) -> Result<Self> {
+    fn from_mirror(rows: impl IntoIterator<Item = (i32, Vec<Option<String>>)>) -> Result<Self> {
         let mut out = Self::default();
         let mut position = None;
-        for row in rows {
-            let id: i32 = row.get(0);
-            let cols: Vec<Option<String>> = row.get(1);
+        for (id, cols) in rows {
             if id == MIRROR_POSITION {
                 let text = cols.first().and_then(Option::as_deref).unwrap_or(NO_REPLAY);
                 let lsn: PgLsn = text
@@ -940,7 +906,7 @@ impl DescriptorRows {
                 }
                 Catalog::Type => {
                     let row = TypeRow::parse(&cols)?;
-                    out.types.insert(row.oid, row.typname);
+                    out.types.insert(row.oid, row);
                 }
             }
         }
@@ -1037,7 +1003,7 @@ fn descriptor_from_rows(
     attrs: &[AttributeRow],
     indexes: &[IndexRow],
     namespaces: &HashMap<Oid, String>,
-    types: &HashMap<Oid, String>,
+    types: &HashMap<Oid, TypeRow>,
     db_node: Oid,
     default_tablespace: Oid,
 ) -> Result<RelDescriptor> {
@@ -1080,14 +1046,14 @@ fn descriptor_from_rows(
             typmod: attr.atttypmod,
             not_null: attr.attnotnull,
             dropped: attr.attisdropped,
-            type_name: types.get(&attr.atttypid).cloned(),
             type_byval: attr.attbyval,
             type_len: attr.attlen,
-            type_align: attr.attalign.to_string(),
-            type_storage: attr.attstorage.to_string(),
+            type_align: attr.attalign,
+            type_storage: attr.attstorage,
             missing: None,
+            missing_send: None,
         };
-        let mut rel_attr = raw.build().map_err(CatalogError::Parse)?;
+        let mut rel_attr = raw.build(types).map_err(CatalogError::Parse)?;
         if let Some(hex) = attr.attmissingval.as_deref()
             && let Some(bytes) = decode_hex(hex)
         {
@@ -1137,23 +1103,16 @@ mod tests {
     }
 
     #[test]
-    fn config_default_is_sane() {
-        let c = ShadowCatalogConfig::default();
-        assert!(c.replay_poll < c.replay_timeout);
-        assert!(c.reconnect_backoff_initial < c.reconnect_backoff_max);
-    }
-
-    #[test]
     fn eligible_takes_user_oids_of_heap_bearing_kinds() {
         let user = |kind| ClassRow {
             relkind: kind,
             ..class_row()
         };
-        for kind in ['r', 'p', 'm', 't'] {
-            assert!(eligible(&user(kind)), "{kind}");
+        for kind in *b"rpmt" {
+            assert!(eligible(&user(kind)), "{}", char::from(kind));
         }
-        for kind in ['i', 'S', 'v', 'c'] {
-            assert!(!eligible(&user(kind)), "{kind}");
+        for kind in *b"iSvc" {
+            assert!(!eligible(&user(kind)), "{}", char::from(kind));
         }
         assert!(!eligible(&ClassRow {
             oid: FIRST_NORMAL_OBJECT_ID - 1,
@@ -1169,9 +1128,9 @@ mod tests {
             oid: 16384,
             relnamespace: 2200,
             relname: "t".into(),
-            relkind: 'r',
-            relpersistence: 'p',
-            relreplident: 'd',
+            relkind: b'r',
+            relpersistence: b'p',
+            relreplident: b'd',
             reltoastrelid: 16387,
             reltablespace: 0,
             relfilenode: 16384,
@@ -1190,8 +1149,8 @@ mod tests {
             attisdropped: type_oid == 0,
             attbyval: type_oid == 23,
             attlen: if type_oid == 23 { 4 } else { -1 },
-            attalign: 'i',
-            attstorage: if type_oid == 23 { 'p' } else { 'x' },
+            attalign: b'i',
+            attstorage: if type_oid == 23 { b'p' } else { b'x' },
             attmissingval: None,
         }
     }
@@ -1201,6 +1160,24 @@ mod tests {
 
     fn names(pairs: &[(Oid, &str)]) -> HashMap<Oid, String> {
         pairs.iter().map(|(o, n)| (*o, (*n).to_owned())).collect()
+    }
+
+    fn types(pairs: &[(Oid, &str)]) -> HashMap<Oid, TypeRow> {
+        pairs
+            .iter()
+            .map(|(oid, name)| {
+                (
+                    *oid,
+                    TypeRow {
+                        oid: *oid,
+                        typname: (*name).into(),
+                        typbasetype: 0,
+                        typtypmod: -1,
+                        typelem: 0,
+                    },
+                )
+            })
+            .collect()
     }
 
     fn overlay(
@@ -1214,7 +1191,7 @@ mod tests {
             attrs,
             indexes,
             namespaces,
-            &names(&[(23, "int4"), (25, "text")]),
+            &types(&[(23, "int4"), (25, "text")]),
             5,
             DEFAULT_TABLESPACE,
         )
@@ -1267,13 +1244,13 @@ mod tests {
         assert!(slot.dropped);
         assert_eq!(slot.type_name, "", "no pg_type row for a zeroed atttypid");
         assert_eq!(slot.type_len, -1);
-        assert_eq!(slot.type_storage, 'x');
+        assert_eq!(slot.type_storage, b'x');
     }
 
     #[test]
     fn overlay_descriptor_picks_replident_index() {
         let class = ClassRow {
-            relreplident: 'i',
+            relreplident: b'i',
             ..class_row()
         };
         let indexes = [
@@ -1325,10 +1302,10 @@ mod tests {
         };
         let rows = DescriptorRows {
             class: vec![
-                class(16500, "a1", 'r', true),
-                class(16510, "kid", 'r', false),
-                class(16490, "a", 'p', true),
-                class(16480, "m", 'p', false),
+                class(16500, "a1", b'r', true),
+                class(16510, "kid", b'r', false),
+                class(16490, "a", b'p', true),
+                class(16480, "m", b'p', false),
             ],
             attrs: [16500, 16510, 16490, 16480].map(attrs).to_vec(),
             inherits: vec![
@@ -1346,7 +1323,7 @@ mod tests {
                 },
             ],
             namespaces: names(&[(2200, "public")]),
-            types: names(&[(23, "int4")]),
+            types: types(&[(23, "int4")]),
             requested: Some([16500, 16510].into_iter().collect()),
             ..DescriptorRows::default()
         };
@@ -1392,11 +1369,6 @@ mod tests {
     fn is_transient_classifies_known_variants() {
         assert!(!is_transient(&CatalogError::Parse("x".into())));
         assert!(!is_transient(&CatalogError::NotFoundByOid(42)));
-        assert!(!is_transient(&CatalogError::ReplayTimeout {
-            target: 0,
-            last: None,
-            elapsed: Duration::from_secs(0),
-        }));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1436,6 +1408,153 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "non-transient must not retry",
+        );
+    }
+
+    #[test]
+    fn mirror_rows_need_one_valid_position() {
+        let position = |text: &str| (MIRROR_POSITION, vec![Some(text.to_owned())]);
+        let rows = DescriptorRows::from_mirror([position("0/10")]).unwrap();
+        assert_eq!(rows.replay_lsn, 0x10);
+        for (rows, want) in [
+            (vec![position("bogus")], "mirror replay position"),
+            (
+                vec![position("0/10"), (99, Vec::new())],
+                "mirror catalog id 99",
+            ),
+            (Vec::new(), "carried no position"),
+        ] {
+            let err = DescriptorRows::from_mirror(rows).err().unwrap();
+            assert!(err.to_string().contains(want), "{err}");
+        }
+    }
+
+    #[test]
+    fn assemble_resolves_tablespace_and_rejects_duplicate_class_rows() {
+        let spaced = ClassRow {
+            reltablespace: 1700,
+            ..class_row()
+        };
+        let rows = |class| DescriptorRows {
+            class,
+            namespaces: names(&[(2200, "public")]),
+            ..DescriptorRows::default()
+        };
+        let descs = rows(vec![spaced.clone()])
+            .assemble(5, DEFAULT_TABLESPACE)
+            .unwrap();
+        assert_eq!(descs[0].rfn.spc_node, 1700);
+        let err = rows(vec![spaced.clone(), spaced])
+            .assemble(5, DEFAULT_TABLESPACE)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("two pg_class rows for oid 16384"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn odd_length_hex_rejects() {
+        assert_eq!(decode_hex("0a1"), None);
+        assert_eq!(decode_hex("0a1b"), Some(vec![0x0a, 0x1b]));
+    }
+
+    #[test]
+    fn descriptor_rejects_unknown_replica_identity() {
+        let class = ClassRow {
+            relreplident: b'x',
+            ..class_row()
+        };
+        let err = overlay(&class, &[], &[], &names(&[(2200, "public")])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "parse: unknown relreplident 'x' (expected one of d/n/f/i) for relation 16384"
+        );
+    }
+
+    /// Worker `SCAN` answer pinned at `lsn`; `None` is SQL null
+    fn scan_answer(lsn: u64, ncols: u16, rows: &[&[Option<&str>]]) -> Vec<u8> {
+        let mut b = vec![0u8];
+        b.extend_from_slice(&lsn.to_be_bytes());
+        b.extend_from_slice(&lsn.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&(rows.len() as u32).to_be_bytes());
+        b.extend_from_slice(&ncols.to_be_bytes());
+        for value in rows.iter().flat_map(|r| r.iter()) {
+            match value {
+                Some(v) => {
+                    b.extend_from_slice(&(v.len() as u32).to_be_bytes());
+                    b.extend_from_slice(v.as_bytes());
+                }
+                None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        b
+    }
+
+    async fn scripted_bridge(answers: Vec<Vec<u8>>) -> (tempfile::TempDir, Bridge) {
+        use crate::ops::bridge::{PROJECTION_VERSION, PROTO_VERSION, tests};
+        let script = std::iter::once(tests::hello_body(PROTO_VERSION, PROJECTION_VERSION))
+            .chain(answers)
+            .map(Some)
+            .collect();
+        let (tmp, path) = tests::spawn_worker(script);
+        (tmp, Bridge::connect(&path).await.unwrap())
+    }
+
+    /// Committed read short a name (dropped since the class scan, or never
+    /// committed) takes the rest from the worker at the pinned position
+    #[tokio::test(flavor = "current_thread")]
+    async fn names_committed_read_lacks_come_from_worker() {
+        let rows: [&[Option<&str>]; 3] = [
+            &[Some("2200"), Some("public")],
+            &[Some("16500"), Some("s")],
+            &[Some("16600"), Some("unwanted")],
+        ];
+        let (_tmp, bridge) = scripted_bridge(vec![scan_answer(0x5000, 2, &rows)]).await;
+        let wanted = BTreeSet::from([2200, 16500]);
+        let got = complete_names(
+            &bridge,
+            &wanted,
+            names(&[(2200, "public")]),
+            |r: NamespaceRow| (r.oid, r.nspname),
+            0,
+            0x5000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, names(&[(2200, "public"), (16500, "s")]));
+    }
+
+    /// `ALTER TABLE` rewrite between statement and worker scan clears
+    /// `atthasmissing`, so the bytes decode needs are gone
+    #[tokio::test(flavor = "current_thread")]
+    async fn fast_default_lost_by_worker_fails_the_read() {
+        let row: [Option<&str>; 12] = [
+            Some("16384"),
+            Some("2"),
+            Some("v"),
+            Some("23"),
+            Some("-1"),
+            Some("f"),
+            Some("f"),
+            Some("t"),
+            Some("4"),
+            Some("i"),
+            Some("p"),
+            None,
+        ];
+        let (_tmp, bridge) = scripted_bridge(vec![scan_answer(0x5000, 12, &[&row])]).await;
+        let mut attrs = [AttributeRow {
+            attmissingval: Some("{7}".into()),
+            ..attr_row(2, "v", 23)
+        }];
+        let err = raw_missing_values(&bridge, &mut attrs).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "parse: worker lost fast default of relation 16384 attnum 2 since the statement read it"
         );
     }
 }

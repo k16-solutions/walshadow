@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ahash::{HashMap, HashSet};
 use anyhow::{Context, Result};
+use foldhash::{HashMap, HashSet};
 use futures::{SinkExt, TryStreamExt};
 use tokio_postgres::types::Oid;
 use tokio_postgres::{Client, NoTls};
@@ -15,6 +15,7 @@ use crate::catalog::shadow::{BridgeConf, Shadow, ShadowConfig};
 use crate::column_rules::ColumnRules;
 use crate::emit::ch_emitter::TablePlan;
 use crate::mapping::{MappingSnapshot, SystemColumns};
+use crate::mimalloc;
 use crate::ops::oracle::Oracle;
 use crate::schema::FIRST_NORMAL_OBJECT_ID;
 
@@ -234,17 +235,22 @@ async fn seed_catalog_in_snapshot(source: &Client, socket_dir: &Path, seeds: &[O
     oracle.batch_execute("SET extra_float_digits = 3").await?;
 
     let major = "SELECT current_setting('server_version_num')::int / 10000";
-    let source_major: i32 = source.query_one(major, &[]).await?.get(0);
-    let oracle_major: i32 = oracle.query_one(major, &[]).await?.get(0);
-    anyhow::ensure!(
-        source_major == oracle_major,
-        "oracle PostgreSQL {oracle_major} cannot hold catalog rows of source PostgreSQL {source_major}",
-    );
+    let source_major = source.query_one(major, &[]).await?.get(0);
+    let oracle_major = oracle.query_one(major, &[]).await?.get(0);
+    check_majors(source_major, oracle_major)?;
     for (catalog, filter) in plan_copy(source, seeds).await? {
         copy_catalog(source, &oracle, catalog, &filter)
             .await
             .with_context(|| format!("copy {catalog}"))?;
     }
+    Ok(())
+}
+
+fn check_majors(source: i32, oracle: i32) -> Result<()> {
+    anyhow::ensure!(
+        source == oracle,
+        "oracle PostgreSQL {oracle} cannot hold catalog rows of source PostgreSQL {source}",
+    );
     Ok(())
 }
 
@@ -357,12 +363,16 @@ async fn copy_catalog(source: &Client, oracle: &Client, catalog: &str, filter: &
             (row.get(0), transfer)
         })
         .collect();
+    // Key columns as positions in `columns`
     let keys: Vec<Vec<usize>> = oracle
         .query(
-            "SELECT array_agg(a.attname::text ORDER BY k.n)
+            "SELECT array_agg(a.pos ORDER BY k.n)
              FROM pg_catalog.pg_index i
              CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, n)
-             JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+             JOIN (SELECT attnum, (row_number() OVER (ORDER BY attnum) - 1)::int4 pos
+                   FROM pg_catalog.pg_attribute
+                   WHERE attrelid = $1::text::pg_catalog.regclass AND attnum > 0
+                       AND NOT attisdropped) a ON a.attnum = k.attnum
              WHERE i.indrelid = $1::text::pg_catalog.regclass AND i.indisunique
              GROUP BY i.indexrelid",
             &[&rel],
@@ -370,17 +380,12 @@ async fn copy_catalog(source: &Client, oracle: &Client, catalog: &str, filter: &
         .await?
         .iter()
         .map(|row| {
-            row.get::<_, Vec<String>>(0)
-                .iter()
-                .map(|key| {
-                    columns
-                        .iter()
-                        .position(|(name, _)| name == key)
-                        .with_context(|| format!("index column {key}"))
-                })
+            row.get::<_, Vec<i32>>(0)
+                .into_iter()
+                .map(|pos| pos as usize)
                 .collect()
         })
-        .collect::<Result<_>>()?;
+        .collect();
 
     // Never replace pinned rows, matching `IsPinnedObject`, where `public` is the
     // one unpinned bootstrap object. Rows without OIDs are keyed by copied
@@ -552,25 +557,15 @@ pub fn mapped_types(catalog: &CatalogMap, tables: &MappingSnapshot) -> Vec<Oid> 
 
 /// Include every mapped relation, window WAL also emits snapshot opt-outs
 pub fn snowflake_needs_oracle(catalog: &CatalogMap, tables: &MappingSnapshot) -> bool {
-    use crate::decode::heap_decoder::{ColumnValue, local_matrix_covers, missing_value_for};
-    // Snowflake SQL types are not ClickHouse planner types. Only unresolved
-    // PostgreSQL values require the helper's typinput/typoutput functions.
+    // Snowflake SQL types are not ClickHouse planner types. Only values
+    // Snowflake can't read locally require the helper's typoutput functions
     catalog.descriptors().any(|desc| {
         tables.contains_key(&desc.rel_name)
             && desc
                 .attributes
                 .iter()
                 .filter(|attr| !attr.dropped)
-                .any(|attr| {
-                    !local_matrix_covers(attr.type_oid, attr.type_len)
-                        || crate::destination::snowflake::types::renders_through_oracle(
-                            attr.type_oid,
-                        )
-                        || matches!(
-                            missing_value_for(attr),
-                            ColumnValue::PgPending { .. } | ColumnValue::PgPendingText { .. }
-                        )
-                })
+                .any(crate::snowflake::types::needs_oracle)
     })
 }
 
@@ -599,11 +594,39 @@ mod tests {
     use super::*;
     use crate::column_rules::{ColumnRule, ColumnRulesBuilder};
     use crate::decode::heap_decoder::local_matrix_covers;
-    use crate::mapping::{TableMapping, TableTarget, derive_columns_for_mapping};
+    use crate::mapping::derive::derive_columns_for_mapping;
+    use crate::mapping::{TableMapping, TableTarget};
+    use crate::runtime_config::MatchKind;
     use crate::schema::{
         INT4OID, JSONBOID, JSONOID, RelAttr, RelDescriptor, RelName, ReplIdent, TEXTOID,
     };
-    use crate::table_rules::MatchKind;
+
+    #[test]
+    fn present_sockets_counts_each_worker_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["walshadow-bridge.sock", "walshadow-bridge.sock.2"] {
+            std::fs::write(tmp.path().join(name), b"").unwrap();
+        }
+        assert_eq!(present_sockets(tmp.path(), 3), 2);
+        assert_eq!(present_sockets(tmp.path(), 1), 1);
+    }
+
+    #[test]
+    fn catalog_copy_needs_matching_majors() {
+        check_majors(18, 18).unwrap();
+        assert_eq!(
+            check_majors(17, 19).unwrap_err().to_string(),
+            "oracle PostgreSQL 19 cannot hold catalog rows of source PostgreSQL 17"
+        );
+    }
+
+    #[test]
+    fn copy_fields_splits_one_row_and_checks_its_width() {
+        assert_eq!(copy_fields(b"a\tb\n", 2).unwrap(), [b"a".as_slice(), b"b"]);
+        let err = copy_fields(b"a\n", 2).unwrap_err();
+        assert_eq!(err.to_string(), "COPY row has 1 fields, expected 2");
+        assert!(copy_fields(b"a", 1).is_err());
+    }
 
     fn attr(attnum: i16, name: &str, type_oid: u32, type_name: &str, type_len: i16) -> RelAttr {
         RelAttr {
@@ -616,9 +639,10 @@ mod tests {
             type_name: type_name.into(),
             type_byval: type_len > 0,
             type_len,
-            type_align: 'i',
-            type_storage: if type_len < 0 { 'x' } else { 'p' },
+            type_align: b'i',
+            type_storage: if type_len < 0 { b'x' } else { b'p' },
             missing_default: None,
+            domain_elem: None,
         }
     }
 
@@ -633,8 +657,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", "foo"),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: ReplIdent::Default { pk_attnums: None },
             attributes: attrs,

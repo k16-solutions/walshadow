@@ -5,21 +5,9 @@ use std::sync::Arc;
 use tokio_postgres::types::Oid;
 
 use crate::column_rules::ColumnRules;
-use crate::mapping::{ColumnMapping, SystemColumns, TableMapping, TableTarget};
+use crate::mapping::{ColumnMapping, RowPolicy, SystemColumns, TableMapping, TableTarget};
 use crate::schema::{RelDescriptor, RelName};
 use crate::table_rules::{PartitionRoute, TableRules};
-
-/// Row-shape knobs, cloned into every frozen route so execution never reads
-/// live config. `soft_delete` is boot-only; the system columns are the
-/// cluster-wide `[system_columns]` set until [`Self::for_rel`] layers a
-/// per-relation rename over it
-#[derive(Debug, Clone, Default)]
-pub struct RowPolicy {
-    /// CH-side delete retention policy (the delete marker stays queryable)
-    pub soft_delete: bool,
-    /// Names + presence of the columns walshadow appends per row
-    pub system: Arc<SystemColumns>,
-}
 
 impl RowPolicy {
     /// Policy for one relation: a `[table.*]` block or `config_table` row can
@@ -213,7 +201,8 @@ impl RouteSnapshot {
 
     /// DELETE carries no marker column to set, so those rows are dropped
     pub fn drops_deletes(&self) -> bool {
-        self.encoding.policy.system.is_deleted.is_none()
+        // k16 fork: Snowflake keeps every DELETE (see `RowPolicy`)
+        self.encoding.policy.system.is_deleted.is_none() && !self.encoding.policy.keeps_deletes
     }
 }
 
@@ -247,16 +236,16 @@ pub fn freeze_routes(
 /// root's route once
 #[derive(Debug)]
 pub struct FrozenRoutes {
-    owned: ahash::HashMap<RelName, Arc<RouteSnapshot>>,
+    owned: foldhash::HashMap<RelName, Arc<RouteSnapshot>>,
     rules: Option<Arc<TableRules>>,
     /// Routes by row relation, bypassing partition routing
-    pinned: ahash::HashMap<RelName, Arc<RouteSnapshot>>,
-    partitions: std::sync::Mutex<ahash::HashMap<Oid, Option<Arc<RouteSnapshot>>>>,
+    pinned: foldhash::HashMap<RelName, Arc<RouteSnapshot>>,
+    partitions: std::sync::Mutex<foldhash::HashMap<Oid, Option<Arc<RouteSnapshot>>>>,
 }
 
 impl FrozenRoutes {
     /// Routes keyed by the relation rows come from, partitions included
-    pub fn pinned(pinned: ahash::HashMap<RelName, Arc<RouteSnapshot>>) -> Self {
+    pub fn pinned(pinned: foldhash::HashMap<RelName, Arc<RouteSnapshot>>) -> Self {
         Self {
             owned: Default::default(),
             rules: None,
@@ -286,16 +275,17 @@ impl FrozenRoutes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_config::MatchKind;
     use crate::schema::int4_rel;
-    use crate::table_rules::{MatchKind, TableRule, TableRulesBuilder};
+    use crate::table_rules::{TableRule, TableRulesBuilder};
 
     /// `m` > `a` > `a1`, `a1` storing columns in another order than `m`,
     /// whose slot 2 is a dropped column
     fn tree() -> (RelDescriptor, RelDescriptor, RelDescriptor) {
-        let m = int4_rel(16480, "m", 'p', &[(1, "id"), (2, ""), (3, "v")]);
-        let mut a = int4_rel(16490, "a", 'p', &[(1, "id"), (2, "v")]);
+        let m = int4_rel(16480, "m", b'p', &[(1, "id"), (2, ""), (3, "v")]);
+        let mut a = int4_rel(16490, "a", b'p', &[(1, "id"), (2, "v")]);
         a.ancestors = vec![m.as_ancestor()];
-        let mut a1 = int4_rel(16500, "a1", 'r', &[(1, "v"), (2, "id")]);
+        let mut a1 = int4_rel(16500, "a1", b'r', &[(1, "v"), (2, "id")]);
         a1.ancestors = vec![a.as_ancestor(), m.as_ancestor()];
         (m, a, a1)
     }

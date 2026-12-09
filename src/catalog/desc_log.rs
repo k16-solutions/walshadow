@@ -63,7 +63,8 @@
 //! `(db_node, rel_node)` alone can alias two live relations after OID
 //! wraparound. Capture resolves the `pg_class.reltablespace` 0 sentinel to
 //! the database's `dattablespace`, so stored rfns compare directly against
-//! WAL locators' physical spcOid. See `plans/tablespaces.md`
+//! WAL locators' physical spcOid. `ALTER DATABASE SET TABLESPACE` moves
+//! that default, so capture recaptures the database at the move's commit
 
 use std::collections::BTreeMap;
 use std::io::SeekFrom;
@@ -77,9 +78,10 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_postgres::types::Oid;
 use walrus::pg::walparser::RelFileNode;
 
+use crate::ops::bridge::TypeRow;
 use crate::pos::{Floor, Pos};
-use crate::schema::{MissingDefault, RelAttr, RelDescriptor, RelName, ReplIdent};
-use ahash::{HashMap, HashSet, HashSetExt};
+use crate::schema::{DomainElem, MissingDefault, RelAttr, RelDescriptor, RelName, ReplIdent};
+use foldhash::{HashMap, HashSet, HashSetExt};
 
 pub const CKPT_FILE: &str = "desc_log.ckpt";
 pub const TAIL_FILE: &str = "desc_log.tail";
@@ -91,9 +93,13 @@ const MAGIC: &[u8; 2] = b"WL";
 /// rows v2 decoded fine — reject the log instead
 /// 4: descriptors carry partition ancestors. A v3 log decodes with none and
 /// is rewritten at open
-const VERSION: u16 = 4;
+/// 5: descriptors hold domain base types and end with array-of-domain
+/// elements. A v4 log holds domains as captured, resolved at open from given
+/// pg_type rows
+const VERSION: u16 = 5;
 const MIN_VERSION: u16 = 3;
-const ANCESTRY_VERSION: u16 = 4;
+pub const ANCESTRY_VERSION: u16 = 4;
+pub const DOMAIN_ELEM_VERSION: u16 = 5;
 /// Reject frames past this before allocating: no realistic batch (thousands
 /// of descriptors) approaches it, garbage lengths do
 const MAX_FRAME: u32 = 256 * 1024 * 1024;
@@ -146,6 +152,16 @@ pub enum LogValue {
     /// Filenode rotated away (rewrite/TRUNCATE/SET TABLESPACE): closes the
     /// rfn chain only, relation lives on under its new rfn
     Retired,
+}
+
+impl LogValue {
+    pub fn present(&self) -> Option<&Arc<RelDescriptor>> {
+        if let Self::Present(d) = self {
+            Some(d)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -244,6 +260,69 @@ pub enum LookupResult {
     /// Foreign `db_node`: preserves the `ForeignDatabase` row-skip control
     /// flow — never a stash or a fatal
     ForeignDb,
+}
+
+/// [`LookupResult`] minus `Present` and `ForeignDb`, error side of spanned
+/// lookups. Foreign locators return `NotCovered`, counted separately
+#[derive(Debug, Clone, PartialEq)]
+pub enum LookupMiss {
+    Dropped,
+    Retired,
+    Ambiguous(Arc<Ambiguity>),
+    NotCovered,
+}
+
+impl From<LookupMiss> for LookupResult {
+    fn from(miss: LookupMiss) -> Self {
+        match miss {
+            LookupMiss::Dropped => Self::Dropped,
+            LookupMiss::Retired => Self::Retired,
+            LookupMiss::Ambiguous(a) => Self::Ambiguous(a),
+            LookupMiss::NotCovered => Self::NotCovered,
+        }
+    }
+}
+
+/// Copy of a filenode's descriptors and ambiguity intervals covering its
+/// buffered records. Look up each record by LSN without locking the index.
+#[derive(Debug, Clone)]
+pub struct RfnHistory {
+    chain: Vec<Slot>,
+    /// Sorted by `(from_lsn, through_lsn)`.
+    fences: Vec<Arc<Ambiguity>>,
+}
+
+impl RfnHistory {
+    /// Look up the descriptor as in [`DescriptorLog::peek_spanned`], including
+    /// ambiguity intervals recorded by relation OID.
+    pub fn at(&self, lsn: u64) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupMiss> {
+        ambiguity_covering(Some(&self.fences), lsn).map_or_else(
+            || lookup_spanned(Some(&self.chain), lsn),
+            |a| Err(LookupMiss::Ambiguous(a)),
+        )
+    }
+
+    /// Build history from descriptors sorted by `valid_from`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture(
+        shapes: impl IntoIterator<Item = (u64, Arc<RelDescriptor>)>,
+        fences: Vec<Arc<Ambiguity>>,
+    ) -> Self {
+        let chain = shapes
+            .into_iter()
+            .map(|(valid_from, desc)| Slot {
+                valid_from,
+                captured_at: valid_from,
+                entry: Arc::new(LogEntry {
+                    valid_from,
+                    oid: desc.oid,
+                    rfn: desc.rfn,
+                    value: LogValue::Present(desc),
+                }),
+            })
+            .collect();
+        Self { chain, fences }
+    }
 }
 
 /// One key's version chain slot; `captured_at` denormalized for
@@ -350,17 +429,19 @@ impl DescriptorLog {
     /// tail. Creates an empty tail (header only) when absent. Never creates
     /// the ckpt — [`Self::seed`] and GC own it.
     pub async fn open(dir: &Path, identity: DescLogIdentity) -> Result<Self> {
-        Self::open_on_branch(dir, identity, &[]).await
+        Self::open_on_branch(dir, identity, &[], None).await
     }
 
     /// [`open`](Self::open) with the branches a stored header may name: every
     /// timeline the live chain places between the log's origin and
     /// `identity.timeline`. A crossing moves the resume branch without moving
     /// the log, so the header lags until the next GC rewrites it.
+    /// `types` resolves domains in logs before [`DOMAIN_ELEM_VERSION`]
     pub async fn open_on_branch(
         dir: &Path,
         identity: DescLogIdentity,
         lineage: &[u32],
+        types: Option<&HashMap<Oid, TypeRow>>,
     ) -> Result<Self> {
         let mut index = Index::default();
         let mut legacy = false;
@@ -368,8 +449,9 @@ impl DescriptorLog {
         if let Ok(bytes) = tokio::fs::read(&ckpt_path).await {
             // write_atomic guarantees complete-or-absent: any parse failure
             // here is corruption, never a torn write
-            let (_, version) =
-                load_frames(&bytes, CKPT_FILE, &identity, lineage, &mut index, false)?;
+            let (_, version) = load_frames(
+                &bytes, CKPT_FILE, &identity, lineage, &mut index, false, types,
+            )?;
             legacy |= version < VERSION;
         }
 
@@ -377,8 +459,9 @@ impl DescriptorLog {
         let header = encode_header(&identity);
         let (tail, tail_len) = match tokio::fs::read(&tail_path).await {
             Ok(bytes) => {
-                let (good_len, version) =
-                    load_frames(&bytes, TAIL_FILE, &identity, lineage, &mut index, true)?;
+                let (good_len, version) = load_frames(
+                    &bytes, TAIL_FILE, &identity, lineage, &mut index, true, types,
+                )?;
                 legacy |= version < VERSION;
                 let mut f = OpenOptions::new().write(true).open(&tail_path).await?;
                 if good_len < bytes.len() as u64 {
@@ -432,9 +515,9 @@ impl DescriptorLog {
         })
     }
 
-    /// Whether a log under `dir` predates partition ancestry, which
-    /// [`open`](Self::open) rewrites without inventing ancestors
-    pub async fn predates_partitions(dir: &Path) -> Result<bool> {
+    /// Whether a log under `dir` is older than `version`. Open rewrites
+    /// it without inventing partition ancestors
+    pub async fn predates(dir: &Path, version: u16) -> Result<bool> {
         for file in [CKPT_FILE, TAIL_FILE] {
             let mut header = [0u8; 4];
             let read = match File::open(dir.join(file)).await {
@@ -443,7 +526,7 @@ impl DescriptorLog {
             };
             if read.is_ok()
                 && &header[..2] == MAGIC
-                && u16::from_le_bytes([header[2], header[3]]) < ANCESTRY_VERSION
+                && u16::from_le_bytes([header[2], header[3]]) < version
             {
                 return Ok(true);
             }
@@ -495,9 +578,12 @@ impl DescriptorLog {
     }
 
     pub fn descriptor_at(&self, rfn: RelFileNode, lsn: u64) -> LookupResult {
+        if self.refuses_db(rfn.db_node) {
+            return LookupResult::ForeignDb;
+        }
         match self.descriptor_at_spanned(rfn, lsn) {
             Ok((rel, _)) => LookupResult::Present(rel),
-            Err(other) => other,
+            Err(miss) => miss.into(),
         }
     }
 
@@ -509,7 +595,10 @@ impl DescriptorLog {
         &self,
         rfn: RelFileNode,
         lsn: u64,
-    ) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupResult> {
+    ) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupMiss> {
+        if self.refuses_db(rfn.db_node) {
+            return Err(LookupMiss::NotCovered);
+        }
         let result = self.peek_spanned(rfn, lsn);
         self.count_spanned(&result);
         result
@@ -521,10 +610,7 @@ impl DescriptorLog {
         &self,
         rfn: RelFileNode,
         lsn: u64,
-    ) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupResult> {
-        if rfn.db_node != 0 && rfn.db_node != self.identity.db_oid {
-            return Err(LookupResult::ForeignDb);
-        }
+    ) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupMiss> {
         let idx = self.index.read().unwrap();
         // Ambiguity precedes the chain: a chain entry inside an ambiguous
         // interval is not proven safe for rows there. The db scope keys on
@@ -535,7 +621,7 @@ impl DescriptorLog {
             .or_else(|| ambiguity_covering(idx.amb_db.get(&rfn.db_node), lsn))
             .map_or_else(
                 || lookup_spanned(idx.by_rfn.get(&rfn), lsn),
-                |a| Err(LookupResult::Ambiguous(a)),
+                |a| Err(LookupMiss::Ambiguous(a)),
             )
     }
 
@@ -546,7 +632,7 @@ impl DescriptorLog {
     pub fn descriptor_by_oid_at(&self, oid: Oid, lsn: u64) -> LookupResult {
         match self.descriptor_by_oid_at_spanned(oid, lsn) {
             Ok((rel, _)) => LookupResult::Present(rel),
-            Err(other) => other,
+            Err(miss) => miss.into(),
         }
     }
 
@@ -560,12 +646,12 @@ impl DescriptorLog {
         db_oid: Oid,
         oid: Oid,
         lsn: u64,
-    ) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupResult> {
+    ) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupMiss> {
         if db_oid != self.identity.db_oid {
             self.stats
                 .lookups_foreign_db
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Err(LookupResult::ForeignDb);
+            return Err(LookupMiss::NotCovered);
         }
         self.descriptor_by_oid_at_spanned(oid, lsn)
     }
@@ -574,38 +660,48 @@ impl DescriptorLog {
         &self,
         oid: Oid,
         lsn: u64,
-    ) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupResult> {
+    ) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupMiss> {
         let idx = self.index.read().unwrap();
         let result = ambiguity_covering(idx.amb_oid.get(&oid), lsn)
             .or_else(|| ambiguity_covering(idx.amb_db.get(&self.identity.db_oid), lsn))
             .map_or_else(
                 || lookup_spanned(idx.by_oid.get(&oid), lsn),
-                |a| Err(LookupResult::Ambiguous(a)),
+                |a| Err(LookupMiss::Ambiguous(a)),
             );
         self.count_spanned(&result);
         result
     }
 
-    fn count_spanned(&self, result: &std::result::Result<(Arc<RelDescriptor>, u64), LookupResult>) {
+    fn count_spanned(&self, result: &std::result::Result<(Arc<RelDescriptor>, u64), LookupMiss>) {
         use std::sync::atomic::Ordering::Relaxed;
         match result {
             Ok(_) => {
                 self.stats.lookups_present.fetch_add(1, Relaxed);
             }
-            Err(other) => self.count(other),
+            Err(miss) => self.count(miss),
         }
     }
 
-    fn count(&self, result: &LookupResult) {
+    fn count(&self, miss: &LookupMiss) {
         use std::sync::atomic::Ordering::Relaxed;
-        match result {
-            LookupResult::Present(_) => self.stats.lookups_present.fetch_add(1, Relaxed),
-            LookupResult::Dropped => self.stats.lookups_dropped.fetch_add(1, Relaxed),
-            LookupResult::Retired => self.stats.lookups_retired.fetch_add(1, Relaxed),
-            LookupResult::Ambiguous(_) => self.stats.lookups_ambiguous.fetch_add(1, Relaxed),
-            LookupResult::NotCovered => self.stats.lookups_not_covered.fetch_add(1, Relaxed),
-            LookupResult::ForeignDb => self.stats.lookups_foreign_db.fetch_add(1, Relaxed),
+        match miss {
+            LookupMiss::Dropped => self.stats.lookups_dropped.fetch_add(1, Relaxed),
+            LookupMiss::Retired => self.stats.lookups_retired.fetch_add(1, Relaxed),
+            LookupMiss::Ambiguous(_) => self.stats.lookups_ambiguous.fetch_add(1, Relaxed),
+            LookupMiss::NotCovered => self.stats.lookups_not_covered.fetch_add(1, Relaxed),
         };
+    }
+
+    /// Neither this log's database nor shared catalogs (`db_node` 0),
+    /// counted as a foreign-database lookup
+    pub fn refuses_db(&self, db_node: Oid) -> bool {
+        let foreign = db_node != 0 && db_node != self.identity.db_oid;
+        if foreign {
+            self.stats
+                .lookups_foreign_db
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        foreign
     }
 
     /// Intervals overlapping `[from, through)` for a relation, under every
@@ -647,6 +743,21 @@ impl DescriptorLog {
         out
     }
 
+    /// Copy the entry in effect at `from` and later entries through `through`.
+    /// Include overlapping ambiguity intervals for both filenode and OID.
+    pub fn rfn_history(&self, rfn: RelFileNode, oid: Oid, from: u64, through: u64) -> RfnHistory {
+        let fences = self.ambiguities_intersecting(rfn, Some(oid), from, through);
+        let idx = self.index.read().unwrap();
+        let chain = idx.by_rfn.get(&rfn).map_or_else(Vec::new, |chain| {
+            let lo = chain
+                .partition_point(|s| s.valid_from <= from)
+                .saturating_sub(1);
+            let hi = chain.partition_point(|s| s.valid_from <= through);
+            chain[lo..hi].to_vec()
+        });
+        RfnHistory { chain, fences }
+    }
+
     /// Newest `Present` at or below `lsn` on the rfn chain, skipping
     /// tombstones. Truncate apply resolves the relation an rfn named even
     /// after its own commit retired it: rotation records `Retired` at the
@@ -660,10 +771,7 @@ impl DescriptorLog {
         chain[..upto]
             .iter()
             .rev()
-            .find_map(|s| match &s.entry.value {
-                LogValue::Present(d) => Some(d.clone()),
-                _ => None,
-            })
+            .find_map(|s| s.entry.value.present().cloned())
     }
 
     /// Replay-from-log hit test for a boundary at `captured_at`
@@ -736,11 +844,8 @@ impl DescriptorLog {
         self.active_present_at(lsn)
             .into_iter()
             .filter(|d| {
-                d.kind != 't'
-                    && !crate::emit::ch_ddl::is_system_namespace(
-                        &d.rel_name.namespace,
-                        config_schema,
-                    )
+                d.kind != b't'
+                    && !crate::pg::is_system_namespace(&d.rel_name.namespace, config_schema)
             })
             .map(|d| d.rel_name.clone())
             .collect()
@@ -915,18 +1020,18 @@ fn ambiguity_covering(list: Option<&Vec<Arc<Ambiguity>>>, lsn: u64) -> Option<Ar
 fn lookup_spanned(
     chain: Option<&Vec<Slot>>,
     lsn: u64,
-) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupResult> {
+) -> std::result::Result<(Arc<RelDescriptor>, u64), LookupMiss> {
     let Some(chain) = chain else {
-        return Err(LookupResult::NotCovered);
+        return Err(LookupMiss::NotCovered);
     };
     let pos = chain.partition_point(|s| s.valid_from <= lsn);
     let Some(slot) = pos.checked_sub(1).map(|i| &chain[i]) else {
-        return Err(LookupResult::NotCovered);
+        return Err(LookupMiss::NotCovered);
     };
     match &slot.entry.value {
         LogValue::Present(d) => Ok((d.clone(), slot.valid_from)),
-        LogValue::Dropped => Err(LookupResult::Dropped),
-        LogValue::Retired => Err(LookupResult::Retired),
+        LogValue::Dropped => Err(LookupMiss::Dropped),
+        LogValue::Retired => Err(LookupMiss::Retired),
     }
 }
 
@@ -1162,8 +1267,8 @@ fn encode_descriptor(out: &mut Vec<u8>, d: &RelDescriptor) {
     push_u32(out, *namespace_oid);
     push_str(out, namespace);
     push_str(out, name);
-    push_u8(out, *kind as u8);
-    push_u8(out, *persistence as u8);
+    push_u8(out, *kind);
+    push_u8(out, *persistence);
     match replident {
         ReplIdent::Default { pk_attnums } => {
             push_u8(out, 0);
@@ -1198,6 +1303,7 @@ fn encode_descriptor(out: &mut Vec<u8>, d: &RelDescriptor) {
             type_align,
             type_storage,
             missing_default,
+            domain_elem: _,
         } = a;
         push_i16(out, *attnum);
         push_str(out, name);
@@ -1208,13 +1314,26 @@ fn encode_descriptor(out: &mut Vec<u8>, d: &RelDescriptor) {
         push_str(out, type_name);
         push_u8(out, *type_byval as u8);
         push_i16(out, *type_len);
-        push_u8(out, *type_align as u8);
-        push_u8(out, *type_storage as u8);
+        push_u8(out, *type_align);
+        push_u8(out, *type_storage);
         push_opt_missing(out, missing_default.as_ref());
     }
     push_u32(out, ancestors.len() as u32);
     for a in ancestors {
         encode_descriptor(out, a);
+    }
+    let elems: Vec<_> = attributes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| Some((i, a.domain_elem.as_ref()?)))
+        .collect();
+    push_u32(out, elems.len() as u32);
+    for (i, e) in elems {
+        push_u32(out, i as u32);
+        push_u32(out, e.oid);
+        push_u32(out, e.base_oid);
+        push_i32(out, e.base_typmod);
+        push_str(out, &e.base_name);
     }
 }
 
@@ -1331,9 +1450,6 @@ impl<'a> Cur<'a> {
             t => return Err(self.corrupt(format!("missing_default tag {t}"))),
         })
     }
-    fn charlike(&mut self) -> Result<char> {
-        Ok(self.u8()? as char)
-    }
     fn boolish(&mut self) -> Result<bool> {
         Ok(self.u8()? != 0)
     }
@@ -1350,6 +1466,7 @@ fn load_frames(
     lineage: &[u32],
     index: &mut Index,
     repairable: bool,
+    types: Option<&HashMap<Oid, TypeRow>>,
 ) -> Result<(u64, u16)> {
     let mut cur = Cur::new(bytes, file, 0);
     let magic = cur.need(2)?;
@@ -1419,7 +1536,12 @@ fn load_frames(
                 index.floor_at_write = Pos::new(body_cur.u64()?);
             }
             TAG_BATCH => {
-                let batch = decode_batch(&mut body_cur, version)?;
+                let mut batch = decode_batch(&mut body_cur, version)?;
+                if version < DOMAIN_ELEM_VERSION
+                    && let Some(types) = types
+                {
+                    resolve_domains(&mut batch, types);
+                }
                 match index.batches.get(&batch.captured_at) {
                     // ckpt/tail overlap from a crash between GC's ckpt
                     // write and tail truncate
@@ -1498,6 +1620,25 @@ fn check_identity(cur: &mut Cur<'_>, ours: &DescLogIdentity, lineage: &[u32]) ->
         );
     }
     Ok(())
+}
+
+/// ALTER DOMAIN cannot change a base type, so current pg_type resolves
+/// every logged domain. Types dropped since capture keep their logged form,
+/// their columns are dropped too
+fn resolve_domains(batch: &mut BatchRecord, types: &HashMap<Oid, TypeRow>) {
+    fn resolve(d: &mut RelDescriptor, types: &HashMap<Oid, TypeRow>) {
+        for attr in &mut d.attributes {
+            let _ = crate::pg::resolve_type(attr, types);
+        }
+        for a in &mut d.ancestors {
+            resolve(Arc::make_mut(a), types);
+        }
+    }
+    for entry in &mut batch.entries {
+        if let LogValue::Present(d) = &mut Arc::make_mut(entry).value {
+            resolve(Arc::make_mut(d), types);
+        }
+    }
 }
 
 fn decode_batch(cur: &mut Cur<'_>, version: u16) -> Result<BatchRecord> {
@@ -1595,6 +1736,21 @@ fn decode_batch(cur: &mut Cur<'_>, version: u16) -> Result<BatchRecord> {
     })
 }
 
+/// Logs written before 0.2.0 hold numeric fast defaults as `numeric_out`
+/// text, which replay can't encode into `Decimal`. GC writes them back raw
+fn raw_numeric_default(attr: &mut RelAttr) {
+    if attr.type_oid == crate::schema::NUMERICOID
+        && let Some(MissingDefault::Text(text)) = &attr.missing_default
+        && let Some(body) = crate::decode::codecs::numeric_from_text(text)
+    {
+        let mut elem = ((body.len() as u32 + 4) << 2).to_le_bytes().to_vec();
+        elem.extend_from_slice(&body);
+        attr.missing_default = Some(MissingDefault::Raw(
+            crate::decode::heap_decoder::raw_missing_array(attr.type_oid, &elem),
+        ));
+    }
+}
+
 fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
     let rfn = RelFileNode {
         spc_node: cur.u32()?,
@@ -1606,8 +1762,8 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
     let namespace_oid = cur.u32()?;
     let namespace = cur.string()?;
     let name = cur.string()?;
-    let kind = cur.charlike()?;
-    let persistence = cur.charlike()?;
+    let kind = cur.u8()?;
+    let persistence = cur.u8()?;
     let replident = match cur.u8()? {
         0 => ReplIdent::Default {
             pk_attnums: decode_opt_attnums(cur)?,
@@ -1625,7 +1781,7 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
     let n = cur.u32()? as usize;
     let mut attributes = Vec::with_capacity(n);
     for _ in 0..n {
-        attributes.push(RelAttr {
+        let mut attr = RelAttr {
             attnum: cur.i16()?,
             name: cur.string()?,
             type_oid: cur.u32()?,
@@ -1635,10 +1791,13 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
             type_name: cur.string()?,
             type_byval: cur.boolish()?,
             type_len: cur.i16()?,
-            type_align: cur.charlike()?,
-            type_storage: cur.charlike()?,
+            type_align: cur.u8()?,
+            type_storage: cur.u8()?,
             missing_default: cur.opt_missing()?,
-        });
+            domain_elem: None,
+        };
+        raw_numeric_default(&mut attr);
+        attributes.push(attr);
     }
     let n = if version < ANCESTRY_VERSION {
         0
@@ -1652,6 +1811,24 @@ fn decode_descriptor(cur: &mut Cur<'_>, version: u16) -> Result<RelDescriptor> {
             return Err(cur.corrupt("ancestor carries ancestors of its own"));
         }
         ancestors.push(Arc::new(ancestor));
+    }
+    let n = if version < DOMAIN_ELEM_VERSION {
+        0
+    } else {
+        cur.u32()?
+    };
+    for _ in 0..n {
+        let i = cur.u32()? as usize;
+        let elem = DomainElem {
+            oid: cur.u32()?,
+            base_oid: cur.u32()?,
+            base_typmod: cur.i32()?,
+            base_name: cur.string()?,
+        };
+        let Some(attr) = attributes.get_mut(i) else {
+            return Err(cur.corrupt(format!("domain element for attribute {i}")));
+        };
+        attr.domain_elem = Some(elem);
     }
     Ok(RelDescriptor {
         rfn,
@@ -1758,9 +1935,10 @@ mod tests {
                 type_name: "int8".into(),
                 type_byval: true,
                 type_len: 8,
-                type_align: 'd',
-                type_storage: 'p',
+                type_align: b'd',
+                type_storage: b'p',
                 missing_default: None,
+                domain_elem: None,
             },
             // Dropped slot: physical layout retained, type link severed
             RelAttr {
@@ -1773,9 +1951,10 @@ mod tests {
                 type_name: String::new(),
                 type_byval: false,
                 type_len: -1,
-                type_align: 'i',
-                type_storage: 'x',
+                type_align: b'i',
+                type_storage: b'x',
                 missing_default: None,
+                domain_elem: None,
             },
         ];
         if extra_col {
@@ -1789,9 +1968,10 @@ mod tests {
                 type_name: "int4".into(),
                 type_byval: true,
                 type_len: 4,
-                type_align: 'i',
-                type_storage: 'p',
+                type_align: b'i',
+                type_storage: b'p',
                 missing_default: Some("42".into()),
+                domain_elem: None,
             });
         }
         Arc::new(RelDescriptor {
@@ -1800,8 +1980,8 @@ mod tests {
             toast_oid: 0,
             namespace_oid: 2200,
             rel_name: RelName::new("public", &format!("t{oid}")),
-            kind: 'r',
-            persistence: 'p',
+            kind: b'r',
+            persistence: b'p',
             ancestors: Vec::new(),
             replident: if extra_col {
                 ReplIdent::UsingIndex {
@@ -1858,6 +2038,20 @@ mod tests {
         DescriptorLog::open(dir, ident()).await.unwrap()
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn open_surfaces_an_unreadable_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(TAIL_FILE)).unwrap();
+        let err = DescriptorLog::open(tmp.path(), ident())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, DescLogError::Io(io) if io.kind() == std::io::ErrorKind::IsADirectory),
+            "{err}"
+        );
+    }
+
     #[test]
     fn partition_ancestors_round_trip_and_nest_one_deep() {
         let root = desc(90, 0, false);
@@ -1881,6 +2075,28 @@ mod tests {
         );
         let err = decode_descriptor_bytes(&out).unwrap_err();
         assert!(err.contains("ancestors of its own"), "{err}");
+    }
+
+    #[test]
+    fn domain_elements_round_trip() {
+        let mut d = (*desc(92, 6092, true)).clone();
+        d.attributes[2].domain_elem = Some(DomainElem {
+            oid: 16386,
+            base_oid: 23,
+            base_typmod: -1,
+            base_name: "int4".into(),
+        });
+        let mut out = Vec::new();
+        encode_descriptor_bytes(&mut out, &d);
+        let (decoded, used) = decode_descriptor_bytes(&out).unwrap();
+        assert_eq!(used, out.len());
+        assert_eq!(decoded, d);
+
+        // Index, oid, base oid, typmod, name length, "int4"
+        let at = out.len() - 24;
+        out[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+        let err = decode_descriptor_bytes(&out).unwrap_err();
+        assert!(err.contains("domain element for attribute 9"), "{err}");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1956,6 +2172,8 @@ mod tests {
             log.descriptor_by_oid_at(42, 300),
             LookupResult::Present(_)
         ));
+        // Truncate apply reaches past the retirement
+        assert_eq!(log.present_before(rfn(7000), 300).unwrap().oid, 42);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1984,6 +2202,23 @@ mod tests {
             rel_node: 8000,
         };
         assert_eq!(log.descriptor_at(foreign, 150), LookupResult::ForeignDb);
+        assert_eq!(
+            log.descriptor_at_spanned(foreign, 150),
+            Err(LookupMiss::NotCovered)
+        );
+        let stats = log.stats_handle();
+        assert_eq!(
+            stats
+                .lookups_foreign_db
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            stats
+                .lookups_not_covered
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
         // Shared-catalog db_node 0 is local, not foreign
         let shared = RelFileNode {
             spc_node: 1664,
@@ -2012,7 +2247,7 @@ mod tests {
         assert_eq!(stats.lookups_foreign_db.load(Relaxed), 0);
         assert_eq!(
             log.descriptor_by_oid_in_db_at_spanned(6, 101, 200),
-            Err(LookupResult::ForeignDb)
+            Err(LookupMiss::NotCovered)
         );
         assert_eq!(stats.lookups_foreign_db.load(Relaxed), 1);
         assert_eq!(
@@ -2023,7 +2258,7 @@ mod tests {
         // Shared-catalog dbid 0 names no per-database relation either
         assert_eq!(
             log.descriptor_by_oid_in_db_at_spanned(0, 101, 200),
-            Err(LookupResult::ForeignDb)
+            Err(LookupMiss::NotCovered)
         );
         assert_eq!(stats.lookups_foreign_db.load(Relaxed), 2);
     }
@@ -2176,10 +2411,10 @@ mod tests {
             ),
             "without a chain the number alone must refuse: {err:?}",
         );
-        DescriptorLog::open_on_branch(tmp.path(), crossed.clone(), &[ident().timeline])
+        DescriptorLog::open_on_branch(tmp.path(), crossed.clone(), &[ident().timeline], None)
             .await
             .expect("chain places the log's own branch below the resume branch");
-        let err = DescriptorLog::open_on_branch(tmp.path(), crossed, &[99])
+        let err = DescriptorLog::open_on_branch(tmp.path(), crossed, &[99], None)
             .await
             .unwrap_err();
         assert!(
@@ -2786,7 +3021,7 @@ mod tests {
         assert!(!log.is_empty());
     }
 
-    /// v3 frame: descriptors end before ancestor count
+    /// v3 frame: descriptors end before ancestor and domain element counts
     fn v3_frame(b: &BatchRecord) -> Vec<u8> {
         let mut body = encode_batch(b);
         for entry in b.entries.iter().rev() {
@@ -2794,7 +3029,7 @@ mod tests {
                 let mut enc = Vec::new();
                 encode_descriptor(&mut enc, d);
                 let at = body.windows(enc.len()).rposition(|w| w == enc).unwrap();
-                body.drain(at + enc.len() - 4..at + enc.len());
+                body.drain(at + enc.len() - 8..at + enc.len());
             }
         }
         body
@@ -2822,14 +3057,14 @@ mod tests {
         );
         std::fs::write(tmp.path().join(TAIL_FILE), &tail).unwrap();
         assert!(
-            DescriptorLog::predates_partitions(tmp.path())
+            DescriptorLog::predates(tmp.path(), ANCESTRY_VERSION)
                 .await
                 .unwrap()
         );
 
         let log = open(tmp.path()).await;
         assert!(
-            !DescriptorLog::predates_partitions(tmp.path())
+            !DescriptorLog::predates(tmp.path(), ANCESTRY_VERSION)
                 .await
                 .unwrap()
         );
@@ -2848,6 +3083,93 @@ mod tests {
             );
         }
         assert_eq!(log.descriptor_at(d0.rfn, 196), LookupResult::Dropped);
+    }
+
+    /// v4 frame: descriptors and their ancestors end before domain element
+    /// counts
+    fn v4_frame(b: &BatchRecord) -> Vec<u8> {
+        let mut body = encode_batch(b);
+        for entry in b.entries.iter().rev() {
+            if let LogValue::Present(d) = &entry.value {
+                for d in std::iter::once(d).chain(&d.ancestors) {
+                    let mut enc = Vec::new();
+                    encode_descriptor(&mut enc, d);
+                    let at = body.windows(enc.len()).rposition(|w| w == enc).unwrap();
+                    body.drain(at + enc.len() - 4..at + enc.len());
+                }
+            }
+        }
+        body
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn v4_log_resolves_domains_at_open() {
+        let with_ancestor = |d: RelDescriptor, a: RelDescriptor| {
+            Arc::new(RelDescriptor {
+                ancestors: vec![Arc::new(a)],
+                ..d
+            })
+        };
+        let counter = |d: Arc<RelDescriptor>| {
+            let mut d = (*d).clone();
+            d.attributes[2].type_oid = 16386;
+            d.attributes[2].type_name = "counter".into();
+            d
+        };
+        let logged = with_ancestor(counter(desc(98, 9980, true)), counter(desc(99, 9990, true)));
+        let want = with_ancestor(
+            (*desc(98, 9980, true)).clone(),
+            (*desc(99, 9990, true)).clone(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tail = encode_header(&ident());
+        tail[2] = 4;
+        push_frame(
+            &mut tail,
+            &v4_frame(&batch(
+                100,
+                vec![
+                    present(90, &logged),
+                    tombstone(90, 97, 9970, LogValue::Dropped),
+                ],
+            )),
+        );
+        std::fs::write(tmp.path().join(TAIL_FILE), &tail).unwrap();
+        assert!(
+            DescriptorLog::predates(tmp.path(), DOMAIN_ELEM_VERSION)
+                .await
+                .unwrap()
+        );
+
+        let types = [(20, "int8", 0), (23, "int4", 0), (16386, "counter", 23)]
+            .into_iter()
+            .map(|(oid, typname, typbasetype)| {
+                let row = TypeRow {
+                    oid,
+                    typname: typname.into(),
+                    typbasetype,
+                    typtypmod: -1,
+                    typelem: 0,
+                };
+                (oid, row)
+            })
+            .collect();
+        let log = DescriptorLog::open_on_branch(tmp.path(), ident(), &[], Some(&types))
+            .await
+            .unwrap();
+        assert_eq!(
+            log.descriptor_at(want.rfn, 95),
+            LookupResult::Present(want.clone())
+        );
+        drop(log);
+        assert!(
+            !DescriptorLog::predates(tmp.path(), DOMAIN_ELEM_VERSION)
+                .await
+                .unwrap()
+        );
+        let log = open(tmp.path()).await;
+        assert_eq!(log.descriptor_at(want.rfn, 95), LookupResult::Present(want));
+        assert_eq!(log.descriptor_at(rfn(9970), 95), LookupResult::Dropped);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2892,5 +3214,179 @@ mod tests {
         divergent.commit_lsn = 181;
         let err = log.append_batch(divergent).await.unwrap_err();
         assert!(matches!(err, DescLogError::Corrupt { .. }));
+    }
+
+    fn load(bytes: &[u8], repairable: bool) -> Result<(u64, u16)> {
+        load_frames(
+            bytes,
+            TAIL_FILE,
+            &ident(),
+            &[],
+            &mut Index::default(),
+            repairable,
+            None,
+        )
+    }
+
+    fn corrupt_detail(r: Result<impl std::fmt::Debug>) -> String {
+        let msg = r.unwrap_err().to_string();
+        let (head, detail) = msg.split_once(": ").unwrap();
+        assert!(head.starts_with("descriptor log corrupt at "), "{msg}");
+        detail.to_owned()
+    }
+
+    #[test]
+    fn foreign_headers_name_the_mismatched_field() {
+        let cases = [
+            (
+                "pg_major",
+                DescLogIdentity {
+                    pg_major: 16,
+                    ..ident()
+                },
+            ),
+            (
+                "system_id",
+                DescLogIdentity {
+                    system_id: "1".into(),
+                    ..ident()
+                },
+            ),
+            (
+                "wal_seg_size",
+                DescLogIdentity {
+                    wal_seg_size: 1 << 30,
+                    ..ident()
+                },
+            ),
+        ];
+        for (want, id) in cases {
+            let err = load(&encode_header(&id), false).unwrap_err().to_string();
+            let prefix = format!("foreign descriptor log: {want} mismatch");
+            assert!(err.starts_with(&prefix), "{err}");
+        }
+        let mut bytes = encode_header(&ident());
+        bytes[0] = b'X';
+        assert!(corrupt_detail(load(&bytes, true)).starts_with("bad magic"));
+    }
+
+    #[test]
+    fn torn_frames_repair_only_in_tail() {
+        let header = encode_header(&ident());
+        let mut torn = header.clone();
+        torn.extend_from_slice(&[1, 0, 0]);
+        assert_eq!(load(&torn, true).unwrap(), (header.len() as u64, VERSION));
+        assert_eq!(corrupt_detail(load(&torn, false)), "torn frame header");
+
+        let mut bad_crc = header.clone();
+        push_frame(&mut bad_crc, &encode_meta(1, 2));
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xff;
+        assert_eq!(load(&bad_crc, true).unwrap().0, header.len() as u64);
+
+        let mut unknown = header;
+        push_frame(&mut unknown, &[9]);
+        assert_eq!(corrupt_detail(load(&unknown, true)), "unknown frame tag 9");
+    }
+
+    fn decode_body(body: &[u8]) -> Result<BatchRecord> {
+        assert_eq!(body[0], TAG_BATCH);
+        decode_batch(&mut Cur::new(&body[1..], TAIL_FILE, 1), VERSION)
+    }
+
+    #[test]
+    fn batch_decode_rejects_unknown_tags() {
+        let retired = encode_batch(&batch(1, vec![tombstone(1, 7, 7, LogValue::Retired)]));
+        let mut scoped = batch(2, Vec::new());
+        scoped.ambiguities = vec![amb(AmbiguityScope::Database(5), 1, 2)];
+        let scoped = encode_batch(&scoped);
+        let mut observed = batch(3, Vec::new());
+        observed.observations = vec![RelationObservation {
+            oid: None,
+            rfn: None,
+            first_touch_lsn: 1,
+            smgr_create_lsn: None,
+            kind: ObservationKind::FullScan,
+        }];
+        let observed_body = encode_batch(&observed);
+        assert_eq!(decode_body(&observed_body).unwrap(), observed);
+        let observed = observed_body;
+        let present = encode_batch(&batch(4, vec![present(1, &desc(16400, 16400, false))]));
+        // Wire order: rfn, oids, names, kind, persistence, replident
+        let replident = 46 + 24 + (4 + 6) + (4 + 6) + 2;
+        assert_eq!(present[replident], 0);
+        let cases = [
+            (&retired, retired.len() - 9, 2, "unknown entry kind 9"),
+            (&scoped, scoped.len() - 26, 2, "unknown ambiguity scope 9"),
+            (&scoped, scoped.len() - 5, 1, "unknown ambiguity reason 9"),
+            (
+                &observed,
+                observed.len() - 1,
+                2,
+                "unknown observation kind 9",
+            ),
+            (&present, replident, 0, "unknown replident tag 9"),
+        ];
+        for (body, at, was, want) in cases {
+            assert_eq!(body[at], was, "{want}");
+            let mut bad = body.clone();
+            bad[at] = 9;
+            assert_eq!(corrupt_detail(decode_body(&bad)), want);
+        }
+        assert_eq!(
+            corrupt_detail(decode_body(&retired[..retired.len() - 1])),
+            "short read: need 4, have 3"
+        );
+        let mut bad = present.clone();
+        let name = bad.windows(4).position(|w| w == b"int8").unwrap();
+        bad[name] = 0xff;
+        assert!(corrupt_detail(decode_body(&bad)).starts_with("utf8: "));
+    }
+
+    #[test]
+    fn raw_missing_default_round_trips() {
+        let mut d = (*desc(16401, 16401, true)).clone();
+        let raw = vec![0xab, 0xcd, 0xef, 0x12];
+        d.attributes[2].missing_default = Some(MissingDefault::Raw(raw.clone()));
+        let rec = batch(5, vec![present(1, &Arc::new(d))]);
+        let body = encode_batch(&rec);
+        assert_eq!(decode_body(&body).unwrap(), rec);
+        let at = body.windows(4).position(|w| w == raw).unwrap() - 5;
+        assert_eq!(body[at], 2);
+        let mut bad = body.clone();
+        bad[at] = 7;
+        assert_eq!(corrupt_detail(decode_body(&bad)), "missing_default tag 7");
+    }
+
+    #[test]
+    fn numeric_text_default_decodes_as_live_capture() {
+        let mut d = (*desc(16401, 16401, true)).clone();
+        let base = d.attributes[2].clone();
+        let numeric = |text: &str| RelAttr {
+            type_oid: crate::schema::NUMERICOID,
+            missing_default: Some(text.into()),
+            ..base.clone()
+        };
+        d.attributes = vec![numeric("12.50"), numeric("pi"), base];
+        d.attributes[2].missing_default = Some("12.50".into());
+        let rec = batch(5, vec![present(1, &Arc::new(d))]);
+        let got = decode_body(&encode_batch(&rec)).unwrap();
+        let desc = got.entries[0].value.present().unwrap();
+        // anyarray_send(attmissingval) for numeric default 12.50
+        let hex = "0000000100000000000006a400000001000000010000000c0002000000000002000c1388";
+        let send: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let live = crate::backfill::tuple::missing_from_send(crate::schema::NUMERICOID, &send);
+        let defaults: Vec<_> = desc.attributes.iter().map(|a| &a.missing_default).collect();
+        assert_eq!(
+            defaults,
+            [
+                &live.map(MissingDefault::Raw),
+                &Some("pi".into()),
+                &Some("12.50".into())
+            ]
+        );
     }
 }

@@ -4,18 +4,16 @@
 //! ## Why
 //!
 //! Pump awaits `on_wire_chunk` (shadow-wire bytes) then `on_record`
-//! (decoder/xact buffer/emitter) per record. Decoder's
-//! `ShadowCatalog::wait_for_replay` targets bytes the wire already
-//! pushed but clears only once shadow *applies* them: send queue →
-//! walreceiver flush → startup replay → poll. Under DDL-mixed workload
-//! the gate exceeds one record latency; awaited inline it parks the
-//! pump for that whole round-trip and couples wire pacing to decode,
-//! turning any delivery path that needs fresh pump bytes into a
-//! deadlock.
+//! (decoder/xact buffer/emitter) per record. Awaited inline, decode,
+//! xact spill and drain backpressure would pace wire delivery, and so
+//! shadow replay.
 //!
 //! Break the lockstep: `on_record` owns the record `'static`, pushes
 //! onto an mpsc channel, returns. Worker drains through the inner sink
 //! at its own pace while pump keeps streaming bytes so shadow applies.
+//! Catalog-boundary waits stay on the pump:
+//! [`BoundaryHoldSink`](crate::source::boundary_hold::BoundaryHoldSink)
+//! flushes this queue, then parks the pump to withhold successor bytes.
 //!
 //! Worker errors surface back to the pump on the next `on_record` via
 //! a shared error slot, so the daemon exits with the root cause rather
@@ -32,7 +30,6 @@ use tokio::task::JoinHandle;
 
 use tracing::Instrument;
 
-use crate::decode::heap_decoder::Predecoded;
 use crate::ops::trace::TxnSpanRegistry;
 use crate::record::{Done, Record, RecordSink, SinkError};
 
@@ -44,7 +41,7 @@ pub const DEFAULT_QUEUEING_BATCH_SIZE: usize = 512;
 /// at `max_records / batch_size`, so past it the pump's `send` blocks — real
 /// backpressure to the source instead of unbounded RAM growth. Deadlock-safe:
 /// shadow is fed by an independent walsender task (+keepalive), so a parked
-/// pump can't starve `wait_for_replay`.
+/// pump can't starve shadow replay.
 pub const DEFAULT_QUEUEING_RECORD_SINK_CAPACITY: usize = 131_072;
 
 /// Worker `on_idle` cadence. Lets CH emitter's hold-INSERT-open
@@ -58,14 +55,65 @@ pub const DEFAULT_QUEUEING_IDLE_INTERVAL: Duration = Duration::from_millis(50);
 /// unstealable LIFO slot
 const YIELD_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Pure per-record decode run ahead of the worker; see
-/// [`QueueingRecordSink::with_predecode`]
-pub type Predecode = Arc<dyn Fn(&Record<'_>) -> Option<Predecoded> + Send + Sync>;
+/// Per-record scan run ahead of the worker; see
+/// [`QueueingRecordSink::with_prescan`]
+pub type Prescan = Arc<dyn Fn(&Record<'_>) + Send + Sync>;
 
-/// Batch records, or the blocking-pool job decoding them ahead
+/// Batch records, or the blocking-pool job scanning them ahead
 enum Records {
     Ready(Vec<Record<'static>>),
-    Decoding(JoinHandle<(Vec<Record<'static>>, Vec<Option<Predecoded>>)>),
+    Scanning(JoinHandle<Vec<Record<'static>>>),
+}
+
+/// Worker wall time by phase. Phases are disjoint, so they sum to the worker's
+/// wall time. Written once per phase change by the worker, read at status-tick
+/// cadence by the daemon.
+#[derive(Debug, Default)]
+pub struct WorkerClock {
+    /// Inside `on_records`/`on_idle_advance`/`on_idle`; includes TOAST fetches
+    pub busy_nanos: AtomicU64,
+    /// Parked in the channel wait
+    pub idle_nanos: AtomicU64,
+    /// Awaiting the blocking-pool predecode job of a dequeued batch
+    pub predecode_wait_nanos: AtomicU64,
+    pub blocked_out_nanos: AtomicU64,
+    blocked_source: std::sync::OnceLock<Arc<AtomicU64>>,
+}
+
+impl WorkerClock {
+    fn add(counter: &AtomicU64, since: Instant) {
+        counter.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub fn watch_blocked(&self, source: Arc<AtomicU64>) {
+        let _ = self.blocked_source.set(source);
+    }
+
+    fn blocked_now(&self) -> u64 {
+        self.blocked_source
+            .get()
+            .map_or(0, |b| b.load(Ordering::Relaxed))
+    }
+
+    fn add_busy(&self, since: Instant, blocked_before: u64) {
+        let blocked = self.blocked_now().saturating_sub(blocked_before);
+        let elapsed = since.elapsed().as_nanos() as u64;
+        self.busy_nanos
+            .fetch_add(elapsed.saturating_sub(blocked), Ordering::Relaxed);
+        self.blocked_out_nanos
+            .fetch_add(blocked.min(elapsed), Ordering::Relaxed);
+    }
+
+    /// Seconds `[busy, idle, predecode_wait, blocked_out]`
+    pub fn seconds(&self) -> [f64; 4] {
+        [
+            &self.busy_nanos,
+            &self.idle_nanos,
+            &self.predecode_wait_nanos,
+            &self.blocked_out_nanos,
+        ]
+        .map(|n| n.load(Ordering::Relaxed) as f64 / 1e9)
+    }
 }
 
 /// One channel message: wanted records plus the position of those the inner
@@ -90,7 +138,7 @@ pub struct QueueingRecordSink {
     skipped_lsn: u64,
     /// Inner sink's [`RecordSink::wants`], evaluated before the owned clone
     wants: fn(&Record<'_>) -> bool,
-    predecode: Option<Predecode>,
+    prescan: Option<Prescan>,
     batch_size: usize,
     err: Arc<StdMutex<Option<SinkError>>>,
     in_flight: Arc<AtomicU64>,
@@ -98,6 +146,7 @@ pub struct QueueingRecordSink {
     /// queue from a stalled one.
     processed: Arc<AtomicU64>,
     send_wait_nanos: u64,
+    clock: Arc<WorkerClock>,
     worker: Option<JoinHandle<()>>,
     /// Per-txn span map; `Some` only with OTLP on. `flush_buf` stamps each
     /// shipped record's ship instant (`note_shipped`).
@@ -150,6 +199,8 @@ impl QueueingRecordSink {
         let err_w = err.clone();
         let in_flight_w = in_flight.clone();
         let processed_w = processed.clone();
+        let clock = Arc::new(WorkerClock::default());
+        let clock_w = clock.clone();
         let reg_w = span_registry.clone();
         let idle_interval = idle_interval.max(Duration::from_millis(1));
         // Unconstrained: the worker's per-record mutex awaits exhaust the coop
@@ -170,7 +221,10 @@ impl QueueingRecordSink {
                 };
             let mut last_yield = Instant::now();
             'outer: loop {
-                match tokio::time::timeout(idle_interval, rx.recv()).await {
+                let waiting = Instant::now();
+                let received = tokio::time::timeout(idle_interval, rx.recv()).await;
+                WorkerClock::add(&clock_w.idle_nanos, waiting);
+                match received {
                     Ok(Some(Batch {
                         shipped: enqueued,
                         records,
@@ -178,17 +232,23 @@ impl QueueingRecordSink {
                         skipped,
                         skipped_lsn,
                     })) => {
-                        let (batch, mut pre) = match records {
-                            Records::Ready(batch) => (batch, Vec::new()),
-                            Records::Decoding(job) => match job.await {
-                                Ok(decoded) => decoded,
+                        let scanning = Instant::now();
+                        let batch = match records {
+                            Records::Ready(batch) => batch,
+                            Records::Scanning(job) => match job.await {
+                                Ok(batch) => {
+                                    WorkerClock::add(&clock_w.predecode_wait_nanos, scanning);
+                                    batch
+                                }
                                 Err(e) => {
-                                    let e = SinkError::Other(format!("predecode job: {e}"));
+                                    let e = SinkError::Other(format!("prescan job: {e}"));
                                     park_err_and_drain(e, n + skipped, &mut rx).await;
                                     break 'outer;
                                 }
                             },
                         };
+                        let busy = Instant::now();
+                        let blocked_before = clock_w.blocked_now();
                         // Batch spans only when some record is sampled.
                         let batch_sampled = reg_w.as_ref().is_some_and(|reg| {
                             batch
@@ -212,7 +272,7 @@ impl QueueingRecordSink {
                                         reg.note_popped(record.parsed.header.xact_id);
                                     }
                                 }
-                                inner.on_records(&batch, &mut pre).await?;
+                                inner.on_records(&batch).await?;
                                 // Advance idle ack past trailing non-commit WAL
                                 // (`max_lsn` = dispatched high-water).
                                 inner.on_idle_advance(max_lsn).await
@@ -226,6 +286,7 @@ impl QueueingRecordSink {
                             park_err_and_drain(e, n + skipped, &mut rx).await;
                             break 'outer;
                         }
+                        clock_w.add_busy(busy, blocked_before);
                         processed_w.fetch_add(n + skipped, Ordering::Relaxed);
                         in_flight_w.fetch_sub(n + skipped, Ordering::Relaxed);
                         if last_yield.elapsed() >= YIELD_INTERVAL {
@@ -247,10 +308,13 @@ impl QueueingRecordSink {
                     Err(_) => {
                         // Idle wakeup: drive time-based inner work
                         // (CH emitter flush deadline).
+                        let busy = Instant::now();
+                        let blocked_before = clock_w.blocked_now();
                         if let Err(e) = inner.on_idle().await {
                             park_err_and_drain(e, 0, &mut rx).await;
                             break 'outer;
                         }
+                        clock_w.add_busy(busy, blocked_before);
                     }
                 }
             }
@@ -261,12 +325,13 @@ impl QueueingRecordSink {
             skipped: 0,
             skipped_lsn: 0,
             wants: S::wants,
-            predecode: None,
+            prescan: None,
             batch_size,
             err,
             in_flight,
             processed,
             send_wait_nanos: 0,
+            clock,
             worker: Some(worker),
             span_registry,
         }
@@ -275,8 +340,8 @@ impl QueueingRecordSink {
     /// Decode each shipped batch on the blocking pool before the worker takes
     /// it, overlapping the worker's serial pass over earlier batches. The
     /// worker hands the results to [`RecordSink::on_records`]
-    pub fn with_predecode(mut self, predecode: Predecode) -> Self {
-        self.predecode = Some(predecode);
+    pub fn with_prescan(mut self, prescan: Prescan) -> Self {
+        self.prescan = Some(prescan);
         self
     }
 
@@ -293,6 +358,11 @@ impl QueueingRecordSink {
 
     pub fn send_wait_seconds(&self) -> f64 {
         self.send_wait_nanos as f64 / 1e9
+    }
+
+    /// Worker wall-time accounting; see [`WorkerClock`].
+    pub fn worker_clock(&self) -> &WorkerClock {
+        &self.clock
     }
 
     /// False once the worker task ended: fatal-error drain closes the
@@ -335,19 +405,19 @@ impl QueueingRecordSink {
         let tx = self
             .tx
             .as_ref()
-            .ok_or_else(|| SinkError::Other("queueing record sink already closed".into()))?;
-        let records = match &self.predecode {
-            Some(predecode) if !batch.is_empty() => {
-                let predecode = predecode.clone();
-                Records::Decoding(tokio::task::spawn_blocking(move || {
-                    let pre = batch.iter().map(|r| predecode(r)).collect();
-                    (batch, pre)
+            .expect("close drops the sender only after its final flush");
+        let records = match &self.prescan {
+            Some(prescan) if !batch.is_empty() => {
+                let prescan = prescan.clone();
+                Records::Scanning(tokio::task::spawn_blocking(move || {
+                    batch.iter().for_each(|r| prescan(r));
+                    batch
                 }))
             }
             _ => Records::Ready(batch),
         };
         // Blocking the pump here is deadlock-safe: shadow is fed by an independent
-        // walsender task (+keepalive), so a parked pump can't starve wait_for_replay.
+        // walsender task (+keepalive), so a parked pump can't starve shadow replay.
         let started = Instant::now();
         let sent = tx
             .send(Batch {
@@ -378,7 +448,7 @@ impl QueueingRecordSink {
         let worker = self.worker.take().expect("only close and drop take worker");
         worker
             .await
-            .map_err(|e| SinkError::Other(format!("queueing sink worker: {e}")))?;
+            .map_err(SinkError::ctx("queueing sink worker"))?;
         self.take_pending_error().map_or(Ok(()), Err)
     }
 
@@ -554,6 +624,79 @@ mod tests {
         q.close().await.expect("close");
         let lsns: Vec<u64> = collected.lock().unwrap().iter().map(|&(l, _)| l).collect();
         assert_eq!(lsns, (1..=8).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn worker_clock_accounts_busy_and_idle() {
+        struct Slow;
+        impl RecordSink for Slow {
+            fn on_record<'a>(
+                &'a mut self,
+                _r: &'a Record<'a>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(())
+                })
+            }
+        }
+        let mut q = QueueingRecordSink::spawn(Slow, 1, 4, None);
+        // Worker idles before the first batch arrives
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        q.on_record(&synth(1)).await.expect("send");
+        let clock = q.clock.clone();
+        q.close().await.expect("close");
+        let [busy, idle, predecode, _] = clock.seconds();
+        assert!(busy >= 0.02, "busy {busy}");
+        assert!(idle >= 0.02, "idle {idle}");
+        assert_eq!(predecode, 0.0);
+    }
+
+    #[tokio::test]
+    async fn worker_clock_moves_downstream_wait_out_of_busy() {
+        struct Blocks(Arc<AtomicU64>);
+        impl RecordSink for Blocks {
+            fn on_record<'a>(
+                &'a mut self,
+                _r: &'a Record<'a>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    self.0.fetch_add(15_000_000, Ordering::Relaxed);
+                    Ok(())
+                })
+            }
+        }
+        let blocked = Arc::new(AtomicU64::new(0));
+        let mut q = QueueingRecordSink::spawn(Blocks(blocked.clone()), 1, 4, None);
+        q.worker_clock().watch_blocked(blocked);
+        q.on_record(&synth(1)).await.expect("send");
+        let clock = q.clock.clone();
+        q.close().await.expect("close");
+        let [busy, _, _, blocked_out] = clock.seconds();
+        assert_eq!(blocked_out, 0.015);
+        assert!(busy > 0.0, "busy {busy}");
+    }
+
+    #[tokio::test]
+    async fn worker_clock_accounts_blocked_in() {
+        struct Fast;
+        impl RecordSink for Fast {
+            fn on_record<'a>(
+                &'a mut self,
+                _r: &'a Record<'a>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
+                Box::pin(Done)
+            }
+        }
+        let mut q = QueueingRecordSink::spawn(Fast, 1, 4, None).with_prescan(Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+        }));
+        q.on_record(&synth(1)).await.expect("send");
+        let clock = q.clock.clone();
+        q.close().await.expect("close");
+        let [_, _, blocked_in, _] = clock.seconds();
+        assert!(blocked_in > 0.0, "blocked_in {blocked_in}");
     }
 
     #[tokio::test]
@@ -758,21 +901,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn predecode_panic_surfaces() {
+    async fn prescan_panic_surfaces() {
         let mut q = QueueingRecordSink::spawn(Hooks(|_| Ok(())), 1, 4, None)
-            .with_predecode(Arc::new(|_| panic!("predecode bug")));
+            .with_prescan(Arc::new(|_| panic!("prescan bug")));
         let in_flight = q.in_flight.clone();
         q.on_record(&synth(1)).await.expect("send");
         wait_worker_dead(&q).await;
         assert_eq!(in_flight.load(Ordering::Relaxed), 0);
-        let err = q.close().await.expect_err("predecode error");
-        assert!(matches!(err, SinkError::Other(s) if s.contains("predecode job")));
+        let err = q.close().await.expect_err("prescan error");
+        assert!(matches!(err, SinkError::Other(s) if s.contains("prescan job")));
     }
 
     #[tokio::test]
-    async fn predecode_results_reach_inner_by_index() {
-        struct PreLens(Arc<StdMutex<Vec<(usize, usize)>>>);
-        impl RecordSink for PreLens {
+    async fn prescan_runs_before_inner_batches() {
+        struct Lens(Arc<StdMutex<Vec<(usize, u64)>>>, Arc<AtomicU64>);
+        impl RecordSink for Lens {
             fn on_record<'a>(
                 &'a mut self,
                 _r: &'a Record<'a>,
@@ -783,9 +926,9 @@ mod tests {
             fn on_records<'a>(
                 &'a mut self,
                 batch: &'a [Record<'a>],
-                pre: &'a mut [Option<Predecoded>],
             ) -> Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
-                self.0.lock().unwrap().push((batch.len(), pre.len()));
+                let scanned = self.1.load(Ordering::Relaxed);
+                self.0.lock().unwrap().push((batch.len(), scanned));
                 Box::pin(async move {
                     for record in batch {
                         self.on_record(record).await?;
@@ -797,17 +940,18 @@ mod tests {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let calls = Arc::new(AtomicU64::new(0));
         let calls_p = calls.clone();
-        let mut q = QueueingRecordSink::spawn(PreLens(seen.clone()), 2, 8, None).with_predecode(
-            Arc::new(move |_| {
+        let mut q = QueueingRecordSink::spawn(Lens(seen.clone(), calls.clone()), 2, 8, None)
+            .with_prescan(Arc::new(move |_| {
                 calls_p.fetch_add(1, Ordering::Relaxed);
-                None
-            }),
-        );
+            }));
         for lsn in [1, 2, 3] {
             q.on_record(&synth(lsn)).await.expect("send");
         }
         q.close().await.expect("close");
-        assert_eq!(*seen.lock().unwrap(), [(2, 2), (1, 1)]);
+        // Later batches may scan ahead of earlier ones dispatching
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [2, 1]);
+        assert!(seen[0].1 >= 2 && seen[1].1 == 3);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 

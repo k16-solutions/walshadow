@@ -121,7 +121,9 @@ configuration. The daemon needs `s3:PutObject` and `s3:GetObject` on its dedicat
 prefix. It writes checksum-named objects with conditional create and verifies
 an existing object's bytes before reusing it. Protect and back up the local
 state directory: outbox batches, pending rows, generation journals, and TOAST
-history must survive restarts. `snowflake.state.max_bytes` bounds logical
+history must survive restarts. Since TOAST history lives there, the `[toast]`
+local store (`mode = "local"` or `new_mode = "local"`) is refused for
+Snowflake. `snowflake.state.max_bytes` bounds logical
 outbox, pending-row, and TOAST bytes; RocksDB files, indexes, compaction space,
 and temporary Parquet files need additional free disk space. It is not a disk
 quota. Stage files are immutable and currently have no automatic deletion;
@@ -213,6 +215,15 @@ rejected row or unsupported schema transition. Keep the S3 prefix and local
 state together across restarts. A new daemon must use the same source identity,
 configuration fingerprint, and state directory; do not delete a staged object
 while its batch may still be retried.
+
+Snowflake plans each committed transaction in memory before it ships. Its WAL
+records and resolved TOAST values must fit the memory budget's admission share:
+`[memory] resident_payload_max` less its value reserve, or `[ch] plan_disk_max`
+if that is smaller. The default budget is half the host's or cgroup's memory.
+ClickHouse spills larger plans to disk as ClickHouse column chunks, which
+Snowflake can't read, so a larger transaction stops the daemon with an error
+naming `resident_payload_max`. Raise it, with memory to match, if your source
+commits transactions that large.
 
 ## Verification and qualification
 

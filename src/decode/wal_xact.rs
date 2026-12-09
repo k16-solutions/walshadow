@@ -1,10 +1,11 @@
 //! Transaction WAL record parsing
 
 use crate::cursor::Cursor;
-use crate::filter::catalog_tracker::PG_NAMESPACE_OID;
+use crate::pg::PG_NAMESPACE_OID;
 
 pub(crate) const XLOG_XACT_OPMASK: u8 = 0x70;
 pub(crate) const XLOG_XACT_COMMIT: u8 = 0x00;
+pub(crate) const XLOG_XACT_PREPARE: u8 = 0x10;
 pub(crate) const XLOG_XACT_ABORT: u8 = 0x20;
 pub(crate) const XLOG_XACT_COMMIT_PREPARED: u8 = 0x30;
 pub(crate) const XLOG_XACT_ABORT_PREPARED: u8 = 0x40;
@@ -20,6 +21,7 @@ pub(crate) const XACT_XINFO_HAS_TWOPHASE: u32 = 1 << 4;
 const XACT_XINFO_HAS_ORIGIN: u32 = 1 << 5;
 pub(crate) const XACT_XINFO_HAS_GID: u32 = 1 << 7;
 const XACT_XINFO_HAS_DROPPED_STATS: u32 = 1 << 8;
+pub(crate) const XACT_COMPLETION_FORCE_SYNC_COMMIT: u32 = 1 << 31;
 
 /// `SharedInvalRelcacheMsg`: relation whose relcache the committing xact
 /// invalidated. `rel_id == 0` = whole-relcache flush.
@@ -38,6 +40,27 @@ pub(crate) struct InvalSet {
     pub(crate) relcache: Vec<RelcacheInval>,
     /// db scope of pg_namespace syscache / whole-catalog invals
     pub(crate) namespace: NamespaceInval,
+    /// Hashes of pg_database rows changed
+    database_rows: Vec<u32>,
+}
+
+impl InvalSet {
+    pub(crate) fn changes_database(&self, db: u32) -> bool {
+        self.database_rows.contains(&murmurhash32(db))
+    }
+}
+
+/// `DATABASEOID` syscache id, 21 on PG 16-19
+const DATABASEOID_CATCACHE_ID: i8 = 21;
+
+/// Catcache hash of a single oid key, PG `src/include/common/hashfn.h`
+pub(crate) fn murmurhash32(data: u32) -> u32 {
+    let mut h = data;
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
 }
 
 /// One backend writes one db, so scope is at most one oid plus db 0
@@ -82,6 +105,9 @@ pub(crate) struct XactCommitPayload {
     /// `xl_xact_dbinfo.dbId`: database of the committing backend. `None`
     /// when the record carries no dbinfo, which proves nothing about scope
     pub(crate) db_id: Option<u32>,
+    /// `ForceSyncCommit`: only CREATE, DROP and ALTER DATABASE SET
+    /// TABLESPACE, CREATE and DROP TABLESPACE set it
+    pub(crate) force_sync: bool,
 }
 
 /// Commit payload is descriptor-capture input: a silent partial parse could
@@ -147,10 +173,9 @@ fn take_invals(
     let ns_ids = namespace_catcache_ids(page_magic);
     for _ in 0..count {
         // SharedInvalidationMessage: 16-byte union, id i8 at 0, dbId at 4;
-        // relcache relId / catalog catId at 8 (PG
+        // relcache relId / catalog catId / catcache key hash at 8 (PG
         // src/include/storage/sinval.h, layout identical on majors 16-18).
-        // Ids: >= 0 catcache (id = syscache id, payload is a hash — only
-        // "which catalog" is recoverable), -1 catalog, -2 relcache, -3
+        // Ids: >= 0 catcache (id = syscache id), -1 catalog, -2 relcache, -3
         // smgr, -4 relmap, -5 snapshot, -6 relsync (PG 18; skipping costs
         // nothing on older majors where it cannot occur)
         let msg: [u8; 16] = data
@@ -162,6 +187,7 @@ fn take_invals(
             -2 => out.relcache.push(RelcacheInval { db_id, rel_id: arg }),
             -1 if arg == PG_NAMESPACE_OID => out.namespace.mark(db_id),
             id if ns_ids.contains(&id) => out.namespace.mark(db_id),
+            DATABASEOID_CATCACHE_ID => out.database_rows.push(arg),
             -6..=-1 => {}
             id if id >= 0 => {}
             id => return Err(XactPayloadError::new(format!("unknown sinval id {id}"))),
@@ -201,6 +227,7 @@ pub(crate) fn parse_xact_payload(
     } else {
         0
     };
+    out.force_sync = xinfo & XACT_COMPLETION_FORCE_SYNC_COMMIT != 0;
     // `xl_xact_dbinfo { Oid dbId; Oid tsId }`: database of the committing
     // backend, the scope any catalog dirt this tree holds must match
     if xinfo & XACT_XINFO_HAS_DBINFO != 0 {
@@ -352,7 +379,7 @@ mod tests {
     #[test]
     fn truncated_dbinfo_poisons() {
         let full = commit_payload(Some(5), &[], &[], &[], 12);
-        for cut in [4, 8, 12, 15] {
+        for cut in [4, 8, 12, 15, 18] {
             let mut md = full.clone();
             md.truncate(cut);
             assert!(
@@ -379,5 +406,59 @@ mod tests {
             assert_eq!(p.invals.relcache.len(), 1, "magic {magic:#X}");
             assert_eq!(p.invals.relcache[0].rel_id, 16500);
         }
+    }
+
+    #[test]
+    fn truncated_tail_sections_poison() {
+        let one: &[u8] = &1i32.to_le_bytes();
+        let cases: [(u32, &[u8], &str); 5] = [
+            (XACT_XINFO_HAS_RELFILELOCATORS, one, "relfilelocators"),
+            (XACT_XINFO_HAS_DROPPED_STATS, one, "dropped stats"),
+            (XACT_XINFO_HAS_TWOPHASE, &[], "twophase xid"),
+            (
+                XACT_XINFO_HAS_TWOPHASE | XACT_XINFO_HAS_GID,
+                b"\x09\0\0\0gid",
+                "gid terminator",
+            ),
+            (XACT_XINFO_HAS_ORIGIN, &[0; 15], "origin"),
+        ];
+        for (xinfo, tail, what) in cases {
+            let mut md = 0i64.to_le_bytes().to_vec();
+            md.extend_from_slice(&xinfo.to_le_bytes());
+            md.extend_from_slice(tail);
+            let e = parse_xact_payload(XLOG_XACT_HAS_INFO, &md, PG17_MAGIC).unwrap_err();
+            assert!(
+                matches!(&e, XactPayloadError::Malformed(w) if w == what),
+                "{e}"
+            );
+        }
+        let mut md = 0i64.to_le_bytes().to_vec();
+        let xinfo = XACT_XINFO_HAS_TWOPHASE | XACT_XINFO_HAS_GID | XACT_XINFO_HAS_ORIGIN;
+        md.extend_from_slice(&xinfo.to_le_bytes());
+        md.extend_from_slice(b"\x09\0\0\0gid\0");
+        md.extend_from_slice(&[0; 16]);
+        let p = parse_xact_payload(XLOG_XACT_HAS_INFO, &md, PG17_MAGIC).unwrap();
+        assert_eq!(p.twophase_xid, Some(9));
+    }
+
+    #[test]
+    fn namespace_scope_widens_to_shared_plus_one_db() {
+        let marked = |dbs: &[u32]| {
+            let mut n = NamespaceInval::default();
+            for &db in dbs {
+                n.mark(db);
+            }
+            n
+        };
+        assert_eq!(marked(&[0, 5]), NamespaceInval::Both(5));
+        assert_eq!(marked(&[5, 0, 5]), NamespaceInval::Both(5));
+        assert_eq!(
+            marked(&[5, 6]),
+            NamespaceInval::Shared,
+            "one backend, one db"
+        );
+        let both = marked(&[0, 5]);
+        assert!(both.hits(|db| db == 0) && both.hits(|db| db == 5));
+        assert!(!both.hits(|db| db == 6));
     }
 }
