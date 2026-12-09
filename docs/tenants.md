@@ -20,7 +20,7 @@ the top level: `[destination]`, `[snowflake]` or `[ch]`, `[stream]`,
 `[table.*]`, `[namespace.*]`, `[runtime_config]`, `[system_columns]`,
 `[toast]`. Cluster-wide sections stay at the top: `[source]` (endpoint,
 credentials, slot and the **admin database** in `dbname`), `[memory]`,
-`[bootstrap]`, `[backup]`.
+`[bootstrap]`, `[backup]`, `[snowflake_policy]`.
 
 ```toml
 [source]
@@ -63,7 +63,7 @@ ack_after = "apply"          # or "outbox", see below
 method = "jwt"
 account = "ORG-ACCT"
 private_key_file = "/run/secrets/walshadow/acme.p8"
-public_key_fingerprint = "SHA256:…"
+# public_key_fingerprint = "SHA256:…" # optional; derived from the key
 [tenant.acme.snowflake.state]
 directory = "/var/lib/walshadow/snowflake/acme"
 max_bytes = 10737418240

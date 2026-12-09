@@ -165,7 +165,7 @@ async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
                 )
                 .await
                 .context("upsert registry row")?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
+            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
         }
     }
     ctx.reloader.reload().await?;
@@ -193,7 +193,7 @@ async fn remove(ctx: &SharedCtx, body: &Table) -> Result<String> {
             client
                 .execute(&format!("DELETE FROM {s}.tenant WHERE id = $1"), &[&id])
                 .await?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
+            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
         }
     }
     ctx.reloader.reload().await?;
@@ -235,7 +235,7 @@ async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<String> {
                     &[&id, &state],
                 )
                 .await?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
+            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
         }
     }
     ctx.reloader.reload().await?;
@@ -273,8 +273,9 @@ async fn write_validated(ctx: &SharedCtx, path: &Path, fragment: Option<Table>) 
 
 /// Rewrite the registry mirror from the rows; returns whether it changed.
 /// The daemon polls this, so rows edited straight in SQL also take effect
-pub async fn mirror_registry(config: &Path, root: &Table, schema: &str) -> Result<bool> {
-    let client = crate::control::pg_connect(root, None).await?;
+pub async fn mirror_registry(config: &Path, cli_base: &Table, schema: &str) -> Result<bool> {
+    let root = crate::emitter_config::load_effective(config, cli_base.clone()).await?;
+    let client = crate::control::pg_connect(&root, None).await?;
     client.batch_execute(&registry_ddl(schema)).await?;
     let s = crate::pg::quote_ident(schema);
     let rows = client
@@ -288,16 +289,29 @@ pub async fn mirror_registry(config: &Path, root: &Table, schema: &str) -> Resul
         .iter()
         .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
         .collect();
-    let decls = decls_from_rows(&rows)?;
+    write_registry_mirror(config, cli_base, schema, &rows).await
+}
+
+async fn write_registry_mirror(
+    config: &Path,
+    cli_base: &Table,
+    schema: &str,
+    rows: &[(String, String, String, String)],
+) -> Result<bool> {
+    let decls = decls_from_rows(rows)?;
     let mut mirror = Table::new();
     for decl in &decls {
         crate::emitter_config::merge_tables(&mut mirror, decl.to_fragment());
     }
+    let path = registry_mirror_path(config);
+    let mut preview = cli_base.clone();
+    let on_disk = crate::emitter_config::load_merged_with(config, Some((&path, &mirror))).await?;
+    crate::emitter_config::merge_tables(&mut preview, on_disk);
+    crate::tenant::check::validate(&preview)?;
     let text = format!(
         "# Mirror of {schema}.tenant, rewritten by walshadow; edit the table, not this file\n{}",
         toml::to_string(&mirror)?
     );
-    let path = registry_mirror_path(config);
     if tokio::fs::read_to_string(&path).await.ok().as_deref() == Some(text.as_str()) {
         return Ok(false);
     }
@@ -334,4 +348,323 @@ fn single_tenant(body: &Table) -> Result<(String, Table)> {
         .as_table()
         .with_context(|| format!("[tenant.{id}] must be a table"))?;
     Ok((id.clone(), t.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    fn sf_spec(account_url: &str, token_file: &str, extra: &str) -> String {
+        format!(
+            r#"
+[destination]
+kind = "snowflake"
+[snowflake]
+account_url = "{account_url}"
+user = "REPLICATOR"
+role = "REPLICATION"
+warehouse = "INGEST"
+database = "ACME_DB"
+[snowflake.auth]
+method = "oauth"
+token_file = "{token_file}"
+[snowflake.state]
+directory = "/var/lib/walshadow/snowflake/acme"
+max_bytes = 10737418240
+[snowflake.stage]
+bucket = "replication"
+prefix = "acme/"
+region = "us-east-1"
+name = "ACME_DB.INTERNAL.LOAD_STAGE"
+{extra}
+"#
+        )
+    }
+
+    fn ctx_for(config_path: &Path) -> SharedCtx {
+        SharedCtx {
+            ch_config: config_path.to_path_buf(),
+            fragment: crate::control::fragment_path(config_path, crate::control::DEFAULT_FRAGMENT)
+                .unwrap(),
+            cli_base: Table::new(),
+            metrics: crate::metrics::MetricsRegistry::new(),
+            reloader: Arc::new(crate::control::Reloader::default()),
+            frag_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_mirror_rejects_foreign_host_and_keeps_last_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("walshadow.toml");
+        let base = "[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\nregistry = 'sql'\n";
+        tokio::fs::write(&cfg_path, base).await.unwrap();
+        let cli_base = Table::new();
+
+        let bad_rows = vec![(
+            "acme".into(),
+            "acme_db".into(),
+            sf_spec("https://evil.example.com", "/run/secrets/snowflake", ""),
+            "active".into(),
+        )];
+        let err = format!(
+            "{:#}",
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &bad_rows)
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains("evil.example.com"), "{err}");
+        assert!(!registry_mirror_path(&cfg_path).exists());
+
+        let good_rows = vec![(
+            "acme".into(),
+            "acme_db".into(),
+            sf_spec(
+                "https://acme-test.snowflakecomputing.com",
+                "/run/secrets/snowflake",
+                "",
+            ),
+            "active".into(),
+        )];
+        assert!(
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &good_rows)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !write_registry_mirror(&cfg_path, &cli_base, "walshadow", &good_rows)
+                .await
+                .unwrap()
+        );
+        let saved = tokio::fs::read_to_string(registry_mirror_path(&cfg_path))
+            .await
+            .unwrap();
+
+        let err = format!(
+            "{:#}",
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &bad_rows)
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains("evil.example.com"), "{err}");
+        assert_eq!(
+            tokio::fs::read_to_string(registry_mirror_path(&cfg_path))
+                .await
+                .unwrap(),
+            saved
+        );
+
+        let policy_smuggle = vec![(
+            "acme".into(),
+            "acme_db".into(),
+            sf_spec(
+                "https://acct.snowflake-proxy.example.internal",
+                "/run/secrets/snowflake",
+                "[snowflake_policy]\nallowed_host_suffixes = ['snowflake-proxy.example.internal']\n",
+            ),
+            "active".into(),
+        )];
+        assert!(
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &policy_smuggle)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(registry_mirror_path(&cfg_path))
+                .await
+                .unwrap(),
+            saved
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_mirror_reads_fresh_policy_and_enforces_credential_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let good_tok = secrets.join("acme.tok");
+        let bad_tok = outside.join("other.tok");
+        let traversal = secrets.join("..").join("outside").join("other.tok");
+        std::fs::write(&good_tok, "tok\n").unwrap();
+        std::fs::write(&bad_tok, "SECRET_DO_NOT_LEAK\n").unwrap();
+
+        let cfg_path = dir.path().join("walshadow.toml");
+        let cli_base: Table =
+            toml::from_str("[source]\nhost = 'pg'\ndbname = 'postgres'\n").unwrap();
+        let with_suffix = format!(
+            "[tenants]\nregistry = 'sql'\n\
+             [snowflake_policy]\n\
+             allowed_host_suffixes = ['snowflake-proxy.example.internal']\n\
+             credential_dir = {:?}\n",
+            secrets.to_str().unwrap()
+        );
+        tokio::fs::write(&cfg_path, &with_suffix).await.unwrap();
+
+        let escaped_rows = vec![(
+            "acme".into(),
+            "acme_db".into(),
+            sf_spec(
+                "https://acct.snowflake-proxy.example.internal",
+                traversal.to_str().unwrap(),
+                "",
+            ),
+            "active".into(),
+        )];
+        let err = format!(
+            "{:#}",
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &escaped_rows)
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains(&traversal.display().to_string()), "{err}");
+        assert!(!err.contains("SECRET_DO_NOT_LEAK"), "{err}");
+        assert!(!registry_mirror_path(&cfg_path).exists());
+
+        let valid_rows = vec![(
+            "acme".into(),
+            "acme_db".into(),
+            sf_spec(
+                "https://acct.snowflake-proxy.example.internal",
+                good_tok.to_str().unwrap(),
+                "",
+            ),
+            "active".into(),
+        )];
+        assert!(
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &valid_rows)
+                .await
+                .unwrap()
+        );
+
+        let without_suffix = format!(
+            "[tenants]\nregistry = 'sql'\n\
+             [snowflake_policy]\n\
+             credential_dir = {:?}\n",
+            secrets.to_str().unwrap()
+        );
+        tokio::fs::write(&cfg_path, &without_suffix).await.unwrap();
+        let err = format!(
+            "{:#}",
+            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &valid_rows)
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(
+            err.contains("acct.snowflake-proxy.example.internal"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_socket_tenant_put_enforces_host_and_credential_allowlists() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let good_tok = secrets.join("acme.tok");
+        let bad_tok = outside.join("other.tok");
+        std::fs::write(&good_tok, "tok\n").unwrap();
+        std::fs::write(&bad_tok, "NEVER_PRINT_THIS\n").unwrap();
+
+        let cfg_path = dir.path().join("walshadow.toml");
+        let base = format!(
+            "[source]\nhost = 'pg'\ndbname = 'postgres'\n\
+             [tenants]\n\
+             [snowflake_policy]\n\
+             credential_dir = {:?}\n",
+            secrets.to_str().unwrap()
+        );
+        tokio::fs::write(&cfg_path, &base).await.unwrap();
+        let ctx = ctx_for(&cfg_path);
+
+        let put_body = |url: &str, tok: &str, extra: &str| -> Table {
+            let mut body: Table = toml::from_str(&sf_spec(url, tok, extra)).unwrap();
+            body.insert("dbname".into(), "acme_db".into());
+            let mut tenant = Table::new();
+            tenant.insert("acme".into(), Value::Table(body));
+            let mut root = Table::new();
+            root.insert("tenant".into(), Value::Table(tenant));
+            root
+        };
+
+        let err = format!(
+            "{:#}",
+            ctx.tenant_put(&put_body(
+                "https://evil.example.com",
+                good_tok.to_str().unwrap(),
+                ""
+            ))
+            .await
+            .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains("evil.example.com"), "{err}");
+        assert!(!tenant_fragment_path(&cfg_path, "acme").exists());
+
+        let err = format!(
+            "{:#}",
+            ctx.tenant_put(&put_body(
+                "https://acme-test.snowflakecomputing.com",
+                bad_tok.to_str().unwrap(),
+                ""
+            ))
+            .await
+            .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains(&bad_tok.display().to_string()), "{err}");
+        assert!(!err.contains("NEVER_PRINT_THIS"), "{err}");
+        assert!(!tenant_fragment_path(&cfg_path, "acme").exists());
+
+        assert!(
+            ctx.tenant_put(&put_body(
+                "https://acme-test.snowflakecomputing.com",
+                good_tok.to_str().unwrap(),
+                "[snowflake_policy]\nallowed_host_suffixes = ['evil.example.com']\n"
+            ))
+            .await
+            .is_err()
+        );
+
+        ctx.tenant_put(&put_body(
+            "https://acme-test.snowflakecomputing.com",
+            good_tok.to_str().unwrap(),
+            "",
+        ))
+        .await
+        .unwrap();
+        assert!(tenant_fragment_path(&cfg_path, "acme").exists());
+
+        let sql_cfg = dir.path().join("sql-walshadow.toml");
+        tokio::fs::write(
+            &sql_cfg,
+            "[source]\nhost = '127.0.0.1'\nport = 1\ndbname = 'postgres'\n\
+             [tenants]\nregistry = 'sql'\n",
+        )
+        .await
+        .unwrap();
+        let sql_ctx = ctx_for(&sql_cfg);
+        let err = format!(
+            "{:#}",
+            sql_ctx
+                .tenant_put(&put_body(
+                    "https://evil.example.com",
+                    good_tok.to_str().unwrap(),
+                    ""
+                ))
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains("evil.example.com"), "{err}");
+    }
 }
