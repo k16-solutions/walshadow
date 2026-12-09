@@ -518,11 +518,8 @@ async fn session_body(
     } else {
         (owned, source_databases)
     };
-    let shadow_lifecycle = ShadowLifecycle::spawn(
-        owned,
-        walsender_primary_conninfo(args.walsender_bind),
-        metrics.health().clone(),
-    );
+    let shadow_lifecycle =
+        ShadowLifecycle::spawn(owned, walsender_primary_conninfo(args.walsender_bind));
     let archive = ch_config
         .as_ref()
         .or(cluster_cfg.as_ref())
@@ -1267,9 +1264,8 @@ async fn session_body(
         waited_secs: 0.0,
     };
     let mut barrier_logged: Option<Instant> = None;
-    // Bootstrap is behind and the walreceiver attached: `/readyz` answers
-    // ready while the pump runs, and stops the moment any path leaves it
-    let streaming = metrics.health().streaming();
+    // k16 fork: `/readyz` reads ready while the pump loop runs (see FORK.md)
+    let ready = crate::health::pump_ready(&metrics, &shadow_lifecycle);
     let shutdown_reason = loop {
         pump_clock.lap(record_sink.decoder_xact.send_wait_seconds());
         // Switch timelines at a switchpoint. Reconnecting may find a switchpoint
@@ -2426,7 +2422,7 @@ async fn session_body(
             inflight_stall_logged = false;
         }
     };
-    drop(streaming);
+    drop(ready);
     drop(path);
     tracing::info!(
         target: "walshadow",

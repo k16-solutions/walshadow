@@ -634,20 +634,6 @@ fn configured_status_tables(
 }
 
 async fn stream_status(ctx: &SharedCtx) -> Result<String> {
-    Ok(ok_toml(&status_table(ctx).await?))
-}
-
-/// `/status` on the metrics port
-impl crate::metrics::StatusSource for SharedCtx {
-    fn status(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Table>> + Send + '_>> {
-        Box::pin(status_table(self))
-    }
-}
-
-/// What `ctl status` prints, and `/status` on the metrics port serves as JSON
-pub async fn status_table(ctx: &SharedCtx) -> Result<Table> {
     let root = get_config(ctx).await?;
     let paused = root
         .get("stream")
@@ -812,7 +798,7 @@ pub async fn status_table(ctx: &SharedCtx) -> Result<Table> {
     ] {
         out.insert(key.into(), format_pg_lsn(lsn).to_string().into());
     }
-    Ok(out)
+    Ok(ok_toml(&out))
 }
 
 async fn config_show(ctx: &SharedCtx) -> Result<String> {
@@ -1575,3 +1561,7 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
     }
 }
+
+// k16 fork: `ctl status` for the metrics port's `/status` (see FORK.md)
+#[path = "../health/ext/ops/control.rs"]
+mod health;

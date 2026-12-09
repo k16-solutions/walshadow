@@ -9,7 +9,6 @@ use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
 use walrus::pg::backup::format_pg_lsn;
 use walshadow::emitter_config::EmitterConfig;
-use walshadow::metrics::Health;
 use walshadow::pg::socket_conninfo;
 use walshadow::shadow::{ResumeOutcome, Shadow, ShadowConfig};
 
@@ -203,16 +202,13 @@ pub(crate) struct ShadowLifecycle {
 }
 
 impl ShadowLifecycle {
-    /// `guard`'s shadow is started; `health` hears whether it stays up
-    pub(crate) fn spawn(guard: OwnedShadow, conninfo: String, health: Arc<Health>) -> Self {
+    pub(crate) fn spawn(guard: OwnedShadow, conninfo: String) -> Self {
         let cancel = CancellationToken::new();
-        health.set_shadow_up(true);
         let supervisor = tokio::spawn(Self::supervise(
             guard.shadow.clone(),
             conninfo,
             cancel.clone(),
             SUPERVISE_PACE,
-            health,
         ));
         Self {
             guard,
@@ -221,14 +217,11 @@ impl ShadowLifecycle {
         }
     }
 
-    /// Publishes each probe's answer to `health`, which `/readyz` reads. A
-    /// probe that fails to run leaves the last answer standing
     pub(crate) async fn supervise(
         shadow: Arc<Shadow>,
         conninfo: String,
         cancel: CancellationToken,
         pace: SupervisePace,
-        health: Arc<Health>,
     ) {
         let mut backoff = pace.restart;
         // Edge-trigger the foreign-pause log so a held operator pause does
@@ -241,7 +234,6 @@ impl ShadowLifecycle {
             }
             match probe_blocking(&shadow, |s| s.is_running()).await {
                 Some(true) => {
-                    health.set_shadow_up(true);
                     backoff = pace.restart;
                     // Higher GUC requirement pauses active hot standby
                     // Resume forces shutdown, then restart uses new values
@@ -273,7 +265,6 @@ impl ShadowLifecycle {
                     }
                 }
                 Some(false) => {
-                    health.set_shadow_up(false);
                     tracing::warn!(
                         target: "walshadow::shadow",
                         "shadow postmaster stopped, restarting",
@@ -285,7 +276,6 @@ impl ShadowLifecycle {
                     })
                     .await;
                     if restarted.is_some() {
-                        health.set_shadow_up(true);
                         tracing::info!(target: "walshadow::shadow", "shadow restarted");
                         backoff = pace.restart;
                     } else {
@@ -435,12 +425,7 @@ mod tests {
             let scripts = [
                 (
                     "pg_ctl",
-                    // A start that succeeds leaves a postmaster running, which
-                    // `Shadow::start` checks with `pg_ctl status`
-                    format!(
-                        "echo \"pg_ctl $*\" >> {st}/calls\nfor a; do last=$a; done\nrc=$(cat {st}/$last)\n\
-                         if [ \"$last\" = start ] && [ \"$rc\" = 0 ]; then echo 0 > {st}/status; fi\nexit $rc\n"
-                    ),
+                    format!("echo \"pg_ctl $*\" >> {st}/calls\nfor a; do last=$a; done\nexit $(cat {st}/$last)\n"),
                 ),
                 (
                     "pg_controldata",
@@ -538,15 +523,8 @@ mod tests {
         use tracing_subscriber::layer::SubscriberExt;
         let messages = crate::housekeeping::tests::Messages::default();
         let cancel = CancellationToken::new();
-        let health = Arc::new(Health::default());
-        let _streaming = health.streaming();
-        let supervise = ShadowLifecycle::supervise(
-            fake.shadow.clone(),
-            "host=x".into(),
-            cancel.clone(),
-            pace,
-            health.clone(),
-        );
+        let supervise =
+            ShadowLifecycle::supervise(fake.shadow.clone(), "host=x".into(), cancel.clone(), pace);
         let task = tokio::spawn(
             supervise.with_subscriber(tracing_subscriber::registry().with(messages.clone())),
         );
@@ -570,18 +548,16 @@ mod tests {
         fake.set("start", "1");
         fake.set("status", "3");
         fake.called(" start", 2).await;
-        assert_eq!(health.readiness(), Err("shadow postmaster is down"));
         fake.set("start", "0");
         messages.wait("shadow restarted", 1).await;
+        // Status probe that cannot run is skipped, once no restart is in flight
+        fake.set("status", "0");
         fake.called("pause_state", fake.calls("pause_state") + 1)
             .await;
-        assert_eq!(health.readiness(), Ok(()), "a running shadow is up");
-        // Status probe that cannot run is skipped, once no restart is in flight
         std::fs::remove_file(fake.bin.join("pg_ctl")).unwrap();
         messages
             .wait("shadow op failed", messages.count("shadow op failed") + 1)
             .await;
-        assert_eq!(health.readiness(), Ok(()), "a failed probe changes nothing");
         cancel.cancel();
         task.await.unwrap();
         let conf = std::fs::read_to_string(fake.shadow.config().data_dir.join("postgresql.conf"));
@@ -608,7 +584,6 @@ mod tests {
                 keep_running: false,
             },
             "host=x".into(),
-            Arc::new(Health::default()),
         );
         lifecycle.shutdown().await;
         assert_eq!(fake.calls("stop"), 2, "shutdown stop, then drop's retry");
