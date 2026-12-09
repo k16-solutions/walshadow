@@ -63,7 +63,7 @@ ack_after = "apply"          # or "outbox", see below
 method = "jwt"
 account = "ORG-ACCT"
 private_key_file = "/run/secrets/walshadow/acme.p8"
-public_key_fingerprint = "SHA256:…"
+# public_key_fingerprint = "SHA256:…" # optional; derived from the key
 [tenant.acme.snowflake.state]
 directory = "/var/lib/walshadow/snowflake/acme"
 max_bytes = 10737418240

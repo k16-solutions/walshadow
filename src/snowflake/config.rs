@@ -137,7 +137,7 @@ pub enum Authentication {
     Jwt {
         account: String,
         private_key_file: PathBuf,
-        public_key_fingerprint: String,
+        public_key_fingerprint: Option<String>,
     },
     Oauth {
         token_file: PathBuf,
@@ -405,11 +405,15 @@ impl SnowflakeConfig {
                 public_key_fingerprint,
             } => {
                 ensure!(
-                    !account.is_empty()
-                        && !private_key_file.as_os_str().is_empty()
-                        && public_key_fingerprint.starts_with("SHA256:"),
-                    "JWT account, key file and SHA256 fingerprint required"
+                    !account.is_empty() && !private_key_file.as_os_str().is_empty(),
+                    "JWT account and key file required"
                 );
+                if let Some(fingerprint) = public_key_fingerprint {
+                    ensure!(
+                        fingerprint.starts_with("SHA256:"),
+                        "JWT public_key_fingerprint must start with SHA256:"
+                    );
+                }
                 private_key_file
             }
             Authentication::Oauth { token_file } => {
@@ -864,6 +868,51 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
                 DestinationConfig::parse(&cfg).is_err(),
                 "accepted bad credential_dir {bad_dir:?}"
             );
+        }
+    }
+
+    #[test]
+    fn jwt_auth_makes_public_key_fingerprint_optional_and_validates_prefix() {
+        let jwt = SNOWFLAKE.replace(
+            "method = \"oauth\"\ntoken_file = \"/run/secrets/snowflake\"",
+            "method = \"jwt\"\naccount = \"ORG-ACCT\"\nprivate_key_file = \"/run/secrets/key.p8\"",
+        );
+        let omitted = DestinationConfig::parse(&jwt).unwrap().snowflake.unwrap();
+        assert!(matches!(
+            omitted.http_config().unwrap().auth,
+            AuthConfig::JwtKeyFile {
+                public_key_fingerprint: None,
+                ..
+            }
+        ));
+
+        let pinned = DestinationConfig::parse(&jwt.replace(
+            "private_key_file = \"/run/secrets/key.p8\"",
+            "private_key_file = \"/run/secrets/key.p8\"\npublic_key_fingerprint = \"SHA256:abc=\"",
+        ))
+        .unwrap()
+        .snowflake
+        .unwrap();
+        assert!(matches!(
+            pinned.http_config().unwrap().auth,
+            AuthConfig::JwtKeyFile {
+                public_key_fingerprint: Some(ref fp),
+                ..
+            } if fp == "SHA256:abc="
+        ));
+
+        for bad in [
+            jwt.replace(
+                "private_key_file = \"/run/secrets/key.p8\"",
+                "private_key_file = \"/run/secrets/key.p8\"\npublic_key_fingerprint = \"MD5:abc\"",
+            ),
+            jwt.replace("account = \"ORG-ACCT\"", "account = \"\""),
+            jwt.replace(
+                "private_key_file = \"/run/secrets/key.p8\"",
+                "private_key_file = \"\"",
+            ),
+        ] {
+            assert!(DestinationConfig::parse(&bad).is_err(), "{bad}");
         }
     }
 }
