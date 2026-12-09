@@ -180,10 +180,10 @@ initContainer:
       cpu: 100m
       memory: 64Mi
 
-# The metrics port binds before bootstrap starts. The probes are still TCP
-# checks; switching them to the daemon's /healthz and /readyz is DATA-579.
-# Liveness is lenient so it never restarts a pod in the middle of a long
-# bootstrap or initial load.
+# The metrics port binds before bootstrap starts and answers any path. There
+# is no health endpoint yet (DATA-452), so all probes are TCP. Liveness is
+# lenient so it never restarts a pod in the middle of a long bootstrap or
+# initial load.
 probes:
   startup:
     tcpSocket:

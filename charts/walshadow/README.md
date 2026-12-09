@@ -138,8 +138,8 @@ restart it.
 
 ## Not done yet
 
-- HTTP probes. The probes are TCP checks on the metrics port; switching them
-  to `/healthz` and `/readyz` is DATA-579.
+- Health endpoints. The probes are TCP checks on the metrics port until
+  `/healthz` exists.
 - A NetworkPolicy, a PodDisruptionBudget and `values.schema.json`.
 - Live config changes without a restart. Today any change in `config`,
   `tenants` or `extraFragments` rolls the pod.
