@@ -108,6 +108,7 @@ impl CopyBackfiller {
                 source_major: self.source_major,
                 checkpoint,
                 checkpoint_period: crate::backfill::walk_barrier::WALK_CHECKPOINT_PERIOD,
+                writer: Some(self.writers.token()),
             };
             outcome = crate::backfill::backup_backfill::run_pass(&ctx, mode, &active_reqs).await?;
             BackupCheckpoint::discard(&ctx.scratch_dir).await?;

@@ -37,10 +37,13 @@ impl Activation {
 }
 
 impl ConfigResolver {
-    /// Replace the activation layer; the next [`reload`](Self::reload)
-    /// publishes it
+    /// Replace the activation layer; the next [`reload`](Self::reload) or
+    /// [`reload_from`](Self::reload_from) publishes it, whatever revision it
+    /// carries
     pub fn set_activation(&self, activation: Activation) {
-        *self.activation.lock().unwrap() = activation;
+        let mut held = self.activation.lock().unwrap();
+        held.0 = activation;
+        held.1 += 1;
     }
 
     /// What `base` would resolve to under this resolver's overlay and CLI

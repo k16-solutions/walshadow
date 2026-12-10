@@ -40,6 +40,9 @@ pub struct PassContext {
     pub checkpoint: crate::backfill::backup_checkpoint::BackupCheckpoint,
     /// Interval between walk and gap replay checkpoints
     pub checkpoint_period: std::time::Duration,
+    /// Counts the pass's nested tasks as live writers of the backfiller that
+    /// runs it, so a teardown joins them too. `None` outside a backfiller
+    pub writer: Option<crate::ops::writers::WriterToken>,
 }
 
 #[derive(Debug)]

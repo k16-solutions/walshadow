@@ -14,27 +14,13 @@
 //! - `tenant-remove`: `id = "…"`
 //! - `tenant-state`: `id = "…"`, `state = "active" | "detached"`
 
-use std::path::{Path, PathBuf};
-
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use toml::{Table, Value};
 
 use crate::control::{SharedCtx, ok, ok_toml};
-use crate::tenant::{
-    Registry, TenantDecl, TenantsConfig, decls_from_rows, registry_ddl, validate_id,
-};
-
-/// Fragment the config registry keeps for tenant `id`
-pub fn tenant_fragment_path(config: &Path, id: &str) -> PathBuf {
-    config
-        .with_extension("d")
-        .join(format!("60-tenant-{id}.toml"))
-}
-
-/// Mirror of the SQL registry
-pub fn registry_mirror_path(config: &Path) -> PathBuf {
-    config.with_extension("d").join("70-registry.toml")
-}
+use crate::ops::audit::Actor;
+use crate::ops::tenant_service::{Mutation, ServiceError, TenantService};
+use crate::tenant::{TenantDecl, TenantsConfig, validate_id};
 
 async fn merged(ctx: &SharedCtx) -> Result<Table> {
     Ok(crate::emitter_config::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
@@ -51,16 +37,16 @@ impl SharedCtx {
         show(self, body).await
     }
 
-    pub async fn tenant_put(&self, body: &Table) -> Result<String> {
-        put(self, body).await
+    pub async fn tenant_put(&self, body: &Table, actor: &Actor) -> Result<String> {
+        put(self, body, actor).await
     }
 
-    pub async fn tenant_remove(&self, body: &Table) -> Result<String> {
-        remove(self, body).await
+    pub async fn tenant_remove(&self, body: &Table, actor: &Actor) -> Result<String> {
+        remove(self, body, actor).await
     }
 
-    pub async fn tenant_state(&self, body: &Table) -> Result<String> {
-        set_state(self, body).await
+    pub async fn tenant_state(&self, body: &Table, actor: &Actor) -> Result<String> {
+        set_state(self, body, actor).await
     }
 }
 
@@ -69,7 +55,7 @@ fn tenants_of(root: &Table) -> Result<TenantsConfig> {
         .context("no tenants configured: add a [tenants] section to the config to manage tenants")
 }
 
-async fn list(ctx: &SharedCtx) -> Result<String> {
+pub async fn list(ctx: &SharedCtx) -> Result<String> {
     let root = merged(ctx).await?;
     let tenants = tenants_of(&root)?;
     let live = ctx.metrics.snapshot().await.tenants;
@@ -119,195 +105,116 @@ async fn show(ctx: &SharedCtx, body: &Table) -> Result<String> {
     Ok(ok_toml(&crate::control::masked(decl.to_fragment())))
 }
 
-async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
-    let (id, tenant_body) = single_tenant(body)?;
-    let decl = TenantDecl::parse(&id, &tenant_body)?;
-    let root = merged(ctx).await?;
-    let tenants = tenants_of(&root)?;
-    match tenants.registry {
-        Registry::Config => {
-            let path = tenant_fragment_path(&ctx.ch_config, &id);
-            write_validated(ctx, &path, Some(decl.to_fragment())).await?
-        }
-        Registry::Sql { schema, .. } => {
-            let mut spec = decl.to_fragment();
-            let spec = spec
-                .get_mut("tenant")
-                .and_then(|t| t.get_mut(&id))
-                .and_then(Value::as_table_mut)
-                .map(std::mem::take)
-                .unwrap_or_default();
-            let mut spec = spec;
-            spec.remove("dbname");
-            let state = match spec
-                .remove("state")
-                .and_then(|v| v.as_str().map(str::to_owned))
-            {
-                Some(s) => s,
-                None => "active".into(),
-            };
-            // Validate the would-be merged config before the row lands
-            let mut preview = root.clone();
-            crate::emitter_config::merge_tables(&mut preview, decl.to_fragment());
-            crate::tenant::check::validate(&preview)?;
-            let client = crate::control::pg_connect(&root, None).await?;
-            client.batch_execute(&registry_ddl(&schema)).await?;
-            let s = crate::pg::quote_ident(&schema);
-            client
-                .execute(
-                    &format!(
-                        "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
-                         VALUES ($1, $2, $3, $4, now()) \
-                         ON CONFLICT (id) DO UPDATE SET dbname = EXCLUDED.dbname, \
-                         spec = EXCLUDED.spec, state = EXCLUDED.state, updated_at = now()"
-                    ),
-                    &[&id, &decl.dbname, &toml::to_string(&spec)?, &state],
-                )
-                .await
-                .context("upsert registry row")?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
+/// Socket mutations go through [`TenantService`], with `ctl`'s
+/// compatibility: identity re-binds and attaches need no acknowledgement
+fn socket_mutation(body: &Table, actor: &Actor, action: &str) -> Mutation {
+    let mut m = Mutation::new(uuid::Uuid::new_v4().simple().to_string());
+    m.actor = actor.clone();
+    m.action = action.into();
+    m.legacy_ack = true;
+    m.acknowledge_resync = body
+        .get("acknowledge_resync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    m
+}
+
+fn socket_err(e: ServiceError) -> anyhow::Error {
+    anyhow!("{} ({})", e.message, e.code)
+}
+
+async fn parsed<T>(ctx: &SharedCtx, actor: &Actor, action: &str, result: Result<T>) -> Result<T> {
+    if let Err(e) = &result
+        && let Some(log) = ctx.reloader.audit()
+    {
+        let draft = crate::ops::audit::Draft {
+            request_id: uuid::Uuid::new_v4().simple().to_string(),
+            phase: "result".into(),
+            actor: actor.clone(),
+            action: action.into(),
+            outcome: "rejected".into(),
+            error: Some(format!("{e:#}")),
+            ..Default::default()
+        };
+        if let Err(e) = log.append(draft).await {
+            tracing::error!(target: "walshadow::audit", error = %e, "could not audit a rejected socket mutation");
         }
     }
-    ctx.reloader.reload().await?;
+    result
+}
+
+pub async fn put(ctx: &SharedCtx, body: &Table, actor: &Actor) -> Result<String> {
+    let (id, decl) = parsed(
+        ctx,
+        actor,
+        "tenant.put",
+        (|| {
+            let (id, tenant_body) = single_tenant(body)?;
+            let decl = TenantDecl::parse(&id, &tenant_body)?;
+            Ok((id, decl))
+        })(),
+    )
+    .await?;
+    TenantService::new(ctx.clone(), None)
+        .mutate(&id, &socket_mutation(body, actor, "tenant.put"), |_| {
+            Ok(Some(decl))
+        })
+        .await
+        .map_err(socket_err)?;
     Ok(ok())
 }
 
-async fn remove(ctx: &SharedCtx, body: &Table) -> Result<String> {
-    let id = id_of(body)?;
-    let root = merged(ctx).await?;
-    let tenants = tenants_of(&root)?;
-    ensure!(tenants.get(&id).is_some(), "no tenant {id}");
-    match tenants.registry {
-        Registry::Config => {
-            let path = tenant_fragment_path(&ctx.ch_config, &id);
-            ensure!(
-                tokio::fs::try_exists(&path).await.unwrap_or(false),
-                "tenant {id} is declared outside {}; edit the operator config to remove it",
-                path.display()
-            );
-            write_validated(ctx, &path, None).await?
-        }
-        Registry::Sql { schema, .. } => {
-            let client = crate::control::pg_connect(&root, None).await?;
-            let s = crate::pg::quote_ident(&schema);
-            client
-                .execute(&format!("DELETE FROM {s}.tenant WHERE id = $1"), &[&id])
-                .await?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
-        }
-    }
-    ctx.reloader.reload().await?;
-    Ok(ok())
-}
-
-async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<String> {
-    let id = id_of(body)?;
-    let state = body
-        .get("state")
-        .and_then(Value::as_str)
-        .context("state = \"active\" or \"detached\" required")?;
-    ensure!(
-        matches!(state, "active" | "detached"),
-        "state must be active or detached"
-    );
-    let root = merged(ctx).await?;
-    let tenants = tenants_of(&root)?;
-    let decl = tenants
-        .get(&id)
-        .with_context(|| format!("no tenant {id}"))?;
-    let mut next = decl.clone();
-    next.desired = if state == "active" {
-        crate::tenant::Desired::Active
-    } else {
-        crate::tenant::Desired::Detached
-    };
-    match tenants.registry {
-        Registry::Config => {
-            let path = tenant_fragment_path(&ctx.ch_config, &id);
-            write_validated(ctx, &path, Some(next.to_fragment())).await?
-        }
-        Registry::Sql { schema, .. } => {
-            let client = crate::control::pg_connect(&root, None).await?;
-            let s = crate::pg::quote_ident(&schema);
-            client
-                .execute(
-                    &format!("UPDATE {s}.tenant SET state = $2, updated_at = now() WHERE id = $1"),
-                    &[&id, &state],
-                )
-                .await?;
-            mirror_registry(&ctx.ch_config, &root, &schema).await?;
-        }
-    }
-    ctx.reloader.reload().await?;
-    Ok(ok())
-}
-
-/// Write or delete `path`, keeping the change only if the merged config
-/// still validates
-async fn write_validated(ctx: &SharedCtx, path: &Path, fragment: Option<Table>) -> Result<()> {
-    let _guard = ctx.frag_lock.lock().await;
-    let prev = tokio::fs::read(path).await.ok();
-    match &fragment {
-        Some(f) => {
-            if let Some(dir) = path.parent() {
-                tokio::fs::create_dir_all(dir).await?;
-            }
-            tokio::fs::write(path, toml::to_string(f)?).await?;
-        }
-        None => {
-            let _ = tokio::fs::remove_file(path).await;
-        }
-    }
-    let check = async { crate::tenant::check::validate(&merged(ctx).await?) }.await;
-    if let Err(e) = check {
-        match prev {
-            Some(bytes) => tokio::fs::write(path, bytes).await?,
-            None => {
-                let _ = tokio::fs::remove_file(path).await;
-            }
-        }
-        return Err(e).context("rejected: merged config invalid");
-    }
-    Ok(())
-}
-
-/// Rewrite the registry mirror from the rows; returns whether it changed.
-/// The daemon polls this, so rows edited straight in SQL also take effect
-pub async fn mirror_registry(config: &Path, root: &Table, schema: &str) -> Result<bool> {
-    let client = crate::control::pg_connect(root, None).await?;
-    client.batch_execute(&registry_ddl(schema)).await?;
-    let s = crate::pg::quote_ident(schema);
-    let rows = client
-        .query(
-            &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
-            &[],
+pub async fn remove(ctx: &SharedCtx, body: &Table, actor: &Actor) -> Result<String> {
+    let id = parsed(ctx, actor, "tenant.remove", id_of(body)).await?;
+    TenantService::new(ctx.clone(), None)
+        .mutate(
+            &id,
+            &socket_mutation(body, actor, "tenant.remove"),
+            |current| match current {
+                Some(_) => Ok(None),
+                None => Err(ServiceError::new(404, "not_found", "no such tenant")),
+            },
         )
         .await
-        .context("read tenant registry")?;
-    let rows: Vec<(String, String, String, String)> = rows
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-        .collect();
-    let decls = decls_from_rows(&rows)?;
-    let mut mirror = Table::new();
-    for decl in &decls {
-        crate::emitter_config::merge_tables(&mut mirror, decl.to_fragment());
-    }
-    let text = format!(
-        "# Mirror of {schema}.tenant, rewritten by walshadow; edit the table, not this file\n{}",
-        toml::to_string(&mirror)?
-    );
-    let path = registry_mirror_path(config);
-    if tokio::fs::read_to_string(&path).await.ok().as_deref() == Some(text.as_str()) {
-        return Ok(false);
-    }
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, text).await?;
-    tokio::fs::rename(&tmp, &path).await?;
-    Ok(true)
+        .map_err(socket_err)?;
+    Ok(ok())
+}
+
+pub async fn set_state(ctx: &SharedCtx, body: &Table, actor: &Actor) -> Result<String> {
+    let (id, desired) = parsed(
+        ctx,
+        actor,
+        "tenant.state",
+        (|| {
+            let id = id_of(body)?;
+            let state = body
+                .get("state")
+                .and_then(Value::as_str)
+                .context("state = \"active\" or \"detached\" required")?;
+            let desired = match state {
+                "active" => crate::tenant::Desired::Active,
+                "detached" => crate::tenant::Desired::Detached,
+                _ => bail!("state must be active or detached"),
+            };
+            Ok((id, desired))
+        })(),
+    )
+    .await?;
+    let action = match desired {
+        crate::tenant::Desired::Active => "tenant.attach",
+        crate::tenant::Desired::Detached => "tenant.detach",
+    };
+    TenantService::new(ctx.clone(), None)
+        .mutate(&id, &socket_mutation(body, actor, action), |current| {
+            let mut next = current
+                .cloned()
+                .ok_or_else(|| ServiceError::new(404, "not_found", "no such tenant"))?;
+            next.desired = desired;
+            Ok(Some(next))
+        })
+        .await
+        .map_err(socket_err)?;
+    Ok(ok())
 }
 
 fn id_of(body: &Table) -> Result<String> {

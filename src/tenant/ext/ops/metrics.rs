@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// One job the API reports: an initial load, a priming wait, a teardown
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct JobView {
+    pub kind: &'static str,
+    pub namespace: String,
+    pub name: String,
+    pub mode: &'static str,
+    /// `queued`, `running`, `pending`, `swapping` or `done`
+    pub state: &'static str,
+    pub s_lsn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_next_block: Option<u32>,
+}
+
 /// One tenant's view: where it stands and how far it trails the pump
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TenantMetrics {
@@ -18,6 +32,10 @@ pub struct TenantMetrics {
     pub xacts_active: u64,
     pub rows_emitted: u64,
     pub backfill_copy_rows: u64,
+    /// Initial loads still recorded for the tenant
+    pub backfills_pending: u64,
+    /// Initial loads, for `GET /v1/jobs`; not rendered
+    pub jobs: Vec<JobView>,
 }
 
 pub(super) fn encode_tenants(
