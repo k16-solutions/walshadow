@@ -281,7 +281,7 @@ impl SnowflakeRuntime {
             let Some(batch) = self.state.get_batch(&id)? else {
                 continue;
             };
-            let payload: Payload = serde_json::from_slice(&batch.payload)?;
+            let payload: Payload = decode_payload("batch", &batch.id, &batch.payload)?;
             ensure!(
                 payload.schema.relation_oid != record.schema.relation_oid,
                 "DROP has an unapplied batch for this relation"
@@ -427,7 +427,7 @@ impl SnowflakeRuntime {
             let Some(batch) = self.state.get_batch(&id)? else {
                 continue;
             };
-            let payload: Payload = serde_json::from_slice(&batch.payload)?;
+            let payload: Payload = decode_payload("batch", &batch.id, &batch.payload)?;
             ensure!(
                 payload.schema.relation_oid != record.old.relation_oid,
                 "schema barrier has an unapplied batch for this relation"

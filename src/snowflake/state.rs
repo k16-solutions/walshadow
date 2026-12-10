@@ -35,6 +35,21 @@ pub struct DurableBatch {
     pub payload: Vec<u8>,
 }
 
+pub(crate) fn decode_payload<T: serde::de::DeserializeOwned>(
+    kind: &str,
+    id: &str,
+    bytes: &[u8],
+) -> anyhow::Result<T> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "decode durable Snowflake {kind} {id}: {:?} at line {} column {}",
+            e.classify(),
+            e.line(),
+            e.column(),
+        )
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchPhase {
     Queued,

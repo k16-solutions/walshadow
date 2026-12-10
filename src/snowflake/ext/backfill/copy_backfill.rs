@@ -163,6 +163,7 @@ impl CopyBackfiller {
         s_lsn: Pos<Snapshot>,
         runtime: Arc<SnowflakeRuntime>,
     ) -> anyhow::Result<CopyOutcome> {
+        let redact = |e| redact_pg_copy_error(e, &desc.rel_name, s_lsn.get());
         let mapping = self.mapping.snapshot();
         let table = mapping.get(&desc.rel_name).with_context(|| {
             format!(
@@ -204,7 +205,7 @@ impl CopyBackfiller {
             return Ok(CopyOutcome {
                 rows: 0,
                 skipped_empty: false,
-                p_hi: snapshot_wal_lsn(client).await?,
+                p_hi: snapshot_wal_lsn(client).await.map_err(redact)?,
             });
         }
         anyhow::ensure!(
@@ -222,7 +223,8 @@ impl CopyBackfiller {
         let nonempty: bool = client
             .query_one(&format!("SELECT EXISTS (SELECT 1 FROM ONLY {qtable})"), &[])
             .await
-            .context("Snowflake COPY emptiness probe")?
+            .context("Snowflake COPY emptiness probe")
+            .map_err(redact)?
             .get(0);
         let (rows, batch_ids) = if nonempty {
             let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(BOOTSTRAP_TUPLE_CHANNEL_CAP);
@@ -239,7 +241,8 @@ impl CopyBackfiller {
                             end: None,
                         },
                     ))
-                    .await;
+                    .await
+                    .map_err(redact);
                 drop(tx);
                 result
             };
@@ -273,13 +276,45 @@ impl CopyBackfiller {
             .mark_snapshot_loaded(desc, &operation_id, &batch_ids, rows == 0)
             .await?;
         runtime.publish_snapshot(desc, &operation_id).await?;
-        let p_hi = snapshot_wal_lsn(client).await?;
+        let p_hi = snapshot_wal_lsn(client).await.map_err(redact)?;
         Ok(CopyOutcome {
             rows,
             skipped_empty: rows == 0,
             p_hi,
         })
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Snowflake COPY of {rel_name} at {s_lsn:#X} failed with PostgreSQL SQLSTATE {sqlstate}")]
+struct RedactedPgCopyError {
+    rel_name: RelName,
+    s_lsn: u64,
+    sqlstate: String,
+    recovery_conflict: bool,
+}
+
+fn redact_pg_copy_error(err: anyhow::Error, rel_name: &RelName, s_lsn: u64) -> anyhow::Error {
+    let Some(sqlstate) = err
+        .chain()
+        .filter_map(|e| e.downcast_ref::<tokio_postgres::Error>())
+        .find_map(tokio_postgres::Error::code)
+    else {
+        return err;
+    };
+    let recovery_conflict = crate::pg::is_recovery_conflict(&err);
+    anyhow::Error::new(RedactedPgCopyError {
+        rel_name: rel_name.clone(),
+        s_lsn,
+        sqlstate: sqlstate.code().to_owned(),
+        recovery_conflict,
+    })
+}
+
+pub(super) fn is_redacted_recovery_conflict(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|e| e.downcast_ref::<RedactedPgCopyError>())
+        .any(|e| e.recovery_conflict)
 }
 
 fn snowflake_copy_operation_id(source_identity: &str, desc: &RelDescriptor, s_lsn: u64) -> String {
@@ -464,5 +499,120 @@ mod tests {
             id,
             snowflake_copy_operation_id("source-a", &reincarnated, 42)
         );
+    }
+
+    async fn mock_pg_db_error(
+        sqlstate: &str,
+        message: &str,
+        detail: Option<&str>,
+    ) -> tokio_postgres::Error {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let sqlstate = sqlstate.to_owned();
+        let message = message.to_owned();
+        let detail = detail.map(str::to_owned);
+        tokio::spawn(async move {
+            let mut len_buf = [0u8; 4];
+            server_io.read_exact(&mut len_buf).await.unwrap();
+            let startup_len = u32::from_be_bytes(len_buf) as usize;
+            let mut startup = vec![0u8; startup_len - 4];
+            server_io.read_exact(&mut startup).await.unwrap();
+            // AuthenticationOk + ReadyForQuery('I')
+            server_io
+                .write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'])
+                .await
+                .unwrap();
+
+            let mut tag = [0u8; 1];
+            server_io.read_exact(&mut tag).await.unwrap();
+            server_io.read_exact(&mut len_buf).await.unwrap();
+            let msg_len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; msg_len - 4];
+            server_io.read_exact(&mut body).await.unwrap();
+
+            let mut err_fields = Vec::new();
+            for (field, val) in [
+                (b'S', "ERROR"),
+                (b'C', sqlstate.as_str()),
+                (b'M', message.as_str()),
+            ] {
+                err_fields.push(field);
+                err_fields.extend_from_slice(val.as_bytes());
+                err_fields.push(0);
+            }
+            if let Some(detail) = &detail {
+                err_fields.push(b'D');
+                err_fields.extend_from_slice(detail.as_bytes());
+                err_fields.push(0);
+            }
+            err_fields.push(0);
+            let mut frame = Vec::with_capacity(1 + 4 + err_fields.len() + 6);
+            frame.push(b'E');
+            frame.extend_from_slice(&((err_fields.len() + 4) as u32).to_be_bytes());
+            frame.extend_from_slice(&err_fields);
+            frame.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+            server_io.write_all(&frame).await.unwrap();
+        });
+
+        let mut cfg = tokio_postgres::Config::new();
+        cfg.ssl_mode(tokio_postgres::config::SslMode::Disable);
+        let (client, conn) = cfg
+            .connect_raw(client_io, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client.simple_query("SELECT 1").await.unwrap_err()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn copy_db_errors_redact_message_and_preserve_recovery_conflicts() {
+        let rel = RelName::new("public", "orders");
+        let sentinel = "secret-ssn-123-45-6789";
+        let detail_sentinel = "secret-detail-98765";
+
+        let pg_err = mock_pg_db_error(
+            "22P02",
+            &format!(r#"invalid input syntax for type custom: "{sentinel}""#),
+            Some(&format!(r#"Key (ssn)=("{detail_sentinel}") failed"#)),
+        )
+        .await;
+        let wrapped = anyhow::Error::from(pg_err).context("backfill: COPY stream");
+        let redacted = redact_pg_copy_error(wrapped, &rel, 0xABCD);
+        let formatted = format!("{redacted:#}");
+        assert!(!formatted.contains(sentinel), "{formatted}");
+        assert!(!formatted.contains(detail_sentinel), "{formatted}");
+        assert_eq!(
+            formatted,
+            "Snowflake COPY of public.orders at 0xABCD failed with PostgreSQL SQLSTATE 22P02"
+        );
+        assert!(!is_redacted_recovery_conflict(&redacted));
+
+        for state in ["40001", "40P01"] {
+            let pg_err = mock_pg_db_error(
+                state,
+                &format!("canceling statement due to conflict with recovery: {sentinel}"),
+                None,
+            )
+            .await;
+            let wrapped = anyhow::Error::from(pg_err).context("backfill: COPY stream");
+            let redacted = redact_pg_copy_error(wrapped, &rel, 0x1234);
+            let formatted = format!("{redacted:#}");
+            assert!(!formatted.contains(sentinel), "{formatted}");
+            assert_eq!(
+                formatted,
+                format!(
+                    "Snowflake COPY of public.orders at 0x1234 failed with PostgreSQL SQLSTATE {state}"
+                )
+            );
+            assert!(is_redacted_recovery_conflict(&redacted), "{state}");
+        }
+
+        let non_pg = anyhow::anyhow!("backfill: drain closed early");
+        let kept = redact_pg_copy_error(non_pg, &rel, 0x5678);
+        assert_eq!(format!("{kept:#}"), "backfill: drain closed early");
+        assert!(!is_redacted_recovery_conflict(&kept));
     }
 }
