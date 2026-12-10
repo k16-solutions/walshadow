@@ -24,7 +24,7 @@ pub enum AuthConfig {
         account: String,
         user: String,
         private_key_path: PathBuf,
-        public_key_fingerprint: String,
+        public_key_fingerprint: Option<String>,
     },
     OAuthTokenFile {
         path: PathBuf,
@@ -67,22 +67,75 @@ pub struct SnowflakeHttp {
     cache: std::sync::Arc<CredentialCache>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct KeyFileStamp {
+    dev: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ino: u64,
+    size: u64,
+}
+
+impl KeyFileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ino: meta.ino(),
+            size: meta.len(),
+        }
+    }
+
+    async fn read(path: &std::path::Path) -> Result<Self> {
+        let meta = tokio::fs::metadata(path)
+            .await
+            .context("stat Snowflake private key")?;
+        Ok(Self::from_metadata(&meta))
+    }
+}
+
+struct CachedJwt {
+    token: String,
+    minted: std::time::Instant,
+    config: std::sync::Arc<HttpConfig>,
+    stamp: KeyFileStamp,
+}
+
 /// Signed JWTs and ingest scoped tokens are valid for about an hour; each
 /// request re-signing or re-exchanging them cost extra round trips and a key
 /// file read. OAuth token files are still re-read, so rotation stays live.
-/// Each entry keeps the settings it was minted under and is ignored once
-/// they are swapped, so a reload can never leave an old role's token in use
+/// Each entry keeps the settings and credential identity it was minted under
+/// and is ignored once either changes
 #[derive(Default)]
 struct CredentialCache {
-    jwt: std::sync::Mutex<Option<(String, std::time::Instant, std::sync::Arc<HttpConfig>)>>,
+    jwt: std::sync::Mutex<Option<CachedJwt>>,
     ingest: tokio::sync::Mutex<Option<IngestCredentials>>,
 }
 
 struct IngestCredentials {
     host: String,
     token: String,
+    auth_token: String,
     minted: std::time::Instant,
     config: std::sync::Arc<HttpConfig>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct HttpStatusError {
+    status: StatusCode,
+    code: Option<String>,
+    message: String,
+}
+
+impl HttpStatusError {
+    /// 401 Unauthorized, or Snowflake's JWT-invalid (390144) / token-expired (390114) codes
+    fn is_auth_failure(&self) -> bool {
+        self.status == StatusCode::UNAUTHORIZED
+            || matches!(self.code.as_deref(), Some("390144" | "390114"))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -202,34 +255,41 @@ impl SnowflakeHttp {
                 private_key_path,
                 public_key_fingerprint,
             } => {
-                if let Some((token, at, minted)) = self.cache.jwt.lock().unwrap().as_ref()
-                    && at.elapsed() < CREDENTIAL_LIFETIME
-                    && std::sync::Arc::ptr_eq(minted, &config)
+                let stamp = KeyFileStamp::read(private_key_path).await?;
+                if let Some(entry) = self.cache.jwt.lock().unwrap().as_ref()
+                    && entry.minted.elapsed() < CREDENTIAL_LIFETIME
+                    && std::sync::Arc::ptr_eq(&entry.config, &config)
+                    && entry.stamp == stamp
                 {
-                    return Ok((token.clone(), "KEYPAIR_JWT"));
+                    return Ok((entry.token.clone(), "KEYPAIR_JWT"));
                 }
                 ensure!(
-                    !account.is_empty()
-                        && !user.is_empty()
-                        && public_key_fingerprint.starts_with("SHA256:"),
+                    !account.is_empty() && !user.is_empty(),
                     "invalid Snowflake JWT identity"
                 );
-                let key = tokio::fs::read(private_key_path)
-                    .await
-                    .context("read Snowflake private key")?;
-                let key =
-                    EncodingKey::from_rsa_pem(&key).context("parse Snowflake RSA private key")?;
-                let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+                let (key_bytes, read_stamp) = read_key_file(private_key_path).await?;
+                let (key, fingerprint) = parse_rsa_key_and_fingerprint(&key_bytes)?;
                 let identity = format!("{}.{}", account.to_uppercase(), user.to_uppercase());
+                if let Some(expected) = public_key_fingerprint {
+                    ensure!(
+                        expected == &fingerprint,
+                        "Snowflake public_key_fingerprint mismatch for {identity}: configured {expected}, key has {fingerprint}"
+                    );
+                }
+                let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
                 let claims = JwtClaims {
-                    iss: format!("{identity}.{public_key_fingerprint}"),
+                    iss: format!("{identity}.{fingerprint}"),
                     sub: identity,
                     iat: now,
                     exp: now + 59 * 60,
                 };
                 let token = encode(&Header::new(Algorithm::RS256), &claims, &key)?;
-                *self.cache.jwt.lock().unwrap() =
-                    Some((token.clone(), std::time::Instant::now(), config.clone()));
+                *self.cache.jwt.lock().unwrap() = Some(CachedJwt {
+                    token: token.clone(),
+                    minted: std::time::Instant::now(),
+                    config,
+                    stamp: read_stamp,
+                });
                 Ok((token, "KEYPAIR_JWT"))
             }
         }
@@ -285,21 +345,29 @@ impl SnowflakeHttp {
             !status.is_redirection(),
             "Snowflake redirected authenticated request"
         );
-        let bytes = response.bytes().await?;
         if !status.is_success() {
-            let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            bail!("Snowflake HTTP {}: {}", status, safe_error(&body));
+            return Err(http_status_error(response, None).await.into());
         }
+        let bytes = response.bytes().await?;
         Ok((status, bytes.to_vec()))
     }
 
-    async fn sql_get(&self, url: Url, token: &str, kind: &str) -> Result<(StatusCode, Value)> {
+    async fn sql_get(&self, url: Url) -> Result<(StatusCode, Value)> {
+        let mut refreshed_auth = false;
         for attempt in 0..MAX_ATTEMPTS {
+            let (token, kind) = self.token().await?;
             match self
-                .send(Method::GET, url.clone(), None, Some(token), Some(kind))
+                .send(Method::GET, url.clone(), None, Some(&token), Some(kind))
                 .await
             {
                 Ok(result) => return Ok(result),
+                Err(error) if auth_error(&error) => {
+                    self.invalidate_credentials().await;
+                    if refreshed_auth || attempt + 1 >= MAX_ATTEMPTS {
+                        return Err(error);
+                    }
+                    refreshed_auth = true;
+                }
                 Err(error) if attempt + 1 < MAX_ATTEMPTS && retryable(&error) => {
                     tokio::time::sleep(backoff(attempt)).await;
                 }
@@ -327,13 +395,12 @@ impl SnowflakeHttp {
         request_id: Uuid,
         one_shot: bool,
     ) -> Result<SqlResult> {
-        let (handle, body, token, kind) = self.submit_sql(sql, None, request_id, one_shot).await?;
+        let (handle, body) = self.submit_sql(sql, None, request_id, one_shot).await?;
         ensure!(
             body.get("statementHandles").is_none(),
             "multi-statement response requires execute_sql_multi"
         );
-        self.result_for_handle(&handle, Some(body), &token, kind)
-            .await
+        self.result_for_handle(&handle, Some(body)).await
     }
 
     /// Executes an explicit multi-statement request in one Snowflake session.
@@ -348,7 +415,7 @@ impl SnowflakeHttp {
             "invalid multi-statement SQL"
         );
         let sql = statements.join(";\n");
-        let (handle, body, token, kind) = self
+        let (handle, body) = self
             .submit_sql(&sql, Some(statements.len()), request_id, false)
             .await?;
         let handles = body
@@ -381,10 +448,7 @@ impl SnowflakeHttp {
         }
         let mut results = Vec::with_capacity(individual_handles.len());
         for individual in individual_handles {
-            results.push(
-                self.result_for_handle(individual, None, &token, kind)
-                    .await?,
-            );
+            results.push(self.result_for_handle(individual, None).await?);
         }
         Ok(results)
     }
@@ -395,13 +459,14 @@ impl SnowflakeHttp {
         count: Option<usize>,
         request_id: Uuid,
         one_shot: bool,
-    ) -> Result<(String, Value, String, &'static str)> {
+    ) -> Result<(String, Value)> {
         ensure!(!sql.trim().is_empty(), "empty Snowflake SQL");
         let request_id = self.sql_request_id(request_id);
-        let (token, kind) = self.token().await?;
         let mut response = None;
         let mut submitted = std::time::Instant::now();
+        let mut refreshed_auth = false;
         for attempt in 0..MAX_ATTEMPTS {
+            let (token, kind) = self.token().await?;
             submitted = std::time::Instant::now();
             let config = self.cfg();
             let mut url = self.url("/api/v2/statements")?;
@@ -440,6 +505,13 @@ impl SnowflakeHttp {
                     break;
                 }
                 Ok((status, _)) => bail!("unexpected SQL submission status {status}"),
+                Err(e) if auth_error(&e) => {
+                    self.invalidate_credentials().await;
+                    if refreshed_auth || attempt + 1 >= MAX_ATTEMPTS {
+                        return Err(e);
+                    }
+                    refreshed_auth = true;
+                }
                 Err(e) if attempt + 1 < MAX_ATTEMPTS && retryable(&e) => {
                     tokio::time::sleep(backoff(attempt)).await
                 }
@@ -453,7 +525,6 @@ impl SnowflakeHttp {
             "invalid Snowflake statement handle"
         );
         let deadline = std::time::Instant::now() + self.cfg().statement_timeout;
-        let mut token = token;
         let mut attempt = first_poll_after(submitted.elapsed());
         while status != StatusCode::OK {
             ensure!(
@@ -467,12 +538,10 @@ impl SnowflakeHttp {
             );
             tokio::time::sleep(poll_delay(attempt)).await;
             attempt += 1;
-            // A statement can outlive the credential it was submitted with
-            token = self.token().await?.0;
             let url = self.url(&format!("/api/v2/statements/{handle}"))?;
-            (status, body) = self.sql_get(url, &token, kind).await?;
+            (status, body) = self.sql_get(url).await?;
         }
-        Ok((handle, body, token, kind))
+        Ok((handle, body))
     }
 
     fn sql_request_id(&self, operation: Uuid) -> Uuid {
@@ -488,37 +557,29 @@ impl SnowflakeHttp {
         Uuid::from_bytes(bytes)
     }
 
-    async fn result_for_handle(
-        &self,
-        handle: &str,
-        initial: Option<Value>,
-        token: &str,
-        kind: &str,
-    ) -> Result<SqlResult> {
-        let body = match initial {
-            Some(body) => body,
-            None => {
-                let deadline = std::time::Instant::now() + self.cfg().statement_timeout;
-                let mut attempt = 0;
-                loop {
-                    let token = self.token().await?.0;
-                    let url = self.url(&format!("/api/v2/statements/{handle}"))?;
-                    let (status, body) = self.sql_get(url, &token, kind).await?;
-                    if status == StatusCode::OK {
-                        break body;
-                    }
-                    ensure!(
-                        status == StatusCode::ACCEPTED,
-                        "unexpected SQL status {status}"
-                    );
-                    ensure!(
-                        std::time::Instant::now() < deadline,
-                        "individual SQL statement still running after {:?}",
-                        self.cfg().statement_timeout
-                    );
-                    tokio::time::sleep(poll_delay(attempt)).await;
-                    attempt += 1;
+    async fn result_for_handle(&self, handle: &str, initial: Option<Value>) -> Result<SqlResult> {
+        let body = if let Some(body) = initial {
+            body
+        } else {
+            let deadline = std::time::Instant::now() + self.cfg().statement_timeout;
+            let mut attempt = 0;
+            loop {
+                let url = self.url(&format!("/api/v2/statements/{handle}"))?;
+                let (status, body) = self.sql_get(url).await?;
+                if status == StatusCode::OK {
+                    break body;
                 }
+                ensure!(
+                    status == StatusCode::ACCEPTED,
+                    "unexpected SQL status {status}"
+                );
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "individual SQL statement still running after {:?}",
+                    self.cfg().statement_timeout
+                );
+                tokio::time::sleep(poll_delay(attempt)).await;
+                attempt += 1;
             }
         };
         ensure!(
@@ -542,7 +603,7 @@ impl SnowflakeHttp {
             let mut url = self.url(&format!("/api/v2/statements/{handle}"))?;
             url.query_pairs_mut()
                 .append_pair("partition", &i.to_string());
-            let (part_status, part) = self.sql_get(url, token, kind).await?;
+            let (part_status, part) = self.sql_get(url).await?;
             ensure!(part_status == StatusCode::OK, "SQL partition not ready");
             rows.extend(parse_rows(&part)?);
         }
@@ -554,56 +615,79 @@ impl SnowflakeHttp {
     }
 
     pub async fn discover_ingest_host(&self) -> Result<String> {
-        let (token, kind) = self.token().await?;
-        let (_, body) = self
-            .send_bytes(
-                Method::GET,
-                self.url("/v2/streaming/hostname")?,
-                None,
-                Some(&token),
-                Some(kind),
-            )
-            .await?;
+        let mut refreshed_auth = false;
+        let body = loop {
+            let (token, kind) = self.token().await?;
+            match self
+                .send_bytes(
+                    Method::GET,
+                    self.url("/v2/streaming/hostname")?,
+                    None,
+                    Some(&token),
+                    Some(kind),
+                )
+                .await
+            {
+                Ok((_, body)) => break body,
+                Err(e) if auth_error(&e) => {
+                    self.invalidate_jwt();
+                    if refreshed_auth {
+                        return Err(e);
+                    }
+                    refreshed_auth = true;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let host = streaming_scalar(&body, "hostname")?.replace('_', "-");
         validate_ingest_host(&host, &self.cfg().account_url)?;
         Ok(host)
     }
 
-    async fn scoped_token(&self, host: &str) -> Result<String> {
+    async fn scoped_token(&self, host: &str) -> Result<(String, String)> {
         validate_ingest_host(host, &self.cfg().account_url)?;
-        let (token, kind) = self.token().await?;
-        let url = self.url("/oauth/token")?;
-        // Ingest authorization uses the role in the scoped token, independently
-        // of the SQL API role and the REST context header.
-        let scope = match &self.cfg().role {
-            Some(role) => format!("{host} session:role:{role}"),
-            None => host.to_owned(),
-        };
-        let mut request = self
-            .client
-            .post(url)
-            .header("User-Agent", &self.cfg().user_agent)
-            .header("Accept", "application/json")
-            .header("X-Snowflake-Authorization-Token-Type", kind)
-            .bearer_auth(token)
-            .form(&[
-                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-                ("scope", scope.as_str()),
-            ]);
-        if let Some(role) = &self.cfg().role {
-            request = request.header("X-Snowflake-Role", role);
+        let mut refreshed_auth = false;
+        loop {
+            let (token, kind) = self.token().await?;
+            let url = self.url("/oauth/token")?;
+            // Ingest authorization uses the role in the scoped token, independently
+            // of the SQL API role and the REST context header.
+            let scope = match &self.cfg().role {
+                Some(role) => format!("{host} session:role:{role}"),
+                None => host.to_owned(),
+            };
+            let mut request = self
+                .client
+                .post(url)
+                .header("User-Agent", &self.cfg().user_agent)
+                .header("Accept", "application/json")
+                .header("X-Snowflake-Authorization-Token-Type", kind)
+                .bearer_auth(&token)
+                .form(&[
+                    ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                    ("scope", scope.as_str()),
+                ]);
+            if let Some(role) = &self.cfg().role {
+                request = request.header("X-Snowflake-Role", role);
+            }
+            let response = request.send().await?;
+            let status = response.status();
+            ensure!(!status.is_redirection(), "Snowflake scoped-token redirect");
+            if status.is_success() {
+                let bytes = response.bytes().await?;
+                return Ok((streaming_scalar(&bytes, "token")?, token));
+            }
+            let err =
+                http_status_error(response, Some("Snowflake scoped-token exchange failed")).await;
+            if err.is_auth_failure() {
+                self.invalidate_jwt();
+                if !refreshed_auth {
+                    refreshed_auth = true;
+                    continue;
+                }
+            }
+            return Err(err.into());
         }
-        let response = request.send().await?;
-        ensure!(
-            !response.status().is_redirection(),
-            "Snowflake scoped-token redirect"
-        );
-        ensure!(
-            response.status().is_success(),
-            "Snowflake scoped-token exchange failed: {}",
-            response.status()
-        );
-        streaming_scalar(&response.bytes().await?, "token")
     }
 
     fn ingest_url(&self, host: &str, path: &str) -> Result<Url> {
@@ -612,34 +696,43 @@ impl SnowflakeHttp {
         Ok(url.join(path)?)
     }
 
-    /// Ingest host and scoped token, cached until near expiry
+    /// Ingest host and scoped token, cached until near expiry or key change
     async fn ingest_credentials(&self) -> Result<(String, String)> {
-        let config = self.cfg();
         let mut cached = self.cache.ingest.lock().await;
+        let config = self.cfg();
+        let (auth_token, _) = self.token().await?;
         if let Some(entry) = cached.as_ref()
             && entry.minted.elapsed() < CREDENTIAL_LIFETIME
             && std::sync::Arc::ptr_eq(&entry.config, &config)
+            && entry.auth_token == auth_token
         {
             return Ok((entry.host.clone(), entry.token.clone()));
         }
+        *cached = None;
         let host = self.discover_ingest_host().await?;
-        let scoped = self.scoped_token(&host).await?;
+        let (scoped, exchanged) = self.scoped_token(&host).await?;
         *cached = Some(IngestCredentials {
             host: host.clone(),
             token: scoped.clone(),
+            auth_token: exchanged,
             minted: std::time::Instant::now(),
             config,
         });
         Ok((host, scoped))
     }
 
-    /// Forget cached ingest credentials after an authorization failure
-    async fn invalidate_ingest(&self) {
+    fn invalidate_jwt(&self) {
+        *self.cache.jwt.lock().unwrap() = None;
+    }
+
+    async fn invalidate_credentials(&self) {
+        self.invalidate_jwt();
         *self.cache.ingest.lock().await = None;
     }
 
     async fn ingest(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
         let mut attempt = 0;
+        let mut refreshed_auth = false;
         loop {
             let (host, scoped) = self.ingest_credentials().await?;
             match self
@@ -659,8 +752,12 @@ impl SnowflakeHttp {
                     );
                     return Ok(value);
                 }
-                Err(e) if attempt + 1 < MAX_ATTEMPTS && e.to_string().contains("HTTP 401") => {
-                    self.invalidate_ingest().await;
+                Err(e) if auth_error(&e) => {
+                    self.invalidate_credentials().await;
+                    if refreshed_auth || attempt + 1 >= MAX_ATTEMPTS {
+                        return Err(e);
+                    }
+                    refreshed_auth = true;
                 }
                 // Channel open and status reads are idempotent
                 Err(e) if attempt + 1 < MAX_ATTEMPTS && retryable(&e) => {
@@ -763,47 +860,54 @@ impl SnowflakeHttp {
             ndjson.len() <= MAX_NDJSON,
             "Snowflake streaming payload exceeds 4 MB"
         );
-        let (host, scoped) = self.ingest_credentials().await?;
-        let mut url = self.ingest_url(
-            &host,
-            &channel
-                .path()?
-                .replacen("/v2/streaming/", "/v2/streaming/data/", 1),
-        )?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("invalid streaming URL"))?
-            .push("rows");
-        url.query_pairs_mut()
-            .append_pair("continuationToken", continuation_token)
-            .append_pair("startOffsetToken", start_offset)
-            .append_pair("endOffsetToken", end_offset)
-            .append_pair("requestId", &request_id.to_string());
-        let mut request = self
-            .client
-            .post(url)
-            .header("User-Agent", &self.cfg().user_agent)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/x-ndjson")
-            .bearer_auth(scoped)
-            .body(ndjson);
-        if let Some(role) = &self.cfg().role {
-            request = request.header("X-Snowflake-Role", role);
+        let ndjson = bytes::Bytes::from(ndjson);
+        let path = channel
+            .path()?
+            .replacen("/v2/streaming/", "/v2/streaming/data/", 1);
+        let mut refreshed_auth = false;
+        loop {
+            let (host, scoped) = self.ingest_credentials().await?;
+            let mut url = self.ingest_url(&host, &path)?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("invalid streaming URL"))?
+                .push("rows");
+            url.query_pairs_mut()
+                .append_pair("continuationToken", continuation_token)
+                .append_pair("startOffsetToken", start_offset)
+                .append_pair("endOffsetToken", end_offset)
+                .append_pair("requestId", &request_id.to_string());
+            let mut request = self
+                .client
+                .post(url)
+                .header("User-Agent", &self.cfg().user_agent)
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/x-ndjson")
+                .bearer_auth(scoped)
+                .body(ndjson.clone());
+            if let Some(role) = &self.cfg().role {
+                request = request.header("X-Snowflake-Role", role);
+            }
+            let response = request.send().await?;
+            let status = response.status();
+            ensure!(
+                !status.is_redirection(),
+                "Snowflake streaming append redirected"
+            );
+            if status == StatusCode::OK {
+                let bytes = response.bytes().await?;
+                let body: Value = serde_json::from_slice(&bytes)?;
+                return Ok(required_str(&body, "next_continuation_token")?.to_owned());
+            }
+            let err = http_status_error(response, Some("Snowflake streaming append failed")).await;
+            if err.is_auth_failure() {
+                self.invalidate_credentials().await;
+                if !refreshed_auth {
+                    refreshed_auth = true;
+                    continue;
+                }
+            }
+            return Err(err.into());
         }
-        let response = request.send().await?;
-        if response.status() == StatusCode::UNAUTHORIZED {
-            self.invalidate_ingest().await;
-        }
-        ensure!(
-            !response.status().is_redirection(),
-            "Snowflake streaming append redirected"
-        );
-        ensure!(
-            response.status() == StatusCode::OK,
-            "Snowflake streaming append failed: {}",
-            response.status()
-        );
-        let body: Value = response.json().await?;
-        Ok(required_str(&body, "next_continuation_token")?.to_owned())
     }
 
     pub async fn channel_status(&self, channel: &ChannelRef) -> Result<ChannelStatus> {
@@ -917,6 +1021,72 @@ fn safe_error(body: &Value) -> String {
     }
     out
 }
+async fn read_key_file(path: &std::path::Path) -> Result<(Vec<u8>, KeyFileStamp)> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .context("read Snowflake private key")?;
+    let meta = file
+        .metadata()
+        .await
+        .context("stat Snowflake private key")?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .await
+        .context("read Snowflake private key")?;
+    Ok((bytes, KeyFileStamp::from_metadata(&meta)))
+}
+
+/// Snowflake identifies an RSA key pair by `SHA256:` plus base64 SHA-256 of
+/// the SubjectPublicKeyInfo DER (`RSA_PUBLIC_KEY_FP`)
+fn parse_rsa_key_and_fingerprint(pem_bytes: &[u8]) -> Result<(EncodingKey, String)> {
+    use aws_lc_rs::{
+        encoding::{AsDer, PublicKeyX509Der},
+        signature::{KeyPair, RsaKeyPair},
+    };
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let key = EncodingKey::from_rsa_pem(pem_bytes).context("parse Snowflake RSA private key")?;
+    let pair = RsaKeyPair::from_der(key.inner()).context("parse Snowflake RSA private key")?;
+    let spki: PublicKeyX509Der<'static> = pair
+        .public_key()
+        .as_der()
+        .context("encode Snowflake RSA public key")?;
+    let digest = Sha256::digest(spki.as_ref());
+    let fingerprint = format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    );
+    Ok((key, fingerprint))
+}
+
+async fn http_status_error(response: reqwest::Response, label: Option<&str>) -> HttpStatusError {
+    let status = response.status();
+    let body = response
+        .bytes()
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or(Value::Null);
+    let code = body.get("code").and_then(Value::as_str).map(str::to_owned);
+    let message = label.map_or_else(
+        || format!("Snowflake HTTP {status}: {}", safe_error(&body)),
+        |label| format!("{label}: {status}"),
+    );
+    HttpStatusError {
+        status,
+        code,
+        message,
+    }
+}
+
+fn auth_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HttpStatusError>()
+        .is_some_and(HttpStatusError::is_auth_failure)
+}
+
 fn retryable(error: &anyhow::Error) -> bool {
     if let Some(e) = error.downcast_ref::<reqwest::Error>() {
         return e.is_timeout() || e.is_connect() || e.is_request();
