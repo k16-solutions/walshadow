@@ -187,8 +187,15 @@ required by the [SQL API](https://docs.snowflake.com/en/developer-guide/sql-api/
 
 ## Run and observe
 
-Provide PostgreSQL authentication externally (for example, through a protected
-`WALSHADOW_PG_URL` environment variable) and start with the configured slot:
+Keep the PostgreSQL username and password in the file `[source]
+credentials_file` names, `/run/secrets/walshadow/source.json` in the example: a
+JSON object with `username` and `password`, the shape AWS Secrets Manager stores
+database secrets in. walshadow reads it for every new source connection, so a
+rotated secret needs no restart. See
+[source credentials file](configuration.md#source-credentials-file).
+`WALSHADOW_PG_URL` also works, for development.
+
+Start with the configured slot:
 
 ```bash
 walshadow-stream --config /etc/walshadow/snowflake.toml --bootstrap-mode off

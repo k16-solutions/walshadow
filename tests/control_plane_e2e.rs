@@ -45,6 +45,8 @@ struct Harness {
     shadow_sock: PathBuf,
     shadow_filter_dir: PathBuf,
     shadow_port: u16,
+    /// `[source] credentials_file`, when the daemon authenticates from one
+    source_credentials: Option<PathBuf>,
 }
 
 impl Harness {
@@ -52,24 +54,33 @@ impl Harness {
     /// metrics port is up (bootstrap done, shadow serving, WAL pump in
     /// its main loop) and the seed row has drained to CH.
     async fn up(ports: &fx::Ports) -> Result<Self> {
-        Self::up_with(ports, None, false).await
+        Self::up_with(ports, None, false, false).await
     }
 
     /// `ch_auth` pins `[ch] user`/`password` to a CH user this creates with
     /// that password, so a drill can rotate the credential underneath the
     /// running daemon. `None` keeps the passwordless `default` user.
     async fn up_with_ch_auth(ports: &fx::Ports, ch_auth: Option<(&str, &str)>) -> Result<Self> {
-        Self::up_with(ports, ch_auth, false).await
+        Self::up_with(ports, ch_auth, false, false).await
     }
 
     async fn up_with_archive(ports: &fx::Ports) -> Result<Self> {
-        Self::up_with(ports, None, true).await
+        Self::up_with(ports, None, true, false).await
+    }
+
+    /// The daemon authenticates to the source as [`ROTATION_ROLES`]`[0]`
+    /// from a credentials file, under scram, so a drill can rotate the
+    /// file underneath it. `--user postgres` stays on the command line, as
+    /// a deployment's flag defaults would
+    async fn up_with_source_credentials(ports: &fx::Ports) -> Result<Self> {
+        Self::up_with(ports, None, false, true).await
     }
 
     async fn up_with(
         ports: &fx::Ports,
         ch_auth: Option<(&str, &str)>,
         archive: bool,
+        source_credentials: bool,
     ) -> Result<Self> {
         let tmp = tempfile::tempdir().unwrap();
 
@@ -103,6 +114,21 @@ impl Harness {
                 source_sock_alt.display(),
             )?;
         }
+        if source_credentials {
+            // First match wins: the rotation roles need their password, the
+            // harness's own `postgres` sessions stay on trust
+            let roles = ROTATION_ROLES.map(|(role, _)| role).join(",");
+            let hba = source.config().data_dir.join("pg_hba.conf");
+            let rest = fs::read_to_string(&hba).context("read source pg_hba")?;
+            fs::write(
+                &hba,
+                format!(
+                    "local all {roles} scram-sha-256\n\
+                     local replication {roles} scram-sha-256\n{rest}"
+                ),
+            )
+            .context("write source pg_hba")?;
+        }
         source.start().context("start source")?;
 
         source
@@ -115,6 +141,23 @@ impl Harness {
                  SELECT pg_switch_wal();\n",
             )
             .context("source schema")?;
+        let source_credentials = if source_credentials {
+            for (role, password) in ROTATION_ROLES {
+                source
+                    .apply_schema_dump(&format!(
+                        "CREATE ROLE {role} LOGIN SUPERUSER REPLICATION PASSWORD '{password}';\n"
+                    ))
+                    .with_context(|| format!("create role {role}"))?;
+            }
+            let dir = tmp.path().join("secrets");
+            fs::create_dir_all(&dir).context("create secrets dir")?;
+            let path = dir.join("source.json");
+            let (role, password) = ROTATION_ROLES[0];
+            write_source_credentials(&path, role, password)?;
+            Some(path)
+        } else {
+            None
+        };
 
         // CH + pinned dest table for demo.users.
         let ch_tmp = tempfile::tempdir().unwrap();
@@ -133,6 +176,13 @@ impl Harness {
             format!("\n[backup]\narchive = \"file://{}\"\n", dir.display())
         } else {
             String::new()
+        };
+        let source_section = match &source_credentials {
+            Some(path) => format!(
+                "\n[source]\ncredentials_file = {:?}\n",
+                path.display().to_string()
+            ),
+            None => String::new(),
         };
         let ch_credentials = match ch_auth {
             Some((user, password)) => {
@@ -167,7 +217,8 @@ impl Harness {
                    {{ attnum = 2, target = \"name\",  type = \"String\" }},\n  \
                    {{ attnum = 3, target = \"email\", type = \"String\" }},\n\
                  ]\n\
-                 {backup_section}",
+                 {backup_section}\
+                 {source_section}",
                 ports.ch_tcp,
             ),
         )
@@ -258,6 +309,7 @@ impl Harness {
             shadow_sock,
             shadow_filter_dir,
             shadow_port: ports.shadow,
+            source_credentials,
         };
 
         fx::wait_for_listen(h.metrics_addr, Duration::from_secs(60))
@@ -659,6 +711,26 @@ fn gated() -> bool {
     fx::tools::requirements_available()
 }
 
+/// Two login roles a rotation alternates between, as on PlanetScale, with
+/// their passwords. Names no other harness string contains, so a log or
+/// `ctl show` search for them is exact
+const ROTATION_ROLES: [(&str, &str); 2] = [
+    ("rot_role_a", "rot-pw-a-4c1d"),
+    ("rot_role_b", "rot-pw-b-93fe"),
+];
+
+/// Replace the file whole, as a projected Secret volume's symlink swap does:
+/// a reader sees the old secret or the new one, never half of each
+fn write_source_credentials(path: &Path, role: &str, password: &str) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(
+        &tmp,
+        format!(r#"{{"engine":"postgres","username":"{role}","password":"{password}"}}"#),
+    )
+    .context("write source credentials")?;
+    fs::rename(&tmp, path).context("swap in source credentials")
+}
+
 const USER_EMAIL: &str =
     "SELECT argMax(email, _lsn) FROM demo.demo_users WHERE _is_deleted = 0 AND id = 1";
 
@@ -906,6 +978,129 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
             .await
             .context("a rejected password never reached a re-dial")?;
 
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    let stderr = h.teardown();
+    if let Err(e) = result {
+        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
+    }
+}
+
+/// Rotating `[source] credentials_file` underneath the daemon, the way a
+/// two-role rotation does: open connections keep the role they authenticated
+/// as, every connection after reads the file's new role, and the pump keeps
+/// its feed because `[source]` itself never changed
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_credentials_file_rotation_reaches_the_next_connection() {
+    if !gated() {
+        return;
+    }
+    let mut h = Harness::up_with_source_credentials(&fx::Ports::alloc())
+        .await
+        .expect("bring up harness");
+
+    let result = async {
+        const WALSENDER_ROLES: &str = "SELECT coalesce(string_agg(usename::text, ',' \
+             ORDER BY usename::text), '') FROM pg_stat_replication";
+        let [(role_a, _), (role_b, password_b)] = ROTATION_ROLES;
+        let path = h
+            .source_credentials
+            .clone()
+            .context("no credentials file")?;
+        ensure!(
+            h.psql(WALSENDER_ROLES)? == role_a,
+            "boot streams as {role_a}"
+        );
+
+        // New role into the file, then the old role's password retired: from
+        // here a dial with the old credentials fails
+        write_source_credentials(&path, role_b, password_b)?;
+        h.psql(&format!("ALTER ROLE {role_a} PASSWORD 'retired'"))?;
+        h.psql("UPDATE demo.users SET email = 'rotated@x' WHERE id = 1")?;
+        h.wait_ch(USER_EMAIL, "rotated@x", Duration::from_secs(30))
+            .await
+            .context("the open stream stalled on the rotation")?;
+        ensure!(
+            h.psql(WALSENDER_ROLES)? == role_a,
+            "the open stream keeps the role it started with"
+        );
+
+        let shown = h.ctl(&["show"])?;
+        ensure!(
+            shown.contains(&format!(
+                "credentials_file = {:?}",
+                path.display().to_string()
+            )),
+            "show names the file: {shown}"
+        );
+        for (role, password) in ROTATION_ROLES {
+            ensure!(
+                !shown.contains(role) && !shown.contains(password),
+                "show leaks the file's contents: {shown}"
+            );
+        }
+
+        // Lose the stream: the redial reads the file again
+        h.psql("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_replication")?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while h.psql(WALSENDER_ROLES)? != role_b {
+            ensure!(
+                Instant::now() < deadline,
+                "redial never streamed as {role_b}: {}",
+                h.psql(WALSENDER_ROLES)?
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        h.psql("UPDATE demo.users SET email = 'redialed@x' WHERE id = 1")?;
+        h.wait_ch(USER_EMAIL, "redialed@x", Duration::from_secs(60))
+            .await
+            .context("no rows after the redial")?;
+
+        // A COPY initial load opens its own session, which only the new
+        // role can now authenticate
+        h.psql(
+            "CREATE TABLE demo.gizmos (id bigint PRIMARY KEY, label text);\
+             ALTER TABLE demo.gizmos REPLICA IDENTITY FULL;\
+             INSERT INTO demo.gizmos VALUES (1, 'alpha');",
+        )?;
+        h.ctl_body(
+            &["apply"],
+            "[table.demo.gizmos]\nreplicate = true\ninitial_load = \"copy\"",
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            h.psql("UPDATE demo.users SET email = 'tick@x' WHERE id = 1")?;
+            let copied = h
+                .ch_get(
+                    "SELECT argMax(label, _lsn) FROM demo.demo_gizmos \
+                     WHERE _is_deleted = 0 AND id = 1",
+                )
+                .unwrap_or_default();
+            if copied == "alpha" {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "COPY initial load never landed the pre-opt-in row"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        ensure!(
+            h.metric("walshadow_source_endpoint_swaps_total")? == 0,
+            "a rotated secret swapped the feed"
+        );
+        let log = h.daemon_log();
+        ensure!(
+            !log.contains("source changed"),
+            "a rotated secret read as a [source] change"
+        );
+        for (_, password) in ROTATION_ROLES {
+            ensure!(!log.contains(password), "the daemon logged a password");
+        }
+        ensure!(h.alive(), "daemon exited across the rotation");
         Ok::<(), anyhow::Error>(())
     }
     .await;

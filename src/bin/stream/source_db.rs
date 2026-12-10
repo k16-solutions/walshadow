@@ -199,9 +199,9 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
     // opt-in arriving later over the control socket or the overlay would
     // otherwise silently skip its backfill; idle it costs one ledger read.
     let mut pg = input.source.to_pg_config();
-    pg.database = conn.name.clone();
+    pg.set_database(conn.name.as_str());
     let replica = input.source.replica_pg_config().map(|mut r| {
-        r.database = conn.name.clone();
+        r.set_database(conn.name.as_str());
         r
     });
     let backfiller = Arc::new(
@@ -578,7 +578,7 @@ pub(crate) async fn open_source_sql_client(
     dbname: &str,
 ) -> anyhow::Result<tokio_postgres::Client> {
     let mut cfg = source.to_pg_config();
-    cfg.database = dbname.to_string();
+    cfg.set_database(dbname);
     let client = walshadow::source_feed::open_sql_client(&cfg)
         .await
         .with_context(|| format!("open sql client for database {dbname}"))?;

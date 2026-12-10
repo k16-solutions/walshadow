@@ -41,17 +41,26 @@ use crate::mapping::{
 };
 use crate::runtime_config::{ConfigEvent, ConfigOverlay, TableRow};
 use crate::schema::{RelDescriptor, RelName, SchemaDiff};
+use crate::source::credentials::{CredentialsFile, SourcePg};
 use crate::table_rules::{MatchKind, TableRule, TableRules, TableRulesBuilder};
 use ahash::{HashMap, HashSet};
 
+/// `[source]`. Equality is what decides a feed swap on reload, so it holds
+/// the credentials file's path and never its contents: a rotated secret is
+/// not a `[source]` change
 #[derive(Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct SourceConn {
     pub host: String,
     #[serde(deserialize_with = "crate::toml_de::de_port")]
     pub port: u16,
     pub user: String,
     pub password: Option<String>,
+    /// JSON file holding `username` and `password`, read for every new
+    /// connection ([`crate::source::credentials`]). Excludes `user`,
+    /// `password` and `replica_user`
+    #[serde(deserialize_with = "de_path")]
+    pub credentials_file: Option<PathBuf>,
     pub dbname: String,
     #[serde(deserialize_with = "de_sslmode")]
     pub sslmode: SslMode,
@@ -60,13 +69,25 @@ pub struct SourceConn {
     /// Standby endpoint for the bulk reads (BASE_BACKUP data files, COPY
     /// initial loads), so they load a replica's disk instead of the
     /// primary's. Unset falls back to `host` / `user`; the WAL stream, slot
-    /// and control queries always stay on the primary
+    /// and control queries always stay on the primary. Authenticates like the
+    /// primary, from `credentials_file` when set: a physical standby replays
+    /// the primary's roles and passwords
     #[serde(deserialize_with = "crate::toml_de::de_nonempty")]
     pub replica_host: Option<String>,
     /// Replica routing user, e.g. PlanetScale's `<user>|replica`; shares
-    /// `password`
+    /// `password`. Refused with `credentials_file`, whose username a
+    /// rotation may change
     #[serde(deserialize_with = "crate::toml_de::de_nonempty")]
     pub replica_user: Option<String>,
+}
+
+/// Field parse plus the cross-field rules, wherever `[source]` is read
+impl<'de> serde::Deserialize<'de> for SourceConn {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let conn = SourceConn::deserialize(d)?;
+        conn.check_credentials().map_err(serde::de::Error::custom)?;
+        Ok(conn)
+    }
 }
 
 impl Default for SourceConn {
@@ -76,6 +97,7 @@ impl Default for SourceConn {
             port: 5432,
             user: String::new(),
             password: None,
+            credentials_file: None,
             dbname: String::new(),
             // libpq default, matching `PgConfig::resolve`
             sslmode: SslMode::Prefer,
@@ -94,6 +116,7 @@ impl std::fmt::Debug for SourceConn {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| "***"))
+            .field("credentials_file", &self.credentials_file)
             .field("dbname", &self.dbname)
             .field("sslmode", &self.sslmode)
             .field("slot", &self.slot)
@@ -106,6 +129,10 @@ impl std::fmt::Debug for SourceConn {
 fn de_sslmode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SslMode, D::Error> {
     use serde::Deserialize;
     SslMode::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
+fn de_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PathBuf>, D::Error> {
+    crate::toml_de::de_nonempty(d).map(|p| p.map(PathBuf::from))
 }
 
 #[derive(serde::Deserialize)]
@@ -125,11 +152,73 @@ impl SourceConn {
         Ok(doc.source)
     }
 
+    /// `credentials_file` is the whole credential: a `user` or `password`
+    /// beside it would be silently ignored, and a fixed `replica_user` stops
+    /// matching once a rotation switches roles. The CLI and URL layer's
+    /// `user` / `password` never get here ([`Self::yield_credentials`])
+    fn check_credentials(&self) -> Result<(), String> {
+        if self.credentials_file.is_none() {
+            return Ok(());
+        }
+        if !self.user.is_empty() || self.password.is_some() {
+            return Err(
+                "`credentials_file` supplies the username and password, so remove `user` \
+                 and `password`"
+                    .into(),
+            );
+        }
+        if self.replica_user.is_some() {
+            return Err(
+                "`replica_user` is fixed, but a `credentials_file` rotation may change the \
+                 username: remove it, and the standby authenticates with the file's username"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Before `files` merge over `base` (the CLI flags and connection URL): a
+    /// `credentials_file` in the files replaces the base's `user` and
+    /// `password`, which would otherwise always collide with it (`--user`
+    /// has a default)
+    pub fn yield_credentials(base: &mut toml::Table, files: &toml::Table) {
+        let file_set = files
+            .get("source")
+            .and_then(|s| s.get("credentials_file"))
+            .is_some_and(|p| p.as_str() != Some(""));
+        if let Some(toml::Value::Table(source)) = base.get_mut("source")
+            && file_set
+        {
+            source.remove("user");
+            source.remove("password");
+        }
+    }
+
     /// Connection for the replication socket, its sidecar SQL client, and
-    /// backfill COPY. TLS material comes from the libpq env vars
-    /// (`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`), never from TOML, so it is
-    /// resolved per connect rather than carried here.
-    pub fn to_pg_config(&self) -> PgConfig {
+    /// backfill COPY, reading `credentials_file` at each connect. TLS
+    /// material comes from the libpq env vars (`PGSSLROOTCERT` /
+    /// `PGSSLCERT` / `PGSSLKEY`), never from TOML, so it is resolved here
+    /// rather than carried in `[source]`.
+    pub fn to_pg_config(&self) -> SourcePg {
+        self.source_pg(self.endpoint_pg())
+    }
+
+    /// Standby endpoint for bulk reads, `None` when `[source]` names none
+    pub fn replica_pg_config(&self) -> Option<SourcePg> {
+        if self.replica_host.is_none() && self.replica_user.is_none() {
+            return None;
+        }
+        let mut cfg = self.endpoint_pg();
+        if let Some(host) = &self.replica_host {
+            cfg.host = host.clone();
+        }
+        if let Some(user) = &self.replica_user {
+            cfg.user = user.clone();
+        }
+        Some(self.source_pg(cfg))
+    }
+
+    fn endpoint_pg(&self) -> PgConfig {
         PgConfig {
             host: self.host.clone(),
             port: self.port,
@@ -142,19 +231,9 @@ impl SourceConn {
         }
     }
 
-    /// Standby endpoint for bulk reads, `None` when `[source]` names none
-    pub fn replica_pg_config(&self) -> Option<PgConfig> {
-        if self.replica_host.is_none() && self.replica_user.is_none() {
-            return None;
-        }
-        let mut cfg = self.to_pg_config();
-        if let Some(host) = &self.replica_host {
-            cfg.host = host.clone();
-        }
-        if let Some(user) = &self.replica_user {
-            cfg.user = user.clone();
-        }
-        Some(cfg)
+    fn source_pg(&self, cfg: PgConfig) -> SourcePg {
+        let file = self.credentials_file.clone().map(CredentialsFile::new);
+        SourcePg::new(cfg, file)
     }
 
     /// Credential-free endpoint for logs, metrics labels, and `ctl status`
@@ -2836,27 +2915,32 @@ mod tests {
         assert_eq!(rx.borrow().drop_table_strategy, DropTableStrategy::Retain);
     }
 
-    #[test]
-    fn source_conn_replica_overrides_host_and_user() {
+    #[tokio::test]
+    async fn source_conn_replica_overrides_host_and_user() {
         let root: toml::Table = toml::from_str(
             "[source]\nhost = \"primary\"\nuser = \"repl\"\npassword = \"pw\"\n\
              dbname = \"app\"\nreplica_user = \"repl|replica\"\n",
         )
         .unwrap();
         let conn = SourceConn::from_table(&root).unwrap();
-        let replica = conn.replica_pg_config().expect("replica configured");
+        let replica = conn
+            .replica_pg_config()
+            .expect("replica configured")
+            .connect_config()
+            .await
+            .unwrap();
         assert_eq!(
             (replica.host.as_str(), replica.user.as_str()),
             ("primary", "repl|replica")
         );
         assert_eq!(replica.password.as_deref(), Some("pw"));
         assert_eq!(replica.database, "app");
-        assert_eq!(conn.to_pg_config().user, "repl");
+        assert_eq!(conn.to_pg_config().user(), Some("repl"));
 
         let moved: toml::Table =
             toml::from_str("[source]\nhost = \"primary\"\nreplica_host = \"standby\"\n").unwrap();
         let replica = SourceConn::from_table(&moved).unwrap().replica_pg_config();
-        assert_eq!(replica.map(|r| r.host), Some("standby".into()));
+        assert_eq!(replica.as_ref().map(|r| r.host()), Some("standby"));
 
         let bare: toml::Table =
             toml::from_str("[source]\nhost = \"primary\"\nreplica_user = \"\"\n").unwrap();
@@ -2866,6 +2950,135 @@ mod tests {
                 .replica_pg_config()
                 .is_none()
         );
+    }
+
+    fn credentials_json(user: &str, password: &str) -> String {
+        format!(r#"{{"username":"{user}","password":"{password}"}}"#)
+    }
+
+    /// Rotation rewrites the file in place: the next connection reads the new
+    /// role, and `[source]` compares equal, so the pump keeps its feed
+    #[tokio::test]
+    async fn credentials_file_rotation_is_not_a_source_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.json");
+        std::fs::write(&path, credentials_json("walshadow_a", "pw-a")).unwrap();
+        let root: toml::Table = toml::from_str(&format!(
+            "[source]\nhost = \"primary\"\ndbname = \"app\"\ncredentials_file = {:?}\n",
+            path.display().to_string(),
+        ))
+        .unwrap();
+        let before = SourceConn::from_table(&root).unwrap();
+        assert_eq!(before.credentials_file.as_deref(), Some(path.as_path()));
+        let pg = before.to_pg_config();
+        let first = pg.connect_config().await.unwrap();
+        assert_eq!(
+            (first.user.as_str(), first.password.as_deref()),
+            ("walshadow_a", Some("pw-a"))
+        );
+
+        std::fs::write(&path, credentials_json("walshadow_b", "pw-b")).unwrap();
+        let after = SourceConn::from_table(&root).unwrap();
+        assert_eq!(before, after, "a rotated secret must not swap the feed");
+        let next = pg.connect_config().await.unwrap();
+        assert_eq!(
+            (next.user.as_str(), next.password.as_deref()),
+            ("walshadow_b", Some("pw-b"))
+        );
+        // Neither the file's role nor its password reaches Debug
+        let shown = format!("{after:?}");
+        assert!(
+            shown.contains("source.json") && !shown.contains("walshadow_"),
+            "{shown}"
+        );
+
+        // Pointing at another file is a `[source]` change
+        let mut moved = root.clone();
+        moved["source"]["credentials_file"] = "/run/secrets/walshadow/other.json".into();
+        assert_ne!(SourceConn::from_table(&moved).unwrap(), before);
+    }
+
+    /// A physical standby replays the primary's roles, so it authenticates
+    /// from the same file
+    #[tokio::test]
+    async fn credentials_file_covers_the_standby() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.json");
+        std::fs::write(&path, credentials_json("walshadow_a", "pw-a")).unwrap();
+        let root: toml::Table = toml::from_str(&format!(
+            "[source]\nhost = \"primary\"\nreplica_host = \"standby\"\n\
+             credentials_file = {:?}\n",
+            path.display().to_string(),
+        ))
+        .unwrap();
+        let replica = SourceConn::from_table(&root)
+            .unwrap()
+            .replica_pg_config()
+            .expect("replica configured");
+        assert_eq!(replica.user(), None);
+        let cfg = replica.connect_config().await.unwrap();
+        assert_eq!(
+            (
+                cfg.host.as_str(),
+                cfg.user.as_str(),
+                cfg.password.as_deref()
+            ),
+            ("standby", "walshadow_a", Some("pw-a"))
+        );
+    }
+
+    /// Both parse paths refuse a second credential source beside the file,
+    /// `ctl apply` included
+    #[test]
+    fn credentials_file_refuses_user_password_and_replica_user() {
+        let table = |s: &str| toml::from_str::<toml::Table>(s).unwrap();
+        for (extra, want) in [
+            ("user = \"repl\"", "remove `user` and `password`"),
+            ("password = \"pw\"", "remove `user` and `password`"),
+            ("replica_user = \"repl|replica\"", "`replica_user`"),
+        ] {
+            let src = format!("[source]\ncredentials_file = \"/run/secrets/pg.json\"\n{extra}\n");
+            let err = SourceConn::from_table(&table(&src)).expect_err(&src);
+            assert!(err.contains(want), "{src}: {err}");
+            let err = EmitterConfig::from_table(&table(&src))
+                .expect_err(&src)
+                .to_string();
+            assert!(err.contains(want), "{src}: {err}");
+            assert!(!err.contains("pw\""), "{src}: {err}");
+        }
+        // Empty reads as unset, like the other optional `[source]` strings
+        let unset = table("[source]\ncredentials_file = \"\"\nuser = \"repl\"\n");
+        assert!(
+            SourceConn::from_table(&unset)
+                .unwrap()
+                .credentials_file
+                .is_none()
+        );
+    }
+
+    /// `--user` always has a value and a URL may carry a password: the files'
+    /// `credentials_file` replaces both instead of colliding with them
+    #[test]
+    fn credentials_file_replaces_cli_and_url_credentials() {
+        let table = |s: &str| toml::from_str::<toml::Table>(s).unwrap();
+        let cli = "[source]\nhost = \"cli-host\"\nuser = \"postgres\"\npassword = \"pw\"\n";
+        let files = table("[source]\ncredentials_file = \"/run/secrets/pg.json\"\n");
+        let mut base = table(cli);
+        SourceConn::yield_credentials(&mut base, &files);
+        crate::ch_emitter::merge_tables(&mut base, files);
+        let conn = SourceConn::from_table(&base).unwrap();
+        assert_eq!(conn.host, "cli-host");
+        assert_eq!((conn.user.as_str(), conn.password), ("", None));
+
+        // Without one, the base layer keeps its credentials
+        for files in [
+            "[source]\nhost = \"file-host\"\n",
+            "[source]\ncredentials_file = \"\"\n",
+        ] {
+            let mut base = table(cli);
+            SourceConn::yield_credentials(&mut base, &table(files));
+            assert_eq!(base["source"]["user"].as_str(), Some("postgres"), "{files}");
+        }
     }
 
     #[test]

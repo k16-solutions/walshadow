@@ -5,7 +5,9 @@ kind = "snowflake"
 [source]
 host = "postgres.example.internal"
 port = 5432
-user = "walshadow_repl"
+# JSON {"username": ..., "password": ...}, read for every new connection.
+# Replaces user and password; see docs/configuration.md.
+credentials_file = "/run/secrets/walshadow/source.json"
 dbname = "app"
 sslmode = "verify-full"
 slot = "walshadow_snowflake"

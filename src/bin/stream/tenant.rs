@@ -19,7 +19,6 @@ use anyhow::{Context, Result};
 use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
 use walrus::pg::backup::format_pg_lsn;
-use walrus::pg::replication::conn::PgConfig;
 use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
@@ -35,6 +34,7 @@ use walshadow::queueing_record_sink::QueueingRecordSink;
 use walshadow::record::WAL_SEG_SIZE;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
+use walshadow::source::credentials::SourcePg;
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
 use walshadow::tenants::LEGACY_TENANT;
 use walshadow::timeline::TimelineHistory;
@@ -515,7 +515,7 @@ pub(crate) async fn open_tenant(
         // The source holds the root database even while the shadow follows
         // a stand-in for it
         let mut primary_cfg = source_conn.to_pg_config();
-        primary_cfg.database = root_db.clone();
+        primary_cfg.set_database(root_db.as_str());
         let source_sql = open_sql_client_waiting(&primary_cfg, connect_budget)
             .await
             .with_context(|| format!("tenant {id}: source SQL session on database {root_db}"))?;
@@ -985,7 +985,7 @@ pub(crate) async fn open_tenant(
 /// A tenant's SQL session can race the source becoming reachable after a
 /// restart; retry within the shadow connect budget
 async fn open_sql_client_waiting(
-    cfg: &PgConfig,
+    cfg: &SourcePg,
     budget: Duration,
 ) -> Result<tokio_postgres::Client> {
     let deadline = Instant::now() + budget;
@@ -995,7 +995,7 @@ async fn open_sql_client_waiting(
             Err(e) if Instant::now() < deadline => {
                 tracing::warn!(
                     target: "walshadow::tenant",
-                    database = %cfg.database,
+                    database = cfg.database(),
                     error = %format!("{e:#}"),
                     "source SQL session failed; retrying",
                 );
@@ -1010,7 +1010,7 @@ async fn open_sql_client_waiting(
 struct Priming {
     attached_lsn: u64,
     start: tokio::sync::oneshot::Receiver<Result<u64>>,
-    cfg: PgConfig,
+    cfg: SourcePg,
     since: Instant,
     logged: Instant,
 }
@@ -1157,7 +1157,7 @@ impl Supervisor {
         );
         boot.priming = true;
         let mut cfg = boot.source_conn.to_pg_config();
-        cfg.database = decl.dbname.clone();
+        cfg.set_database(decl.dbname.as_str());
         let (t, sink) = open_tenant(boot, None).await?;
         let mut state = TenantState::new(&decl.id, &decl.dbname, t.db_oid);
         state.phase = Phase::Priming;
@@ -1263,7 +1263,7 @@ impl Supervisor {
 /// `S`: once every transaction assigned before the attachment has finished,
 /// the WAL insert position. Every commit after `S` belongs to a transaction
 /// that started after routing began, so the tenant saw all of it
-fn spawn_start_resolution(cfg: PgConfig) -> tokio::sync::oneshot::Receiver<Result<u64>> {
+fn spawn_start_resolution(cfg: SourcePg) -> tokio::sync::oneshot::Receiver<Result<u64>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let _ = tx.send(resolve_start_lsn(&cfg).await);
@@ -1271,7 +1271,7 @@ fn spawn_start_resolution(cfg: PgConfig) -> tokio::sync::oneshot::Receiver<Resul
     rx
 }
 
-async fn resolve_start_lsn(cfg: &PgConfig) -> Result<u64> {
+async fn resolve_start_lsn(cfg: &SourcePg) -> Result<u64> {
     let client = walshadow::source_feed::open_sql_client(cfg).await?;
     // xid8: 64-bit, so the comparison cannot wrap
     let horizon: i64 = client

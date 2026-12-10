@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio_postgres::types::PgLsn;
-use walrus::pg::replication::conn::PgConfig;
 use walshadow::archive::{Archive, ArchiveFeed};
 use walshadow::config::SourceConn;
 use walshadow::manifest;
 use walshadow::pos::{Floor, Monotone, Pos};
 use walshadow::record::WAL_SEG_SIZE;
+use walshadow::source::credentials::SourcePg;
 use walshadow::source_feed::SourceFeed;
 use walshadow::timeline::TimelineHistory;
 use walshadow::transition::{TimelineStats, TransitionError, source_history};
@@ -257,10 +257,10 @@ pub(crate) async fn commit_fork_resume(
 pub(crate) async fn connect_source_waiting(
     args: &Args,
     source_conn: &mut SourceConn,
-    cfg: &mut PgConfig,
+    cfg: &mut SourcePg,
 ) -> Result<SourceFeed> {
     loop {
-        match SourceFeed::connect(cfg).await {
+        match SourceFeed::connect(&*cfg).await {
             Ok(feed) => {
                 return Ok(feed.with_status_interval(Duration::from_secs(args.status_interval)));
             }
@@ -336,7 +336,7 @@ pub(crate) struct SourceBranch {
 /// simple-query mode so timeline switching can fetch history and check slot
 /// on descendant timeline.
 pub(crate) async fn resume_source_feed(
-    cfg: &PgConfig,
+    cfg: &SourcePg,
     slot: Option<&str>,
     resume_lsn: Pos<Floor>,
     branch: SourceBranch,
@@ -345,7 +345,7 @@ pub(crate) async fn resume_source_feed(
 ) -> Result<(SourceFeed, ResumePoint)> {
     let mut feed = SourceFeed::connect(cfg)
         .await
-        .with_context(|| format!("connect source {}:{}", cfg.host, cfg.port))?
+        .with_context(|| format!("connect source {}:{}", cfg.host(), cfg.port()))?
         .with_status_interval(status_interval);
     let ident = feed.identify_system().await.context("IDENTIFY_SYSTEM")?;
     let system_id = ident.system_id;

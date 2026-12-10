@@ -21,19 +21,20 @@ use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::base_backup::{
     BackupEvent, BaseBackupOpts, ChannelReader, run_base_backup,
 };
-use walrus::pg::replication::conn::{PgConfig, ReplicationConn};
+use walrus::pg::replication::conn::ReplicationConn;
 use walrus::pg::wal::segment::SegmentName;
 
 use crate::backfill::backup_source::{
     BackupSink, BackupSource, EndInfo, PumpStats, PumpTarget, StartInfo, pump_tar_to_sink,
 };
 use crate::record::WAL_SEG_SIZE;
+use crate::source::credentials::SourcePg;
 use crate::source::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
 use crate::source::timeline::history_filename;
 
 /// Replication-protocol BASE_BACKUP issuer
 pub struct DirectSource {
-    pub source: PgConfig,
+    pub source: SourcePg,
     pub opts: BaseBackupOpts,
     pub wal_leg: Option<WalLeg>,
 }
@@ -46,13 +47,13 @@ pub struct DirectSource {
 #[derive(Clone)]
 pub struct WalLeg {
     /// Server holding the window's WAL, normally the slot's primary
-    pub source: PgConfig,
+    pub source: SourcePg,
 }
 
 impl DirectSource {
-    pub fn new(source: PgConfig, opts: BaseBackupOpts) -> Self {
+    pub fn new(source: impl Into<SourcePg>, opts: BaseBackupOpts) -> Self {
         Self {
-            source,
+            source: source.into(),
             opts,
             wal_leg: None,
         }
@@ -82,7 +83,7 @@ impl BackupSource for DirectSource {
             "DirectSource: a WAL leg replaces the archive's WAL, request WAL false"
         );
 
-        let conn = ReplicationConn::connect(&source)
+        let conn = ReplicationConn::connect(&source.connect_config().await?)
             .await
             .context("DirectSource: connect to source PG for BASE_BACKUP")?;
 
@@ -186,7 +187,7 @@ impl BackupSource for DirectSource {
 /// slot already retains the window, and a slotless status never moves it.
 /// Returns the position written through
 async fn stream_window(
-    source: PgConfig,
+    source: SourcePg,
     timeline: u32,
     start_lsn: u64,
     pg_wal: PathBuf,

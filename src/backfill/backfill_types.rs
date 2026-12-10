@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
-use walrus::pg::replication::conn::PgConfig;
 
 use crate::budget::MemoryBudget;
 use crate::catalog::desc_log::DescriptorLog;
@@ -13,6 +12,7 @@ use crate::emit::ch_emitter::EmitterStats;
 use crate::mapping::MappingHandle;
 use crate::ops::oracle::Oracle;
 use crate::schema::RelDescriptor;
+use crate::source::credentials::SourcePg;
 use crate::source::timeline::TimelineHistory;
 
 #[derive(Debug, Clone)]
@@ -22,7 +22,7 @@ pub struct BackupRequest {
 }
 
 pub struct PassContext {
-    pub pg: PgConfig,
+    pub pg: SourcePg,
     pub dest: Arc<crate::config::DestEmitter>,
     /// Routing for this pass's rows; staging targets while a pass is
     /// unpublished

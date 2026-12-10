@@ -25,6 +25,62 @@ export WALSHADOW_PG_URL='postgres://replicator:secret@source/app?sslmode=require
 export WALSHADOW_CH_URL='clickhouses://default:secret@clickhouse.example/cdc'
 ```
 
+Use `WALSHADOW_PG_URL` for development. In production, put the source
+username and password in a [credentials file](#source-credentials-file): an
+environment variable is visible in the process environment and the pod spec,
+and can't change without a restart.
+
+## Source credentials file
+
+Name a file holding the source username and password in `[source]`, and leave
+`user` and `password` out:
+
+```toml
+[source]
+host = "source.internal"
+dbname = "app"
+sslmode = "verify-full"
+slot = "walshadow"
+credentials_file = "/run/secrets/walshadow/source.json"
+```
+
+The file is a JSON object with `username` and `password`:
+
+```json
+{"username": "walshadow_repl", "password": "..."}
+```
+
+That is the shape AWS Secrets Manager stores database secrets in, so External
+Secrets can project the secret into the pod unchanged. Other keys, such as
+`engine`, `host` or `port`, are ignored: the endpoint comes from `[source]`.
+Mount the secret as a volume, not with `subPath`, which never receives updates.
+
+walshadow reads the file every time it opens a source connection: the
+replication stream, its SQL sidecar, BASE_BACKUP, COPY initial loads, pre-flight
+checks and `ctl` catalog queries. So a rotation needs no reload or restart:
+
+- Replace the file whole, as a Secret volume does. The next connection uses the
+  new username and password.
+- A connection already open keeps the credentials it started with. Keep the old
+  credentials valid until those connections close, or end them on the source to
+  make walshadow reconnect with the new ones.
+- A change to the file's contents is not a `[source]` change, so it never swaps
+  the replication feed. Pointing `credentials_file` at another file is a
+  `[source]` change.
+
+Rules:
+
+- A config that sets `credentials_file` together with `user`, `password` or
+  `replica_user` is refused. While it is set, `ctl apply` or `ctl source`
+  adding a user or password is refused too.
+- `credentials_file` replaces a user or password from command-line flags or
+  `WALSHADOW_PG_URL`.
+- The standby endpoint (`replica_host`) authenticates with the same file, since
+  a physical standby replays the primary's roles and passwords.
+- walshadow never logs the file's contents. A missing or malformed file fails
+  the connection like a wrong password, and the error names only the path.
+  `ctl show` prints the path.
+
 ## Config file
 
 Minimal standalone config:
@@ -81,7 +137,8 @@ Highest value wins:
 
 Connection URLs provide defaults below config file values
 
-Use `ctl show` to inspect effective config with passwords masked
+Use `ctl show` to inspect effective config with passwords masked.
+`credentials_file` shows its path, never its contents
 
 ```bash
 walshadow-stream ctl show
@@ -130,6 +187,7 @@ Apply live:
 - pause state
 - batch sizes, flush timeout, compression, and retry count
 - source and ClickHouse endpoints
+- source credentials from `credentials_file`, at each new connection
 - `[stream] skip_attribution` (default `false`): count expected skips and
   filter-dropped records per relation in
   `walshadow_decoder_skipped_records_total`. Adds a map lookup per counted

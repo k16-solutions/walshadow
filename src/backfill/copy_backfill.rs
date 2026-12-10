@@ -73,7 +73,6 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio_postgres::binary_copy::BinaryCopyOutStream;
 use tokio_postgres::types::Type;
 use walrus::pg::backup::format_pg_lsn;
-use walrus::pg::replication::conn::PgConfig;
 
 use crate::backfill::backfill_staging::{self, StagingPlan, StagingRel, StagingSession};
 use crate::backfill::backfill_types::{BackupRequest, PassContext, PassOutcome};
@@ -103,6 +102,7 @@ use crate::schema::{
     RelDescriptor, RelName, TEXTOID, TIMEOID, TIMESTAMPOID, TIMESTAMPTZOID, UUIDOID, VARCHAROID,
     XID8OID, XIDOID,
 };
+use crate::source::credentials::SourcePg;
 use crate::source::source_feed::open_sql_client;
 use crate::toast::{ToastResolver, ToastRow};
 
@@ -800,9 +800,9 @@ struct Inner {
 /// pre-installed config rows / TOML-pinned loads).
 pub struct CopyBackfiller {
     /// Boot source endpoint; [`Self::source_pg`] prefers the live one
-    pg: PgConfig,
+    pg: SourcePg,
     /// Boot standby endpoint for COPY reads, `None` reads the primary
-    replica_pg: Option<PgConfig>,
+    replica_pg: Option<SourcePg>,
     dest: Arc<DestEmitter>,
     mapping: MappingHandle,
     stats: Arc<EmitterStats>,
@@ -844,7 +844,7 @@ pub struct CopyBackfiller {
 impl CopyBackfiller {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        pg: PgConfig,
+        pg: impl Into<SourcePg>,
         dest: Arc<DestEmitter>,
         mapping: MappingHandle,
         stats: Arc<EmitterStats>,
@@ -880,7 +880,7 @@ impl CopyBackfiller {
             AtomicU64::new(ledger.pending_count_for(InitialLoadMode::ObjectStore)),
         ];
         Ok(Self {
-            pg,
+            pg: pg.into(),
             replica_pg: None,
             dest,
             mapping,
@@ -927,7 +927,7 @@ impl CopyBackfiller {
     /// Source endpoint for a backfill's own PG session. `[source]` is
     /// live-reloadable, so a pass starting after a move dials the new address;
     /// an empty live host means no resolver layer supplied one, keep boot's.
-    fn source_pg(&self) -> PgConfig {
+    fn source_pg(&self) -> SourcePg {
         let live = self.config_rx.as_ref().map(|rx| rx.borrow().source.clone());
         match live {
             Some(conn) if !conn.host.is_empty() => conn.to_pg_config(),
@@ -937,7 +937,7 @@ impl CopyBackfiller {
 
     /// Endpoint COPY reads from: the live `[source]` replica when one is set,
     /// else the boot replica, else [`Self::source_pg`]
-    fn copy_pg(&self) -> PgConfig {
+    fn copy_pg(&self) -> SourcePg {
         let live = self.config_rx.as_ref().map(|rx| rx.borrow().source.clone());
         match live {
             Some(conn) if !conn.host.is_empty() => conn
@@ -1124,7 +1124,7 @@ impl CopyBackfiller {
 
     /// COPY reads this standby instead of the primary: `[source]
     /// replica_host` / `replica_user` for this backfiller's database
-    pub fn with_replica(mut self, replica: Option<PgConfig>) -> Self {
+    pub fn with_replica(mut self, replica: Option<SourcePg>) -> Self {
         self.replica_pg = replica;
         self
     }

@@ -327,11 +327,12 @@ async fn commit(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<String> {
 
 /// Matches startup validation so accepted fragments remain restart-safe
 async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
-    let mut merged = ctx.cli_base.clone();
-    crate::ch_emitter::merge_tables(
-        &mut merged,
-        crate::ch_emitter::load_merged_with(&ctx.ch_config, Some((frag, root))).await?,
-    );
+    let merged = crate::ch_emitter::load_effective_with(
+        &ctx.ch_config,
+        ctx.cli_base.clone(),
+        Some((frag, root)),
+    )
+    .await?;
     crate::ch_emitter::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -757,7 +758,7 @@ pub(crate) async fn pg_connect(root: &Table, dbname: Option<&str>) -> Result<Cli
     }
     let mut cfg = conn.to_pg_config();
     if let Some(db) = dbname {
-        cfg.database = db.to_string();
+        cfg.set_database(db);
     }
     open_sql_client(&cfg)
         .await
@@ -948,6 +949,45 @@ mod tests {
         assert_eq!(parsed.get("paused").and_then(Value::as_bool), Some(true));
         assert!(call(&sock, "bogus", "").await.starts_with("ERR"));
         assert!(call(&sock, "apply", "").await.starts_with("ERR"));
+    }
+
+    /// The file's contents never enter the config, so `show` can only print
+    /// its path. CLI-layer credentials yield to it rather than collide
+    #[tokio::test]
+    async fn show_names_the_credentials_file_never_its_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("c.sock");
+        let creds = dir.path().join("source.json");
+        std::fs::write(
+            &creds,
+            r#"{"username":"rotated_role","password":"file-secret"}"#,
+        )
+        .unwrap();
+        let mut ctx = ctx_at(dir.path());
+        ctx.cli_base =
+            cfg("[source]\nhost = \"pg\"\nuser = \"postgres\"\npassword = \"cli-secret\"");
+        let _h = serve(sock.clone(), ctx).unwrap();
+
+        let path = creds.display().to_string();
+        let applied = call(
+            &sock,
+            "apply",
+            &format!("[ch]\nhost = \"ch\"\n[source]\ncredentials_file = {path:?}"),
+        )
+        .await;
+        assert!(applied.starts_with("OK"), "{applied}");
+        let shown = call(&sock, "show", "").await;
+        assert!(
+            shown.contains(&format!("credentials_file = {path:?}")),
+            "{shown}"
+        );
+        for hidden in ["rotated_role", "file-secret", "cli-secret", "user ="] {
+            assert!(!shown.contains(hidden), "{hidden}: {shown}");
+        }
+
+        let refused = call(&sock, "apply", "[source]\nuser = \"repl\"").await;
+        assert!(refused.starts_with("ERR"), "{refused}");
+        assert!(refused.contains("credentials_file"), "{refused}");
     }
 
     #[tokio::test]

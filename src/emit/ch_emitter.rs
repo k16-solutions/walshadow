@@ -2998,8 +2998,21 @@ pub async fn load_effective(
     ch_config: &std::path::Path,
     base: toml::Table,
 ) -> Result<toml::Table, EmitterError> {
+    load_effective_with(ch_config, base, None).await
+}
+
+/// [`load_effective`] with `over` standing in for one fragment, as
+/// [`load_merged_with`]. A `[source] credentials_file` in the files replaces
+/// `base`'s `user` and `password`
+pub async fn load_effective_with(
+    ch_config: &std::path::Path,
+    base: toml::Table,
+    over: Option<(&std::path::Path, &toml::Table)>,
+) -> Result<toml::Table, EmitterError> {
     let mut root = base;
-    merge_tables(&mut root, load_merged(ch_config).await?);
+    let files = load_merged_with(ch_config, over).await?;
+    crate::config::SourceConn::yield_credentials(&mut root, &files);
+    merge_tables(&mut root, files);
     Ok(root)
 }
 

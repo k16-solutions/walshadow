@@ -17,12 +17,13 @@ use tokio_postgres::types::PgLsn;
 use tokio_postgres::{Client, NoTls};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::{
-    PgConfig, ReplicationConn, SystemIdentity, error_code, error_message, message_kind,
+    ReplicationConn, SystemIdentity, error_code, error_message, message_kind,
 };
 use walrus::pg::replication::stream::{Frame, build_status_update, decode_frame};
 use walrus::pg::replication::tls::{SocketStream, SslMode, maybe_upgrade};
 
 use crate::pos::{Floor, Pos, ResumeSafe, ShadowReplay, SourceReceived};
+use crate::source::credentials::SourcePg;
 use crate::source::manifest::ShadowFloor;
 
 /// Matches wal-rus / wal-g defaults; servers tolerate up to
@@ -235,7 +236,9 @@ fn build_start_replication_cmd(slot: Option<&str>, start_lsn: u64, timeline: u32
 /// `CatalogTracker::seed_from_source`).
 pub struct SourceFeed {
     conn: ReplicationConn,
-    cfg: PgConfig,
+    /// Re-resolved for the sidecar, so it authenticates with the credentials
+    /// current when it opens
+    cfg: SourcePg,
     /// Opened on first `sql_client` call.
     sql_client: Option<Client>,
     status_interval: Duration,
@@ -248,11 +251,12 @@ pub struct SourceFeed {
 }
 
 impl SourceFeed {
-    pub async fn connect(cfg: &PgConfig) -> Result<Self> {
-        let conn = ReplicationConn::connect(cfg).await?;
+    pub async fn connect(cfg: impl Into<SourcePg>) -> Result<Self> {
+        let cfg = cfg.into();
+        let conn = ReplicationConn::connect(&cfg.connect_config().await?).await?;
         Ok(Self {
             conn,
-            cfg: cfg.clone(),
+            cfg,
             sql_client: None,
             status_interval: DEFAULT_STATUS_INTERVAL,
             last_status: Instant::now(),
@@ -526,7 +530,11 @@ impl SourceFeed {
     pub async fn sql_client(&mut self) -> Result<&Client> {
         if self.sql_client.is_none() {
             let client = open_sql_client(&self.cfg).await.with_context(|| {
-                format!("sidecar sql connect to {}:{}", self.cfg.host, self.cfg.port)
+                format!(
+                    "sidecar sql connect to {}:{}",
+                    self.cfg.host(),
+                    self.cfg.port()
+                )
             })?;
             self.sql_client = Some(client);
         }
@@ -536,7 +544,7 @@ impl SourceFeed {
 
 impl SourceFeed {
     /// Source connection parameters, for per-database sessions
-    pub fn pg_config(&self) -> &PgConfig {
+    pub fn pg_config(&self) -> &SourcePg {
         &self.cfg
     }
 }
@@ -549,8 +557,9 @@ impl SourceFeed {
 pub async fn seed_all_databases(
     tracker: &mut crate::filter::catalog_tracker::CatalogTracker,
     primary: &Client,
-    cfg: &PgConfig,
+    cfg: impl Into<SourcePg>,
 ) -> Result<usize> {
+    let cfg = cfg.into();
     use crate::filter::catalog_tracker::CatalogTracker;
     let mut added = tracker
         .seed_from_source(primary)
@@ -561,7 +570,7 @@ pub async fn seed_all_databases(
         .context("list source databases")?;
     for (oid, datname) in others {
         let mut db_cfg = cfg.clone();
-        db_cfg.database = datname.clone();
+        db_cfg.set_database(datname.as_str());
         match open_sql_client(&db_cfg).await {
             Ok(client) => {
                 added += tracker
@@ -585,7 +594,10 @@ pub async fn seed_all_databases(
 /// Mirrors wal-rus's transport choice: unix socket when `host` starts
 /// with `/`, TLS-or-plain TCP otherwise. Shared with the COPY backfiller
 /// ([`crate::backfill::copy_backfill`]), which opens its own session per backfill.
-pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
+/// Credentials are resolved now, from `[source] credentials_file` when set
+pub async fn open_sql_client(cfg: impl Into<SourcePg>) -> Result<Client> {
+    let cfg = cfg.into().connect_config().await?;
+    let cfg = &cfg;
     let mut tp_cfg = tokio_postgres::Config::new();
     tp_cfg
         .user(cfg.user.as_str())
@@ -633,6 +645,7 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use walrus::pg::replication::conn::PgConfig;
 
     async fn backend(socket: &mut TcpStream, tag: u8, body: &[u8]) {
         let mut frame = vec![tag];

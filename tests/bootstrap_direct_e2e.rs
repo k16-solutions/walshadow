@@ -337,7 +337,9 @@ async fn direct_source_wal_leg_streams_backup_window_into_pg_wal() {
         max_rate_kib: None,
         wal: false,
     };
-    let direct = DirectSource::new(pgcfg.clone(), opts).with_wal_leg(WalLeg { source: pgcfg });
+    let direct = DirectSource::new(pgcfg.clone(), opts).with_wal_leg(WalLeg {
+        source: pgcfg.into(),
+    });
 
     // Writes racing the copy put records inside the window
     let writer = tokio::spawn(async move {

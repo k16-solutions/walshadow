@@ -12,7 +12,6 @@ use anyhow::{Context, Result};
 use std::fs;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::base_backup::BaseBackupOpts;
-use walrus::pg::replication::conn::PgConfig;
 use walrus::time::Timestamp;
 use walshadow::backfill::visibility_gate::{
     DeferredLane, GateStats, GreenfieldSink, PendingGate, resolve_greenfield, stream_phase,
@@ -35,6 +34,7 @@ use walshadow::pipeline::Fatal;
 use walshadow::pipeline::tail::OwnedTail;
 use walshadow::runtime_config::InitialLoadMode;
 use walshadow::schema::RelDescriptor;
+use walshadow::source::credentials::SourcePg;
 use walshadow::source_feed::SourceFeed;
 use walshadow::toast::ToastResolver;
 use walshadow::visibility::PgXactPatch;
@@ -120,8 +120,8 @@ pub(crate) fn shadow_data_dir_initialized(dir: &std::path::Path) -> bool {
 /// `None`: rows drain to a metrics-only observer via `drain_backfill`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_bootstrap(
-    src_cfg: &PgConfig,
-    replica_cfg: Option<&PgConfig>,
+    src_cfg: &SourcePg,
+    replica_cfg: Option<&SourcePg>,
     feed: &mut SourceFeed,
     args: &Args,
     plan: &BootstrapPlan,
@@ -223,8 +223,8 @@ pub(crate) async fn run_bootstrap(
             if let Some(replica) = replica {
                 tracing::info!(
                     target: "walshadow::bootstrap",
-                    host = %replica.host,
-                    user = %replica.user,
+                    host = replica.host(),
+                    user = replica.user().unwrap_or("<credentials_file>"),
                     wal_leg,
                     "BASE_BACKUP reads a standby",
                 );
@@ -290,7 +290,7 @@ pub(crate) async fn run_bootstrap(
     // started below carries into the pump when bootstrap hands off
     let shadow_databases: Vec<String> = match ch_config.as_ref() {
         Some(cfg) if !cfg.databases.is_empty() => cfg.databases.clone(),
-        _ => vec![src_cfg.database.clone()],
+        _ => vec![src_cfg.database().to_owned()],
     };
     // Shadow serves values once bootstrap starts it; its bridge binds then
     // and run() adopts the instance
@@ -482,7 +482,7 @@ pub(crate) async fn run_bootstrap(
         .unwrap_or_default();
     // Bootstrap restores one database, so its bridge counts under that name
     let boot_db = DbMetricSources {
-        database: src_cfg.database.clone(),
+        database: src_cfg.database().to_owned(),
         bridge: [None, Some(bridge_stats.clone())],
         desc_log: None,
         capture: None,
@@ -923,7 +923,7 @@ pub(crate) async fn run_bootstrap(
             let started = running_shadow.insert(OwnedShadow::new(
                 build_owned_shadow(
                     args,
-                    &src_cfg.database,
+                    src_cfg.database(),
                     &shadow_databases,
                     shadow_data_dir.clone(),
                     bridge_workers,
@@ -1082,7 +1082,8 @@ pub(crate) async fn run_bootstrap(
             .with_context(|| {
                 format!(
                     "bootstrap: reconnect source {}:{} after the window leg",
-                    src_cfg.host, src_cfg.port
+                    src_cfg.host(),
+                    src_cfg.port()
                 )
             })?
             .with_status_interval(Duration::from_secs(args.status_interval));
