@@ -1,0 +1,214 @@
+//! k16 fork: source PostgreSQL credentials read from a file at each connect.
+//! See FORK.md and [source credentials file](../../docs/source-credentials.md).
+//!
+//! `[source] credentials_file` names a JSON object holding `username` and
+//! `password`. That is the shape AWS Secrets Manager stores database secrets
+//! in, so External Secrets can project a secret into the pod unchanged. Other
+//! keys (`engine`, `host`, `port`, …) are ignored: the endpoint stays in
+//! `[source]`.
+//!
+//! The login travels inside [`PgConfig`], so no upstream signature changes:
+//! [`defer`] puts the file's path where the username goes, and [`resolve`],
+//! called by each connect primitive, reads the file and swaps in its login.
+//! A rotated secret reaches the next connection without a reload, and
+//! connections already open keep the login they started with. The file's
+//! contents never enter the config, so a rotation is not a `[source]` change
+//! and never swaps the replication feed. Errors name the path, never what the
+//! file holds.
+
+use std::borrow::Cow;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use walrus::pg::replication::conn::PgConfig;
+
+/// Starts the username of a [`PgConfig`] whose login is read from the file
+/// named after it. Reserved: `[source]` refuses a `user` or `replica_user`
+/// starting with it
+pub const DEFERRED_USER: &str = "credentials_file:";
+
+/// Username and password read from a credentials file. `Debug` prints
+/// neither
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Credentials { .. }")
+    }
+}
+
+/// Read the credentials file as it is now
+pub async fn read(path: &Path) -> Result<Credentials> {
+    let shown = path.display();
+    let bytes = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("read source credentials file {shown}"))?;
+    parse(&bytes).with_context(|| format!("source credentials file {shown}"))
+}
+
+/// Messages carry the JSON position and the key at fault, never a value:
+/// serde's own type errors quote the value they rejected
+fn parse(bytes: &[u8]) -> Result<Credentials> {
+    let doc: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        anyhow!(
+            "not valid JSON ({:?} error at line {} column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        )
+    })?;
+    let serde_json::Value::Object(mut doc) = doc else {
+        bail!("not a JSON object with `username` and `password`");
+    };
+    let mut field = |key: &str| match doc.remove(key) {
+        Some(serde_json::Value::String(s)) => Ok(s),
+        Some(_) => Err(anyhow!("`{key}` is not a string")),
+        None => Err(anyhow!("no `{key}`")),
+    };
+    let username = field("username")?;
+    let password = field("password")?;
+    ensure!(!username.is_empty(), "`username` is empty");
+    Ok(Credentials { username, password })
+}
+
+/// `cfg` taking its login from `file` at each connect, unchanged without one
+pub fn defer(mut cfg: PgConfig, file: Option<&Path>) -> PgConfig {
+    if let Some(path) = file {
+        cfg.user = format!("{DEFERRED_USER}{}", path.display());
+        cfg.password = None;
+    }
+    cfg
+}
+
+/// The credentials file a [`defer`]red `cfg` reads, `None` for a fixed login
+pub fn deferred(cfg: &PgConfig) -> Option<&Path> {
+    cfg.user.strip_prefix(DEFERRED_USER).map(Path::new)
+}
+
+/// Parameters for a connection opened now: a deferred `cfg` with its file's
+/// current login, any other `cfg` as it is
+pub async fn resolve(cfg: &PgConfig) -> Result<Cow<'_, PgConfig>> {
+    let Some(path) = deferred(cfg) else {
+        return Ok(Cow::Borrowed(cfg));
+    };
+    let creds = read(path).await?;
+    Ok(Cow::Owned(PgConfig {
+        user: creds.username,
+        password: Some(creds.password),
+        ..cfg.clone()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pg(user: &str, password: Option<&str>) -> PgConfig {
+        PgConfig {
+            host: "db".into(),
+            port: 5432,
+            user: user.into(),
+            password: password.map(Into::into),
+            database: "app".into(),
+            application_name: "walshadow".into(),
+            sslmode: walrus::pg::replication::tls::SslMode::Disable,
+            tls: Default::default(),
+        }
+    }
+
+    #[test]
+    fn parse_takes_username_and_password_and_ignores_other_keys() {
+        let creds = parse(
+            br#"{"engine":"postgres","host":"elsewhere","username":"walshadow_a","password":"s3cret","port":5432}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (creds.username.as_str(), creds.password.as_str()),
+            ("walshadow_a", "s3cret")
+        );
+        assert_eq!(format!("{creds:?}"), "Credentials { .. }");
+    }
+
+    /// Every rejection names the fault and never echoes what the file holds
+    #[test]
+    fn parse_errors_never_quote_values() {
+        for (body, want) in [
+            (r#"{"username":"u","password":"sekrit""#, "not valid JSON"),
+            (r#"sekrit"#, "not valid JSON"),
+            (r#""sekrit""#, "not a JSON object"),
+            (r#"{"username":"u"}"#, "no `password`"),
+            (r#"{"password":"sekrit"}"#, "no `username`"),
+            (
+                r#"{"username":"u","password":["sekrit"]}"#,
+                "`password` is not a string",
+            ),
+            (
+                r#"{"username":{"v":"sekrit"},"password":"p"}"#,
+                "`username` is not a string",
+            ),
+            (
+                r#"{"username":"","password":"sekrit"}"#,
+                "`username` is empty",
+            ),
+        ] {
+            let err = format!("{:#}", parse(body.as_bytes()).expect_err(body));
+            assert!(err.contains(want), "{body}: {err}");
+            assert!(!err.contains("sekrit"), "{body}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_resolve_rereads_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.json");
+        std::fs::write(&path, r#"{"username":"walshadow_a","password":"pw-a"}"#).unwrap();
+        // Config-supplied credentials lose to the file's
+        let cfg = defer(pg("ignored", Some("ignored")), Some(&path));
+        assert_eq!(deferred(&cfg), Some(path.as_path()));
+        assert_eq!(cfg.password, None);
+        let first = resolve(&cfg).await.unwrap();
+        assert_eq!(
+            (first.user.as_str(), first.password.as_deref()),
+            ("walshadow_a", Some("pw-a"))
+        );
+
+        std::fs::write(&path, r#"{"username":"walshadow_b","password":"pw-b"}"#).unwrap();
+        let next = resolve(&cfg).await.unwrap();
+        assert_eq!(
+            (next.user.as_str(), next.password.as_deref()),
+            ("walshadow_b", Some("pw-b"))
+        );
+        // The endpoint rides along unchanged
+        assert_eq!((next.host.as_str(), next.database.as_str()), ("db", "app"));
+        // The deferred config holds the path, never the file's contents
+        let held = format!("{cfg:?}");
+        assert!(
+            !held.contains("pw-") && !held.contains("walshadow_"),
+            "{held}"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_file_names_only_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.json");
+        let cfg = defer(pg("", None), Some(&path));
+        let err = format!("{:#}", resolve(&cfg).await.unwrap_err());
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fixed_credentials_pass_through() {
+        let cfg = defer(pg("repl", Some("pw")), None);
+        assert_eq!(deferred(&cfg), None);
+        let resolved = resolve(&cfg).await.unwrap();
+        assert!(matches!(resolved, Cow::Borrowed(_)));
+        assert_eq!(
+            (resolved.user.as_str(), resolved.password.as_deref()),
+            ("repl", Some("pw"))
+        );
+    }
+}

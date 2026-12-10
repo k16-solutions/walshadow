@@ -1,0 +1,70 @@
+# Source credentials file
+
+Keep the source PostgreSQL username and password in a file walshadow reads for
+every new connection, so a rotated secret takes effect without a reload or
+restart. This is the production path. `WALSHADOW_PG_URL` and `[source] password`
+stay for development: an environment variable is visible in the process
+environment and the pod spec, and neither can change without a restart.
+
+## Configure
+
+Name the file in `[source]`, and leave `user` and `password` out:
+
+```toml
+[source]
+host = "source.internal"
+dbname = "app"
+sslmode = "verify-full"
+slot = "walshadow"
+credentials_file = "/run/secrets/walshadow/source.json"
+```
+
+The file is a JSON object with `username` and `password`:
+
+```json
+{"username": "walshadow_repl", "password": "..."}
+```
+
+That is the shape AWS Secrets Manager stores database secrets in, so External
+Secrets can project the secret into the pod unchanged. Other keys, such as
+`engine`, `host` or `port`, are ignored: the endpoint comes from `[source]`.
+
+On Kubernetes, mount the secret as a volume under `/run/secrets/walshadow/`, the
+directory the Snowflake keys use. Never mount it with `subPath`: a `subPath`
+mount never receives updates. The file can't be a config fragment either,
+because walshadow writes its own fragments into `<config>.d/`, so that
+directory can't be a read-only Secret volume.
+
+## Rotate
+
+walshadow reads the file every time it opens a source connection: the
+replication stream and its SQL sidecar, BASE_BACKUP, COPY initial loads,
+pre-flight checks and `ctl` catalog queries. To rotate:
+
+1. Make the new login valid on the source. With two roles that take turns, as
+   on PlanetScale, this is the role not in use.
+2. Replace the file whole, as a Secret volume update does. Every connection
+   opened after that uses the new username and password.
+3. Keep the old login valid until the connections opened with it close. A
+   connection already open, such as the replication stream, keeps the login it
+   started with. Terminate it on the source to make walshadow reconnect with the
+   new login.
+
+A change to the file's contents is not a `[source]` change, so it never swaps
+the replication feed. Pointing `credentials_file` at another file is a
+`[source]` change.
+
+## Rules
+
+- A config that sets `credentials_file` together with `user`, `password` or
+  `replica_user` is refused, from any config file, fragment, `ctl apply` or
+  `ctl source`.
+- `credentials_file` replaces a user or password from command-line flags or
+  `WALSHADOW_PG_URL`.
+- The standby endpoint (`replica_host`) authenticates with the same file, since
+  a physical standby replays the primary's roles and passwords. A fixed
+  `replica_user` is refused because a rotation may change the username.
+- walshadow never logs the file's contents. A missing or malformed file fails
+  the connection like a wrong password, and the error names only the path.
+- `ctl show` prints the path, never the contents.
+- Log lines that name the source user show `credentials_file:<path>`.

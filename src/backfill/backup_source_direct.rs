@@ -63,7 +63,8 @@ impl BackupSource for DirectSource {
             "DirectSource: a WAL leg replaces the archive's WAL, request WAL false"
         );
 
-        let conn = ReplicationConn::connect(&source)
+        // k16 fork: the login of `[source] credentials_file`, read now
+        let conn = ReplicationConn::connect(&*crate::source_credentials::resolve(&source).await?)
             .await
             .context("DirectSource: connect to source PG for BASE_BACKUP")?;
 

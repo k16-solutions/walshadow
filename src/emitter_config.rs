@@ -22,7 +22,9 @@ use walrus::pg::replication::conn::PgConfig;
 use walrus::pg::replication::tls::{SslMode, TlsParams};
 
 #[derive(Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(default)]
+// k16 fork: `remote = "Self"` leaves `Deserialize` to `source_credentials`,
+// which adds the login rules
+#[serde(default, remote = "Self")]
 pub struct SourceConn {
     pub host: String,
     #[serde(deserialize_with = "crate::toml_de::de_port")]
@@ -44,6 +46,12 @@ pub struct SourceConn {
     /// `password`
     #[serde(deserialize_with = "crate::toml_de::de_nonempty")]
     pub replica_user: Option<String>,
+    /// k16 fork (source credentials file): JSON file holding `username` and
+    /// `password`, read at each connect. Excludes `user`, `password` and
+    /// `replica_user`. Compares by path, so a rotation is not a `[source]`
+    /// change
+    #[serde(deserialize_with = "source_credentials::de_path")]
+    pub credentials_file: Option<std::path::PathBuf>,
 }
 
 impl Default for SourceConn {
@@ -59,6 +67,7 @@ impl Default for SourceConn {
             slot: None,
             replica_host: None,
             replica_user: None,
+            credentials_file: None,
         }
     }
 }
@@ -76,6 +85,7 @@ impl std::fmt::Debug for SourceConn {
             .field("slot", &self.slot)
             .field("replica_host", &self.replica_host)
             .field("replica_user", &self.replica_user)
+            .field("credentials_file", &self.credentials_file)
             .finish()
     }
 }
@@ -107,7 +117,7 @@ impl SourceConn {
     /// (`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`), never from TOML, so it is
     /// resolved per connect rather than carried here.
     pub fn to_pg_config(&self) -> PgConfig {
-        PgConfig {
+        let cfg = PgConfig {
             host: self.host.clone(),
             port: self.port,
             user: self.user.clone(),
@@ -116,7 +126,9 @@ impl SourceConn {
             application_name: "walshadow".into(),
             sslmode: self.sslmode,
             tls: TlsParams::resolve(&walrus::config::Vars::default()),
-        }
+        };
+        // k16 fork: `credentials_file` supplies the login at each connect
+        self.defer_credentials(cfg)
     }
 
     /// Credential-free endpoint for logs, metrics labels, and `ctl status`
@@ -1589,7 +1601,10 @@ pub async fn load_effective(
     base: toml::Table,
 ) -> Result<toml::Table, EmitterError> {
     let mut root = base;
-    merge_tables(&mut root, load_merged(ch_config).await?);
+    let files = load_merged(ch_config).await?;
+    // k16 fork: a `[source] credentials_file` replaces the CLI login
+    SourceConn::yield_credentials(&mut root, &files);
+    merge_tables(&mut root, files);
     Ok(root)
 }
 
@@ -2831,3 +2846,7 @@ mod tests {
         }
     }
 }
+
+// k16 fork: source credentials file (see FORK.md)
+#[path = "source_credentials/ext/emitter_config.rs"]
+mod source_credentials;

@@ -25,6 +25,30 @@ export WALSHADOW_PG_URL='postgres://replicator:secret@source/app?sslmode=require
 export WALSHADOW_CH_URL='clickhouses://default:secret@clickhouse.example/cdc'
 ```
 
+Use `WALSHADOW_PG_URL` for development. In production, put the source
+username and password in a [credentials file](#source-credentials-file): an
+environment variable is visible in the process environment and the pod spec,
+and can't change without a restart.
+
+## Source credentials file
+
+Name a JSON file holding `username` and `password`, the shape AWS Secrets
+Manager stores database secrets in, and leave `user` and `password` out:
+
+```toml
+[source]
+host = "source.internal"
+dbname = "app"
+credentials_file = "/run/secrets/walshadow/source.json"
+```
+
+walshadow reads the file for every new source connection, so a rotated secret
+needs no reload or restart, and a rotation never swaps the replication feed.
+Open connections keep the login they started with. `credentials_file` replaces
+a user or password from flags or `WALSHADOW_PG_URL`, and is refused beside
+`user`, `password` or `replica_user` in config. See
+[source credentials file](source-credentials.md)
+
 ## Config file
 
 Minimal standalone config:
@@ -82,7 +106,8 @@ Highest value wins:
 
 Connection URLs provide defaults below config file values
 
-Use `ctl show` to inspect effective config with passwords masked
+Use `ctl show` to inspect effective config with passwords masked.
+`credentials_file` shows its path, never its contents
 
 ```bash
 walshadow-stream ctl show
@@ -132,6 +157,7 @@ Apply live:
 - pause state
 - batch sizes, flush timeout, compression, and retry count
 - source and ClickHouse endpoints
+- source credentials from `credentials_file`, at each new connection
 - `[stream] skip_attribution` (default `false`): count expected skips and
   filter-dropped records per relation in
   `walshadow_decoder_skipped_records_total`. Adds a map lookup per counted
