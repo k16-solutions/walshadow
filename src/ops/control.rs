@@ -337,10 +337,10 @@ async fn commit(ctx: &SharedCtx, frag: &Fragment, root: &Table) -> Result<String
 /// Matches startup validation so accepted fragments remain restart-safe
 async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
     let mut merged = ctx.cli_base.clone();
-    crate::emitter_config::merge_tables(
-        &mut merged,
-        crate::emitter_config::load_merged_with(&ctx.ch_config, Some((frag, root))).await?,
-    );
+    let files = crate::emitter_config::load_merged_with(&ctx.ch_config, Some((frag, root))).await?;
+    // k16 fork: a `[source] credentials_file` replaces the CLI login
+    SourceConn::yield_credentials(&mut merged, &files);
+    crate::emitter_config::merge_tables(&mut merged, files);
     crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;

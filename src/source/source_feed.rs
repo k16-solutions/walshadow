@@ -352,7 +352,9 @@ impl HorizonSampler {
 
 impl SourceFeed {
     pub async fn connect(cfg: &PgConfig) -> Result<Self> {
-        let conn = ReplicationConn::connect(cfg).await?;
+        // k16 fork: the login of `[source] credentials_file`, read now
+        let conn =
+            ReplicationConn::connect(&*crate::source_credentials::resolve(cfg).await?).await?;
         Ok(Self {
             conn,
             cfg: cfg.clone(),
@@ -799,6 +801,8 @@ pub async fn seed_all_databases(
 /// with `/`, TLS-or-plain TCP otherwise. Shared with the COPY backfiller
 /// ([`crate::backfill::copy_backfill`]), which opens its own session per backfill.
 pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
+    // k16 fork: the login of `[source] credentials_file`, read now
+    let cfg = &crate::source_credentials::resolve(cfg).await?;
     let mut tp_cfg = tokio_postgres::Config::new();
     tp_cfg
         .user(cfg.user.as_str())

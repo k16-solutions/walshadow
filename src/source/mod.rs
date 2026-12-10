@@ -1,7 +1,6 @@
 pub mod archive;
 pub mod boundary_hold;
 pub mod catalog_capture;
-pub mod credentials;
 #[cfg(test)]
 mod header_only_tests;
 pub mod manifest;

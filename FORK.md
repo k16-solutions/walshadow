@@ -17,6 +17,7 @@ code:
 | Snowflake destination | `src/snowflake/` | Delivery, staging, durable state, recovery, destination selection (`snowflake::config`); the Snowflake branches of the tail, planner, WAL replay, DDL, COPY loads, pending visibility, snapshot generations and greenfield bootstrap |
 | Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`) and the config checks behind them (`tenant::check`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
 | Standby reads | `src/standby/` | Bulk loads read from a standby (`[source] replica_host`): the backup window's WAL leg and standby COPY reads |
+| Source credentials file | `src/source_credentials/` | `[source] credentials_file`: reading the source login at each connect, the `[source]` rules for it and the CLI login yielding to it (see [below](#how-the-source-login-reaches-a-connection)) |
 
 Two pieces in `src/tenant/` apply to every opt-in, not only to tenants:
 deferred opt-in backfills and the `[bootstrap] copy_concurrency` cap. They came
@@ -29,13 +30,13 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 
 | Path | What it holds |
 |------|---------------|
-| `src/snowflake/**`, `src/tenant/**`, `src/standby/**` | The fork's features (see [above](#the-forks-features)) |
-| `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs` | Fork integration tests |
+| `src/snowflake/**`, `src/tenant/**`, `src/standby/**`, `src/source_credentials/**` | The fork's features (see [above](#the-forks-features)) |
+| `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs`, `tests/source_credentials_*.rs` | Fork integration tests |
 | `tests/container_entrypoint.rs` | Tests of the fork's `docker/entrypoint.sh` options |
 | `bench/src/snowflake.rs`, `bench/src/qualification.rs`, `bench/src/bin/snowflake_qualify.rs` | Snowflake benchmarks |
 | `charts/walshadow/**`, `.github/workflows/chart.yml` | Helm chart |
 | `.github/dependabot.yml` | Digest and SHA bumps for the image's base images and builder workflow |
-| `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |
+| `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/source-credentials.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |
 
 Every other file is upstream-owned. Change it only to add a hook, and keep the
 hook as small as you can.
@@ -191,3 +192,28 @@ Snowflake routes keep every DELETE (`RowPolicy::keeps_deletes`), even where a
 table's rules drop the delete marker. Ack counts follow the planner's: one row per image, a moved key's delete marker
 included, so a Snowflake key change still writes its tombstone and new row
 against the seq's planned total.
+
+## How the source login reaches a connection
+
+`[source] credentials_file` names a JSON file with `username` and `password`
+that every new source connection reads again, so a rotated secret needs no
+restart ([source credentials file](docs/source-credentials.md)). Upstream
+passes the source endpoint around as wal-rus's `PgConfig`, which has no field
+for a file, so the login travels in `PgConfig.user` instead of changing
+upstream signatures:
+
+- `SourceConn::to_pg_config` writes `credentials_file:<path>` as the user and
+  no password (`source_credentials::defer`). Copies of that config, cached for
+  hours in the feed, the backfiller or a bootstrap, hold only the path.
+- The three connect primitives call `source_credentials::resolve` just before
+  they dial, which reads the file and swaps in its login:
+  `SourceFeed::connect`, `source_feed::open_sql_client` and
+  `DirectSource`'s BASE_BACKUP. Every other source connection goes through
+  one of them.
+- `[source]` refuses a `user` or `replica_user` starting with
+  `credentials_file:`, so only `credentials_file` makes one.
+
+When a sync adds a source connection that bypasses those three, call
+`source_credentials::resolve` on its config first. A missed one fails closed:
+PostgreSQL rejects the login as role `credentials_file:<path>`, naming the
+path and nothing secret.

@@ -199,7 +199,7 @@ credentials_file` names, `/run/secrets/walshadow/source.json` in the example: a
 JSON object with `username` and `password`, the shape AWS Secrets Manager stores
 database secrets in. walshadow reads it for every new source connection, so a
 rotated secret needs no restart. See
-[source credentials file](configuration.md#source-credentials-file).
+[source credentials file](source-credentials.md).
 `WALSHADOW_PG_URL` also works, for development.
 
 Start with the configured slot:

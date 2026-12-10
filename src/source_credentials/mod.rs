@@ -1,4 +1,5 @@
-//! Source PostgreSQL credentials, read from a file for every new connection
+//! k16 fork: source PostgreSQL credentials read from a file at each connect.
+//! See FORK.md and [source credentials file](../../docs/source-credentials.md).
 //!
 //! `[source] credentials_file` names a JSON object holding `username` and
 //! `password`. That is the shape AWS Secrets Manager stores database secrets
@@ -6,23 +7,27 @@
 //! keys (`engine`, `host`, `port`, …) are ignored: the endpoint stays in
 //! `[source]`.
 //!
-//! [`SourcePg::connect_config`] reads the file each time a source connection
-//! opens. A rotated secret reaches the next connection without a reload, and
-//! connections already open keep the credentials they started with. The
+//! The login travels inside [`PgConfig`], so no upstream signature changes:
+//! [`defer`] puts the file's path where the username goes, and [`resolve`],
+//! called by each connect primitive, reads the file and swaps in its login.
+//! A rotated secret reaches the next connection without a reload, and
+//! connections already open keep the login they started with. The file's
 //! contents never enter the config, so a rotation is not a `[source]` change
 //! and never swaps the replication feed. Errors name the path, never what the
 //! file holds.
 
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use walrus::pg::replication::conn::PgConfig;
 
-/// `[source] credentials_file`
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CredentialsFile(PathBuf);
+/// Starts the username of a [`PgConfig`] whose login is read from the file
+/// named after it. Reserved: `[source]` refuses a `user` or `replica_user`
+/// starting with it
+pub const DEFERRED_USER: &str = "credentials_file:";
 
-/// Username and password read from a [`CredentialsFile`]. `Debug` prints
+/// Username and password read from a credentials file. `Debug` prints
 /// neither
 pub struct Credentials {
     pub username: String,
@@ -35,23 +40,13 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
-impl CredentialsFile {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(path.into())
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
-
-    /// Read the file as it is now
-    pub async fn read(&self) -> Result<Credentials> {
-        let path = self.0.display();
-        let bytes = tokio::fs::read(&self.0)
-            .await
-            .with_context(|| format!("read source credentials file {path}"))?;
-        parse(&bytes).with_context(|| format!("source credentials file {path}"))
-    }
+/// Read the credentials file as it is now
+pub async fn read(path: &Path) -> Result<Credentials> {
+    let shown = path.display();
+    let bytes = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("read source credentials file {shown}"))?;
+    parse(&bytes).with_context(|| format!("source credentials file {shown}"))
 }
 
 /// Messages carry the JSON position and the key at fault, never a value:
@@ -79,95 +74,32 @@ fn parse(bytes: &[u8]) -> Result<Credentials> {
     Ok(Credentials { username, password })
 }
 
-/// Where a new source connection dials and how it authenticates. With a
-/// [`CredentialsFile`] the username and password come from the file, read at
-/// every [`Self::connect_config`]; without one they are fixed.
-///
-/// [`crate::config::SourceConn::to_pg_config`] builds it from `[source]`. A
-/// bare [`PgConfig`] converts with its own, fixed credentials
-#[derive(Clone)]
-pub struct SourcePg {
-    cfg: PgConfig,
-    credentials: Option<CredentialsFile>,
+/// `cfg` taking its login from `file` at each connect, unchanged without one
+pub fn defer(mut cfg: PgConfig, file: Option<&Path>) -> PgConfig {
+    if let Some(path) = file {
+        cfg.user = format!("{DEFERRED_USER}{}", path.display());
+        cfg.password = None;
+    }
+    cfg
 }
 
-impl SourcePg {
-    /// `cfg`'s user and password are ignored when `credentials` is set
-    pub fn new(cfg: PgConfig, credentials: Option<CredentialsFile>) -> Self {
-        Self { cfg, credentials }
-    }
-
-    pub fn host(&self) -> &str {
-        &self.cfg.host
-    }
-
-    pub fn port(&self) -> u16 {
-        self.cfg.port
-    }
-
-    pub fn database(&self) -> &str {
-        &self.cfg.database
-    }
-
-    pub fn set_database(&mut self, database: impl Into<String>) {
-        self.cfg.database = database.into();
-    }
-
-    /// Fixed username, `None` when the credentials file supplies it
-    pub fn user(&self) -> Option<&str> {
-        self.credentials.is_none().then_some(self.cfg.user.as_str())
-    }
-
-    pub fn credentials_file(&self) -> Option<&CredentialsFile> {
-        self.credentials.as_ref()
-    }
-
-    /// Parameters for a connection opened now, with the credentials file's
-    /// current username and password
-    pub async fn connect_config(&self) -> Result<PgConfig> {
-        let mut cfg = self.cfg.clone();
-        if let Some(file) = &self.credentials {
-            let creds = file.read().await?;
-            cfg.user = creds.username;
-            cfg.password = Some(creds.password);
-        }
-        Ok(cfg)
-    }
+/// The credentials file a [`defer`]red `cfg` reads, `None` for a fixed login
+pub fn deferred(cfg: &PgConfig) -> Option<&Path> {
+    cfg.user.strip_prefix(DEFERRED_USER).map(Path::new)
 }
 
-impl From<PgConfig> for SourcePg {
-    fn from(cfg: PgConfig) -> Self {
-        Self::new(cfg, None)
-    }
-}
-
-impl From<&PgConfig> for SourcePg {
-    fn from(cfg: &PgConfig) -> Self {
-        Self::new(cfg.clone(), None)
-    }
-}
-
-impl From<&SourcePg> for SourcePg {
-    fn from(cfg: &SourcePg) -> Self {
-        cfg.clone()
-    }
-}
-
-/// No password, and no username from a credentials file
-impl std::fmt::Debug for SourcePg {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut s = f.debug_struct("SourcePg");
-        s.field("host", &self.cfg.host)
-            .field("port", &self.cfg.port)
-            .field("database", &self.cfg.database);
-        match &self.credentials {
-            Some(file) => s.field("credentials_file", &file.path()),
-            None => s
-                .field("user", &self.cfg.user)
-                .field("password", &self.cfg.password.as_ref().map(|_| "***")),
-        };
-        s.finish()
-    }
+/// Parameters for a connection opened now: a deferred `cfg` with its file's
+/// current login, any other `cfg` as it is
+pub async fn resolve(cfg: &PgConfig) -> Result<Cow<'_, PgConfig>> {
+    let Some(path) = deferred(cfg) else {
+        return Ok(Cow::Borrowed(cfg));
+    };
+    let creds = read(path).await?;
+    Ok(Cow::Owned(PgConfig {
+        user: creds.username,
+        password: Some(creds.password),
+        ..cfg.clone()
+    }))
 }
 
 #[cfg(test)]
@@ -229,52 +161,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_connect_config_rereads_the_file() {
+    async fn every_resolve_rereads_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("source.json");
         std::fs::write(&path, r#"{"username":"walshadow_a","password":"pw-a"}"#).unwrap();
         // Config-supplied credentials lose to the file's
-        let src = SourcePg::new(
-            pg("ignored", Some("ignored")),
-            Some(CredentialsFile::new(&path)),
-        );
-        let first = src.connect_config().await.unwrap();
+        let cfg = defer(pg("ignored", Some("ignored")), Some(&path));
+        assert_eq!(deferred(&cfg), Some(path.as_path()));
+        assert_eq!(cfg.password, None);
+        let first = resolve(&cfg).await.unwrap();
         assert_eq!(
             (first.user.as_str(), first.password.as_deref()),
             ("walshadow_a", Some("pw-a"))
         );
 
         std::fs::write(&path, r#"{"username":"walshadow_b","password":"pw-b"}"#).unwrap();
-        let next = src.clone().connect_config().await.unwrap();
+        let next = resolve(&cfg).await.unwrap();
         assert_eq!(
             (next.user.as_str(), next.password.as_deref()),
             ("walshadow_b", Some("pw-b"))
         );
         // The endpoint rides along unchanged
         assert_eq!((next.host.as_str(), next.database.as_str()), ("db", "app"));
-        assert_eq!(src.user(), None);
-        assert!(!format!("{src:?}").contains("pw-"), "{src:?}");
-        assert!(!format!("{src:?}").contains("walshadow_"), "{src:?}");
+        // The deferred config holds the path, never the file's contents
+        let held = format!("{cfg:?}");
+        assert!(
+            !held.contains("pw-") && !held.contains("walshadow_"),
+            "{held}"
+        );
     }
 
     #[tokio::test]
     async fn missing_file_names_only_the_path() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("absent.json");
-        let src = SourcePg::new(pg("", None), Some(CredentialsFile::new(&path)));
-        let err = format!("{:#}", src.connect_config().await.unwrap_err());
+        let cfg = defer(pg("", None), Some(&path));
+        let err = format!("{:#}", resolve(&cfg).await.unwrap_err());
         assert!(err.contains(&path.display().to_string()), "{err}");
     }
 
     #[tokio::test]
     async fn fixed_credentials_pass_through() {
-        let src = SourcePg::from(pg("repl", Some("pw")));
-        let cfg = src.connect_config().await.unwrap();
+        let cfg = defer(pg("repl", Some("pw")), None);
+        assert_eq!(deferred(&cfg), None);
+        let resolved = resolve(&cfg).await.unwrap();
+        assert!(matches!(resolved, Cow::Borrowed(_)));
         assert_eq!(
-            (cfg.user.as_str(), cfg.password.as_deref()),
+            (resolved.user.as_str(), resolved.password.as_deref()),
             ("repl", Some("pw"))
         );
-        assert_eq!(src.user(), Some("repl"));
-        assert!(!format!("{src:?}").contains("pw\""), "{src:?}");
     }
 }
