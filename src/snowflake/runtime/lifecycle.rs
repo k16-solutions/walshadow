@@ -260,6 +260,7 @@ mod tests {
             config,
             state,
             source_identity: "1".into(),
+            tenant: "acme".into(),
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),

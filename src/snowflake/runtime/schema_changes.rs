@@ -304,9 +304,10 @@ impl SnowflakeRuntime {
                 .map_err(anyhow::Error::msg)?
                 .public_view;
             let sql = format!("DROP VIEW IF EXISTS {name}");
+            let tag = self.plan_tag(&plan.base, StatementKind::Ddl);
             if let Err(error) = self
                 .http
-                .execute_sql(&sql, request_id(&record.operation_id, "drop-view"))
+                .execute_sql(&sql, request_id(&record.operation_id, "drop-view"), tag)
                 .await
             {
                 ensure!(
@@ -518,26 +519,41 @@ impl SnowflakeRuntime {
     ) -> Result<()> {
         let new_plan = TableSqlPlan::new(&record.new, &self.config.internal_schema)
             .map_err(anyhow::Error::msg)?;
-        for sql in [
-            plan.create_storage_sql.clone(),
-            landing_ddl(self.config.landing_tables, &new_plan).to_owned(),
-            new_plan.create_receipts_sql.clone(),
-            new_plan
-                .create_streaming_pipe_sql(&record.new, &pipe_name(&record.new))
-                .map_err(anyhow::Error::msg)?,
+        let ddl_tag = self.plan_tag(&new_plan, StatementKind::Ddl);
+        for (sql, tag) in [
+            (plan.create_storage_sql.clone(), ddl_tag),
+            (
+                landing_ddl(self.config.landing_tables, &new_plan).to_owned(),
+                ddl_tag,
+            ),
+            (
+                new_plan.create_receipts_sql.clone(),
+                self.tag(StatementKind::Ddl),
+            ),
+            (
+                new_plan
+                    .create_streaming_pipe_sql(&record.new, &pipe_name(&record.new))
+                    .map_err(anyhow::Error::msg)?,
+                ddl_tag,
+            ),
         ] {
-            self.http.execute_sql_once(&sql).await?;
+            self.http.execute_sql_once(&sql, tag).await?;
         }
         let sql = record.projection.merge_sql(
             &old_plan.state_table,
             &plan.storage_table,
             plan.generation_id,
         );
+        let merge_tag = self.plan_tag(&new_plan, StatementKind::Merge);
         self.http
-            .execute_sql(&sql, request_id(&record.operation_id, "copy-schema"))
+            .execute_sql(
+                &sql,
+                request_id(&record.operation_id, "copy-schema"),
+                merge_tag,
+            )
             .await?;
-        let old_count = self.count_rows(&old_plan.state_table).await?;
-        let new_count = self.count_rows(&plan.storage_table).await?;
+        let old_count = self.count_rows(&old_plan.state_table, old_plan).await?;
+        let new_count = self.count_rows(&plan.storage_table, &plan.base).await?;
         ensure!(
             old_count == new_count,
             "schema generation copy is incomplete"
@@ -545,10 +561,11 @@ impl SnowflakeRuntime {
         Ok(())
     }
 
-    async fn count_rows(&self, table: &str) -> Result<u64> {
+    async fn count_rows(&self, table: &str, plan: &TableSqlPlan) -> Result<u64> {
+        let sql = format!("SELECT COUNT(*) AS C FROM {table}");
         let result = self
             .http
-            .execute_sql_once(&format!("SELECT COUNT(*) AS C FROM {table}"))
+            .execute_sql_once(&sql, self.plan_tag(plan, StatementKind::Verify))
             .await?;
         ensure!(
             result.rows.len() == 1,
@@ -593,6 +610,7 @@ impl SnowflakeRuntime {
             .map_err(anyhow::Error::msg)?
             .view_marker
         };
+        let ddl_tag = self.plan_tag(&plan.base, StatementKind::Ddl);
         if record.old.table != record.new.table {
             let old_comment = self.view_comment(&record.old, plan).await?;
             match (old_comment.as_deref(), new_comment.as_deref()) {
@@ -606,7 +624,11 @@ impl SnowflakeRuntime {
                     let rename = format!("ALTER VIEW {old_name} RENAME TO {new_name}");
                     if let Err(error) = self
                         .http
-                        .execute_sql(&rename, request_id(&record.operation_id, "rename-view"))
+                        .execute_sql(
+                            &rename,
+                            request_id(&record.operation_id, "rename-view"),
+                            ddl_tag,
+                        )
                         .await
                     {
                         ensure!(
@@ -630,6 +652,7 @@ impl SnowflakeRuntime {
             .execute_sql(
                 &plan.view_switch_sql,
                 request_id(&record.operation_id, "switch-schema-view"),
+                ddl_tag,
             )
             .await
         {
@@ -1041,6 +1064,7 @@ mod tests {
             config,
             state,
             source_identity: "1".into(),
+            tenant: "acme".into(),
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
@@ -1128,6 +1152,7 @@ mod tests {
             config,
             state,
             source_identity: "1".into(),
+            tenant: "acme".into(),
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
@@ -1177,5 +1202,17 @@ mod tests {
         let requests = requests.await.unwrap();
         assert_eq!(requests.len(), 3);
         assert!(requests[1].contains("DROP VIEW IF EXISTS"));
+        assert_eq!(
+            crate::snowflake::http::tests::request_query_tag(&requests[0]),
+            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "verify"})
+        );
+        assert_eq!(
+            crate::snowflake::http::tests::request_query_tag(&requests[1]),
+            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "ddl"})
+        );
+        assert_eq!(
+            crate::snowflake::http::tests::request_query_tag(&requests[2]),
+            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "verify"})
+        );
     }
 }

@@ -230,6 +230,27 @@ Snowflake can't read, so a larger transaction stops the daemon with an error
 naming `resident_payload_max`. Raise it, with memory to match, if your source
 commits transactions that large.
 
+### Query tags
+
+Every SQL API request sets `parameters.query_tag` to a compact JSON object for
+`QUERY_HISTORY` cost attribution:
+
+```json
+{"tenant":"acme","schema":"public","table":"orders","kind":"merge"}
+```
+
+- `tenant` is the configured tenant id (`default` in the single-database layout).
+- `schema` and `table` are the unquoted target schema and table names, omitted
+  on statements not tied to one table (preflight, shared schema and receipts
+  DDL, receipts pruning).
+- `kind` classifies the SQL API request: `merge`, `copy`, `ddl`, `receipt`,
+  `verify` or `cleanup`. A MERGE transaction's receipt write carries `merge`,
+  and the separate receipt readback carries `receipt`. Row values never appear
+  in the tag.
+
+Snowpipe Streaming ingest is not a SQL statement, so its cost shows in Snowpipe
+Streaming usage rather than `QUERY_HISTORY`.
+
 ## Verification and qualification
 
 Local checks exercise protocol responses and deterministic Parquet without live
