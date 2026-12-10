@@ -402,6 +402,7 @@ async fn session_body(
     // the streaming pipeline write the same series, so sharing it is what
     // keeps inserter and TOAST totals from resetting at handoff
     let emitter_stats = Arc::new(EmitterStats::default());
+    walshadow::metrics::seed_destination(&metrics, &emitter_stats, ch_config.as_ref()).await;
     let mut bootstrap_metrics: Option<BootstrapMetrics> = None;
     let mut bootstrap_handoff = if let ShadowStart::Bootstrap(_, attempt) = &shadow_start {
         if !args.skip_preflight {

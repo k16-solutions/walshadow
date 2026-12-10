@@ -586,6 +586,10 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
     buffer_bytes[Buffer::BatcherOpen.index()] = emitter(|s| &s.batcher_open_bytes);
     MetricsSnapshot {
         buffer_bytes,
+        emitter_by_destination: walshadow::metrics::DestinationEmitterMetrics::by_destination(
+            v.emitter,
+            &base.emitter_by_destination,
+        ),
         bootstrap_deferred_bytes: emitter(|s| &s.bootstrap_deferred_bytes),
         bootstrap_deferred_spool_bytes: emitter(|s| &s.bootstrap_deferred_spool_bytes),
         bootstrap_deferred_replay_bytes: emitter(|s| &s.bootstrap_deferred_replay_bytes),
@@ -676,6 +680,7 @@ pub(crate) fn stage_gauges_on(v: &StageCounters<'_>, base: MetricsSnapshot) -> M
         insertbatch_batches_out_total: emitter(|s| &s.insertbatch_batches_out),
         inserter_batches_in_total: emitter(|s| &s.inserter_batches_in),
         inserter_ch_seconds_total: emitter_seconds(|s| &s.inserter_ch_nanos),
+        snowflake_delivery_seconds_total: emitter_seconds(|s| &s.snowflake_delivery_nanos),
         resident_seal_seconds_total: emitter_seconds(|s| &s.resident_seal_nanos),
         resident_raw_bytes_total: emitter(|s| &s.resident_raw_bytes),
         resident_stored_bytes_total: emitter(|s| &s.resident_stored_bytes),
@@ -825,7 +830,7 @@ fn emitter_worker_seconds(s: &EmitterStats) -> [(&'static str, WorkerState, f64)
         ("batcher", Busy, secs(&s.batcher_busy_nanos)),
         ("batcher", Idle, secs(&s.batcher_idle_nanos)),
         ("batcher", BlockedOut, secs(&s.batcher_send_nanos)),
-        ("inserter", Busy, secs(&s.inserter_ch_nanos)),
+        ("inserter", Busy, s.inserter_busy_nanos() as f64 / 1e9),
         ("inserter", Idle, secs(&s.inserter_idle_nanos)),
     ]
 }
@@ -1190,3 +1195,7 @@ mod tests {
         assert_eq!(boot_only.bridge_native_bytes_total, 5);
     }
 }
+
+#[cfg(test)]
+#[path = "../../snowflake/ext/bin/stream/metrics_publish.rs"]
+mod snowflake;

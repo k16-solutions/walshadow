@@ -1413,7 +1413,7 @@ impl SnowflakeRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     #[test]
@@ -1502,6 +1502,65 @@ mod tests {
             sql_result(json!([]))
                 .replace("000000000001", &format!("{id:012}"))
                 .into_boxed_str(),
+        )
+    }
+
+    pub(crate) async fn test_outbox_runtime(
+        dir: &std::path::Path,
+        ready_schema: &TableSchema,
+    ) -> (
+        Arc<SnowflakeRuntime>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (url, _requests) = super::super::http::tests::server(vec![]).await;
+        let http = super::super::http::tests::client(url).await;
+        let config: SnowflakeConfig = serde_json::from_value(json!({
+            "account_url":"https://test.snowflakecomputing.com", "user":"USER", "role":"ROLE", "warehouse":"WH", "database":"DB",
+            "auth":{"method":"oauth","token_file":"unused"},
+            "state":{"directory":dir,"max_bytes":1_000_000},
+            "stage":{"bucket":"test","region":"us-east-1","prefix":"test/","name":"DB.INTERNAL.STAGE"}
+        }))
+        .unwrap();
+        let state = Arc::new(
+            StateStore::open(
+                dir,
+                StateIdentity {
+                    source_system_id: 1,
+                    destination_fingerprint: "test".into(),
+                },
+                1_000_000,
+            )
+            .unwrap(),
+        );
+        let ready = Mutex::new(HashMap::from([(
+            table_key(ready_schema),
+            serde_json::to_vec(ready_schema).unwrap(),
+        )]));
+        let appliers = std::sync::OnceLock::new();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = appliers.set(tx);
+        (
+            Arc::new(SnowflakeRuntime {
+                config,
+                state,
+                source_identity: "1".into(),
+                http,
+                stage: OnceCell::new(),
+                tables: Mutex::new(HashMap::new()),
+                channels: Mutex::new(HashMap::new()),
+                ready,
+                shared_ddl: Mutex::new(std::collections::HashSet::new()),
+                in_flight: Semaphore::new(1),
+                merge_in_flight: Semaphore::new(4),
+                merge_notifies: Mutex::new(HashMap::new()),
+                appliers,
+                outstanding: std::sync::atomic::AtomicU64::new(0),
+                applied: Notify::new(),
+                apply_failed: std::sync::OnceLock::new(),
+                landed: Default::default(),
+                last_cleanup: Default::default(),
+            }),
+            rx,
         )
     }
 

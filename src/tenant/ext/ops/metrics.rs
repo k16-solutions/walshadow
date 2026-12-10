@@ -8,6 +8,7 @@ pub struct TenantMetrics {
     pub id: String,
     pub dbname: String,
     pub phase: &'static str,
+    pub destination: crate::snowflake::config::DestinationKind,
     pub attached: bool,
     pub ack_lsn: u64,
     pub resume_safe_lsn: u64,
@@ -155,7 +156,7 @@ pub(super) fn encode_tenants(
     let mut info = declare(
         enc,
         "walshadow_tenant_info",
-        "Configured tenant: followed database and lifecycle phase.",
+        "Configured tenant: followed database, lifecycle phase and destination.",
         MetricType::Gauge,
     )?;
     for t in tenants {
@@ -163,6 +164,7 @@ pub(super) fn encode_tenants(
             ("tenant", t.id.as_str()),
             ("dbname", t.dbname.as_str()),
             ("phase", t.phase),
+            ("destination", t.destination.label()),
         ])?
         .encode_gauge(&1u64)?;
     }
@@ -290,14 +292,15 @@ mod tests {
                     id: "globex".into(),
                     dbname: "globex_db".into(),
                     phase: "detached",
+                    destination: crate::snowflake::config::DestinationKind::Snowflake,
                     ..Default::default()
                 },
             ],
             ..Default::default()
         });
         for want in [
-            "walshadow_tenant_info{tenant=\"acme\",dbname=\"acme_db\",phase=\"active\"} 1",
-            "walshadow_tenant_info{tenant=\"globex\",dbname=\"globex_db\",phase=\"detached\"} 1",
+            "walshadow_tenant_info{tenant=\"acme\",dbname=\"acme_db\",phase=\"active\",destination=\"clickhouse\"} 1",
+            "walshadow_tenant_info{tenant=\"globex\",dbname=\"globex_db\",phase=\"detached\",destination=\"snowflake\"} 1",
             "walshadow_tenant_lag_bytes{tenant=\"acme\"} 7",
             "walshadow_tenant_lag_bytes{tenant=\"globex\"} 0",
             "walshadow_tenant_rows_emitted_total{tenant=\"acme\"} 3",
@@ -469,7 +472,7 @@ mod tests {
         });
         assert!(
             out.contains(
-                "walshadow_tenant_info{tenant=\"idle\",dbname=\"idle_db\",phase=\"pending\"} 1"
+                "walshadow_tenant_info{tenant=\"idle\",dbname=\"idle_db\",phase=\"pending\",destination=\"clickhouse\"} 1"
             ),
             "{out}"
         );
