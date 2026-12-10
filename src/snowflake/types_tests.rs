@@ -279,6 +279,10 @@ fn temporal_values_keep_snowflake_text() {
         SnowflakeValue::Time("01:02:03.000001".into())
     );
     assert_eq!(
+        value(TIMESTAMPOID, &build::micros(86_400_000_000)),
+        SnowflakeValue::TimestampNtz("2000-01-02 00:00:00.000000".into())
+    );
+    assert_eq!(
         value(TIMESTAMPTZOID, &build::micros(86_400_000_000)),
         SnowflakeValue::TimestampTz("2000-01-02 00:00:00.000000 +00:00".into())
     );
@@ -439,7 +443,10 @@ fn source_dependent_values_defer_to_the_oracle() {
         None,
     ))
     .unwrap_err();
-    assert!(err.contains("no shadow oracle"), "{err}");
+    assert_eq!(
+        err,
+        "public.t at 0x2: column value (OID 790) needs the shadow's typoutput, but no shadow oracle is wired"
+    );
 }
 
 #[test]
@@ -492,4 +499,332 @@ fn fast_defaults_and_text_cells_read_locally() {
     let mut ts = attr(1, "c", TIMESTAMPTZOID, false);
     ts.missing_default = Some(MissingDefault::Text("2026-09-22 00:00:00+00".into()));
     assert!(needs_oracle(&ts));
+}
+
+#[test]
+fn conversion_errors_redact_row_values() {
+    struct Case<'a> {
+        datum: DatumRef<'a>,
+        name: &'static str,
+        oid: u32,
+        typmod: i32,
+        override_type: Option<SnowflakeType>,
+        forbidden: Option<&'static str>,
+        expected: &'static str,
+    }
+    let secret = "secret-ssn-123-45-6789";
+    let mut bad_utf8 = secret.as_bytes().to_vec();
+    bad_utf8.push(0xff);
+    let numeric_5_2 = ((5 << 16) | 2) + 4;
+    let num_overflow = build::numeric("987654321.12");
+    let bad_date = build::date(3_000_000);
+    let bad_time = build::micros(99_999_999_999);
+    let bad_ts = build::micros(i64::MAX);
+    let bad_tstz = build::micros(i64::MIN);
+    let bad_tz_offset = build::timetz(0, 77_777);
+    let bad_tz_time = build::timetz(99_999_999_999, 0);
+    let f4_inf = Datum::fixed(&f32::INFINITY.to_le_bytes());
+    let f8_nan = Datum::fixed(&f64::NAN.to_le_bytes());
+    let case = |datum, name, oid, forbidden, expected| Case {
+        datum,
+        name,
+        oid,
+        typmod: -1,
+        override_type: None,
+        forbidden,
+        expected,
+    };
+
+    let cases = [
+        case(
+            DatumRef::Text(secret.as_bytes()),
+            "ssn",
+            INT4OID,
+            Some(secret),
+            "column ssn (OID 23) text(len=22): does not parse as its type",
+        ),
+        case(
+            DatumRef::Text(secret.as_bytes()),
+            "created_at",
+            TIMESTAMPTZOID,
+            Some(secret),
+            "column created_at (OID 1184) text(len=22): cannot be encoded losslessly as TIMESTAMP_TZ(6)",
+        ),
+        Case {
+            typmod: numeric_5_2,
+            ..case(
+                DatumRef::Text(secret.as_bytes()),
+                "account_balance",
+                NUMERICOID,
+                Some(secret),
+                "column account_balance (OID 1700) text(len=22): malformed numeric text",
+            )
+        },
+        Case {
+            typmod: numeric_5_2,
+            ..case(
+                num_overflow.view(),
+                "account_balance",
+                NUMERICOID,
+                Some("987654321"),
+                "column account_balance (OID 1700) numeric(len=12): exceeds NUMBER(5,2)",
+            )
+        },
+        Case {
+            override_type: Some(SnowflakeType::Boolean),
+            ..case(
+                DatumRef::Varlena(secret.as_bytes()),
+                "ssn",
+                TEXTOID,
+                Some(secret),
+                "column ssn (OID 25) stored(len=22): cannot be encoded losslessly as BOOLEAN; resolve with the shadow oracle",
+            )
+        },
+        case(
+            DatumRef::Varlena(&bad_utf8),
+            "notes",
+            TEXTOID,
+            Some(secret),
+            "column notes (OID 25) bytes(len=23): holds invalid UTF-8",
+        ),
+        case(
+            bad_date.view(),
+            "dob",
+            DATEOID,
+            Some("10213"),
+            "column dob (OID 1082) date(len=4): date year outside Snowflake range",
+        ),
+        case(
+            bad_time.view(),
+            "at_time",
+            TIMEOID,
+            Some("99999999999"),
+            "column at_time (OID 1083) time(len=8): time outside day",
+        ),
+        case(
+            bad_ts.view(),
+            "at_ts",
+            TIMESTAMPOID,
+            Some("9223372036854775807"),
+            "column at_ts (OID 1114) timestamp(len=8): timestamp outside Snowflake range",
+        ),
+        case(
+            bad_tstz.view(),
+            "at_tstz",
+            TIMESTAMPTZOID,
+            Some("-9223372036854775808"),
+            "column at_tstz (OID 1184) timestamptz(len=8): timestamp outside Snowflake range",
+        ),
+        case(
+            bad_tz_offset.view(),
+            "at_timetz",
+            TIMETZOID,
+            Some("77777"),
+            "column at_timetz (OID 1266) timetz(len=12): timetz offset outside PostgreSQL range",
+        ),
+        case(
+            bad_tz_time.view(),
+            "at_timetz",
+            TIMETZOID,
+            Some("99999999999"),
+            "column at_timetz (OID 1266) timetz(len=12): time outside day",
+        ),
+        case(
+            f4_inf.view(),
+            "ratio",
+            FLOAT4OID,
+            Some("inf"),
+            "column ratio (OID 700) float(len=4): non-finite float (NaN or Infinity) cannot be preserved in Snowflake FLOAT",
+        ),
+        case(
+            f8_nan.view(),
+            "ratio",
+            FLOAT8OID,
+            None,
+            "column ratio (OID 701) float(len=8): non-finite float (NaN or Infinity) cannot be preserved in Snowflake FLOAT",
+        ),
+    ];
+    for tc in cases {
+        let mut a = attr(1, tc.name, tc.oid, false);
+        a.typmod = tc.typmod;
+        let mut c = column(tc.oid);
+        c.source_name = tc.name.into();
+        c.data_type = tc
+            .override_type
+            .unwrap_or_else(|| type_for(tc.oid, tc.typmod));
+        let err = cell(tc.datum, &a, &c).unwrap_err();
+        if let Some(forbidden) = tc.forbidden {
+            assert!(!err.contains(forbidden), "{err}");
+        }
+        assert_eq!(err, tc.expected);
+    }
+
+    let d = desc();
+    let s = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
+    for (new, lsn, expected) in [
+        (
+            Some(vec![DatumRef::Text(secret.as_bytes()), DatumRef::Null]),
+            0xABCD,
+            "public.t at 0xABCD: column id (OID 20) text(len=22): does not parse as its type",
+        ),
+        (
+            Some(vec![DatumRef::Null, DatumRef::Null]),
+            0xDEAD,
+            "public.t at 0xDEAD: key column id is NULL",
+        ),
+        (
+            None,
+            0xBEEF,
+            "public.t at 0xBEEF: WAL tuple image is missing",
+        ),
+    ] {
+        let change = Change {
+            op: HeapOp::Insert,
+            new,
+            old: None,
+            record_lsn: lsn,
+            commit_lsn: lsn + 1,
+            ordinal: 0,
+        };
+        let err = futures::executor::block_on(change_rows(&s, &d, &[change], lineage(), None))
+            .unwrap_err();
+        assert!(!err.contains(secret), "{err}");
+        assert_eq!(err, expected);
+    }
+}
+
+#[test]
+fn value_redaction_labels() {
+    for (v, expected) in [
+        (SnowflakeValue::Null, "Null(len=0)"),
+        (SnowflakeValue::Boolean(true), "Boolean(len=1)"),
+        (SnowflakeValue::Number("1".into()), "Number(len=1)"),
+        (SnowflakeValue::Float(1.0), "Float(len=8)"),
+        (SnowflakeValue::Binary(vec![1, 2]), "Binary(len=2)"),
+        (SnowflakeValue::Text("abc".into()), "Text(len=3)"),
+        (SnowflakeValue::Date("2026-01-01".into()), "Date(len=10)"),
+        (SnowflakeValue::Time("00:00:00".into()), "Time(len=8)"),
+        (
+            SnowflakeValue::TimestampNtz("2026-01-01 00:00:00".into()),
+            "TimestampNtz(len=19)",
+        ),
+        (
+            SnowflakeValue::TimestampTz("2026-01-01 00:00:00 +00:00".into()),
+            "TimestampTz(len=26)",
+        ),
+    ] {
+        assert_eq!(v.redacted(), expected);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn oracle_render_errors_redact_remote_message_and_keep_transport_errors() {
+    use crate::ops::bridge::{
+        Bridge, PROJECTION_VERSION, PROTO_VERSION,
+        tests::{hello_body, remote_body, spawn_worker},
+    };
+    use crate::ops::oracle::Oracle;
+    use std::sync::Arc;
+
+    let sentinel = "secret-sentinel";
+    let pg_err = format!(r#"invalid input value for enum mood: "{sentinel}""#);
+    let (_tmp, path) = spawn_worker(vec![
+        Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+        Some(remote_body(&pg_err)),
+        Some(remote_body(&pg_err)),
+        Some(remote_body(&pg_err)),
+        Some(vec![7]),
+        Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+        Some(vec![7]),
+    ]);
+    let oracle = Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap()));
+
+    let mut d = desc();
+    d.attributes[1] = attr(2, "mood", 99_999, false);
+    let s = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
+    let id = build::int8(1);
+
+    let single = Change {
+        op: HeapOp::Insert,
+        new: Some(vec![id.view(), DatumRef::Varlena(b"raw1")]),
+        old: None,
+        record_lsn: 0xABCD,
+        commit_lsn: 0xABCE,
+        ordinal: 0,
+    };
+    let err = change_rows(&s, &d, &[single], lineage(), Some(&oracle))
+        .await
+        .unwrap_err();
+    assert!(!err.contains(sentinel), "{err}");
+    assert_eq!(
+        err,
+        "public.t at 0xABCD: shadow oracle rejected typoutput render for column mood (OID 99999) disk_raw x1 len=4"
+    );
+
+    let multi = [
+        Change {
+            op: HeapOp::Insert,
+            new: Some(vec![id.view(), DatumRef::Varlena(b"raw1")]),
+            old: None,
+            record_lsn: 0x1000,
+            commit_lsn: 0x1001,
+            ordinal: 0,
+        },
+        Change {
+            op: HeapOp::Insert,
+            new: Some(vec![id.view(), DatumRef::Varlena(b"longerraw")]),
+            old: None,
+            record_lsn: 0x1500,
+            commit_lsn: 0x1501,
+            ordinal: 0,
+        },
+        Change {
+            op: HeapOp::Insert,
+            new: Some(vec![id.view(), DatumRef::Send(b"bin")]),
+            old: None,
+            record_lsn: 0x2000,
+            commit_lsn: 0x2001,
+            ordinal: 1,
+        },
+    ];
+    let err = change_rows(&s, &d, &multi, lineage(), Some(&oracle))
+        .await
+        .unwrap_err();
+    assert!(!err.contains(sentinel), "{err}");
+    assert_eq!(
+        err,
+        "public.t at 0x1000..=0x2000: shadow oracle rejected typoutput render for column mood (OID 99999) binary_input x1 len=3, column mood (OID 99999) disk_raw x2 len=4..=9"
+    );
+
+    let mut text_rows = vec![(
+        0x3000,
+        vec![
+            Cell::Value(SnowflakeValue::Number("1".into())),
+            Cell::Render(OracleCell::TextInput(b"secret".to_vec())),
+        ],
+    )];
+    let err = render_cells(Some(&oracle), &s, &d, &mut text_rows)
+        .await
+        .unwrap_err();
+    assert!(!err.contains(sentinel), "{err}");
+    assert_eq!(
+        err,
+        "public.t at 0x3000: shadow oracle rejected typoutput render for column mood (OID 99999) text_input x1 len=6"
+    );
+
+    let proto = Change {
+        op: HeapOp::Insert,
+        new: Some(vec![id.view(), DatumRef::Varlena(b"raw1")]),
+        old: None,
+        record_lsn: 0x4000,
+        commit_lsn: 0x4001,
+        ordinal: 0,
+    };
+    let err = change_rows(&s, &d, &[proto], lineage(), Some(&oracle))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "public.t at 0x4000: render: oracle bridge: bridge protocol: response status 7"
+    );
 }
