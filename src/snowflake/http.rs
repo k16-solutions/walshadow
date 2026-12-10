@@ -379,13 +379,22 @@ impl SnowflakeHttp {
         Ok((status, bytes.to_vec()))
     }
 
-    async fn sql_get(&self, url: Url, token: &str, kind: &str) -> Result<(StatusCode, Value)> {
+    async fn sql_get(&self, url: Url) -> Result<(StatusCode, Value)> {
+        let mut refreshed_auth = false;
         for attempt in 0..MAX_ATTEMPTS {
+            let (token, kind) = self.token().await?;
             match self
-                .send(Method::GET, url.clone(), None, Some(token), Some(kind))
+                .send(Method::GET, url.clone(), None, Some(&token), Some(kind))
                 .await
             {
                 Ok(result) => return Ok(result),
+                Err(error) if auth_error(&error) => {
+                    self.invalidate_credentials().await;
+                    if refreshed_auth || attempt + 1 >= MAX_ATTEMPTS {
+                        return Err(error);
+                    }
+                    refreshed_auth = true;
+                }
                 Err(error) if attempt + 1 < MAX_ATTEMPTS && retryable(&error) => {
                     tokio::time::sleep(backoff(attempt)).await;
                 }
@@ -419,15 +428,14 @@ impl SnowflakeHttp {
         one_shot: bool,
         tag: QueryTag<'_>,
     ) -> Result<SqlResult> {
-        let (handle, body, token, kind) = self
+        let (handle, body) = self
             .submit_sql(sql, None, request_id, one_shot, tag)
             .await?;
         ensure!(
             body.get("statementHandles").is_none(),
             "multi-statement response requires execute_sql_multi"
         );
-        self.result_for_handle(&handle, Some(body), &token, kind)
-            .await
+        self.result_for_handle(&handle, Some(body)).await
     }
 
     /// Executes an explicit multi-statement request in one Snowflake session.
@@ -443,7 +451,7 @@ impl SnowflakeHttp {
             "invalid multi-statement SQL"
         );
         let sql = statements.join(";\n");
-        let (handle, body, token, kind) = self
+        let (handle, body) = self
             .submit_sql(&sql, Some(statements.len()), request_id, false, tag)
             .await?;
         let handles = body
@@ -476,10 +484,7 @@ impl SnowflakeHttp {
         }
         let mut results = Vec::with_capacity(individual_handles.len());
         for individual in individual_handles {
-            results.push(
-                self.result_for_handle(individual, None, &token, kind)
-                    .await?,
-            );
+            results.push(self.result_for_handle(individual, None).await?);
         }
         Ok(results)
     }
@@ -491,15 +496,15 @@ impl SnowflakeHttp {
         request_id: Uuid,
         one_shot: bool,
         tag: QueryTag<'_>,
-    ) -> Result<(String, Value, String, &'static str)> {
+    ) -> Result<(String, Value)> {
         ensure!(!sql.trim().is_empty(), "empty Snowflake SQL");
         let query_tag = tag.encode();
         let request_id = self.sql_request_id(request_id);
         let mut response = None;
         let mut submitted = std::time::Instant::now();
         let mut refreshed_auth = false;
-        let (token, kind) = self.token().await?;
         for attempt in 0..MAX_ATTEMPTS {
+            let (token, kind) = self.token().await?;
             submitted = std::time::Instant::now();
             let config = self.cfg();
             let mut url = self.url("/api/v2/statements")?;
@@ -585,9 +590,9 @@ impl SnowflakeHttp {
             tokio::time::sleep(poll_delay(attempt)).await;
             attempt += 1;
             let url = self.url(&format!("/api/v2/statements/{handle}"))?;
-            (status, body) = self.sql_get(url, &token, kind).await?;
+            (status, body) = self.sql_get(url).await?;
         }
-        Ok((handle, body, token, kind))
+        Ok((handle, body))
     }
 
     fn sql_request_id(&self, operation: Uuid) -> Uuid {
@@ -603,13 +608,7 @@ impl SnowflakeHttp {
         Uuid::from_bytes(bytes)
     }
 
-    async fn result_for_handle(
-        &self,
-        handle: &str,
-        initial: Option<Value>,
-        token: &str,
-        kind: &str,
-    ) -> Result<SqlResult> {
+    async fn result_for_handle(&self, handle: &str, initial: Option<Value>) -> Result<SqlResult> {
         let body = if let Some(body) = initial {
             body
         } else {
@@ -617,7 +616,7 @@ impl SnowflakeHttp {
             let mut attempt = 0;
             loop {
                 let url = self.url(&format!("/api/v2/statements/{handle}"))?;
-                let (status, body) = self.sql_get(url, token, kind).await?;
+                let (status, body) = self.sql_get(url).await?;
                 if status == StatusCode::OK {
                     break body;
                 }
@@ -655,7 +654,7 @@ impl SnowflakeHttp {
             let mut url = self.url(&format!("/api/v2/statements/{handle}"))?;
             url.query_pairs_mut()
                 .append_pair("partition", &i.to_string());
-            let (part_status, part) = self.sql_get(url, token, kind).await?;
+            let (part_status, part) = self.sql_get(url).await?;
             ensure!(part_status == StatusCode::OK, "SQL partition not ready");
             rows.extend(parse_rows(&part)?);
         }
