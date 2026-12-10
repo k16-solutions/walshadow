@@ -27,9 +27,10 @@ services:
     restart: unless-stopped
     environment:
       - RUST_LOG=${RUST_LOG:-warn,walshadow=info}
-      # Bare names pass the shell's value through, so an unset URL stays unset
+      # Bare names pass the shell's value through, so an unset variable stays unset
       - WALSHADOW_PG_URL
       - WALSHADOW_CH_URL
+      - WALSHADOW_BOOTSTRAP_MODE
     ports:
       - "${WALSHADOW_METRICS_PORT:-9484}:9484"
     volumes:
