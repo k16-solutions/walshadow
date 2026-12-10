@@ -246,6 +246,7 @@ pub struct TenantTracker {
     retry_attempts: BTreeMap<String, RetryState>,
     evictions: BTreeMap<String, [u64; DetachReason::COUNT]>,
     pending_removals: BTreeSet<String>,
+    unreadable: BTreeSet<String>,
 }
 
 impl TenantTracker {
@@ -287,7 +288,10 @@ impl TenantTracker {
         }
         let s = match state {
             Some(PersistedState::Loaded(s)) => s,
-            Some(PersistedState::Unreadable) => return BootAction::Unreadable,
+            Some(PersistedState::Unreadable) => {
+                self.unreadable.insert(decl.id.clone());
+                return BootAction::Unreadable;
+            }
             None => return BootAction::Attach,
         };
         if s.phase == Phase::Detached && s.quarantined {
@@ -485,6 +489,13 @@ impl TenantTracker {
         persisted: &BTreeMap<String, PersistedState>,
     ) -> ReconcilePlan {
         let attached: BTreeSet<&str> = attached.collect();
+        self.unreadable = persisted
+            .iter()
+            .filter(|(id, state)| {
+                matches!(state, PersistedState::Unreadable) && !force_attach.contains(id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         let mut plan = ReconcilePlan::default();
         let mut clear_quarantine = BTreeMap::new();
         let mut update_next_retry = BTreeMap::new();
@@ -543,7 +554,10 @@ impl TenantTracker {
             clear_quarantine.insert(id, ClearOutcome::Removed);
         }
         for (id, info) in &self.detached {
-            if clear_quarantine.contains_key(id) {
+            if clear_quarantine.contains_key(id)
+                || self.has_unreadable_state(id)
+                || force_attach.contains(id)
+            {
                 continue;
             }
             let next_retry = info.synced_next_retry(next.tenants.retry_backoff);
@@ -602,7 +616,7 @@ impl TenantTracker {
                 }
                 continue;
             }
-            if matches!(persisted.get(&d.id), Some(PersistedState::Unreadable)) {
+            if self.has_unreadable_state(&d.id) {
                 continue;
             }
             if !self.is_tracked(&d.id)
@@ -685,6 +699,10 @@ impl TenantTracker {
         }
     }
 
+    pub fn has_unreadable_state(&self, id: &str) -> bool {
+        self.unreadable.contains(id)
+    }
+
     pub fn next_due_retry<'a>(
         &mut self,
         next: &TenantsConfig,
@@ -699,6 +717,7 @@ impl TenantTracker {
             .filter(|(id, info)| {
                 info.quarantined
                     && !self.pending_removals.contains(id.as_str())
+                    && !self.has_unreadable_state(id)
                     && info.next_retry_at.is_some_and(|at| now >= at)
                     && !attached.contains(id.as_str())
                     && next.get(id).is_some_and(|d| d.desired == Desired::Active)
@@ -1836,6 +1855,7 @@ mod tests {
             &unreadable,
         );
         assert!(plan.attach.is_empty());
+        assert!(tracker.has_unreadable_state("c"));
 
         let force = BTreeSet::from(["c".to_string()]);
         let plan = tracker.reconcile(
@@ -1846,6 +1866,54 @@ mod tests {
             &unreadable,
         );
         assert_eq!(plan.attach, ["c"]);
+        assert!(!tracker.has_unreadable_state("c"));
+    }
+
+    #[test]
+    fn unreadable_reload_blocks_armed_retry_until_state_recovers() {
+        let (root, cfg) = parse(
+            "[tenants]\n\
+             retry_initial_backoff_secs = 10\n\
+             retry_max_backoff_secs = 60\n\
+             [tenant.a]\ndbname = 'a_db'\n\
+             [tenant.b]\ndbname = 'b_db'\n",
+        );
+        let mut tracker = TenantTracker::default();
+        let mut state = TenantState::new("a", "a_db", 10);
+        tracker.record_detached(
+            "a",
+            &mut state,
+            Eviction::new(DetachReason::Lag, "lagged"),
+            1000,
+            cfg.retry_backoff,
+        );
+        let none = BTreeSet::new();
+        let unreadable = BTreeMap::from([("a".to_string(), PersistedState::Unreadable)]);
+        let plan = tracker.reconcile(
+            rc(&cfg, &root),
+            rc(&cfg, &root),
+            ["b"].into_iter(),
+            &none,
+            &unreadable,
+        );
+        assert!(plan.attach.is_empty());
+        assert_eq!(tracker.next_due_retry(&cfg, ["b"].into_iter(), 1010), None);
+        assert!(tracker.detached("a").unwrap().quarantined);
+
+        let readable = BTreeMap::from([("a".to_string(), PersistedState::Loaded(state))]);
+        let plan = tracker.reconcile(
+            rc(&cfg, &root),
+            rc(&cfg, &root),
+            ["b"].into_iter(),
+            &none,
+            &readable,
+        );
+        assert!(plan.attach.is_empty());
+        assert_eq!(
+            tracker.next_due_retry(&cfg, ["b"].into_iter(), 1010),
+            Some("a".into())
+        );
+        assert_eq!(tracker.pending_eviction_count("a"), 1);
     }
 
     #[tokio::test]

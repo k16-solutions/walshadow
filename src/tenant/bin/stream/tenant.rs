@@ -1081,11 +1081,10 @@ impl Supervisor {
         tenants: &[Tenant],
     ) -> Option<String> {
         let now = Instant::now();
-        if let Some(at) = self
-            .attach_queue
-            .iter()
-            .position(|id| self.retry_at.get(id).is_none_or(|t| *t <= now))
-        {
+        if let Some(at) = self.attach_queue.iter().position(|id| {
+            !self.tracker.has_unreadable_state(id)
+                && self.retry_at.get(id).is_none_or(|t| *t <= now)
+        }) {
             let id = self.attach_queue.remove(at)?;
             self.retry_at.remove(&id);
             return Some(id);
@@ -2093,4 +2092,49 @@ fn spawn_snowflake_maintenance(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use walshadow::tenant::TenantsConfig;
+    use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
+
+    #[test]
+    fn unreadable_reload_blocks_queued_attachment_until_forced() {
+        let root: toml::Table =
+            toml::from_str("[tenants]\n[tenant.a]\ndbname = 'a_db'\n[tenant.b]\ndbname = 'b_db'\n")
+                .unwrap();
+        let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let reconcile = ReconcileConfig {
+            tenants: &cfg,
+            root: &root,
+        };
+        let mut supervisor = Supervisor::default();
+        supervisor.retry_attach("a", Duration::ZERO);
+        supervisor.queue_attach("b");
+        let unreadable = BTreeMap::from([("a".to_string(), PersistedState::Unreadable)]);
+        let plan = supervisor.tracker.reconcile(
+            reconcile,
+            reconcile,
+            std::iter::empty(),
+            &BTreeSet::new(),
+            &unreadable,
+        );
+        assert!(!plan.attach.iter().any(|id| id == "a"));
+        assert_eq!(supervisor.next_attach(&cfg, &[]), Some("b".into()));
+        assert_eq!(supervisor.next_attach(&cfg, &[]), None);
+
+        let plan = supervisor.tracker.reconcile(
+            reconcile,
+            reconcile,
+            std::iter::empty(),
+            &BTreeSet::from(["a".to_string()]),
+            &unreadable,
+        );
+        assert!(plan.attach.iter().any(|id| id == "a"));
+        supervisor.queue_attach_now("a");
+        assert_eq!(supervisor.next_attach(&cfg, &[]), Some("a".into()));
+    }
 }
