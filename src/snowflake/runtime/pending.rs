@@ -89,8 +89,8 @@ impl SnowflakeRuntime {
             if record.phase == PendingPhase::Retired {
                 continue;
             }
-            let payload: PendingPayload = serde_json::from_slice(&record.row.payload)
-                .context("decode durable pending row")?;
+            let payload: PendingPayload =
+                decode_payload("pending row", &record.row.id, &record.row.payload)?;
             ensure!(
                 payload.schema.relation_oid == record.row.relation_oid
                     && payload.row.event_id == record.row.id
@@ -180,8 +180,7 @@ impl SnowflakeRuntime {
             if !(insert_committed && delete_aborted) {
                 continue;
             }
-            let payload: PendingPayload =
-                serde_json::from_slice(&row.payload).context("decode pending Snowflake row")?;
+            let payload: PendingPayload = decode_payload("pending row", &row.id, &row.payload)?;
             ensure!(
                 payload.schema.relation_oid == row.relation_oid
                     && payload.row.event_id == row.id
@@ -410,5 +409,37 @@ mod tests {
             runtime.state.pending_for_relation(1).unwrap()[0].phase,
             PendingPhase::Retired
         );
+
+        let secret = "secret-sentinel";
+        runtime
+            .state
+            .enqueue_pending(&PendingRow {
+                id: "pending-bad".into(),
+                relation_oid: 2,
+                xmin: 0,
+                xmax: 0,
+                record_lsn: 101,
+                payload: format!(
+                    r#"{{"source_namespace":"public","source_relname":"t","schema":"{secret}","row":{{}},"captured_generation":0}}"#
+                )
+                .into_bytes(),
+            })
+            .unwrap();
+        for err in [
+            runtime.pending_manifests().unwrap_err().to_string(),
+            runtime
+                .settle_pending_relation(2, &[], &[])
+                .await
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(!err.contains(secret), "{err}");
+            assert!(
+                err.contains(
+                    "decode durable Snowflake pending row pending-bad: Data at line 1 column "
+                ),
+                "{err}"
+            );
+        }
     }
 }

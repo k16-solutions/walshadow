@@ -111,9 +111,14 @@ Keep Snowflake credentials out of TOML. Choose one of:
 
 - `method = "oauth"` with `token_file` pointing to a file atomically replaced
   by an external OAuth refresh process. The transport reads it for each request.
-- `method = "jwt"` with `account`, `private_key_file`, and the corresponding
-  `SHA256:` public-key fingerprint. Use an unencrypted RSA PEM key readable only
-  by the daemon. The transport signs a short-lived JWT from the key file.
+  When the file contents change, streaming ingest re-discovers the ingest host
+  and exchanges a new scoped token.
+- `method = "jwt"` with `account` and `private_key_file` (an unencrypted PKCS#8
+  or PKCS#1 RSA PEM key readable only by the daemon). The transport derives the
+  `SHA256:` public-key fingerprint from the key and signs a short-lived JWT,
+  re-signing when the key file changes or Snowflake rejects the token. Set
+  `public_key_fingerprint` only to pin an expected `SHA256:` fingerprint;
+  omitting it lets the key file rotate without changing config.
 
 Use the AWS SDK's renewable credential chain (instance/task role, web identity,
 or configured profile) for S3; no AWS access key belongs in the Snowflake

@@ -5,7 +5,7 @@ use super::{
     slot::RuntimeSlot,
     sql::{TableSqlPlan, quote_ident, quote_qualified_ident},
     stage::{self, StageWriter},
-    state::{DurableBatch, StateIdentity, StateStore},
+    state::{DurableBatch, StateIdentity, StateStore, decode_payload},
     types::{SnowflakeRow, TableSchema},
 };
 use crate::{
@@ -517,8 +517,7 @@ impl SnowflakeRuntime {
                 let Some(batch) = self.state.get_batch(&id)? else {
                     return Ok(());
                 };
-                let payload: Payload = serde_json::from_slice(&batch.payload)
-                    .context("decode durable Snowflake batch")?;
+                let payload: Payload = decode_payload("batch", &batch.id, &batch.payload)?;
                 self.ensure_schema(&payload.schema).await?;
                 self.apply(&batch, &payload).await
             })
@@ -614,8 +613,7 @@ impl SnowflakeRuntime {
                         let Some(batch) = runtime.state.get_batch(&id)? else {
                             return Ok(());
                         };
-                        let payload: Payload = serde_json::from_slice(&batch.payload)
-                            .context("decode durable Snowflake batch")?;
+                        let payload: Payload = decode_payload("batch", &batch.id, &batch.payload)?;
                         runtime.apply_retrying(&batch, &payload, true).await
                     }
                     .await;
@@ -2075,6 +2073,28 @@ mod tests {
         assert_eq!(
             super::super::http::tests::request_query_tag(&requests[4]),
             json!({"tenant": "acme", "kind": "cleanup"})
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_batch_payload_decode_omits_stored_values() {
+        let (_dir, runtime, batch, _, _, _) = fixture(vec![]).await;
+        runtime.state.mark_verified(&batch.id).unwrap();
+        runtime.state.mark_applied(&batch.id).unwrap();
+        let secret = "secret-sentinel";
+        let malformed = DurableBatch {
+            id: "bad-batch".into(),
+            channel: "c".into(),
+            sequence: 2,
+            expected_rows: 1,
+            payload: format!(r#"{{"schema":"{secret}","rows":[]}}"#).into_bytes(),
+        };
+        runtime.state.enqueue(&malformed).unwrap();
+        let err = runtime.recover().await.unwrap_err().to_string();
+        assert!(!err.contains(secret), "{err}");
+        assert!(
+            err.contains("decode durable Snowflake batch bad-batch: Data at line 1 column "),
+            "{err}"
         );
     }
 }

@@ -314,7 +314,7 @@ impl SnowflakeRuntime {
             let Some(batch) = self.state.get_batch(&id)? else {
                 continue;
             };
-            let payload: Payload = serde_json::from_slice(&batch.payload)?;
+            let payload: Payload = decode_payload("batch", &batch.id, &batch.payload)?;
             ensure!(
                 payload
                     .snapshot
@@ -378,7 +378,7 @@ impl SnowflakeRuntime {
             let Some(pending) = self.state.get_batch(&id)? else {
                 continue;
             };
-            let payload: Payload = serde_json::from_slice(&pending.payload)?;
+            let payload: Payload = decode_payload("batch", &pending.id, &pending.payload)?;
             ensure!(
                 payload.snapshot.as_ref().is_none_or(|target| {
                     target.operation_id != operation_id || expected.contains(&pending.id)
