@@ -745,6 +745,8 @@ db_snapshot! {
 #[derive(Debug, Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
+    // k16 fork: readiness inputs and `/status` (see FORK.md)
+    health: Arc<health::Health>,
 }
 
 impl MetricsRegistry {
@@ -1192,24 +1194,9 @@ async fn handle_client(
     socket: &mut tokio::net::TcpStream,
     registry: &MetricsRegistry,
 ) -> io::Result<()> {
-    // Don't parse the request; serve the same body for any path, so even
-    // `curl http://host:port/` works
-    let mut buf = [0u8; 1024];
-    let n = socket.read(&mut buf).await?;
-    let _ = n;
-    let body = render(registry.snapshot().await);
-    let resp = format!(
-        "HTTP/1.0 200 OK\r\n\
-         Content-Type: application/openmetrics-text; version=1.0.0; charset=utf-8\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         \r\n\
-         {body}",
-        body.len()
-    );
-    socket.write_all(resp.as_bytes()).await?;
-    socket.flush().await?;
-    Ok(())
+    // k16 fork: routes /metrics, /healthz, /readyz and /status, and answers
+    // anything else 404 (see FORK.md)
+    health::handle_client(socket, registry).await
 }
 
 #[cfg(test)]
@@ -2006,7 +1993,10 @@ mod tests {
         reset.set_zero_linger().unwrap();
         drop(reset);
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-        sock.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        // k16 fork: only /metrics scrapes
+        sock.write_all(b"GET /metrics HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
         let mut buf = Vec::new();
         sock.read_to_end(&mut buf).await.unwrap();
         assert!(buf.starts_with(b"HTTP/1.0 200 OK\r\n"));
@@ -2022,7 +2012,10 @@ mod tests {
     }
 }
 
-// k16 fork: per-tenant series (see FORK.md)
+// k16 fork: per-tenant series, and the probes and `/status` (see FORK.md)
 #[path = "../tenant/ext/ops/metrics.rs"]
 mod tenant;
 pub use tenant::TenantMetrics;
+#[path = "../health/ext/ops/metrics.rs"]
+mod health;
+pub use health::{Health, StatusSource, StreamingGuard};

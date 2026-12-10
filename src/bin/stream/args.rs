@@ -352,6 +352,13 @@ pub(crate) struct Args {
     /// archiving to that same bucket.
     #[arg(long, default_value_t = false)]
     pub(crate) bootstrap_wal_from_archive: bool,
+    // k16 fork: health feature (see FORK.md)
+    /// Also serve `GET /status` on `--metrics-bind`: what `ctl status` prints,
+    /// as JSON. Off by default because it names databases, tables and
+    /// destinations, and the metrics port has no authentication. Needs
+    /// `--metrics-bind` and `--config`
+    #[arg(long)]
+    pub(crate) metrics_status: bool,
 }
 
 /// PostgreSQL resolves relative `include_dir` paths from the including file's directory

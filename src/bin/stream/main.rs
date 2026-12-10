@@ -48,7 +48,9 @@ mod source_db;
 mod source_recovery;
 mod tracing_setup;
 
-// k16 fork: the tenant feature's half of the binary; see FORK.md
+// k16 fork: the tenant and health features' halves of the binary; see FORK.md
+#[path = "../../health/bin/stream/health.rs"]
+mod health;
 #[path = "../../tenant/bin/stream/tenant.rs"]
 mod tenant;
 
@@ -171,6 +173,8 @@ async fn run(mut args: Args) -> Result<()> {
 
     let metrics = MetricsRegistry::new();
     let reloader = Arc::new(Reloader::default());
+    // k16 fork: `/status` on the metrics port (see FORK.md)
+    health::serve_status(&args, &metrics, &reloader)?;
 
     let _metrics_server = if let Some(addr) = args.metrics_bind {
         let (bound, h) = walshadow::metrics::serve(addr, metrics.clone())

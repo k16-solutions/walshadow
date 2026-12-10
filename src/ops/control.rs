@@ -1561,3 +1561,7 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
     }
 }
+
+// k16 fork: `ctl status` for the metrics port's `/status` (see FORK.md)
+#[path = "../health/ext/ops/control.rs"]
+mod health;

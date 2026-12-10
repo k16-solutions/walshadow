@@ -17,6 +17,7 @@ code:
 | Snowflake destination | `src/snowflake/` | Delivery, staging, durable state, recovery, destination selection (`snowflake::config`); the Snowflake branches of the tail, planner, WAL replay, DDL, COPY loads, pending visibility, snapshot generations and greenfield bootstrap |
 | Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`) and the config checks behind them (`tenant::check`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
 | Standby reads | `src/standby/` | Bulk loads read from a standby (`[source] replica_host`): the backup window's WAL leg and standby COPY reads |
+| Health probes | `src/health/` | `/healthz`, `/readyz` and `/status` on the metrics port: request routing and readiness state (`ops::metrics`'s `health` child), `ctl status` as `/status` (`ops::control`'s), and the stream binary's half: `--metrics-status` and the readiness the pump loop holds, with its shadow watch |
 
 Two pieces in `src/tenant/` apply to every opt-in, not only to tenants:
 deferred opt-in backfills and the `[bootstrap] copy_concurrency` cap. They came
@@ -29,13 +30,13 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 
 | Path | What it holds |
 |------|---------------|
-| `src/snowflake/**`, `src/tenant/**`, `src/standby/**` | The fork's features (see [above](#the-forks-features)) |
-| `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs` | Fork integration tests |
+| `src/snowflake/**`, `src/tenant/**`, `src/standby/**`, `src/health/**` | The fork's features (see [above](#the-forks-features)) |
+| `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs`, `tests/health_*.rs` | Fork integration tests |
 | `tests/container_entrypoint.rs` | Tests of the fork's `docker/entrypoint.sh` options |
 | `bench/src/snowflake.rs`, `bench/src/qualification.rs`, `bench/src/bin/snowflake_qualify.rs` | Snowflake benchmarks |
 | `charts/walshadow/**`, `.github/workflows/chart.yml` | Helm chart |
 | `.github/dependabot.yml` | Digest and SHA bumps for the image's base images and builder workflow |
-| `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |
+| `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/health.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |
 
 Every other file is upstream-owned. Change it only to add a hook, and keep the
 hook as small as you can.
@@ -59,6 +60,7 @@ src/<feature>/bin/<bin>/*.rs   the feature's own modules of a binary
   with `src/tenant/bin/stream/tenant.rs`.
 
 A feature with no modules of its own, like `standby`, has only `ext/`.
+`health` has `ext/` and `bin/`.
 
 To add a feature, create `src/<feature>/`, add `pub mod <feature>;` to the
 `k16 fork` block in `src/lib.rs` if it has modules of its own, and list it in
