@@ -4,28 +4,49 @@ Keep these ideas scoped to a consumer and a proof of value. Retain proposed
 interfaces and dependencies so other workstreams can account for them before
 a deployment promotes one into a standalone implementation plan
 
-## Multiple destinations for one database
+## Independent destination progress
 
-[Tenants](../docs/tenants.md) already fan one WAL stream out to one
-destination per source database, with coupled retention (the slot follows
-the least resume floor), per-tenant lag/stall eviction, and per-tenant
-durable Snowflake outboxes. Teeing to multiple tables in one ClickHouse
-cluster exists too. What remains is several independent destinations for
-*one* database, and fan-in
+[Tenants](../docs/tenants.md) already give each source database its own
+destination, with coupled retention (the slot follows the least resume floor),
+per-tenant lag/stall eviction, and per-tenant durable Snowflake outboxes. A
+tenant bundles a destination's connection, pipeline, DDL applicator, budgets
+and acknowledgement state, so a second destination for one database could be
+a second tenant once routing permits it
 
-Proposed route result is zero or more `(DestinationId, target)` pairs. Give each
-stable destination ID its own connection settings, batcher/inserter pool, DDL
-applicator, budgets, and contiguous acknowledgement state; a tenant already
-bundles those, so a second destination could be a second tenant over the same
-database once routing permits it. Replay from the least floor is safe only
-while every replayed effect stays idempotent, including DDL and routing
-changes
+[Named ClickHouse instances](../docs/destination-tables.md#route-to-named-clickhouse-instances)
+share acknowledgement. Let each destination make progress during another's
+outage only if the shared source slot can release WAL safely. Track contiguous
+acknowledgements per destination. Bound lag and disk use, and report which
+destination is blocked
+
+Persist per-destination queues of rows, schema and control events, route
+snapshots, and required TOAST history before releasing source WAL. Define
+checkpoint and deletion order. Test partial destination failure, restart, and
+route changes with work in flight
+
+Build queue files on ToastDb's log discipline: CRC32C-framed batches in rolled
+segments, appends unsynced until a cover fsyncs them ahead of the persisted
+resume floor, replay stopping at an unreadable tail. Extract that framing from
+`toastdb::log` instead of reusing its TOAST entry or manifest types. A queue
+reads in order and deletes whole segments behind the slowest destination cursor,
+so it needs no index, and ToastDb's sorted runs and merges do not apply
+Under `[toast] mode = "local"`, satisfy TOAST dependencies by gating ToastDb's
+release floor on the slowest destination instead of copying values into queues
+
+Per-destination cursor positions can avoid replay to destinations already ahead
+A global minimum is usable only when every replayed effect remains idempotent,
+including DDL and routing changes. Version cursor format and map legacy state
+to default destination. Keep endpoint credentials local; expose logical route
+rules through [runtime config](runtime_config.md)
+
+## Fan-in
 
 Fan-in needs source identity in destination key when source key domains overlap
 `_lsn` and `_xid` do not by themselves prevent equal primary keys from collapsing
 Validate sorting key, projection, and DDL ownership before activating route
-Tablespace predicates depend on [resolved physical OIDs](tablespaces.md), other
-predicates can land independently
+Tablespace predicates match each descriptor's resolved tablespace OID. Cache
+OID/name mapping and compare database default explicitly instead of querying
+names for each row
 
 ## Schema export
 
@@ -88,17 +109,12 @@ promotion-target precondition
 
 ## QBit vector storage
 
-Map `vector` and `halfvec` to `Array(Float32)` by default. Keep using PostgreSQL
-to convert `halfvec`; do not restore manual decoding. Use column rules to choose
-`Array(Float64)`, `Array(BFloat16)`, or `QBit(T, N)` for `vector`; `halfvec`
-overrides need pg-clickhouse-c support first. Oracle uses pg-clickhouse-c
-to encode each type and rejects QBit vectors whose dimension differs from `N`
+Consider QBit as default for `vector(N)` on compatible servers. Keep
+`Array(Float32)` for vectors without a fixed dimension and for existing tables.
+See [supported vector mappings](../docs/destination-tables.md#default-type-mapping)
 
-QBit is beta and enabled by default in ClickHouse 26.1+. In 25.10, enable it with
-`allow_experimental_qbit_type`. Before making QBit default for `vector(N)`,
-require a compatible server version. Keep `Array(Float32)` for vectors without
-a fixed dimension and for existing tables. BFloat16 discards trailing Float32
-bits. IEEE half and BFloat16 use different formats; do not copy bits between them
+Support `halfvec` overrides through pg-clickhouse-c. Convert IEEE half to
+Float32 before converting to BFloat16
 
 ## Other opt-in behavior
 
@@ -110,10 +126,9 @@ ignores it. Test authentication, reconnect, timeout, and recovery conflicts
 Query-time TOAST reconstruction would move cost from ingestion into destination
 queries and require a stable pointer representation plus decompression support
 Streaming values beyond current inline cap also needs a destination path that
-does not materialize whole values. Keep both separate from current bounded
-inline mode and [shadow TOAST](shadow_toast.md)
+does not materialize whole values
 
 Sequence-state replication needs a consumer and an explicit consistency contract
 Cross-table atomic visibility needs destination support beyond independent
-inserts. Debug row sampling and ignoring source truncates change replication
-semantics; add them only as explicit policies with replay and lifecycle tests
+inserts. Debug row sampling needs an explicit policy with replay and lifecycle
+tests

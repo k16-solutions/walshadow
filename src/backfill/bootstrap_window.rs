@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use tokio::sync::{Mutex, watch};
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::wal::segment::SegmentName;
-use walrus::pg::walparser::Oid;
+use walrus::pg::walparser::{Oid, RelFileNode};
 
 use crate::backfill::backup_page_walk::CatalogMap;
 use crate::backfill::wal_replay::{
@@ -22,10 +22,10 @@ use crate::backfill::wal_replay::{
 use crate::catalog::desc_log::{BatchRecord, DescLogIdentity, DescriptorLog, LogEntry, LogValue};
 use crate::config::ResolvedConfig;
 use crate::decode::visibility::PgXactPatch;
-use crate::emit::ch_emitter::EmitterStats;
-use crate::emit::pipeline::Fatal;
 use crate::emit::pipeline::ack::BufferedRowSender;
+use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::tail::OwnedTail;
+use crate::emit::stats::EmitterStats;
 use crate::mapping::MappingHandle;
 use crate::pos::Pos;
 use crate::record::{WAL_SEG_SIZE, segments_covering};
@@ -33,7 +33,7 @@ use crate::source::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
 use crate::source::wal_stream::WalStream;
 use crate::toast::ToastResolver;
 use crate::xact::xact_buffer::{XactBuffer, XactBufferConfig};
-use ahash::HashSet;
+use foldhash::HashSet;
 
 /// Wind-down poll while source sends no WAL
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -142,15 +142,12 @@ fn read_start(from_lsn: u64) -> u64 {
 /// Every catalog filenode decodes, so TOAST records reach their parent rows;
 /// only non-TOAST rels route. No ceiling: a leg owns every commit it decodes,
 /// the pump resumes at seal
-fn replay_scope(catalog: &CatalogMap) -> (HashSet<(Oid, Oid)>, ReplayTargets) {
-    let filter_rfns = catalog
-        .descriptors()
-        .map(|d| (d.rfn.db_node, d.rfn.rel_node))
-        .collect();
+fn replay_scope(catalog: &CatalogMap) -> (HashSet<RelFileNode>, ReplayTargets) {
+    let filter_rfns = catalog.descriptors().map(|d| d.rfn).collect();
     let targets = catalog
         .descriptors()
-        .filter(|d| !catalog.is_toast(d.rfn.db_node, d.rfn.rel_node))
-        .map(|d| ((d.rfn.db_node, d.rfn.rel_node), (d.clone(), u64::MAX)))
+        .filter(|d| !catalog.is_toast(d.rfn))
+        .map(|d| (d.rfn, (d.clone(), u64::MAX)))
         .collect();
     (filter_rfns, targets)
 }
@@ -194,7 +191,7 @@ impl Leg {
                 drain_batch_bytes: cfg.dest.current().drain_batch_bytes,
                 ..XactBufferConfig::new(spill)
             })
-            .map_err(|e| anyhow::anyhow!("bootstrap window leg: xact buffer: {e}"))?,
+            .context("bootstrap window leg: xact buffer")?,
         ));
         buffer.lock().await.clear_scratch_dir().ok();
 
@@ -232,7 +229,9 @@ impl Leg {
             next_seq: 0,
             patch: Some(cfg.patch.clone()),
             track_replaced: true,
-        });
+        })
+        // k16 fork: Snowflake replays records whole (see FORK.md)
+        .with_snowflake(cfg.dest.current().snowflake.is_some());
         Ok(Self { sink, tail, db_oid })
     }
 
@@ -339,7 +338,7 @@ async fn run_live(
         .await
         .context("bootstrap window leg: START_REPLICATION")?;
     let mut stream = WalStream::builder(timeline, WAL_SEG_SIZE, Pos::new(begin))
-        .map_err(|e| anyhow::anyhow!("bootstrap window leg: WalStream: {e}"))?;
+        .context("bootstrap window leg: WalStream")?;
     stream.filter_mut().set_target_db(leg.db_oid);
     let mut stream = stream.start();
     let mut seg_sink = DropSegments;
@@ -476,6 +475,17 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn scratch_log_below_a_file_fails_with_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        tokio::fs::write(&file, b"").await.unwrap();
+        let err = seed_scratch_log(&file.join("log"), ident(), &CatalogMap::new(), 0)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("create "), "{err}");
+    }
+
     /// TOAST records decode but do not route directly
     #[test]
     fn toast_rels_filter_but_do_not_target() {
@@ -487,7 +497,7 @@ mod tests {
 
         assert_eq!(filter.len(), 2);
         assert_eq!(
-            targets.keys().map(|(_, rel)| *rel).collect::<Vec<_>>(),
+            targets.keys().map(|rfn| rfn.rel_node).collect::<Vec<_>>(),
             [16400]
         );
         assert!(targets.values().all(|(_, ceiling)| *ceiling == u64::MAX));
@@ -550,6 +560,41 @@ mod tests {
         assert_eq!(
             segs.iter().map(|(s, _)| s.format()).collect::<Vec<_>>(),
             names,
+        );
+    }
+
+    #[tokio::test]
+    async fn leg_reports_spill_dir_it_cannot_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("xact_spill"), b"").unwrap();
+        let mut catalog = CatalogMap::new();
+        catalog.insert(desc(16400, 16400, "public", "t"));
+        let stats = Arc::new(EmitterStats::default());
+        let cfg = WindowLegConfig {
+            dest: crate::config::DestEmitter::new(Arc::default(), None),
+            mapping: crate::mapping::mapping_handle(Default::default()),
+            config: Arc::new(ResolvedConfig::default()),
+            stats,
+            resolver: ToastResolver::disabled(),
+            oracle: None,
+            fatal: Fatal::new(),
+            scratch_dir: tmp.path().to_path_buf(),
+            patch: Arc::default(),
+            catalog,
+            pg_major: 17,
+            system_id: "7300000000000000001".into(),
+            timeline: 1,
+            wind_down: Duration::ZERO,
+        };
+        let err = replay_segments(cfg, &[], WAL_SEG_SIZE, WAL_SEG_SIZE)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "bootstrap window leg: open: create {}: File exists (os error 17)",
+                tmp.path().join("xact_spill").display()
+            )
         );
     }
 }

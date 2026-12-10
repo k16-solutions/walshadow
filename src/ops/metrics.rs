@@ -12,18 +12,15 @@
 //! cadence, HTTP server reads a snapshot per request. Endpoint is read-only by
 //! design (no `/quit`, no admin verbs); operator actions stay on the CLI.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt;
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{fmt, io};
 
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{
-    DescriptorEncoder, EncodeCounterValue, EncodeGaugeValue, GaugeValueEncoder, MetricEncoder,
-    NoLabelSet, text,
+    DescriptorEncoder, EncodeCounterValue, EncodeGaugeValue, NoLabelSet, text,
 };
 use prometheus_client::metrics::MetricType;
 use prometheus_client::registry::Registry;
@@ -33,11 +30,97 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
+use crate::atomic_stats::HistogramSnapshot;
 use crate::catalog::pending::DegradeReason;
 use crate::decode::heap_decoder::HEAP_OP_LABELS;
 use crate::ops::bridge::{OP_COUNT, OP_LABELS};
+use crate::ops::metrics::encode::{
+    counter, counter_pairs, counter_series, declare, gauge, gauge_series, histogram,
+};
 use crate::pos::{Drain, EmitterAck, FilterDispatched, Floor, Pos, ShadowReplay, SourceReceived};
+use crate::source::shadow_stream::SocketEvent;
 use crate::source::transition::SWITCH_FAILURE_REASONS;
+
+pub mod encode;
+
+crate::label_class! {
+    pub enum WalFlow {
+        WalsenderBackfill => "walsender_backfill",
+    }
+}
+
+crate::label_class! {
+    pub enum Buffer {
+        WalsenderSendQueue => "walsender_send_queue",
+        InsertOutput => "insert_output",
+        BatcherOpen => "batcher_open",
+    }
+}
+
+crate::label_class! {
+    pub enum Position {
+        SourceHead => "source_head",
+        Received => "received",
+        Filter => "filter",
+        DecoderCommit => "decoder_commit",
+        Ack => "ack",
+        ShadowReplay => "shadow_replay",
+        Floor => "floor",
+        PauseConsumed => "pause_consumed",
+        PauseReceived => "pause_received",
+        PromotionTargetReplay => "promotion_target_replay",
+        PromotionTargetReceive => "promotion_target_receive",
+        TimelineSwitch => "timeline_switch",
+        CatalogBoundaryStalled => "catalog_boundary_stalled",
+    }
+}
+
+crate::label_class! {
+    pub enum CommitPoint {
+        Source => "source",
+        Ack => "ack",
+    }
+}
+
+crate::label_class! {
+    pub enum GateVerdict {
+        Emitted => "emitted",
+        Gated => "gated",
+        Deferred => "deferred",
+        Pending => "pending",
+    }
+}
+
+crate::label_class! {
+    pub enum WorkerState {
+        Busy => "busy",
+        Idle => "idle",
+        BlockedIn => "blocked_in",
+        BlockedOut => "blocked_out",
+    }
+}
+
+crate::label_class! {
+    #[derive(Default)]
+    pub enum SourceMode {
+        #[default]
+        Streaming => "streaming",
+        Archive => "archive",
+        Reconnecting => "reconnecting",
+        Crossing => "crossing",
+        Paused => "paused",
+        InitialLoad => "initial_load",
+    }
+}
+
+crate::label_class! {
+    pub enum ErrorKind {
+        SourceWalRemoved => ("source", "wal_removed"),
+        SourceDisconnect => ("source", "disconnect"),
+        SourceWalsenderExit => ("source", "walsender_exit"),
+        SourceOther => ("source", "other"),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum MetricsError {
@@ -54,14 +137,8 @@ macro_rules! encode_metric {
     ($enc:expr, gauge, $name:expr, $help:expr, $value:expr) => {
         gauge($enc, $name, $help, $value)?
     };
-    // LSN 0 is InvalidXLogRecPtr: the position is not known yet, eg the
-    // default snapshot served from process start until the session's first
-    // status write. A 0 sample between real LSNs reads as a ~80 TB jump to
-    // deriv() and lag queries, so the sample is left out instead
-    ($enc:expr, lsn, $name:expr, $help:expr, $value:expr) => {
-        if $value.get() != 0 {
-            gauge($enc, $name, $help, $value)?
-        }
+    ($enc:expr, histogram, $name:expr, $help:expr, $value:expr) => {
+        histogram($enc, $name, $help, &$value)?
     };
     ($enc:expr, counter, $name:expr, $help:expr, $value:expr, $key:literal, $labels:expr) => {
         counter_series($enc, $name, $help, $key, $labels.into_iter().zip($value))?
@@ -74,32 +151,26 @@ macro_rules! encode_metric {
 /// [`encode_metric`] for a family every database carries: the `database=`
 /// label comes first, a declared label array second
 macro_rules! encode_db_metric {
-    ($enc:expr, $dbs:expr, $names:expr, counter, $name:expr, $help:expr, $field:ident) => {
+    ($enc:expr, $dbs:expr, counter, $name:expr, $help:expr, $field:ident) => {
         counter_series(
             $enc,
             $name,
             $help,
             "database",
-            $names
-                .iter()
-                .zip($dbs)
-                .map(|(db, s)| (db.as_ref(), s.$field)),
+            $dbs.iter().map(|db| (db.database.as_str(), db.$field)),
         )?
     };
-    ($enc:expr, $dbs:expr, $names:expr, gauge, $name:expr, $help:expr, $field:ident) => {
+    ($enc:expr, $dbs:expr, gauge, $name:expr, $help:expr, $field:ident) => {
         gauge_series(
             $enc,
             $name,
             $help,
             "database",
-            $names
-                .iter()
-                .zip($dbs)
-                .map(|(db, s)| (db.as_ref(), s.$field)),
+            $dbs.iter().map(|db| (db.database.as_str(), db.$field)),
         )?
     };
     (
-        $enc:expr, $dbs:expr, $names:expr, counter, $name:expr, $help:expr, $field:ident,
+        $enc:expr, $dbs:expr, counter, $name:expr, $help:expr, $field:ident,
         $key:literal, $labels:expr
     ) => {
         counter_grid(
@@ -107,14 +178,12 @@ macro_rules! encode_db_metric {
             $name,
             $help,
             $key,
-            $names
-                .iter()
-                .zip($dbs)
-                .map(|(db, s)| (db.as_ref(), $labels.into_iter().zip(s.$field))),
+            $dbs.iter()
+                .map(|db| (db.database.as_str(), $labels.into_iter().zip(db.$field))),
         )?
     };
     (
-        $enc:expr, $dbs:expr, $names:expr, gauge, $name:expr, $help:expr, $field:ident,
+        $enc:expr, $dbs:expr, gauge, $name:expr, $help:expr, $field:ident,
         $key:literal, $labels:expr
     ) => {
         gauge_grid(
@@ -122,10 +191,8 @@ macro_rules! encode_db_metric {
             $name,
             $help,
             $key,
-            $names
-                .iter()
-                .zip($dbs)
-                .map(|(db, s)| (db.as_ref(), $labels.into_iter().zip(s.$field))),
+            $dbs.iter()
+                .map(|db| (db.database.as_str(), $labels.into_iter().zip(db.$field))),
         )?
     };
 }
@@ -198,6 +265,17 @@ snapshot! {
         rows_inserted_by_table: Vec<(String, String, u64)>,
         cells_inserted_by_type: Vec<(String, &'static str, u64)>,
         skipped_records_by_rel: Vec<SkippedRel>,
+        /// `(worker, state, seconds)` for every serial worker, rendered
+        /// `walshadow_worker_seconds_total{worker,state}`
+        worker_seconds: Vec<(&'static str, WorkerState, f64)>,
+        /// Failures by [`ErrorKind`], rendered
+        /// `walshadow_errors_total{component,kind}`
+        errors: [u64; ErrorKind::COUNT],
+        /// Postgres data moved, by [`WalFlow`], rendered
+        /// `walshadow_wal_bytes_total{flow}`
+        wal_bytes: [u64; WalFlow::COUNT],
+        /// Data held, by [`Buffer`], rendered `walshadow_buffer_bytes{buffer}`
+        buffer_bytes: [u64; Buffer::COUNT],
         /// Refusal a crossing parked on, rendered as `crossing_wedged`. The
         /// pump keeps publishing rather than exiting into a restart that
         /// re-crosses and re-fails, so this is how the daemon says it is
@@ -225,22 +303,30 @@ snapshot! {
         promotion_target_replay_lsn: u64,
         /// Target's `pg_last_wal_receive_lsn()`, read while paused
         promotion_target_receive_lsn: u64,
+        /// WAL positions rendered as `walshadow_position_lsn{at}`, each only
+        /// while known (0 is InvalidXLogRecPtr); all read in one status tick
+        /// so differences between them carry no scrape skew
+        source_received_lsn: Pos<SourceReceived>,
+        source_server_wal_end_lsn: Option<u64>,
+        filter_lsn: Pos<FilterDispatched>,
+        shadow_replay_lsn: Pos<ShadowReplay>,
+        decoder_commit_lsn: Pos<Drain>,
+        emitter_ack_lsn: Pos<EmitterAck>,
+        floor_lsn: Pos<Floor>,
+        timeline_switch_lsn: u64,
+        pause_consumed_lsn: u64,
+        pause_received_lsn: u64,
+        catalog_boundary_stalled_lsn: u64,
+        /// `xact_time` in PG epoch µs of the newest commit ClickHouse acked
+        /// and the newest the pump read, rendered
+        /// `walshadow_commit_timestamp_seconds{at}` in Unix seconds, each
+        /// only once a commit has been seen
+        emitter_ack_commit_timestamp_seconds: Option<i64>,
+        source_last_commit_timestamp_seconds: Option<i64>,
     }
 
-    lsn source_received_lsn: Pos<SourceReceived> =
-        "Source PG's most recent server_wal_end seen on the replication socket.",
-    /// Last segment-boundary LSN dispatched downstream; becomes durable once
-    /// segment fsync lands
-    lsn filter_lsn: Pos<FilterDispatched> =
-        "LSN of the last filtered WAL byte the daemon has dispatched.",
-    lsn shadow_replay_lsn: Pos<ShadowReplay> =
-        "Shadow PG's pg_last_wal_replay_lsn(), polled at status cadence.",
-    lsn decoder_commit_lsn: Pos<Drain> = "Highest commit LSN drained out of the xact buffer.",
-    /// Live insert watermark, unlike manifest's resume-safe `emitter_ack`
-    lsn emitter_ack_lsn: Pos<EmitterAck> = "Contiguous-done watermark from the insert pipeline.",
-    lsn floor_lsn: Pos<Floor> = "Durable resume floor: restart resumes here and pruners cut to it.",
     gauge xact_active: u64 = "Active transactions buffered in memory or on spill.",
-    gauge xact_bytes_in_memory: u64 = "Bytes held in memory across all buffered xacts.",
+    gauge xact_bytes_in_memory: u64 = "Allocated bytes held in memory across all buffered xacts.",
     gauge spill_xacts_active: u64 = "Xacts with at least one entry currently in their spill file.",
     gauge spill_bytes_active: u64 = "Bytes currently held across all active xact spill files.",
     gauge drain_resident_bytes: u64 =
@@ -292,15 +378,10 @@ snapshot! {
     counter bootstrap_files_walked: u64 = "User-heap segments the bootstrap walk decoded.",
     counter bootstrap_files_skipped_unmapped: u64 =
         "User-heap segments declined at begin because no mapped relation owns them; their bytes drain unread.",
-    counter bootstrap_decode_seconds: f64 =
-        "Cumulative CPU inside the bootstrap page walk, tuple decode included.",
-    counter bootstrap_tap_seconds: f64 =
-        "Cumulative time bootstrap tap readers spent inside the sink: page framing, decode, channel send. Against bootstrap_decode_seconds this is the tap's own overhead.",
-    counter bootstrap_channel_block_seconds: f64 =
-        "Cumulative time the bootstrap walk spent waiting for a free tuple-channel slot, i.e. emitter drain time seen by the walk.",
     counter spill_evictions_total: u64 = "Total evictions in→spill since daemon start.",
-    counter xacts_committed_total: u64 = "Total xacts drained as commits since daemon start.",
-    counter xacts_aborted_total: u64 = "Total xacts dropped as aborts since daemon start.",
+    counter xacts_committed_total: u64 =
+        "Commits drained that carried buffered rows for mapped tables; walshadow_emitter_xacts_total counts every drained commit.",
+    counter xacts_aborted_total: u64 = "Aborts that discarded buffered rows for mapped tables.",
     counter decoder_decoded_total: u64 = "Heap records decoded since daemon start.",
     counter decoder_records_by_op: [u64; 5]
         ["op" = ["insert", "update", "hot_update", "delete", "truncate"]] =
@@ -342,6 +423,10 @@ snapshot! {
         "Values read from the store ahead of planning, off the serial path. The fetch counters include these reads.",
     counter toast_value_wait_seconds: f64 =
         "Cumulative wall-clock planning spent waiting on values read ahead of it, apart from the store time those reads count in toast_value_fetch_seconds.",
+    histogram toast_values_per_fetch: HistogramSnapshot =
+        "Values requested per chunk-store fetch round trip; the distribution behind the batching factor toast_values_fetched_total / toast_value_fetch_batches_total.",
+    histogram replication_latency_seconds: HistogramSnapshot =
+        "Seconds from a transaction's commit on the source to ClickHouse confirming it, one observation per confirmed commit: 1ms doubling to 131s. The commit time is the source's clock and the confirmation time is this host's, so clock skew between them shifts every sample. Commits delivered during an archive catch-up are counted at their true, large delay. Initial loads and table backfills are not counted.",
     counter toast_image_rows_mirrored_total: u64 =
         "Chunk rows mirrored from restored page images during a backup window; non-zero means the backup copied TOAST pages mid-write.",
     counter toast_values_filled_superseded_total: u64 =
@@ -356,12 +441,9 @@ snapshot! {
         "TOAST resolution failures caused by missing chunks or size mismatches.",
     counter bootstrap_replay_covered_rows_total: u64 =
         "Backup rows dropped during deferred TOAST resolution because values were unreadable and window replay emitted a tombstone or newer version for each tuple's slot.",
-    counter bootstrap_gate_emitted_total: u64 =
-        "Heap tuples forwarded by bootstrap visibility gate using hint bits.",
-    counter bootstrap_gate_gated_total: u64 =
-        "Heap tuples dropped by bootstrap visibility gate using hint bits.",
-    counter bootstrap_gate_deferred_total: u64 =
-        "Heap tuples with undecided hint-bit visibility, spooled for transaction-status checks.",
+    counter bootstrap_gate_tuples_by_verdict: [u64; GateVerdict::COUNT]
+        ["verdict" = GateVerdict::LABELS] =
+        "Heap tuples by the bootstrap visibility gate's verdict: emitted (forwarded, from hint bits during the walk or the pg_xact pass after it), gated (dropped as dead), deferred (undecided by hint bits, spooled for the pg_xact pass), pending (writer or deleter still open at backup end, parked for the live stream to settle). A deferred tuple is counted again under the verdict the pg_xact pass gives it, so the verdicts do not sum to tuples seen. Gate pass progress is walshadow_stage_progress{measure=\"work_done\"} over {measure=\"work_total\"} for stage bootstrap_gate.",
     counter bootstrap_gate_chunks_gated_total: u64 =
         "TOAST chunk tuples excluded from mirror writes because hint bits proved them dead.",
     counter bootstrap_gate_multixact_emitted_total: u64 =
@@ -388,16 +470,12 @@ snapshot! {
     /// Sealed plan bytes `[mem, file]`, rendered `storage=` labelled
     counter xact_plan_bytes_by_storage: [u64; 2] ["storage" = ["mem", "file"]] =
         "Sealed transaction-plan bytes by final backing.",
-    /// Planning failures `[spool, fail_closed, detoast, partial_update,
-    /// view, drain]`, rendered `reason=` labelled
-    counter xact_plan_failures_by_reason: [u64; 11] ["reason" = PLAN_FAILURE_REASONS] =
-        "Planning-stage failures; the whole transaction emits nothing.",
+    counter xact_plan_failures_by_reason: [u64; 12] ["reason" = PLAN_FAILURE_REASONS] =
+        "Failures during commit planning or deferred encoding.",
     counter raw_stash_bytes_by_storage: [u64; 2] ["storage" = ["mem", "spill"]] =
         "Cumulative raw-stash payload bytes by first landing.",
     counter raw_decode_rows_by_op: [u64; 7] ["op" = HEAP_OP_LABELS] =
         "Rows fanned out of decoded raw records.",
-    gauge raw_pending_rows: u64 = "Raw-decoded heaps queued for pending-first yield.",
-    gauge raw_pending_bytes: u64 = "Bytes held by the pending raw fanout.",
     counter backfill_backup_rows_total: u64 = "Tuples decoded by table backfill backup walks, including TOAST chunks and rows awaiting visibility checks. Cumulative across passes.",
     counter backfill_backup_bytes_total: u64 = "Backup body bytes handed to table backfill page walks, excluding skipped files. Cumulative across passes.",
     counter backfill_copy_rows_total: u64 = "Rows decoded from source COPY for table backfills.",
@@ -431,8 +509,12 @@ snapshot! {
         "InsertBatches an inserter finished draining to ClickHouse. insertbatch_batches_out - inserter_batches_in is the live backlog; their rates show inserter-pool saturation.",
     counter inserter_ch_seconds_total: f64 =
         "Cumulative inserter time inside the ClickHouse INSERT round trip. Against inserter_pool_size x uptime this is CH-side utilization.",
-    counter inserter_encode_seconds_total: f64 =
-        "Cumulative inserter time rebuilding the Native block over a batch's owned slabs.",
+    counter resident_seal_seconds_total: f64 =
+        "Cumulative resolver time serializing and compressing sealed Native blocks.",
+    counter resident_raw_bytes_total: u64 =
+        "Serialized Native block bytes sealed for insertion, before resident compression.",
+    counter resident_stored_bytes_total: u64 =
+        "Bytes allocated for those sealed blocks while awaiting insertion, including growth slack.",
     counter oracle_resolve_seconds_total: f64 =
         "Cumulative resolver time inside the oracle round trip. Overlaps inserter_ch_seconds_total, so the larger of the two is the tail's limiter.",
     counter process_cpu_seconds_total: f64 =
@@ -457,12 +539,12 @@ snapshot! {
         "Summed archive fetch durations, including download, decompression and local staging; overlapping fetches add.",
     counter archive_wait_seconds_total: f64 =
         "Pump time awaiting next prefetched WAL segment, including waits spanning status ticks.",
-    counter pump_queue_wait_seconds_total: f64 =
-        "Pump time sending batches into bounded decoder queue.",
     counter archive_replay_seconds_total: f64 =
         "Time filtering and dispatching archived WAL, including downstream backpressure.",
     gauge archive_restore_active: u64 =
         "1 while consuming prefetched archive WAL through the normal pump.",
+    gauge source_mode: [u64; SourceMode::COUNT] ["mode" = SourceMode::LABELS] =
+        "1 for what the daemon is doing, 0 for the rest: initial_load while the bootstrap builds ClickHouse from a backup, then the pump's state: streaming from the source, catching up from the archive, reconnecting (the first connect at start included), crossing timelines (waiting at the switch included), or paused by an operator. paused outranks archive and crossing.",
     counter source_endpoint_swaps_total: u64 =
         "Source feeds swapped onto a reloaded `[source]` endpoint or slot.",
     counter source_endpoint_swap_failures_total: u64 =
@@ -477,21 +559,9 @@ snapshot! {
     counter timeline_switch_failures_by_reason: [u64; SWITCH_FAILURE_REASONS.len()]
         ["reason" = SWITCH_FAILURE_REASONS] =
         "Crossings refused; the stream stays on the ancestor.",
-    /// Most recent fork point, diagnostic
-    gauge timeline_switch_lsn: u64 = "Fork LSN of the most recent timeline crossing.",
     counter timeline_prefix_bytes_verified_total: u64 =
         "Descendant bytes compared against the retained ancestor fork prefix.",
     counter timeline_transition_seconds_total: f64 = "Seconds spent inside timeline crossings.",
-    /// `WalStream::next_lsn` frozen when the pump observed `[stream] paused`,
-    /// which resume asks the source to serve. `0` while not paused: a value
-    /// left from an earlier pause cannot be compared against a promotion
-    /// decision either
-    gauge pause_consumed_lsn: u64 =
-        "Consumed frontier frozen when the pump observed the pause; 0 while running.",
-    /// Source head last heard about, frozen at the same instant. The promotion
-    /// target must reach it before it is promoted
-    gauge pause_received_lsn: u64 =
-        "Source head frozen when the pump observed the pause; 0 while running.",
     gauge shadow_served_timeline: u32 = "Timeline the shadow-facing walsender advertises.",
     /// Branch the shadow is replaying, which is how a shadow that followed the
     /// chain reads differently from one that merely survived
@@ -509,15 +579,20 @@ snapshot! {
         "Estimated seconds shadow trails source, by source byte rate over last 30s.",
     gauge shadow_stream_active_connections: u64 =
         "Currently-attached walreceiver connections to walshadow's walsender.",
-    /// Cumulative connections dropped by `slow_threshold` overflow
-    counter shadow_stream_dropped_connections_total: u64 =
-        "Connections dropped by slow-client cutoff since daemon start.",
+    counter shadow_stream_sockets_by_event: [u64; SocketEvent::COUNT]
+        ["event" = SocketEvent::LABELS] =
+        "Walsender socket lifecycle events: accepted (entered the handshake, START_REPLICATION or not), closed_slow_client (counted when the send queue cap is hit, before the socket itself is torn down), closed_by_client (EOF, Terminate or CopyDone), closed_error (handshake, I/O, protocol failure or refused START_REPLICATION). accepted minus the closed events is sockets alive.",
     counter catalog_boundary_holds_total: u64 =
         "Publication holds released at catalog-mutating commit boundaries.",
     counter catalog_boundary_hold_failures_total: u64 =
-        "Catalog-boundary holds woken with an error (worker death, walreceiver loss, timeout).",
+        "Catalog-boundary holds interrupted by decoder worker failure.",
     counter catalog_boundary_hold_seconds_total: f64 =
         "Cumulative seconds the pump parked in released catalog-boundary holds.",
+}
+
+/// `TimestampTz` (microseconds since 2000-01-01) as Unix seconds
+fn unix_seconds(pg_us: i64) -> f64 {
+    pg_us.saturating_add(walrus::pg::replication::PG_EPOCH_USEC) as f64 / 1e6
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -557,12 +632,9 @@ macro_rules! db_snapshot {
         }
 
         fn encode_db_fields(dbs: &[DbSeries], enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
-            let names: Vec<Cow<'_, str>> =
-                dbs.iter().map(|db| escape_label(&db.database)).collect();
             $(encode_db_metric!(
                 enc,
                 dbs,
-                names,
                 $kind,
                 concat!("walshadow_", stringify!($field)),
                 $help,
@@ -580,6 +652,9 @@ db_snapshot! {
         /// but not yet complete. Only `ctl status` reads it; the scrape
         /// renders the `mode=` split beside it
         config_backfills_pending: u64,
+        /// Bridge round-trip wall time per request and op, lock wait
+        /// included, rendered `walshadow_request_duration_seconds{target="bridge",op}`
+        request_duration_seconds: [HistogramSnapshot; OP_COUNT],
     }
 
     gauge bridge_up: u64 =
@@ -627,6 +702,8 @@ db_snapshot! {
     counter pending_captures_total: u64 =
         "Command boundaries read into the pending catalog timeline.",
     counter pending_rels_total: u64 = "Descriptors read across command boundaries.",
+    counter pending_skipped_total: u64 =
+        "Command boundaries left unread because WAL showed no row needs them.",
     counter pending_holds_total: u64 = "Publication holds taken for a command boundary.",
     counter pending_hold_seconds_total: f64 =
         "Cumulative seconds the pump parked in command-boundary holds.",
@@ -634,11 +711,9 @@ db_snapshot! {
         "Pending slots folded into a commit's descriptor-log batch.",
     counter pending_entries_dropped_abort_total: u64 =
         "Pending slots dropped with an aborted transaction tree.",
-    counter pending_ambiguities_suppressed_total: u64 =
-        "Ambiguity intervals the pending timeline covered end to end.",
-    counter pending_degraded_by_reason: [u64; 5]
+    counter pending_degraded_by_reason: [u64; DegradeReason::ALL.len()]
         ["reason" = DegradeReason::ALL.map(|reason| reason.label())] =
-        "Transactions degraded to commit-time capture, by reason.",
+        "Transactions with missed catalog reads, grouped by reason for the first miss.",
     gauge desc_log_entries: u64 = "Descriptor-log index entries resident.",
     gauge desc_log_tail_bytes: u64 = "Descriptor-log tail bytes since last checkpoint.",
     gauge desc_log_batches: u64 = "Descriptor-log batches resident.",
@@ -755,7 +830,7 @@ impl Default for RateEstimator {
 
 /// `reason=` label order of `MetricsSnapshot::xact_plan_failures_by_reason`,
 /// matching [`crate::emit::pipeline::planner::drain_reason`]
-const PLAN_FAILURE_REASONS: [&str; 11] = [
+const PLAN_FAILURE_REASONS: [&str; 12] = [
     "spool",
     "fail_closed_image_only",
     "fail_closed_malformed",
@@ -766,98 +841,16 @@ const PLAN_FAILURE_REASONS: [&str; 11] = [
     "detoast",
     "partial_update",
     "view",
+    "encode",
     "drain",
 ];
 
+pub fn source_server_wal_end(wal_end: Option<u64>) -> Option<u64> {
+    wal_end.filter(|&end| end != 0)
+}
+
 /// `mode=` label order of [`DbSeries::config_backfills_pending_by_mode`]
 const BACKFILL_MODES: [&str; 3] = ["copy", "base_backup", "object_store"];
-
-/// Family declaration off a snapshot field name: a `_by_<label>` tail names
-/// the label rather than the family, and OpenMetrics appends `_total` to
-/// counter samples itself, so a counter family declares the name without it
-fn declare<'s>(
-    enc: &'s mut DescriptorEncoder<'_>,
-    name: &'s str,
-    help: &str,
-    kind: MetricType,
-) -> Result<MetricEncoder<'s>, fmt::Error> {
-    let name = name.rsplit_once("_by_").map_or(name, |(head, _)| head);
-    let name = if matches!(kind, MetricType::Counter) {
-        name.strip_suffix("_total").unwrap_or(name)
-    } else {
-        name
-    };
-    enc.encode_descriptor(name, help, None, kind)
-}
-
-pub(crate) fn counter<V: EncodeCounterValue>(
-    enc: &mut DescriptorEncoder<'_>,
-    name: &str,
-    help: &str,
-    value: V,
-) -> fmt::Result {
-    declare(enc, name, help, MetricType::Counter)?
-        .encode_counter::<NoLabelSet, _, u64>(&value, None)
-}
-
-pub(crate) fn gauge<V: EncodeGaugeValue>(
-    enc: &mut DescriptorEncoder<'_>,
-    name: &str,
-    help: &str,
-    value: V,
-) -> fmt::Result {
-    declare(enc, name, help, MetricType::Gauge)?.encode_gauge(&value)
-}
-
-/// One `key=` labelled series per `(label, value)`, under one declaration
-pub(crate) fn counter_series<'a, V: EncodeCounterValue>(
-    enc: &mut DescriptorEncoder<'_>,
-    name: &str,
-    help: &str,
-    key: &str,
-    series: impl IntoIterator<Item = (&'a str, V)>,
-) -> fmt::Result {
-    let mut family = declare(enc, name, help, MetricType::Counter)?;
-    for (label, value) in series {
-        family
-            .encode_family(&[(key, label)])?
-            .encode_counter::<NoLabelSet, _, u64>(&value, None)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn counter_pairs<'a, V: EncodeCounterValue, const N: usize>(
-    enc: &mut DescriptorEncoder<'_>,
-    name: &str,
-    help: &str,
-    keys: [&str; N],
-    series: impl IntoIterator<Item = ([&'a str; N], V)>,
-) -> fmt::Result {
-    let mut family = declare(enc, name, help, MetricType::Counter)?;
-    for (values, value) in series {
-        let labels: [(&str, &str); N] = std::array::from_fn(|i| (keys[i], values[i]));
-        family
-            .encode_family(&labels)?
-            .encode_counter::<NoLabelSet, _, u64>(&value, None)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn gauge_series<'a, V: EncodeGaugeValue>(
-    enc: &mut DescriptorEncoder<'_>,
-    name: &str,
-    help: &str,
-    key: &str,
-    series: impl IntoIterator<Item = (&'a str, V)>,
-) -> fmt::Result {
-    let mut family = declare(enc, name, help, MetricType::Gauge)?;
-    for (label, value) in series {
-        family
-            .encode_family(&[(key, label)])?
-            .encode_gauge(&value)?;
-    }
-    Ok(())
-}
 
 /// `kind=`/`op=` grid over [`HEAP_OP_LABELS`]
 fn counter_kind_op(
@@ -923,120 +916,6 @@ where
     Ok(())
 }
 
-/// The encoder writes label values through, and a database name is whatever
-/// `CREATE DATABASE` took, so escape what OpenMetrics reserves inside quotes
-fn escape_label(value: &str) -> Cow<'_, str> {
-    if !value.contains(['\\', '"', '\n']) {
-        return Cow::Borrowed(value);
-    }
-    let mut out = String::with_capacity(value.len() + 8);
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            _ => out.push(c),
-        }
-    }
-    Cow::Owned(out)
-}
-
-/// LSN gauges carry their raw `u64`
-impl<K> EncodeGaugeValue for Pos<K> {
-    fn encode(&self, encoder: &mut GaugeValueEncoder) -> fmt::Result {
-        EncodeGaugeValue::encode(&self.get(), encoder)
-    }
-}
-
-/// One tenant's view: where it stands and how far it trails the pump
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct TenantMetrics {
-    pub id: String,
-    pub dbname: String,
-    /// `priming`, `active` or `detached`
-    pub phase: &'static str,
-    pub ack_lsn: u64,
-    pub resume_safe_lsn: u64,
-    /// Bytes between the pump's routing position and the tenant's resume floor
-    pub lag_bytes: u64,
-    pub queue_depth: u64,
-    pub xacts_active: u64,
-    pub rows_emitted: u64,
-    pub backfill_copy_rows: u64,
-}
-
-fn encode_tenants(tenants: &[TenantMetrics], enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
-    if tenants.is_empty() {
-        return Ok(());
-    }
-    let mut info = declare(
-        enc,
-        "walshadow_tenant_info",
-        "Configured tenant: followed database and lifecycle phase.",
-        MetricType::Gauge,
-    )?;
-    for t in tenants {
-        info.encode_family(&[
-            ("tenant", t.id.as_str()),
-            ("dbname", t.dbname.as_str()),
-            ("phase", t.phase),
-        ])?
-        .encode_gauge(&1u64)?;
-    }
-    type Pick = fn(&TenantMetrics) -> u64;
-    let gauges: [(&str, &str, Pick); 6] = [
-        (
-            "walshadow_tenant_ack_lsn",
-            "Tenant's contiguous destination acknowledgment.",
-            |t| t.ack_lsn,
-        ),
-        (
-            "walshadow_tenant_resume_safe_lsn",
-            "Lowest position a restart replays for this tenant; the slot holds WAL back to the least of these.",
-            |t| t.resume_safe_lsn,
-        ),
-        (
-            "walshadow_tenant_lag_bytes",
-            "Bytes between the pump's routing position and the tenant's resume floor.",
-            |t| t.lag_bytes,
-        ),
-        (
-            "walshadow_tenant_queue_depth",
-            "Records queued for the tenant's decoder.",
-            |t| t.queue_depth,
-        ),
-        (
-            "walshadow_tenant_xacts_active",
-            "Transactions the tenant is buffering.",
-            |t| t.xacts_active,
-        ),
-        (
-            "walshadow_tenant_backfill_copy_rows",
-            "Rows the tenant's COPY initial loads shipped.",
-            |t| t.backfill_copy_rows,
-        ),
-    ];
-    for (name, help, pick) in gauges {
-        let mut family = declare(enc, name, help, MetricType::Gauge)?;
-        for t in tenants {
-            family
-                .encode_family(&[("tenant", t.id.as_str())])?
-                .encode_gauge(&pick(t))?;
-        }
-    }
-    let mut rows = declare(
-        enc,
-        "walshadow_tenant_rows_emitted_total",
-        "Rows the tenant's pipeline delivered to its destination.",
-        MetricType::Counter,
-    )?;
-    for t in tenants {
-        rows.encode_family(&[("tenant", t.id.as_str())])?
-            .encode_counter::<NoLabelSet, _, u64>(&t.rows_emitted, None)?;
-    }
-    Ok(())
-}
-
 /// Snapshot owned for the length of a scrape, so encoding runs without the
 /// registry lock
 #[derive(Debug)]
@@ -1051,7 +930,7 @@ impl Collector for SnapshotCollector {
 /// `snapshot!`-declared families, then the `custom` ones
 fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
     encode_fields(snap, enc)?;
-    encode_tenants(&snap.tenants, enc)?;
+    tenant::encode_tenants(&snap.tenants, enc)?;
 
     counter_pairs(
         enc,
@@ -1093,8 +972,108 @@ fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> f
         u64::from(!snap.crossing_blocked_on.is_empty()),
     )?;
 
-    // rmgr names come out of the fixed resource-manager table, so label values
-    // need no escaping the encoder does not do
+    let worker_rows = snap
+        .worker_seconds
+        .iter()
+        .map(|(worker, state, secs)| ([*worker, state.label()], *secs));
+    let error_rows = ErrorKind::ALL
+        .into_iter()
+        .map(|e| (e.pair(), snap.errors[e.index()]));
+    counter_pairs(
+        enc,
+        "walshadow_errors_total",
+        "Failures by component and kind. source: one per lost or refused stream, wal_removed is SQLSTATE 58P01 (the source recycled WAL walshadow still needed, counted once per outage whether the stream or a redial reports it), disconnect an I/O failure, peer close or receive timeout, walsender_exit a clean end of stream, other anything else. Other redial failures during an outage are not counted.",
+        ["component", "kind"],
+        error_rows,
+    )?;
+
+    let wal_flows = WalFlow::ALL
+        .into_iter()
+        .map(|f| (f.label(), snap.wal_bytes[f.index()]));
+    counter_series(
+        enc,
+        "walshadow_wal_bytes_total",
+        "Postgres data moved, by flow. walsender_backfill is WAL replayed from the retained wire buffer to a reconnecting shadow walreceiver.",
+        "flow",
+        wal_flows,
+    )?;
+
+    let buffers = Buffer::ALL
+        .into_iter()
+        .map(|b| (b.label(), snap.buffer_bytes[b.index()]));
+    gauge_series(
+        enc,
+        "walshadow_buffer_bytes",
+        "Data held right now, by buffer. walsender_send_queue is the largest unsent walsender queue across connections with the reconnect backfill left out, read against the slow-client cap. insert_output is every insert tail's output pool: queued column slabs, sealed blocks awaiting acknowledgement, and seal workspace. batcher_open is allocated column slab bytes in batches still open for more rows.",
+        "buffer",
+        buffers,
+    )?;
+
+    counter_pairs(
+        enc,
+        "walshadow_worker_seconds_total",
+        "Wall time of each serial worker by state: busy is doing its own work, idle is waiting for input, blocked_in is waiting on a result it already requested (the queue's decode job, the pump's catalog boundary hold), blocked_out is waiting to hand work downstream or for downstream memory budget. For pump and queue the states are disjoint and sum to about 1 s/s; busy near 1 s/s names the bottleneck. Time is credited when a span ends, so a stall longer than the scrape interval reads 0 and then one burst. The oracle resolver pool between batcher and inserter has no row: batcher blocked_out with idle inserters points at it. batcher is summed over every running tail (one live, more during a bootstrap or backfill). inserter is summed over the pool and its busy includes the ClickHouse round trip, failed attempts included. backup_tap and backup_walk run once per backup part in parallel, and backup_tap busy includes its wait on backup_walk.",
+        ["worker", "state"],
+        worker_rows,
+    )?;
+
+    let positions = [
+        (
+            Position::SourceHead,
+            snap.source_server_wal_end_lsn.unwrap_or(0),
+        ),
+        (Position::Received, snap.source_received_lsn.get()),
+        (Position::Filter, snap.filter_lsn.get()),
+        (Position::DecoderCommit, snap.decoder_commit_lsn.get()),
+        (Position::Ack, snap.emitter_ack_lsn.get()),
+        (Position::ShadowReplay, snap.shadow_replay_lsn.get()),
+        (Position::Floor, snap.floor_lsn.get()),
+        (Position::PauseConsumed, snap.pause_consumed_lsn),
+        (Position::PauseReceived, snap.pause_received_lsn),
+        (
+            Position::PromotionTargetReplay,
+            snap.promotion_target_replay_lsn,
+        ),
+        (
+            Position::PromotionTargetReceive,
+            snap.promotion_target_receive_lsn,
+        ),
+        (Position::TimelineSwitch, snap.timeline_switch_lsn),
+        (
+            Position::CatalogBoundaryStalled,
+            snap.catalog_boundary_stalled_lsn,
+        ),
+    ];
+    let known_positions = positions
+        .into_iter()
+        .filter(|(_, lsn)| *lsn != 0)
+        .map(|(at, lsn)| (at.label(), lsn));
+    gauge_series(
+        enc,
+        "walshadow_position_lsn",
+        "WAL byte positions, all published in one status tick so any two subtract without scrape skew. source_head is the newest server_wal_end heard on the source socket (present only while walshadow_source_mode is streaming: archive catch-up, reconnects, pauses and timeline crossings leave it out, and so does a fresh connection until its first message; after a pause or crossing on the same connection it holds the previous head until the next message); received the source head floored at the filter dispatch frontier; filter the last dispatched filtered byte; decoder_commit the highest commit drained; ack the ClickHouse watermark; shadow_replay the shadow Postgres replay position; floor the durable resume floor. pause_consumed and pause_received are the frontiers frozen by a pause, promotion_target_replay and promotion_target_receive the target's positions read while paused, timeline_switch the fork of the last crossing, catalog_boundary_stalled the replay target of a catalog boundary the shadow has not reached. A member is absent while its position is unknown (0).",
+        "at",
+        known_positions,
+    )?;
+
+    let commit_clocks = [
+        (
+            CommitPoint::Source,
+            snap.source_last_commit_timestamp_seconds,
+        ),
+        (CommitPoint::Ack, snap.emitter_ack_commit_timestamp_seconds),
+    ];
+    let known_clocks = commit_clocks
+        .into_iter()
+        .filter_map(|(at, ts)| ts.map(|pg_us| (at.label(), unix_seconds(pg_us))));
+    gauge_series(
+        enc,
+        "walshadow_commit_timestamp_seconds",
+        "Commit time in Unix seconds of the newest transaction at each point: source is the newest commit record the pump has read off the source, ack the newest transaction ClickHouse has acked. source minus ack is how far ClickHouse is behind what the pump has read, correct on an idle source but blind to WAL the pump has yet to read; time() minus ack covers that too and also counts source idleness. A member is absent until its first commit.",
+        "at",
+        known_clocks,
+    )?;
+
     let mut records = declare(
         enc,
         "walshadow_filter_records_total",
@@ -1132,7 +1111,24 @@ fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> f
     .encode_family(&[("system_id", snap.source_system_id)])?
     .encode_gauge(&1u64)?;
 
-    encode_db_fields(&snap.by_database, enc)
+    encode_db_fields(&snap.by_database, enc)?;
+
+    let mut durations = declare(
+        enc,
+        "walshadow_request_duration_seconds",
+        "Round-trip wall time of requests to an external service, by target and op. bridge is the pgext bridge worker over its socket, lock wait included; it gives the quantiles the per-op seconds and request counters can only average.",
+        MetricType::Histogram,
+    )?;
+    for db in &snap.by_database {
+        let database = db.database.as_str();
+        for (op, value) in OP_LABELS.iter().zip(&db.request_duration_seconds) {
+            let labels = [("database", database), ("target", "bridge"), ("op", *op)];
+            let mut series = durations.encode_family(&labels)?;
+            let buckets = value.encoded_buckets();
+            series.encode_histogram::<NoLabelSet>(value.sum, value.count, buckets, None)?;
+        }
+    }
+    Ok(())
 }
 
 /// Snapshot families, stage timings, then the OpenMetrics `# EOF` marker
@@ -1159,7 +1155,12 @@ pub async fn serve(
             source: e,
         })?;
     let local = listener.local_addr()?;
-    let handle = tokio::spawn(async move {
+    Ok((local, accept_loop(listener, registry)))
+}
+
+/// Serve every accepted client until `accept` errors
+fn accept_loop(listener: TcpListener, registry: MetricsRegistry) -> JoinHandle<()> {
+    tokio::spawn(async move {
         loop {
             let (mut socket, _peer) = match listener.accept().await {
                 Ok(p) => p,
@@ -1184,8 +1185,7 @@ pub async fn serve(
                 let _ = socket.shutdown().await;
             });
         }
-    });
-    Ok((local, handle))
+    })
 }
 
 async fn handle_client(
@@ -1215,6 +1215,7 @@ async fn handle_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atomic_stats::Histogram;
 
     /// Every family encodes through `?`, so a writer that gives out partway
     /// has to surface as an error rather than a panic or a truncated scrape
@@ -1235,13 +1236,23 @@ mod tests {
             }
         }
 
+        // Encoder buffers small writes; a label past its buffer reaches the
+        // writer inside its own family
+        let huge = "x".repeat(1 << 16);
         let mut snap = MetricsSnapshot {
             crossing_blocked_on: "slot_missing",
             source_endpoint_swap_blocked_on: "slot_missing",
             promotion_blocked_on: "not_paused",
             unmapped_rows_by_table: vec![("app".into(), "public.noise".into(), 5)],
-            rows_inserted_by_table: vec![("app".into(), "public.orders".into(), 9)],
-            cells_inserted_by_type: vec![("String".into(), "local", 9)],
+            rows_inserted_by_table: vec![("app".into(), huge.clone(), 9)],
+            cells_inserted_by_type: vec![(huge.clone(), "local", 9)],
+            skipped_records_by_rel: vec![SkippedRel {
+                database: "app".into(),
+                rel_node: huge,
+                op: "update",
+                reason: "not_covered",
+                records: 3,
+            }],
             by_database: vec![DbSeries {
                 database: "app".into(),
                 ..DbSeries::default()
@@ -1251,66 +1262,126 @@ mod tests {
         snap.records_by_rm_route
             .insert(("Heap".into(), "to_decoder"), 3);
 
-        let full = render(snap.clone()).len();
-        for writes in 0..64 {
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(SnapshotCollector(snap)));
+        registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
+        registry.register_collector(Box::new(crate::ops::stages::StageCollector));
+        let mut whole = FailAfter {
+            writes: usize::MAX,
+            out: String::new(),
+        };
+        text::encode(&mut whole, &registry).unwrap();
+        let total = usize::MAX - whole.writes;
+        for writes in 0..total {
             let mut w = FailAfter {
                 writes,
                 out: String::new(),
             };
-            let mut registry = Registry::default();
-            registry.register_collector(Box::new(SnapshotCollector(snap.clone())));
-            registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
             let failed = text::encode(&mut w, &registry).is_err();
             assert!(failed, "prefix length {writes} must surface the failure");
-            assert!(w.out.len() < full, "a failed encode cannot be complete");
+            assert!(
+                w.out.len() < whole.out.len(),
+                "a failed encode cannot be complete"
+            );
         }
     }
 
+    /// Stage and log families span more than one encoder buffer, so a leading
+    /// pad of swept length lands the first and the second flush, refused, in
+    /// each of them
     #[test]
-    fn render_labels_every_tenant_series() {
-        let out = render(MetricsSnapshot {
-            tenants: vec![
-                TenantMetrics {
-                    id: "acme".into(),
-                    dbname: "acme_db".into(),
-                    phase: "active",
-                    lag_bytes: 7,
-                    rows_emitted: 3,
-                    ..Default::default()
-                },
-                TenantMetrics {
-                    id: "globex".into(),
-                    dbname: "globex_db".into(),
-                    phase: "detached",
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        assert!(out.contains(
-            "walshadow_tenant_info{tenant=\"acme\",dbname=\"acme_db\",phase=\"active\"} 1"
-        ));
-        assert!(out.contains("walshadow_tenant_lag_bytes{tenant=\"acme\"} 7"));
-        assert!(out.contains("walshadow_tenant_rows_emitted_total{tenant=\"acme\"} 3"));
-        assert!(out.contains("phase=\"detached\""));
+    fn stage_and_log_families_propagate_a_refused_flush() {
+        #[derive(Debug)]
+        struct Pad(String);
+        impl Collector for Pad {
+            fn encode(&self, mut enc: DescriptorEncoder) -> fmt::Result {
+                gauge(&mut enc, "walshadow_pad", &self.0, 0u64)
+            }
+        }
+        /// Refuses the write after `allow` accepted ones, keeping the bytes
+        /// offered up to and including the refused chunk
+        struct Refuse {
+            allow: usize,
+            offered: usize,
+        }
+        impl fmt::Write for Refuse {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.offered += s.len();
+                if self.allow == 0 {
+                    return Err(fmt::Error);
+                }
+                self.allow -= 1;
+                Ok(())
+            }
+        }
+        let name_at = |text: &str| text.split(' ').next().unwrap().to_owned();
+        let mut families = std::collections::BTreeSet::new();
+        let mut refused_in = std::collections::BTreeSet::new();
+        for allow in 0..2 {
+            for pad in (0..4096).step_by(8) {
+                let mut registry = Registry::default();
+                registry.register_collector(Box::new(Pad("p".repeat(pad))));
+                registry.register_collector(Box::new(crate::ops::stages::StageCollector));
+                registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
+                let mut whole = String::new();
+                text::encode(&mut whole, &registry).unwrap();
+                let mut refuse = Refuse { allow, offered: 0 };
+                text::encode(&mut refuse, &registry).unwrap_err();
+                let (head, _) = whole[..refuse.offered].rsplit_once("# HELP ").unwrap();
+                refused_in.insert(name_at(&whole[head.len() + "# HELP ".len()..]));
+                families.extend(whole.split("# HELP ").skip(1).map(name_at));
+            }
+        }
+        refused_in.remove("walshadow_pad");
+        families.remove("walshadow_pad");
+        assert_eq!(refused_in, families);
     }
 
     #[test]
-    fn render_omits_unknown_lsn_gauges() {
+    fn render_omits_unknown_positions() {
         let body = render(MetricsSnapshot {
             emitter_ack_lsn: 0x47FD_FB00_0000.into(),
+            pause_received_lsn: 77,
             ..MetricsSnapshot::default()
         });
-        assert!(body.contains("walshadow_emitter_ack_lsn 79156163379200"));
-        for name in [
-            "walshadow_source_received_lsn",
-            "walshadow_filter_lsn",
-            "walshadow_shadow_replay_lsn",
-            "walshadow_decoder_commit_lsn",
-            "walshadow_floor_lsn",
+        assert!(body.contains("# TYPE walshadow_position_lsn gauge"));
+        assert!(body.contains("walshadow_position_lsn{at=\"ack\"} 79156163379200"));
+        assert!(body.contains("walshadow_position_lsn{at=\"pause_received\"} 77"));
+        for at in [
+            "source_head",
+            "received",
+            "filter",
+            "shadow_replay",
+            "decoder_commit",
+            "floor",
+            "pause_consumed",
+            "promotion_target_replay",
+            "promotion_target_receive",
+            "timeline_switch",
         ] {
-            assert!(!body.contains(name), "{name} rendered at LSN 0: {body}");
+            let line = format!("walshadow_position_lsn{{at=\"{at}\"}}");
+            assert!(!body.contains(&line), "{at} rendered at LSN 0: {body}");
         }
+    }
+
+    #[test]
+    fn source_server_wal_end_is_absent_until_heard() {
+        for unknown in [None, Some(0)] {
+            assert_eq!(source_server_wal_end(unknown), None);
+            let body = render(MetricsSnapshot {
+                source_server_wal_end_lsn: source_server_wal_end(unknown),
+                ..MetricsSnapshot::default()
+            });
+            assert!(
+                !body.contains("walshadow_position_lsn{at=\"source_head\"}"),
+                "{body}"
+            );
+        }
+        let body = render(MetricsSnapshot {
+            source_server_wal_end_lsn: source_server_wal_end(Some(1_000)),
+            ..MetricsSnapshot::default()
+        });
+        assert!(body.contains("walshadow_position_lsn{at=\"source_head\"} 1000"));
     }
 
     #[test]
@@ -1326,10 +1397,10 @@ mod tests {
             .insert(("Heap".into(), "to_decoder"), 17);
 
         let body = render(snap);
-        assert!(body.contains("# HELP walshadow_source_received_lsn"));
-        assert!(body.contains("# TYPE walshadow_source_received_lsn gauge"));
-        assert!(body.contains("walshadow_source_received_lsn 3405691582"));
-        assert!(body.contains("walshadow_filter_lsn 12648430"));
+        assert!(body.contains("# HELP walshadow_position_lsn"));
+        assert!(body.contains("# TYPE walshadow_position_lsn gauge"));
+        assert!(body.contains("walshadow_position_lsn{at=\"received\"} 3405691582"));
+        assert!(body.contains("walshadow_position_lsn{at=\"filter\"} 12648430"));
         assert!(
             body.contains("walshadow_filter_records_total{rmgr=\"Heap\",route=\"to_decoder\"} 17")
         );
@@ -1371,10 +1442,25 @@ mod tests {
         let snap = MetricsSnapshot {
             xact_plan_rows: 9,
             xact_plan_bytes_by_storage: [100, 200],
-            xact_plan_failures_by_reason: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            xact_plan_failures_by_reason: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            worker_seconds: vec![
+                ("queue", WorkerState::Busy, 1.5),
+                ("queue", WorkerState::Idle, 2.5),
+                ("pump", WorkerState::BlockedOut, 0.25),
+            ],
             ..MetricsSnapshot::default()
         };
         let body = render(snap);
+        assert!(body.contains("# TYPE walshadow_worker_seconds counter"));
+        assert!(
+            body.contains("walshadow_worker_seconds_total{worker=\"queue\",state=\"busy\"} 1.5")
+        );
+        assert!(
+            body.contains("walshadow_worker_seconds_total{worker=\"queue\",state=\"idle\"} 2.5")
+        );
+        assert!(body.contains(
+            "walshadow_worker_seconds_total{worker=\"pump\",state=\"blocked_out\"} 0.25"
+        ));
         assert!(body.contains("# TYPE walshadow_xact_plan_bytes counter"));
         assert!(body.contains("walshadow_xact_plan_bytes_total{storage=\"mem\"} 100"));
         assert!(body.contains("walshadow_xact_plan_bytes_total{storage=\"file\"} 200"));
@@ -1401,9 +1487,7 @@ mod tests {
             bootstrap_bytes_tapped: 1 << 30,
             bootstrap_pages_walked: 131_072,
             bootstrap_files_skipped_unmapped: 297,
-            bootstrap_decode_seconds: 12.5,
-            bootstrap_channel_block_seconds: 3.25,
-            bootstrap_tap_seconds: 0.0,
+            worker_seconds: vec![("backup_walk", WorkerState::BlockedOut, 3.25)],
             inserter_ch_seconds_total: 41.5,
             oracle_resolve_seconds_total: 8.25,
             ..MetricsSnapshot::default()
@@ -1417,9 +1501,7 @@ mod tests {
             "walshadow_bootstrap_bytes_tapped_total 1073741824",
             "walshadow_bootstrap_pages_walked_total 131072",
             "walshadow_bootstrap_files_skipped_unmapped_total 297",
-            "walshadow_bootstrap_decode_seconds_total 12.5",
-            "walshadow_bootstrap_channel_block_seconds_total 3.25",
-            "walshadow_bootstrap_tap_seconds_total 0.0",
+            "walshadow_worker_seconds_total{worker=\"backup_walk\",state=\"blocked_out\"} 3.25",
             "walshadow_inserter_ch_seconds_total 41.5",
             "walshadow_oracle_resolve_seconds_total 8.25",
         ] {
@@ -1451,7 +1533,7 @@ mod tests {
     #[test]
     fn render_declares_each_family_once() {
         let body = render(MetricsSnapshot::default());
-        let mut seen: ahash::HashMap<&str, usize> = ahash::HashMap::default();
+        let mut seen: foldhash::HashMap<&str, usize> = foldhash::HashMap::default();
         for line in body.lines() {
             if let Some(rest) = line.strip_prefix("# TYPE ")
                 && let Some(name) = rest.split_whitespace().next()
@@ -1470,13 +1552,32 @@ mod tests {
     }
 
     #[test]
+    fn render_emits_source_mode_families() {
+        let snap = MetricsSnapshot {
+            source_mode: SourceMode::Archive.one_hot(),
+            errors: [2, 3, 6, 4],
+            ..MetricsSnapshot::default()
+        };
+        let body = render(snap);
+        assert!(body.contains("walshadow_source_mode{mode=\"archive\"} 1"));
+        assert!(body.contains("walshadow_source_mode{mode=\"streaming\"} 0"));
+        assert!(body.contains("walshadow_source_mode{mode=\"initial_load\"} 0"));
+        assert!(body.contains("# TYPE walshadow_errors counter"));
+        assert!(
+            body.contains("walshadow_errors_total{component=\"source\",kind=\"wal_removed\"} 2")
+        );
+        assert!(
+            body.contains("walshadow_errors_total{component=\"source\",kind=\"walsender_exit\"} 6")
+        );
+        assert!(body.contains("walshadow_errors_total{component=\"source\",kind=\"other\"} 4"));
+    }
+
+    #[test]
     fn render_emits_raw_families_labelled() {
         let mut snap = MetricsSnapshot {
             raw_stash_bytes_by_storage: [11, 12],
             raw_decode_rows_by_op: [1, 2, 3, 4, 5, 6, 7],
             decoder_records_by_op: [41, 42, 43, 44, 45],
-            raw_pending_rows: 13,
-            raw_pending_bytes: 14,
             by_database: vec![DbSeries {
                 database: "app".into(),
                 descriptor_ambiguous_total: 21,
@@ -1508,8 +1609,6 @@ mod tests {
         );
         assert!(body.contains("walshadow_raw_decode_rows_total{op=\"multi_insert\"} 6"));
         assert!(body.contains("walshadow_decoder_records_total{op=\"hot_update\"} 43"));
-        assert!(body.contains("walshadow_raw_pending_rows 13"));
-        assert!(body.contains("walshadow_raw_pending_bytes 14"));
         // Published intervals and lookups landing in one stay distinct
         // families
         assert!(body.contains("walshadow_descriptor_ambiguous_total{database=\"app\"} 21"));
@@ -1562,22 +1661,95 @@ mod tests {
         assert!(body.contains("walshadow_pump_queue_depth 0"), "{body}");
     }
 
+    #[test]
+    fn histograms_render_cumulative_buckets_per_series() {
+        let h = Histogram::<10, 3>::default();
+        for v in [5, 10, 11, 20, 5000] {
+            h.observe(v);
+        }
+        let snap = h.snapshot(1.0);
+        assert_eq!(snap.count, 5);
+        assert_eq!(snap.sum, 5046.0);
+        assert_eq!(
+            snap.buckets.iter().map(|b| b.1).collect::<Vec<_>>(),
+            [2, 2, 0, 1]
+        );
+
+        let mut folded = HistogramSnapshot::default();
+        folded.merge(snap.clone());
+        folded.merge(snap.clone());
+        assert_eq!(folded.count, 10);
+        assert_eq!(folded.buckets[1].1, 4);
+
+        // k16 fork: six bridge ops, render_text included
+        let mut bridge = [
+            HistogramSnapshot::default(),
+            HistogramSnapshot::default(),
+            HistogramSnapshot::default(),
+            HistogramSnapshot::default(),
+            HistogramSnapshot::default(),
+            HistogramSnapshot::default(),
+        ];
+        bridge[1] = snap.clone();
+        let body = render(MetricsSnapshot {
+            toast_values_per_fetch: snap,
+            by_database: vec![DbSeries {
+                database: "app".into(),
+                request_duration_seconds: bridge,
+                ..DbSeries::default()
+            }],
+            ..MetricsSnapshot::default()
+        });
+        let latency = crate::bridge::RequestLatency::default();
+        latency.observe(6_400_000);
+        let latency = latency.snapshot(1e9);
+        assert_eq!(latency.buckets[0].0, 0.000025);
+        assert_eq!(latency.buckets[8], (0.0064, 1));
+        let op = OP_LABELS[1];
+        for want in [
+            "# TYPE walshadow_toast_values_per_fetch histogram".to_string(),
+            "walshadow_toast_values_per_fetch_bucket{le=\"10.0\"} 2".to_string(),
+            "walshadow_toast_values_per_fetch_bucket{le=\"20.0\"} 4".to_string(),
+            "walshadow_toast_values_per_fetch_bucket{le=\"+Inf\"} 5".to_string(),
+            "walshadow_toast_values_per_fetch_count 5".to_string(),
+            "# TYPE walshadow_request_duration_seconds histogram".to_string(),
+            format!(
+                "walshadow_request_duration_seconds_bucket{{le=\"40.0\",database=\"app\",target=\"bridge\",op=\"{op}\"}} 4"
+            ),
+            format!(
+                "walshadow_request_duration_seconds_count{{database=\"app\",target=\"bridge\",op=\"{op}\"}} 5"
+            ),
+        ] {
+            assert!(body.contains(&want), "missing {want}\n{body}");
+        }
+    }
+
     /// A database name is a PG identifier, so a quote in it must not end the
     /// label and truncate the scrape
     #[test]
     fn render_escapes_a_database_label() {
         let body = render(MetricsSnapshot {
             by_database: vec![DbSeries {
-                database: "we\"ird\\name".into(),
+                database: "we\"ird\\name\n".into(),
+                bridge_up: 1,
+                bridge_requests_by_op: [3, 0, 0, 0, 0, 0],
                 desc_log_entries: 4,
+                config_backfills_pending_by_mode: [2, 0, 0],
                 ..DbSeries::default()
             }],
             ..MetricsSnapshot::default()
         });
-        assert!(
-            body.contains(r#"walshadow_desc_log_entries{database="we\"ird\\name"} 4"#),
-            "{body}"
-        );
+        for want in [
+            r#"walshadow_bridge_up{database="we\"ird\\name\n"} 1"#,
+            r#"walshadow_desc_log_entries{database="we\"ird\\name\n"} 4"#,
+            &format!(
+                r#"walshadow_bridge_requests_total{{database="we\"ird\\name\n",op="{}"}} 3"#,
+                OP_LABELS[0]
+            ),
+            r#"walshadow_config_backfills_pending{database="we\"ird\\name\n",mode="copy"} 2"#,
+        ] {
+            assert!(body.contains(want), "missing {want}\n{body}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1600,7 +1772,9 @@ mod tests {
             shadow_apply_lag_bytes: 12345,
             shadow_apply_lag_seconds: 1.23456,
             shadow_stream_active_connections: 2,
-            shadow_stream_dropped_connections_total: 5,
+            shadow_stream_sockets_by_event: [9, 5, 3, 1],
+            wal_bytes: [4096],
+            buffer_bytes: [777, 5, 6],
             ..MetricsSnapshot::default()
         };
         let body = render(snap);
@@ -1613,9 +1787,21 @@ mod tests {
         assert!(body.contains("# HELP walshadow_shadow_stream_active_connections"));
         assert!(body.contains("# TYPE walshadow_shadow_stream_active_connections gauge"));
         assert!(body.contains("walshadow_shadow_stream_active_connections 2"));
-        assert!(body.contains("# HELP walshadow_shadow_stream_dropped_connections"));
-        assert!(body.contains("# TYPE walshadow_shadow_stream_dropped_connections counter"));
-        assert!(body.contains("walshadow_shadow_stream_dropped_connections_total 5"));
+        assert!(body.contains("# TYPE walshadow_shadow_stream_sockets counter"));
+        assert!(body.contains("walshadow_shadow_stream_sockets_total{event=\"accepted\"} 9"));
+        assert!(
+            body.contains("walshadow_shadow_stream_sockets_total{event=\"closed_slow_client\"} 5")
+        );
+        assert!(
+            body.contains("walshadow_shadow_stream_sockets_total{event=\"closed_by_client\"} 3")
+        );
+        assert!(body.contains("walshadow_shadow_stream_sockets_total{event=\"closed_error\"} 1"));
+        assert!(body.contains("# TYPE walshadow_wal_bytes counter"));
+        assert!(body.contains("walshadow_wal_bytes_total{flow=\"walsender_backfill\"} 4096"));
+        assert!(body.contains("# TYPE walshadow_buffer_bytes gauge"));
+        assert!(body.contains("walshadow_buffer_bytes{buffer=\"walsender_send_queue\"} 777"));
+        assert!(body.contains("walshadow_buffer_bytes{buffer=\"insert_output\"} 5"));
+        assert!(body.contains("walshadow_buffer_bytes{buffer=\"batcher_open\"} 6"));
     }
 
     /// Unknown rate stays infinite on the wire. prometheus-client spells it
@@ -1630,6 +1816,27 @@ mod tests {
         let body = render(snap);
         assert!(
             body.contains("walshadow_shadow_apply_lag_seconds inf"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn render_omits_commit_timestamps_until_the_first() {
+        let body = render(MetricsSnapshot {
+            // 2000-01-01T00:00:00Z plus 1.5 s
+            emitter_ack_commit_timestamp_seconds: Some(1_500_000),
+            ..MetricsSnapshot::default()
+        });
+        assert!(
+            body.contains("# TYPE walshadow_commit_timestamp_seconds gauge"),
+            "{body}"
+        );
+        assert!(
+            body.contains("walshadow_commit_timestamp_seconds{at=\"ack\"} 946684801.5"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("walshadow_commit_timestamp_seconds{at=\"source\"}"),
             "{body}"
         );
     }
@@ -1706,7 +1913,9 @@ mod tests {
 
         let (families, tail) = body.split_once("# EOF\n").expect("EOF marker");
         assert!(tail.is_empty(), "bytes after EOF: {tail:?}");
-        assert!(families.contains("walshadow_stage_completed_total{stage=\"copy\"} 0"));
+        assert!(families.contains(
+            "walshadow_stage_completed_total{stage=\"copy\",title=\"Table COPY\",order=\"070\"} 0"
+        ));
 
         let mut declared: Option<(&str, &str)> = None;
         let mut helped = "";
@@ -1720,7 +1929,7 @@ mod tests {
             if let Some(rest) = line.strip_prefix("# TYPE ") {
                 let (name, kind) = rest.split_once(' ').expect("TYPE keyword");
                 assert_eq!(name, helped, "TYPE without its own HELP: {line}");
-                assert!(matches!(kind, "counter" | "gauge"), "{line}");
+                assert!(matches!(kind, "counter" | "gauge" | "histogram"), "{line}");
                 declared = Some((name, kind));
                 continue;
             }
@@ -1730,11 +1939,20 @@ mod tests {
                 None => (head, ""),
             };
             let (family, kind) = declared.expect("sample ahead of its declaration");
-            let want = match kind {
-                "counter" => format!("{family}_total"),
-                _ => family.to_owned(),
-            };
-            assert_eq!(name, want, "sample outside its family: {line}");
+            if kind == "histogram" {
+                assert!(
+                    ["_sum", "_count", "_bucket"]
+                        .iter()
+                        .any(|suffix| name == format!("{family}{suffix}")),
+                    "sample outside its family: {line}"
+                );
+            } else {
+                let want = match kind {
+                    "counter" => format!("{family}_total"),
+                    _ => family.to_owned(),
+                };
+                assert_eq!(name, want, "sample outside its family: {line}");
+            }
             for label in labels.split_terminator(',') {
                 let (key, val) = label.split_once('=').expect("key=value label");
                 assert!(!key.is_empty(), "{line}");
@@ -1766,6 +1984,45 @@ mod tests {
         let resp = String::from_utf8(buf).unwrap();
         assert!(resp.starts_with("HTTP/1.0 200 OK\r\n"), "{resp}");
         assert!(resp.contains("Content-Type: application/openmetrics-text"));
-        assert!(resp.contains("walshadow_filter_lsn 57005"), "{resp}");
+        assert!(
+            resp.contains("walshadow_position_lsn{at=\"filter\"} 57005"),
+            "{resp}"
+        );
+        let taken = serve(addr, MetricsRegistry::new()).await.unwrap_err();
+        assert!(matches!(taken, MetricsError::Bind { .. }), "{taken}");
+    }
+
+    /// Reset client errors only its own connection, dead listener ends server
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn accept_loop_outlives_reset_client_and_exits_on_dead_listener() {
+        use std::os::fd::AsFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fd = listener.as_fd().try_clone_to_owned().unwrap();
+        let handle = accept_loop(listener, MetricsRegistry::new());
+
+        let reset = tokio::net::TcpStream::connect(addr).await.unwrap();
+        reset.set_zero_linger().unwrap();
+        drop(reset);
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        sock.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut buf = Vec::new();
+        sock.read_to_end(&mut buf).await.unwrap();
+        assert!(buf.starts_with(b"HTTP/1.0 200 OK\r\n"));
+
+        // Shutting down a listening socket fails its pending accept with EINVAL
+        std::net::TcpStream::from(fd)
+            .shutdown(std::net::Shutdown::Read)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
+
+// k16 fork: per-tenant series (see FORK.md)
+#[path = "../tenant/ext/ops/metrics.rs"]
+mod tenant;
+pub use tenant::TenantMetrics;

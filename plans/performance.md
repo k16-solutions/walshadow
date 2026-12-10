@@ -47,6 +47,27 @@ replay can temporarily duplicate rows
 Use existing stage metrics to locate missing attribution before adding counters
 Check process uptime and cumulative series remain valid across phase changes
 
+## Encoding and memory baseline
+
+Measure narrow fixed rows, short strings, wide JSONB/text, TOAST-heavy updates,
+mixed oracle tables, many small transactions, and a spilling large transaction
+against the parent revision. Profile `xact_spill`, `spool_read`, and
+`bootstrap_pump` with `perf`. Measure source-to-destination behavior with the
+[benchmark driver](../bench/README.md). Keep worker counts, batching
+limits, and codec settings unchanged. Use compressible and incompressible
+payloads, healthy and stalled destinations
+
+Record rows/s, source WAL bytes/s, CPU, allocation count, peak/steady RSS, spill
+volume, durable lag, blocks per INSERT, and ClickHouse part creation. Record
+retained bytes by owner from `walshadow_` metrics `xact_bytes_in_memory`,
+`resident_payload_bytes`, `buffer_bytes{buffer="insert_output"}`,
+`buffer_bytes{buffer="batcher_open"}`, and `resident_raw_bytes_total` over
+`resident_stored_bytes_total`, then compare their
+sum against RSS to size allocator and client overhead. Attribute savings
+separately to compact transaction storage, direct encoding, and compression
+Choose block size, seal workspace reserve, and default compression from measured
+CPU, memory, and part tradeoffs; do not claim gains from wire compression alone
+
 ## Candidate changes
 
 | Measured limit | Candidate |
@@ -58,7 +79,10 @@ Check process uptime and cumulative series remain valid across phase changes
 | Filter CRC consumes a core | Parallelize independent record work while preserving output order |
 | Per-record allocation dominates | Evaluate inline storage for small block-reference lists |
 | Catalog refresh work dominates | Narrow invalidation only after measuring recapture and cache cost |
-| TOAST fetch or materialization dominates | Compare ClickHouse and [shadow modes](../architecture/shadow-toast.md) |
+| TOAST fetch or materialization dominates | Compare ClickHouse and [local value modes](../docs/configuration.md#value-mode) |
+| Oracle cells dominate output memory | Pack one column's cells into a shared buffer instead of one allocation each |
+| Open transaction inputs dominate RSS | Compress raw transaction segments in memory; keep spill regardless of ratio |
+| Commit-time encoding dominates latency | Encode before commit, after defining unresolved-value and rollback state |
 
 Bootstrap workers change ordering: assign acknowledgement sequence before
 parallel decode and account for concurrent deferred-TOAST writers. Preserve
@@ -89,10 +113,11 @@ Try these in order:
    insert latency, part count, RSS, and durable completion counts
 2. Profile serial WAL dispatch before splitting it further
    [Queue worker](../src/source/queueing_record_sink.rs) now dispatches batches
-   with heap decode started ahead of dispatch. Measure transaction buffer lock
-   waits, commit draining, shadow replay, and downstream waits before changing
-   execution. Preserve commit/DDL order, byte-before-record reachability, and
-   contiguous durable acknowledgements
+   with TOAST reads started by a prescan ahead of dispatch. Ordinary heaps stay
+   WAL bytes until commit planning. Measure transaction buffer lock waits,
+   commit-time encoding, plan spill, oracle conversion, block sealing, shadow
+   replay, and downstream waits before changing execution. Preserve commit/DDL
+   order, byte-before-record reachability, and contiguous durable acknowledgements
 
 ## Bootstrap worker shape
 
@@ -114,7 +139,7 @@ External-pointer detection happens after decode, so workers become concurrent
 writers to deferred storage. Choose serialized spool writer or per-worker spools
 with deterministic merge and restart ownership. Preserve
 [rows awaiting transaction outcomes](bootstrap.md) and
-[shadow TOAST readiness](shadow_toast.md), bound both queued bytes and jobs
+[deferred value read bounds](bootstrap_ordering.md). Bound queued bytes and jobs
 
 Tune fetch/decompress concurrency, decode workers, and inserter connections
 independently. Estimate inserter demand from batch production rate and measured
@@ -124,11 +149,10 @@ Parallel spilled transactions need concurrent readers or separate file handles
 ## Shared ordering and deferred investigations
 
 Re-prove byte-before-record replay reachability when splitting pump and worker
-Current independent walsender progress cannot resolve a wait for bytes a new
-[replay callback](custom_rmgr.md) or [TOAST fence](shadow_toast.md) withholds
+Include waits introduced by a [replay callback](custom_rmgr.md)
 
 Hot-table sharding must keep stable key ownership and compose inserter completion
-counts with future [destination](extensions.md#multiple-clickhouse-destinations)
+counts with future [destination](extensions.md#independent-destination-progress)
 counts. For weaker DDL barriers, distinguish seal/epoch changes from destructive
 drains and prove mapping changes cannot overtake rows under old schema
 

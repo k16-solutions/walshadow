@@ -13,29 +13,20 @@
 
 use std::sync::Arc;
 
-use clickhouse_c::Allocator;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::ch::EmitterError;
-use crate::config::DestEmitter;
-use crate::config::ResolvedConfig;
-use crate::decode::heap_decoder::HeapOp;
-use crate::destination::snowflake::runtime::SnowflakeRuntime;
-use crate::destination::snowflake::types::{SnowflakeRow, TableSchema};
-use crate::emit::ch_emitter::{EmitterConfig, EmitterStats};
+use crate::config::{DestEmitter, ResolvedConfig};
 use crate::emit::pipeline::ack::{self, AckHandle};
 use crate::emit::pipeline::batcher::{self, BatcherConfig, BatcherMsg, InsertBatch};
-use crate::emit::pipeline::batcher::{RoutedRow, RowChunk};
+use crate::emit::pipeline::encode::EncodedRun;
+use crate::emit::pipeline::fatal::Fatal;
 use crate::emit::pipeline::inserter;
 use crate::emit::pipeline::resolver::{self, ResolvedBatch};
-use crate::emit::pipeline::{DEFAULT_PIPELINE_FLUSH, Fatal};
-use crate::ops::oracle::Oracle;
+use crate::emit::stats::EmitterStats;
 use crate::pos::{EmitterAck, Monotone};
-use crate::schema::RelName;
-use ahash::{HashMap, HashMapExt};
-use std::time::Duration;
-use tokio::time::Instant;
+use foldhash::{HashMap, HashMapExt};
 
 /// Spawned tail stages; holding this keeps the tasks owned by the caller.
 pub struct TailParts {
@@ -79,10 +70,7 @@ impl TailParts {
     ) -> Result<(), String> {
         flush_and_prove(&msg_tx, &ack, through, fatal).await?;
         self.close(msg_tx, ack).await;
-        if let Some(msg) = fatal.message() {
-            return Err(msg);
-        }
-        Ok(())
+        fatal.message().map_or(Ok(()), Err)
     }
 }
 
@@ -101,16 +89,12 @@ async fn flush_and_prove(
     // Prefer concurrent fatal over successful completion
     tokio::select! {
         biased;
-        _ = fatal.wait() => {
-            return Err(fatal.message().unwrap_or_else(|| "tail fatal during flush".into()));
-        }
+        msg = fatal.wait() => return Err(msg),
         r = reply_rx => r.map_err(|_| "batcher dropped flush ack".to_string())?,
     }
     tokio::select! {
         biased;
-        _ = fatal.wait() => {
-            return Err(fatal.message().unwrap_or_else(|| "tail fatal during drain".into()));
-        }
+        msg = fatal.wait() => return Err(msg),
         r = ack.wait_through(through) => r.map_err(|e| format!("tail drain: {e}"))?,
     }
     Ok(())
@@ -221,13 +205,23 @@ pub async fn spawn(
     .await
 }
 
-/// Ack every row of `chunks` as done, one count per seq
-fn swallow(ack: &AckHandle, chunks: impl IntoIterator<Item = batcher::RowChunk>) {
+/// Ack every row of `segments` as done, one count per seq
+fn swallow_segments(ack: &AckHandle, segments: Vec<batcher::PlacedSegment>) {
     let mut counts: HashMap<u64, u64> = HashMap::new();
-    for chunk in chunks {
-        for r in &chunk.rows {
-            *counts.entry(r.seq).or_insert(0) += 1;
+    for s in segments {
+        let rows = s.chunks.iter().map(|c| c.rows() as u64).sum::<u64>();
+        if rows > 0 {
+            *counts.entry(s.seq).or_insert(0) += rows;
         }
+    }
+    ack.swallowed(counts.into_iter().collect());
+}
+
+/// Ack every row an encode job produced
+fn swallow_run(ack: &AckHandle, run: EncodedRun) {
+    let mut counts: HashMap<u64, u64> = HashMap::new();
+    for (seq, rows) in run.chunks.into_iter().flat_map(|(_, seqs)| seqs) {
+        *counts.entry(seq).or_insert(0) += rows;
     }
     ack.swallowed(counts.into_iter().collect());
 }
@@ -241,17 +235,26 @@ pub fn spawn_null(
     emitter_ack: Arc<Monotone<EmitterAck>>,
     fatal: Fatal,
 ) -> (mpsc::Sender<BatcherMsg>, AckHandle, TailParts) {
-    let (ack, collector) = ack::spawn(emitter_ack, fatal);
+    let (ack, collector) = ack::spawn(emitter_ack, fatal.clone());
     let collector = AbortOnDropHandle::new(collector);
     let (msg_tx, mut msg_rx) = mpsc::channel::<BatcherMsg>(256);
     let swallow_ack = ack.clone();
     let batcher = tokio::spawn(async move {
         while let Some(msg) = msg_rx.recv().await {
             match msg {
-                BatcherMsg::Rows(chunk) => swallow(&swallow_ack, [chunk]),
-                BatcherMsg::Chunks(chunks) => swallow(&swallow_ack, chunks),
+                BatcherMsg::Segments(segments) => swallow_segments(&swallow_ack, segments),
+                BatcherMsg::Encoded(job) => match job.await {
+                    Ok(Ok(run)) => swallow_run(&swallow_ack, run),
+                    Ok(Err(e)) => return fatal.set(format!("encode: {e}")),
+                    Err(e) => return fatal.set(format!("encode job: {e}")),
+                },
+                BatcherMsg::Load(slab) => swallow_ack.swallowed(slab.seq_rows()),
                 BatcherMsg::FlushAll(reply) => {
                     let _ = reply.send(());
+                }
+                // k16 fork: Snowflake's pending segments (see FORK.md)
+                BatcherMsg::Pending(segments, _) => {
+                    swallow_ack.swallowed(segments.iter().map(|s| (s.seq, s.rows)).collect())
                 }
             }
         }
@@ -268,6 +271,42 @@ pub fn spawn_null(
     )
 }
 
+/// Batcher whose sealed batches drop on arrival, acked as inserted.
+/// Measures producers and batching without ClickHouse
+#[cfg(any(test, feature = "test-support"))]
+pub fn spawn_discard(
+    cfg: BatcherConfig,
+    stats: Arc<EmitterStats>,
+    fatal: Fatal,
+) -> (mpsc::Sender<BatcherMsg>, AckHandle, TailParts) {
+    let (ack, collector) = ack::spawn(Arc::new(Monotone::default()), fatal.clone());
+    let (msg_tx, msg_rx) = mpsc::channel::<BatcherMsg>(256);
+    let (batches_tx, batches_rx) = async_channel::bounded::<InsertBatch>(4);
+    let budget = resolver::output_pool(
+        cfg.byte_budget,
+        1,
+        false,
+        stats.output_resident_bytes.clone(),
+    );
+    let batcher = batcher::spawn(msg_rx, batches_tx, cfg, budget, fatal, stats, None);
+    let discard_ack = ack.clone();
+    let discard = tokio::spawn(async move {
+        while let Ok(batch) = batches_rx.recv().await {
+            discard_ack.swallowed(batch.per_seq.clone());
+        }
+    });
+    (
+        msg_tx,
+        ack,
+        TailParts {
+            collector: AbortOnDropHandle::new(collector),
+            batcher: AbortOnDropHandle::new(batcher),
+            resolvers: Vec::new(),
+            inserters: vec![AbortOnDropHandle::new(discard)],
+        },
+    )
+}
+
 /// [`spawn`] plus a live config receiver: the batcher re-reads
 /// budgets/flush and the inserter pool re-reads compression/retry from it on
 /// each republish. `None` == boot values only (bootstrap + tests use [`spawn`]).
@@ -280,20 +319,12 @@ pub async fn spawn_with_config(
     config_rx: Option<watch::Receiver<Arc<ResolvedConfig>>>,
     oracle: Option<Arc<crate::ops::oracle::Oracle>>,
 ) -> Result<(mpsc::Sender<BatcherMsg>, AckHandle, TailParts), EmitterError> {
-    let emitter = dest.current();
-    if let Some(runtime) = emitter.snowflake.clone() {
-        return Ok(spawn_snowflake_tail(
-            &emitter,
-            runtime,
-            stats,
-            emitter_ack,
-            fatal,
-            oracle,
-        ));
+    if let Some(tail) = snowflake::snowflake_tail(&dest, &stats, &emitter_ack, &fatal, &oracle) {
+        return Ok(tail);
     }
     let n = inserter_pool_size.max(1);
 
-    let (ack, collector) = ack::spawn(emitter_ack, fatal.clone());
+    let (ack, collector) = ack::spawn_observed(emitter_ack, fatal.clone(), Some(stats.clone()));
     let collector = AbortOnDropHandle::new(collector);
 
     // Rows and FlushAll share one FIFO channel so a flush can't overtake rows
@@ -303,6 +334,7 @@ pub async fn spawn_with_config(
     // One resolved batch per inserter is what keeps every one of them fed
     let (resolved_tx, resolved_rx) = async_channel::bounded::<ResolvedBatch>(n);
 
+    let emitter = dest.current();
     let inserters = inserter::spawn_pool(
         n,
         dest,
@@ -315,25 +347,28 @@ pub async fn spawn_with_config(
 
     // As wide as the bridge: a narrower pool leaves shadow workers idle, a
     // wider one only queues on their sockets
+    let width = oracle.as_ref().map_or(1, |o| o.concurrency());
+    let budget = resolver::output_pool(
+        emitter.byte_budget,
+        width,
+        oracle.is_some(),
+        stats.output_resident_bytes.clone(),
+    );
     let resolvers = resolver::spawn_pool(
-        oracle.as_ref().map_or(1, |o| o.concurrency()),
+        width,
         batches_rx,
         resolved_tx,
         resolver::ResolverOptions {
             oracle,
             retry: emitter.retry.clone(),
+            codec: emitter.compression,
             stats: stats.clone(),
             fatal: fatal.clone(),
             config_rx: config_rx.clone(),
+            budget: budget.clone(),
         },
     );
 
-    // Boot fallback for the batcher; the live path re-reads from `config_rx`.
-    let flush_timeout = if emitter.flush_timeout.is_zero() {
-        DEFAULT_PIPELINE_FLUSH
-    } else {
-        emitter.flush_timeout
-    };
     let batcher = batcher::spawn(
         msg_rx,
         batches_tx,
@@ -341,9 +376,9 @@ pub async fn spawn_with_config(
             row_budget: emitter.row_budget,
             byte_budget: emitter.byte_budget,
             inserters: n,
-            flush_timeout,
+            flush_timeout: emitter.flush_timeout,
         },
-        Allocator::global(&mimalloc::MiMalloc),
+        budget,
         fatal,
         stats.clone(),
         config_rx,
@@ -361,498 +396,20 @@ pub async fn spawn_with_config(
     ))
 }
 
-struct SnowflakeLookup {
-    rel: Arc<crate::schema::RelDescriptor>,
-    route: Arc<crate::emit::route::RouteSnapshot>,
-    schema: TableSchema,
-    lineage: (u64, u64),
-}
-
-struct SnowflakeBatch {
-    snapshot: Option<String>,
-    schema: TableSchema,
-    rows: Vec<SnowflakeRow>,
-    per_seq: HashMap<u64, u64>,
-    permits: Vec<Arc<crate::budget::MemoryPermit>>,
-    bytes: usize,
-    deadline: Instant,
-}
-
-/// A placed row with the table its chunk resolved it to
-struct SnowflakeRouted {
-    rel: Arc<crate::schema::RelDescriptor>,
-    route: Arc<crate::emit::route::RouteSnapshot>,
-    row: RoutedRow,
-}
-
-enum SnowflakeTableMsg {
-    /// One relation's rows of one placement chunk, in placement order,
-    /// sharing that chunk's memory permit
-    Rows(
-        Vec<SnowflakeRouted>,
-        Option<Arc<crate::budget::MemoryPermit>>,
-    ),
-    Flush(oneshot::Sender<()>),
-}
-
-fn spawn_snowflake_tail(
-    emitter: &EmitterConfig,
-    runtime: Arc<SnowflakeRuntime>,
-    stats: Arc<EmitterStats>,
-    emitter_ack: Arc<Monotone<EmitterAck>>,
-    fatal: Fatal,
-    oracle: Option<Arc<Oracle>>,
-) -> (mpsc::Sender<BatcherMsg>, AckHandle, TailParts) {
-    let (ack, collector) = ack::spawn(emitter_ack, fatal.clone());
-    let (msg_tx, mut rx) = mpsc::channel::<BatcherMsg>(256);
-    let worker_ack = ack.clone();
-    let snapshot_operations = emitter.snowflake_snapshots.clone();
-    let row_budget = runtime.config.batch_rows;
-    let byte_budget = runtime.config.batch_bytes;
-    let timeout = Duration::from_millis(runtime.config.flush_interval_ms);
-    let worker = tokio::spawn(async move {
-        let mut senders: HashMap<RelName, mpsc::Sender<SnowflakeTableMsg>> = HashMap::new();
-        let mut workers = tokio::task::JoinSet::new();
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                BatcherMsg::Rows(chunk) => {
-                    if let Err(e) = route_chunks(
-                        &mut senders,
-                        &mut workers,
-                        &runtime,
-                        &snapshot_operations,
-                        &stats,
-                        oracle.as_ref(),
-                        &worker_ack,
-                        &fatal,
-                        vec![chunk],
-                        (row_budget, byte_budget, timeout),
-                    )
-                    .await
-                    {
-                        fatal.set(format!("snowflake tail route: {e}"));
-                        break;
-                    }
-                }
-                BatcherMsg::Chunks(chunks) => {
-                    if let Err(e) = route_chunks(
-                        &mut senders,
-                        &mut workers,
-                        &runtime,
-                        &snapshot_operations,
-                        &stats,
-                        oracle.as_ref(),
-                        &worker_ack,
-                        &fatal,
-                        chunks,
-                        (row_budget, byte_budget, timeout),
-                    )
-                    .await
-                    {
-                        fatal.set(format!("snowflake tail route: {e}"));
-                        break;
-                    }
-                }
-                BatcherMsg::FlushAll(reply) => {
-                    let mut replies = Vec::with_capacity(senders.len());
-                    let mut error = None;
-                    for tx in senders.values() {
-                        let (done_tx, done_rx) = oneshot::channel();
-                        if tx.send(SnowflakeTableMsg::Flush(done_tx)).await.is_err() {
-                            error = Some("table worker closed before flush".to_string());
-                            break;
-                        }
-                        replies.push(done_rx);
-                    }
-                    if error.is_none() {
-                        for result in futures::future::join_all(replies).await {
-                            if result.is_err() {
-                                error = Some("table worker failed during flush".into());
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(e) = error {
-                        fatal.set(format!("snowflake tail flush: {e}"));
-                        break;
-                    }
-                    let _ = reply.send(());
-                }
-            }
-        }
-        drop(senders);
-        while let Some(result) = workers.join_next().await {
-            if let Err(e) = result {
-                fatal.set(format!("snowflake table worker panicked: {e}"));
-            }
-        }
-    });
-    (
-        msg_tx,
-        ack,
-        TailParts {
-            collector: AbortOnDropHandle::new(collector),
-            batcher: AbortOnDropHandle::new(worker),
-            resolvers: Vec::new(),
-            inserters: Vec::new(),
-        },
-    )
-}
-
-/// Route every row of `chunks`, each sharing its chunk's memory permit
-#[allow(clippy::too_many_arguments)]
-async fn route_chunks(
-    senders: &mut HashMap<RelName, mpsc::Sender<SnowflakeTableMsg>>,
-    workers: &mut tokio::task::JoinSet<()>,
-    runtime: &Arc<SnowflakeRuntime>,
-    snapshot_operations: &HashMap<RelName, String>,
-    stats: &Arc<EmitterStats>,
-    oracle: Option<&Arc<Oracle>>,
-    ack: &AckHandle,
-    fatal: &Fatal,
-    chunks: Vec<RowChunk>,
-    (row_budget, byte_budget, timeout): (usize, usize, Duration),
-) -> Result<(), String> {
-    for RowChunk {
-        tables,
-        rows,
-        permit,
-    } in chunks
-    {
-        // One send per relation per chunk, not per row. Grouping by source
-        // name keeps each relation's rows in placement order even when the
-        // chunk lists it under more than one table entry
-        let mut groups: Vec<(RelName, Vec<SnowflakeRouted>)> = Vec::new();
-        let mut slot_of: HashMap<RelName, usize> = HashMap::new();
-        for row in rows {
-            let t = &tables[row.table as usize];
-            let slot = *slot_of.entry(t.rel.rel_name.clone()).or_insert_with(|| {
-                groups.push((t.rel.rel_name.clone(), Vec::new()));
-                groups.len() - 1
-            });
-            groups[slot].1.push(SnowflakeRouted {
-                rel: t.rel.clone(),
-                route: t.route.clone(),
-                row,
-            });
-        }
-        for (rel, group) in groups {
-            snowflake_route(
-                senders,
-                workers,
-                runtime,
-                snapshot_operations,
-                stats,
-                oracle,
-                ack,
-                fatal,
-                rel,
-                group,
-                permit.clone(),
-                row_budget,
-                byte_budget,
-                timeout,
-            )
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn snowflake_route(
-    senders: &mut HashMap<RelName, mpsc::Sender<SnowflakeTableMsg>>,
-    workers: &mut tokio::task::JoinSet<()>,
-    runtime: &Arc<SnowflakeRuntime>,
-    snapshot_operations: &HashMap<RelName, String>,
-    stats: &Arc<EmitterStats>,
-    oracle: Option<&Arc<Oracle>>,
-    ack: &AckHandle,
-    fatal: &Fatal,
-    key: RelName,
-    rows: Vec<SnowflakeRouted>,
-    chunk_permit: Option<Arc<crate::budget::MemoryPermit>>,
-    row_budget: usize,
-    byte_budget: usize,
-    timeout: Duration,
-) -> Result<(), String> {
-    let tx = if let Some(tx) = senders.get(&key) {
-        tx.clone()
-    } else {
-        let (tx, rx) = mpsc::channel(32);
-        workers.spawn(snowflake_table_worker(
-            runtime.clone(),
-            snapshot_operations.get(&key).cloned(),
-            stats.clone(),
-            oracle.cloned(),
-            ack.clone(),
-            fatal.clone(),
-            rx,
-            row_budget,
-            byte_budget,
-            timeout,
-        ));
-        senders.insert(key, tx.clone());
-        tx
-    };
-    tx.send(SnowflakeTableMsg::Rows(rows, chunk_permit))
-        .await
-        .map_err(|_| "Snowflake table worker closed".to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn snowflake_table_worker(
-    runtime: Arc<SnowflakeRuntime>,
-    snapshot: Option<String>,
-    stats: Arc<EmitterStats>,
-    oracle: Option<Arc<Oracle>>,
-    ack: AckHandle,
-    fatal: Fatal,
-    mut rx: mpsc::Receiver<SnowflakeTableMsg>,
-    row_budget: usize,
-    byte_budget: usize,
-    timeout: Duration,
-) {
-    let mut batch: Option<SnowflakeBatch> = None;
-    let mut lookup: Option<SnowflakeLookup> = None;
-    let mut deliveries = tokio::task::JoinSet::new();
-    let max_parallel = runtime.config.channels_per_table;
-    loop {
-        let next = batch.as_ref().map(|b| b.deadline);
-        tokio::select! {
-            msg=rx.recv()=>match msg {
-                Some(SnowflakeTableMsg::Rows(rows,permit))=>{
-                    let mut failed=false;
-                    for row in rows {
-                        if let Err(e)=snowflake_add(&runtime,snapshot.as_deref(),oracle.as_ref(),&mut batch,&mut lookup,row,permit.as_ref(),timeout).await {
-                            fatal.set(format!("snowflake table: {e}"));failed=true;break;
-                        }
-                        if batch.as_ref().is_some_and(|b| b.rows.len() >= row_budget || b.bytes >= byte_budget)
-                            && let Err(e)=snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await {
-                                fatal.set(format!("snowflake table delivery: {e}"));failed=true;break;
-                            }
-                    }
-                    if failed {break;}
-                }
-                Some(SnowflakeTableMsg::Flush(reply))=>{
-                    let result=async {
-                        snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await?;
-                        snowflake_drain_deliveries(&mut deliveries).await
-                    }.await;
-                    if let Err(e)=result {fatal.set(format!("snowflake table flush: {e}"));break;}
-                    let _=reply.send(());
-                }
-                None=>{
-                    let result=async {
-                        snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await?;
-                        snowflake_drain_deliveries(&mut deliveries).await
-                    }.await;
-                    if let Err(e)=result {fatal.set(format!("snowflake table final flush: {e}"));}
-                    break;
-                }
-            },
-            _=async {if let Some(at)=next {tokio::time::sleep_until(at).await}},if next.is_some()=>{
-                if let Err(e)=snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await {fatal.set(format!("snowflake table deadline: {e}"));break;}
-            },
-            result=deliveries.join_next(),if !deliveries.is_empty()=>{
-                if let Err(e)=snowflake_delivery_result(result) {fatal.set(format!("snowflake table delivery: {e}"));break;}
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn snowflake_add(
-    runtime: &SnowflakeRuntime,
-    snapshot: Option<&str>,
-    oracle: Option<&Arc<Oracle>>,
-    batch: &mut Option<SnowflakeBatch>,
-    lookup: &mut Option<SnowflakeLookup>,
-    routed: SnowflakeRouted,
-    chunk_permit: Option<&Arc<crate::budget::MemoryPermit>>,
-    timeout: Duration,
-) -> Result<(), String> {
-    let SnowflakeRouted {
-        rel,
-        route,
-        mut row,
-    } = routed;
-    if !lookup
-        .as_ref()
-        .is_some_and(|cached| Arc::ptr_eq(&cached.rel, &rel) && Arc::ptr_eq(&cached.route, &route))
-    {
-        let schema = runtime
-            .schema_for(&rel, &route)
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut lineage = runtime.lineage(&rel).map_err(|e| e.to_string())?;
-        if let Some(operation) = snapshot {
-            lineage.1 = runtime
-                .state
-                .generation(operation)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "missing snapshot generation".to_owned())?
-                .generation_id;
-        }
-        *lookup = Some(SnowflakeLookup {
-            rel: rel.clone(),
-            route: route.clone(),
-            schema,
-            lineage,
-        });
-    }
-    let cached = lookup.as_ref().expect("lookup populated");
-    let schema = cached.schema.clone();
-    let (incarnation, generation) = cached.lineage;
-    if let Some(oracle) = oracle {
-        crate::destination::snowflake::types::render_source_text(oracle, &mut row.committed, &rel)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    let encoded = match row.committed.decoded.op {
-        HeapOp::Insert => vec![SnowflakeRow::from_committed_with_lineage(
-            &schema,
-            &row.committed,
-            0,
-            false,
-            &runtime.source_identity,
-            incarnation,
-            generation,
-        )?],
-        HeapOp::Update | HeapOp::HotUpdate => SnowflakeRow::update_rows_with_lineage(
-            &schema,
-            &row.committed,
-            0,
-            &runtime.source_identity,
-            incarnation,
-            generation,
-        )?,
-        HeapOp::Delete => vec![SnowflakeRow::from_committed_with_lineage(
-            &schema,
-            &row.committed,
-            0,
-            true,
-            &runtime.source_identity,
-            incarnation,
-            generation,
-        )?],
-        HeapOp::Truncate => return Err("TRUNCATE requires a Snowflake generation barrier".into()),
-    };
-    let bytes = row.committed.decoded.approx_bytes();
-    let held = batch.get_or_insert_with(|| SnowflakeBatch {
-        snapshot: snapshot.map(str::to_owned),
-        schema: schema.clone(),
-        rows: Vec::new(),
-        per_seq: HashMap::new(),
-        permits: Vec::new(),
-        bytes: 0,
-        deadline: Instant::now() + timeout,
-    });
-    if held.schema != schema {
-        return Err("Snowflake schema changed inside open batch".into());
-    }
-    held.rows.extend(encoded);
-    *held.per_seq.entry(row.seq).or_insert(0) += 1;
-    held.bytes = held.bytes.saturating_add(bytes);
-    if let Some(p) = row.value_permit {
-        held.permits.push(p);
-    }
-    // A chunk's rows arrive together: hold its permit once per batch
-    if let Some(p) = chunk_permit
-        && !held.permits.last().is_some_and(|last| Arc::ptr_eq(last, p))
-    {
-        held.permits.push(p.clone());
-    }
-    Ok(())
-}
-async fn snowflake_start_delivery(
-    runtime: &Arc<SnowflakeRuntime>,
-    stats: &Arc<EmitterStats>,
-    ack: &AckHandle,
-    batch: &mut Option<SnowflakeBatch>,
-    deliveries: &mut tokio::task::JoinSet<Result<(), String>>,
-    max_parallel: usize,
-) -> Result<(), String> {
-    if batch.is_none() {
-        return Ok(());
-    }
-    while deliveries.len() >= max_parallel {
-        snowflake_delivery_result(deliveries.join_next().await)?;
-    }
-    let Some(held) = batch.take() else {
-        return Ok(());
-    };
-    let runtime = runtime.clone();
-    let ack = ack.clone();
-    let stats = stats.clone();
-    deliveries.spawn(async move {
-        complete_after_delivery(
-            async {
-                let n_rows = held.rows.len() as u64;
-                let started = std::time::Instant::now();
-                match &held.snapshot {
-                    Some(operation) => runtime
-                        .deliver_snapshot(held.schema, held.rows, operation)
-                        .await
-                        .map(|_| ()),
-                    None => runtime.deliver(held.schema, held.rows).await,
-                }?;
-                stats
-                    .rows_emitted
-                    .fetch_add(n_rows, std::sync::atomic::Ordering::Relaxed);
-                stats
-                    .blocks_sent
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                stats.inserter_ch_nanos.fetch_add(
-                    started.elapsed().as_nanos() as u64,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                Ok(())
-            },
-            &ack,
-            held.per_seq.into_iter().collect(),
-            held.permits,
-        )
-        .await
-    });
-    Ok(())
-}
-fn snowflake_delivery_result(
-    result: Option<Result<Result<(), String>, tokio::task::JoinError>>,
-) -> Result<(), String> {
-    match result {
-        Some(Ok(result)) => result,
-        Some(Err(e)) => Err(format!("delivery task failed: {e}")),
-        None => Err("delivery task disappeared".into()),
-    }
-}
-async fn snowflake_drain_deliveries(
-    deliveries: &mut tokio::task::JoinSet<Result<(), String>>,
-) -> Result<(), String> {
-    while !deliveries.is_empty() {
-        snowflake_delivery_result(deliveries.join_next().await)?;
-    }
-    Ok(())
-}
-
-async fn complete_after_delivery<F>(
-    delivery: F,
-    ack: &AckHandle,
-    per_seq: Vec<(u64, u64)>,
-    permits: Vec<Arc<crate::budget::MemoryPermit>>,
-) -> Result<(), String>
-where
-    F: std::future::Future<Output = anyhow::Result<()>>,
-{
-    delivery.await.map_err(|e| e.to_string())?;
-    ack.delivered(per_seq);
-    drop(permits);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emit::pipeline::batcher::Slab;
+
+    /// One routed row under `seq`, opened and placed on `ack`
+    fn placed_row(ack: &AckHandle, seq: u64) -> batcher::PlacedSegment {
+        let batcher::RowTable { rel, route } = resolver::tests::wkt_table();
+        let (_, row) = resolver::tests::wkt_row(seq, Some((1.0, 2.0)));
+        let mut seqs = ack.seqs(seq);
+        let open = seqs.open(row.commit_lsn, Some(row.commit_ts), ack::Publish::Commit);
+        seqs.place(open, 1);
+        batcher::PlacedSegment::of_rows(seq, &rel, &route, &[row]).unwrap()
+    }
 
     #[tokio::test]
     async fn dropped_tail_closes_workers_with_live_producers() {
@@ -863,82 +420,114 @@ mod tests {
             .unwrap();
         drop(ack);
     }
+
     #[tokio::test]
-    async fn snowflake_delivery_failure_does_not_advance_ack() {
-        let watermark = Arc::new(Monotone::<EmitterAck>::new(crate::pos::Pos::ZERO));
-        let (ack, collector) = ack::spawn(watermark.clone(), Fatal::new());
-        let mut seqs = ack.seqs(0);
-        let (first, second) = (
-            seqs.open(100, ack::Publish::Commit),
-            seqs.open(200, ack::Publish::Commit),
-        );
-        seqs.place(first, 1);
-        seqs.place(second, 1);
-        let failed = complete_after_delivery(
-            async { anyhow::bail!("warehouse rejected batch") },
-            &ack,
-            vec![(0, 1)],
-            vec![],
-        )
-        .await;
-        assert!(failed.is_err());
-        complete_after_delivery(async { Ok(()) }, &ack, vec![(1, 1)], vec![])
-            .await
-            .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), ack.wait_through(2))
-                .await
-                .is_err()
-        );
-        complete_after_delivery(async { Ok(()) }, &ack, vec![(0, 1)], vec![])
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), ack.wait_through(2))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(watermark.get(), 200);
-        drop((ack, seqs));
-        collector.await.unwrap();
+    async fn closed_batcher_fails_flush_with_fallback_reason() {
+        let tail = OwnedTail::null();
+        let (msg_tx, msg_rx) = mpsc::channel(1);
+        drop(msg_rx);
+        let e = flush_and_prove(&msg_tx, &tail.ack, 0, &tail.fatal).await;
+        assert_eq!(e, Err("tail closed before flush".into()));
+        tail.quiesce().await;
     }
 
     #[tokio::test]
-    async fn concurrent_snowflake_batches_ack_contiguously() {
-        let watermark = Arc::new(Monotone::<EmitterAck>::new(crate::pos::Pos::ZERO));
-        let (ack, collector) = ack::spawn(watermark.clone(), Fatal::new());
-        let mut seqs = ack.seqs(0);
-        let (first, second) = (
-            seqs.open(100, ack::Publish::Commit),
-            seqs.open(200, ack::Publish::Commit),
-        );
-        seqs.place(first, 1);
-        seqs.place(second, 1);
-        let (first_tx, first_rx) = oneshot::channel::<()>();
-        let (second_tx, second_rx) = oneshot::channel::<()>();
-        let mut deliveries = tokio::task::JoinSet::new();
-        for (seq, ready) in [(0, first_rx), (1, second_rx)] {
-            let ack = ack.clone();
-            deliveries.spawn(async move {
-                complete_after_delivery(
-                    async move { ready.await.map_err(anyhow::Error::from) },
-                    &ack,
-                    vec![(seq, 1)],
-                    vec![],
-                )
-                .await
-            });
-        }
-        second_tx.send(()).unwrap();
-        snowflake_delivery_result(deliveries.join_next().await).unwrap();
-        assert_eq!(watermark.get(), 0, "later batch cannot cross the gap");
-        first_tx.send(()).unwrap();
-        snowflake_drain_deliveries(&mut deliveries).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(1), ack.wait_through(2))
+    async fn fatal_fails_checkpoint_and_finish_under_leg_context() {
+        let tail = OwnedTail::null();
+        tail.fatal.set("ch down".into());
+        assert_eq!(tail.checkpoint(0).await, Err("test: ch down".into()));
+        assert_eq!(tail.finish(0).await, Err("test: ch down".into()));
+    }
+
+    #[tokio::test]
+    async fn unreachable_destination_fails_spawn_under_leg_context() {
+        let cfg = crate::emitter_config::EmitterConfig {
+            conn: crate::emitter_config::InstanceConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            },
+            retry: crate::emitter_config::RetryConfig {
+                max_attempts: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let dest = DestEmitter::new(Arc::new(cfg), None);
+        let spawned =
+            OwnedTail::spawn(dest, 1, Arc::default(), Fatal::new(), None, None, "leg").await;
+        let e = spawned.err().expect("dead port fails spawn");
+        assert!(e.starts_with("leg: spawn insert tail: "), "{e}");
+    }
+
+    #[tokio::test]
+    async fn null_tail_swallows_encoded_runs() {
+        let fatal = Fatal::new();
+        let (tx, ack, parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());
+        let chunks = placed_row(&ack, 0).chunks.into_iter();
+        let run = EncodedRun {
+            chunks: chunks.map(|c| (c, vec![(0, 1)])).collect(),
+            permit: None,
+        };
+        tx.send(BatcherMsg::Encoded(tokio::spawn(async { Ok(run) })))
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(watermark.get(), 200);
-        drop((ack, seqs));
-        collector.await.unwrap();
+        parts.finish(tx, ack, 1, &fatal).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn null_tail_swallows_segments() {
+        let fatal = Fatal::new();
+        let (tx, ack, parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());
+        let segment = placed_row(&ack, 0);
+        tx.send(BatcherMsg::Segments(vec![segment])).await.unwrap();
+        parts.finish(tx, ack, 1, &fatal).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn null_tail_swallows_load_rows() {
+        let fatal = Fatal::new();
+        let (tx, ack, parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());
+        let open = ack.seqs(0).open(1, None, ack::Publish::Commit);
+        ack.place(open, 2);
+        let slab = Slab::of_cells(0, &resolver::tests::wkt_table(), &[vec![None], vec![None]]);
+        tx.send(BatcherMsg::Load(slab)).await.unwrap();
+        parts.finish(tx, ack, 1, &fatal).await.unwrap();
+    }
+
+    /// A failed encode job stops the null tail, so a later flush reports the
+    /// job's error rather than a closed channel
+    #[tokio::test]
+    async fn null_tail_fails_on_encode_errors() {
+        let failed = || tokio::spawn(async { Err("boom".to_string()) });
+        let panicked = || tokio::spawn(async { panic!("encoder panicked") });
+        for (job, want) in [(failed(), "encode: boom"), (panicked(), "encode job: ")] {
+            let fatal = Fatal::new();
+            let (tx, ack, parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());
+            tx.send(BatcherMsg::Encoded(job)).await.unwrap();
+            tx.closed().await;
+            let err = parts.finish(tx, ack, 0, &fatal).await.unwrap_err();
+            assert!(err.starts_with(want), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_tail_finishes_without_clickhouse() {
+        let fatal = Fatal::new();
+        let cfg = BatcherConfig {
+            row_budget: 1024,
+            byte_budget: 1 << 20,
+            inserters: 1,
+            flush_timeout: std::time::Duration::from_secs(1),
+        };
+        let (tx, ack, parts) = spawn_discard(cfg, Arc::default(), fatal.clone());
+        let segment = placed_row(&ack, 0);
+        tx.send(BatcherMsg::Segments(vec![segment])).await.unwrap();
+        parts.finish(tx, ack, 1, &fatal).await.unwrap();
+        assert!(!fatal.is_set());
     }
 }
+
+// k16 fork: Snowflake tail (see FORK.md)
+#[path = "../../snowflake/ext/emit/pipeline/tail.rs"]
+mod snowflake;

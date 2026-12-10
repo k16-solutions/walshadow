@@ -3,8 +3,8 @@
 //!
 //! Rewrite a backup tar entry to reproduce mismatched page copies. Recover
 //! missing chunks from window WAL. Keep backup start as walked row version so
-//! replayed replacements win. Drop unreadable rows only with replayed slot
-//! replacements; abort loading if an untouched row's value is missing
+//! replayed replacements win. Abort loading if an untouched row's value is
+//! missing
 
 #![cfg(target_os = "linux")]
 
@@ -18,12 +18,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
-use futures::StreamExt;
-use tokio_tar::{Archive, Builder};
+use anyhow::{Context, Result, ensure};
 use walrus::compression;
 use walrus::config::{Settings, StorageSettings, Vars};
 use walrus::pg::backup::push::{self, PushArgs};
+use walrus::pg::backup::tarball::{Reader, Writer};
 use walrus::pg::backup::{list, parse_pg_lsn, sentinel_key, tar_partitions_prefix};
 use walrus::pg::replication::conn::PgConfig;
 use walrus::pg::wal;
@@ -40,6 +39,8 @@ const UPDATED_ID: i32 = 1;
 const DELETED_ID: i32 = 2;
 const SCHEMA: &str = "s21";
 
+/// Hint all base rows but last: hinted ones hand back from drain, last one
+/// spools behind visibility gate
 fn load_base_workload(source: &Shadow) -> Result<()> {
     let sql = format!(
         "CREATE SCHEMA {SCHEMA};\n\
@@ -49,7 +50,10 @@ fn load_base_workload(source: &Shadow) -> Result<()> {
          ALTER TABLE {SCHEMA}.t REPLICA IDENTITY FULL;\n\
          INSERT INTO {SCHEMA}.t \
            SELECT g, repeat('base-'||g::text||'---', {BODY_REPEAT}) \
-           FROM generate_series(1, {N_BASE}) g;\n\
+           FROM generate_series(1, {N_BASE} - 1) g;\n\
+         SELECT count(*) FROM {SCHEMA}.t;\n\
+         INSERT INTO {SCHEMA}.t \
+           VALUES ({N_BASE}, repeat('base-{N_BASE}---', {BODY_REPEAT}));\n\
          CHECKPOINT;\n\
          SELECT pg_switch_wal();\n",
     );
@@ -207,24 +211,20 @@ async fn rewrite_tar_entry(tar_path: &Path, rel: &str, body: &[u8]) -> Result<bo
     let file = tokio::fs::File::open(tar_path)
         .await
         .with_context(|| format!("open {}", tar_path.display()))?;
-    let mut archive = Archive::new(file);
-    let mut entries = archive.entries()?;
-    let mut out = Builder::new(Vec::new());
+    let mut archive = Reader::new(file);
+    let mut out = Writer::new(Vec::new());
     let mut replaced = false;
-    while let Some(entry) = entries.next().await {
-        let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        let mut header = entry.header().clone();
-        let bare = path.strip_prefix(".").unwrap_or(&path);
-        if bare == Path::new(rel) {
-            header.set_size(body.len() as u64);
-            out.append_data(&mut header, &path, body).await?;
+    while let Some((mut entry, entry_body)) = archive.next().await? {
+        let path = Path::new(&entry.path);
+        if path.strip_prefix(".").unwrap_or(path) == Path::new(rel) {
+            entry.size = body.len() as u64;
+            out.append(&entry, body).await?;
             replaced = true;
         } else {
-            out.append_data(&mut header, &path, &mut entry).await?;
+            out.append(&entry, entry_body).await?;
         }
     }
-    let bytes = out.into_inner().await?;
+    let bytes = out.finish().await?;
     tokio::fs::write(tar_path, bytes)
         .await
         .with_context(|| format!("rewrite {}", tar_path.display()))?;
@@ -272,26 +272,6 @@ fn source_md5(source: &Shadow, id: i32) -> Result<String> {
         .with_context(|| format!("source body digest id={id}"))?
         .trim()
         .into())
-}
-
-fn metric_at_least(
-    daemon: &fx::DaemonRun,
-    name: &str,
-    want: u64,
-    timeout: Duration,
-) -> Result<u64> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let body = fx::http_get(daemon.metrics_addr, "/metrics").context("scrape /metrics")?;
-        let got = fx::parse_metric(&body, name).unwrap_or(0);
-        if got >= want {
-            return Ok(got);
-        }
-        if Instant::now() >= deadline {
-            bail!("{name} stayed at {got}, want at least {want}");
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -441,12 +421,14 @@ async fn torn_backup_drops_window_rows_and_stays_fatal_for_older_ones() {
             !status.success(),
             "daemon exited cleanly after a fatal miss"
         );
-        // Missing values and absent mirrors report different errors
         let stderr = fatal_daemon.stderr();
         ensure!(
-            stderr.contains("remedy: fresher backup") || stderr.contains("no mirror for db"),
-            "load aborted on something other than an unreadable value"
+            stderr.contains("bootstrap deferred resolve: bootstrap: relation")
+                && stderr.contains("remedy: fresher backup"),
+            "load aborted on something other than an unreadable handed-back value"
         );
+        let landed = ch.query("SELECT count() FROM default.t_fatal")?;
+        ensure!(landed == "0", "{landed} rows landed from an aborted load");
         Ok(())
     })();
     fatal_daemon.stop_shadow();
@@ -461,6 +443,17 @@ async fn torn_backup_drops_window_rows_and_stays_fatal_for_older_ones() {
     // Keep walked copies beside their replacements
     ch.query("SYSTEM STOP MERGES default.t_torn")
         .expect("stop merges on torn table");
+    // Merges discard chunk versions that reads below window deletes still
+    // need. Fatal run created the mirror
+    let oid = |sql: &str| -> u32 { source.psql_one(sql).expect(sql).trim().parse().expect(sql) };
+    let mirror = walshadow::toast::mirror_table_name(
+        oid("SELECT oid FROM pg_database WHERE datname = current_database()"),
+        oid(&format!(
+            "SELECT reltoastrelid FROM pg_class WHERE oid = '{SCHEMA}.t'::regclass"
+        )),
+    );
+    ch.query(&format!("SYSTEM STOP MERGES default.{mirror}"))
+        .expect("stop merges on TOAST mirror");
     let torn_cfg = tmp.path().join("ch-config-torn.toml");
     write_ch_config(
         &torn_cfg,
@@ -534,38 +527,25 @@ async fn torn_backup_drops_window_rows_and_stays_fatal_for_older_ones() {
             outranked == "3",
             "{outranked} of 3 window rows outrank their walked copy"
         );
-        let deleted = ch
-            .query(&format!(
-                "SELECT (countIf(_lsn = {walk_lsn}), countIf(_is_deleted)) \
+        // Window page image keeps deleted value readable below its tombstone
+        // Live WAL can replay the same delete from the segment boundary
+        fx::wait_for_ch_value(
+            &ch,
+            &format!(
+                "SELECT (countIf(_lsn = {walk_lsn}), uniqExactIf(_lsn, _is_deleted)) \
                  FROM default.t_torn WHERE id = {DELETED_ID}"
-            ))
-            .context("deleted row probe")?;
-        ensure!(
-            deleted == "(0,1)",
-            "deleted row: (walked copies, tombstones) = {deleted}"
-        );
-
-        let covered = metric_at_least(
-            &daemon,
-            "walshadow_bootstrap_replay_covered_rows_total",
-            1,
+            ),
+            "(1,1)",
             Duration::from_secs(30),
-        )?;
-        ensure!(
-            covered == 1,
-            "expected only the deleted referrer dropped, got {covered}"
-        );
+        )
+        .context("deleted row: (walked copies, tombstone versions)")?;
+
         let body = fx::http_get(daemon.metrics_addr, "/metrics")?;
+        let covered =
+            fx::parse_metric(&body, "walshadow_bootstrap_replay_covered_rows_total").unwrap_or(0);
+        ensure!(covered == 0, "{covered} readable referrers dropped");
         let misses = fx::parse_metric(&body, "walshadow_toast_fetch_miss_total").unwrap_or(0);
-        ensure!(
-            misses == 0,
-            "a covered miss was still counted as a fetch miss: {misses}"
-        );
-        let stderr = daemon.stderr();
-        ensure!(
-            stderr.contains("deferred referrers dropped"),
-            "no drop was logged"
-        );
+        ensure!(misses == 0, "{misses} values missed");
         Ok(())
     })();
     drop(guard);

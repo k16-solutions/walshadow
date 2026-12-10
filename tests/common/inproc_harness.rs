@@ -26,7 +26,7 @@ mod ports;
 pub use ports::{PG_SHADOW_PORT, PG_SOURCE_PORT, Ports, pg_cfg, reserve_port, reserve_span};
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -37,9 +37,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use tokio::sync::Mutex;
 
+use walshadow::bridge::Bridge;
 use walshadow::ch::CompressionChoice;
 use walshadow::ch_ddl::{DdlApplicator, DdlConfig};
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats, InstanceConfig};
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, InstanceConfig};
 use walshadow::mapping::{
     ColumnMapping, DropTableStrategy, NamespaceMapping, TableMapping, TableTarget,
 };
@@ -53,7 +55,7 @@ use walshadow::record::{
 use walshadow::schema::RelName;
 use walshadow::segment_sink::DirSegmentSink;
 use walshadow::shadow::{Shadow, ShadowConfig};
-use walshadow::shadow_catalog::{ParkedAt, ShadowCatalog, ShadowCatalogConfig};
+use walshadow::shadow_catalog::{ParkedAt, ShadowCatalog};
 use walshadow::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
 use walshadow::wal_stream::WalStream;
 use walshadow::xact_buffer::{BufferingDecoderSink, SubxactTracker, XactBuffer, XactBufferConfig};
@@ -164,6 +166,7 @@ pub fn enable_recovery(data_dir: &Path, restore_from: &Path, walsender_port: u16
 pub struct ChServer {
     child: Child,
     pub port: u16,
+    http_port: u16,
     #[allow(dead_code)]
     tmp: tempfile::TempDir,
 }
@@ -174,25 +177,32 @@ impl ChServer {
         fs::create_dir_all(&data_dir)?;
         let log_dir = tmp.path().join("ch-logs");
         fs::create_dir_all(&log_dir)?;
-        // Default-profile users config that also enables CH `Time64`
-        // (the bridge maps PG `time` to it; gated behind this
-        // experimental setting in CH 25.x — production must enable it
-        // server-side too). Replaces the built-in users config, so the
-        // passwordless default user is restated here.
+        // Default-profile users config that also enables CH `Time64` for
+        // tests creating tables through `ChServer::query`; walshadow sends it
+        // with its own DDL, which user `no_time64` checks.
+        // Replaces the built-in users config, so the passwordless default
+        // user is restated here.
         let users_xml = tmp.path().join("users.xml");
         fs::write(
             &users_xml,
             "<clickhouse>\
                 <profiles><default>\
                     <enable_time_time64_type>1</enable_time_time64_type>\
-                </default></profiles>\
+                </default><no_time64>\
+                    <enable_time_time64_type>0</enable_time_time64_type>\
+                </no_time64></profiles>\
                 <users><default>\
                     <password></password>\
                     <networks><ip>::/0</ip></networks>\
                     <profile>default</profile>\
                     <quota>default</quota>\
                     <access_management>1</access_management>\
-                </default></users>\
+                </default><no_time64>\
+                    <password></password>\
+                    <networks><ip>::/0</ip></networks>\
+                    <profile>no_time64</profile>\
+                    <quota>default</quota>\
+                </no_time64></users>\
                 <quotas><default/></quotas>\
             </clickhouse>",
         )?;
@@ -206,7 +216,6 @@ impl ChServer {
                 "--mysql_port=",
                 "--postgresql_port=",
                 "--grpc_port=",
-                "--prometheus.port=",
                 "--listen_host=127.0.0.1",
                 &format!("--path={}/", data_dir.display()),
                 &format!("--logger.log={}/server.log", log_dir.display()),
@@ -223,6 +232,7 @@ impl ChServer {
         let s = Self {
             child,
             port: tcp_port,
+            http_port,
             tmp,
         };
         s.wait_for_listen(Duration::from_secs(60))?;
@@ -244,45 +254,32 @@ impl ChServer {
         bail!("clickhouse server failed to accept queries within {deadline:?}");
     }
 
+    /// Over HTTP, since each `clickhouse client` spawn loads the binary's
+    /// symbol index, costing ~40 ms of CPU. HTTP/1.0 so the server closes
+    /// after an unchunked body. Default output format is TabSeparated, as with
+    /// `clickhouse client --query`
     pub fn query(&self, sql: &str) -> Result<String> {
-        let out = Command::new("clickhouse")
-            .args([
-                "client",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &self.port.to_string(),
-                "--query",
-                sql,
-            ])
-            .output()
-            .context("spawn clickhouse client")?;
-        if !out.status.success() {
-            bail!(
-                "clickhouse query failed: {} (stderr={})",
-                sql,
-                String::from_utf8_lossy(&out.stderr)
-            );
+        let mut s =
+            TcpStream::connect(("127.0.0.1", self.http_port)).context("connect clickhouse http")?;
+        write!(
+            s,
+            "POST / HTTP/1.0\r\nContent-Length: {}\r\n\r\n{sql}",
+            sql.len()
+        )?;
+        let mut resp = String::new();
+        s.read_to_string(&mut resp)
+            .context("read clickhouse http")?;
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        if !head.starts_with("HTTP/1.0 200") {
+            bail!("clickhouse query failed: {sql} ({})", body.trim());
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(body.trim().to_string())
     }
 }
 
 impl Drop for ChServer {
     fn drop(&mut self) {
-        let _ = Command::new("clickhouse")
-            .args([
-                "client",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &self.port.to_string(),
-                "--query",
-                "SYSTEM SHUTDOWN",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = self.query("SYSTEM SHUTDOWN");
         for _ in 0..50 {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -520,7 +517,7 @@ pub struct BuildPipelineArgs<'a> {
 
 #[derive(Default)]
 pub struct DdlPipelineArgs {
-    pub namespaces: ahash::HashMap<String, NamespaceMapping>,
+    pub namespaces: foldhash::HashMap<String, NamespaceMapping>,
     pub drop_table_strategy: Option<DropTableStrategy>,
     /// Source-PG schema holding the `config_*` runtime-config overlay tables
     /// (TOML `[runtime_config] schema`). `Some` diverts their heap writes into
@@ -529,6 +526,8 @@ pub struct DdlPipelineArgs {
     /// Install the tables on source via `sql/runtime_config_install.sql`
     /// inside the bootstrap `schema_sql`.
     pub config_schema: Option<String>,
+    /// Database a cluster backup does not cover, so backup loads refuse
+    pub non_primary: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +543,27 @@ pub struct DdlPipelineArgs {
 // epoch + baseline seeding. `ddl: None` leaves the DML-only path untouched.
 // ---------------------------------------------------------------------------
 
+/// Stands in for the COPY backfiller when no runtime config schema is set:
+/// opt-ins stream from their opt-in LSN only
+struct NoBackfill;
+
+#[async_trait::async_trait]
+impl walshadow::opt_in::Backfiller for NoBackfill {
+    async fn note_opt_in(
+        self: Arc<Self>,
+        _: Arc<walshadow::schema::RelDescriptor>,
+        _: walshadow::mapping::InitialLoadMode,
+        _: u64,
+    ) {
+    }
+
+    async fn note_opt_out(&self, _: &walshadow::schema::RelName) {}
+
+    fn refuses(&self, _: walshadow::mapping::InitialLoadMode) -> Option<&'static str> {
+        None
+    }
+}
+
 /// Record-sink chain feeding the parallel pipeline: `metrics → decoder
 /// (heaps → xact buffer) → reorder (commit → dispatch to decode pool)`.
 /// Clone of `bin/stream/sinks.rs`'s `DaemonSinks` with the reorder coordinator
@@ -554,10 +574,27 @@ pub struct PipelineSinks {
     pub reorder: ReorderSink,
     /// Descriptor capture at catalog boundaries. The daemon runs it inside
     /// the boundary hold; the synchronous harness has no gate, so
-    /// `wait_for_replay` stands in before capturing (nothing past the
+    /// [`wait_for_replay`] stands in before capturing (nothing past the
     /// commit has been pumped yet — serial record cadence)
     pub capture: walshadow::catalog_capture::CaptureSet,
-    pub catalog: Arc<Mutex<ShadowCatalog>>,
+    pub bridge: Arc<Bridge>,
+}
+
+/// Poll bridge worker until shadow replay reaches `target`. Worker reads
+/// replay position from shared memory, so polling never blocks behind a
+/// catalog AccessExclusiveLock replay holds
+async fn wait_for_replay(bridge: &Bridge, target: u64) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let lsn = bridge.replay_lsn().await?;
+        if lsn != 0 && lsn >= target {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for shadow replay ≥ {target:#X}, last {lsn:#X}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 impl RecordSink for PipelineSinks {
@@ -573,13 +610,10 @@ impl RecordSink for PipelineSinks {
             }
             if let Some(info) = &record.boundary_info {
                 if self.capture.admits(info, record.next_lsn) {
-                    self.catalog
-                        .lock()
-                        .await
-                        .wait_for_replay(record.next_lsn)
+                    wait_for_replay(&self.bridge, record.next_lsn)
                         .await
                         .map_err(|e| SinkError::Other(format!("harness boundary wait: {e}")))?;
-                    self.capture.charge_hold(info, std::time::Duration::ZERO);
+                    self.capture.count_hold(info, std::time::Duration::ZERO);
                     // Harness pump withholds successors while this runs
                     let parked = ParkedAt::assume_for_test(record.next_lsn);
                     self.capture
@@ -729,18 +763,13 @@ async fn build_pipeline_inner(
         "postgres",
         "postgres",
     );
-    let cat_cfg = ShadowCatalogConfig {
-        replay_timeout: Duration::from_secs(60),
-        replay_poll: Duration::from_millis(50),
-        ..Default::default()
-    };
     let bridge_path = shadow.bridge_socket().expect("bridge configured");
     let bridge = Arc::new(
         walshadow::bridge::connect_with_budget(bridge_path, 1, Duration::from_secs(60))
             .await
             .unwrap_or_else(|e| panic!("bridge connect on {}: {e}", bridge_path.display())),
     );
-    let catalog = ShadowCatalog::connect(&shadow_conninfo, cat_cfg, bridge.clone())
+    let catalog = ShadowCatalog::connect(&shadow_conninfo, bridge.clone())
         .await
         .expect("connect shadow catalog");
     let catalog = Arc::new(Mutex::new(catalog));
@@ -763,9 +792,9 @@ async fn build_pipeline_inner(
             host: "127.0.0.1".into(),
             port: ch_tcp_port,
             database: ch_database.into(),
-            compression: CompressionChoice::Lz4,
             ..Default::default()
         },
+        compression: CompressionChoice::Lz4,
         ..Default::default()
     };
     for spec in mappings {
@@ -866,7 +895,6 @@ async fn build_pipeline_inner(
             .await
             .expect("persist shadow replay eligibility");
     }
-    let pending_cfg = emitter_cfg.pending_capture;
     let pending_catalog = Arc::new(walshadow::pending::PendingCatalog::default());
 
     // SIGHUP-reloadable mapping shared by the DDL applicator + decode pool.
@@ -909,7 +937,7 @@ async fn build_pipeline_inner(
         WAL_SEG_SIZE,
     ))));
     let system_id = ident.system_id;
-    let retires = walshadow::toast_retire::RetireLedger::load(&spill_dir, system_id, None)
+    let retires = walshadow::toast_retire::RetireLedger::load(&spill_dir, system_id)
         .await
         .expect("load toast retire ledger");
     let pending_rows = walshadow::visibility_pending::PendingLedger::load(&spill_dir, system_id)
@@ -942,7 +970,8 @@ async fn build_pipeline_inner(
                     pending_rows.clone(),
                 )
                 .await
-                .expect("load backfill ledger"),
+                .expect("load backfill ledger")
+                .with_backup_loads(!ddl.as_ref().is_some_and(|d| d.non_primary)),
             ))
         } else {
             None
@@ -965,14 +994,22 @@ async fn build_pipeline_inner(
         inserter_pool_size: 2,
         dbs: Arc::new(walshadow::source_db::SourceDbs::single(source_db)),
         oracle,
-        applicators: [(shadow_db_oid, applicator)].into_iter().collect(),
+        ddl: [(
+            shadow_db_oid,
+            walshadow::pipeline::reorder::DbDdl {
+                applicator,
+                backfiller: backfiller.unwrap_or_else(|| Arc::new(NoBackfill)),
+                resolver: config_resolver.clone(),
+            },
+        )]
+        .into_iter()
+        .collect(),
         tail: TailKind::ClickHouse,
         buffer: xact_buffer.clone(),
         subxact_tracker: Arc::new(Mutex::new(SubxactTracker::new())),
         pending: pending_catalog.clone(),
         stats: stats.clone(),
         span_registry: None,
-        backfillers: backfiller.map(|b| (shadow_db_oid, b)).into_iter().collect(),
         retires,
         pending_rows,
         resume_floor: resume_floor.clone(),
@@ -984,7 +1021,7 @@ async fn build_pipeline_inner(
         .expect("spawn decode+insert pipeline");
     let reorder = booting
         .boot(
-            None,
+            &shadow.config().data_dir,
             desc_log.active_present_at(ident.xlogpos),
             ident.xlogpos,
         )
@@ -1007,7 +1044,6 @@ async fn build_pipeline_inner(
             xact_buffer.clone(),
             smgr_markers,
             pending_catalog.clone(),
-            pending_cfg,
         ),
     );
     let sinks = PipelineSinks {
@@ -1015,7 +1051,7 @@ async fn build_pipeline_inner(
         decoder,
         reorder,
         capture,
-        catalog,
+        bridge,
     };
     let segment_sink =
         DirSegmentSink::new(shadow_filter_dir.to_path_buf()).expect("open shadow filter dir");
@@ -1138,6 +1174,129 @@ pub async fn pump_segments_res(
         deadline,
     )
     .await
+}
+
+/// [`pump_segments`] that joins chunks arriving back to back into one push,
+/// so lookahead sees a finished workload's WAL at once
+pub async fn pump_coalesced(
+    pipeline: &mut Pipeline,
+    segments_needed: u64,
+    deadline: Duration,
+) -> u64 {
+    let end = Instant::now() + deadline;
+    let mut shipped = 0u64;
+    let mut prev = pipeline.stream.dispatched_lsn();
+    let mut held: Option<(u64, Vec<u8>)> = None;
+    while shipped < segments_needed && Instant::now() < end {
+        let apply_lsn = pipeline.stream.dispatched_lsn();
+        let quiet = if held.is_some() {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_secs(2)
+        };
+        let next = tokio::time::timeout(
+            quiet,
+            pipeline
+                .feed
+                .next_event(StandbyStatus::collapsed(apply_lsn), &mut pipeline.chunk_buf),
+        )
+        .await;
+        match next {
+            Ok(Ok(SourceEvent::Wal(c))) => match &mut held {
+                Some((start, buf)) if *start + buf.len() as u64 == c.start_lsn => {
+                    buf.extend_from_slice(c.data);
+                    continue;
+                }
+                Some(_) => panic!("source feed skipped bytes at {:#X}", c.start_lsn),
+                None => {
+                    held = Some((c.start_lsn, c.data.to_vec()));
+                    continue;
+                }
+            },
+            Ok(Ok(_)) => break,
+            Ok(Err(e)) => panic!("source feed: {e:#}"),
+            Err(_) => {}
+        }
+        if let Some((start, buf)) = held.take() {
+            pipeline
+                .stream
+                .push(start, &buf, &mut pipeline.sinks, &mut pipeline.segment_sink)
+                .await
+                .expect("push coalesced WAL");
+        }
+        let now = pipeline.stream.dispatched_lsn();
+        shipped += (now - prev) / WAL_SEG_SIZE;
+        prev = now;
+    }
+    shipped
+}
+
+/// psql session holding a transaction open across a pipeline restart;
+/// statements execute as lines arrive on stdin
+pub struct TxnSession {
+    child: std::process::Child,
+}
+
+impl TxnSession {
+    pub fn open(source: &Shadow) -> Self {
+        let child = Command::new("psql")
+            .args([
+                "-h",
+                source.config().socket_dir.to_str().unwrap(),
+                "-p",
+                &source.config().port.to_string(),
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-f",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn psql");
+        Self { child }
+    }
+
+    pub fn send(&mut self, sql: &str) {
+        self.child
+            .stdin
+            .as_mut()
+            .expect("stdin piped")
+            .write_all(sql.as_bytes())
+            .expect("write to held psql");
+    }
+
+    pub fn finish(mut self) {
+        drop(self.child.stdin.take());
+        let status = self.child.wait().expect("wait psql");
+        assert!(status.success(), "held psql session failed: {status}");
+    }
+}
+
+/// Poll until the held session ran its statement ending in `last` (session
+/// parked idle in transaction) so its WAL precedes the upcoming segment switch
+pub fn wait_idle_in_txn(source: &Shadow, last: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let probe = format!(
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE state = 'idle in transaction' AND query LIKE '%{last}'"
+    );
+    loop {
+        let n = source.psql_one(&probe).expect("poll pg_stat_activity");
+        if n.trim() == "1" {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "open txn never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Poll `sql` until it returns `want` or the deadline passes (commit drains

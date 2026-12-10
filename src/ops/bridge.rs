@@ -20,12 +20,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 
-use crate::toast::FetchedValue;
+use crate::atomic_stats::Histogram;
+use crate::toast::fetched::FetchedValue;
 
 /// Frame and op layouts. Must equal `WS_PROTO_VERSION` in `pgext/walshadow.h`
-pub const PROTO_VERSION: u32 = 7;
+pub const PROTO_VERSION: u32 = 9;
 /// Catalog column plans. Must equal `WS_PROJECTION_VERSION`
-pub const PROJECTION_VERSION: u32 = 2;
+pub const PROJECTION_VERSION: u32 = 3;
 
 /// Match `WS_MAX_REQUEST_BYTES`
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024 * 1024;
@@ -114,7 +115,8 @@ impl Catalog {
             Catalog::Class => 10,
             Catalog::Attribute => 12,
             Catalog::Index => 5,
-            Catalog::Namespace | Catalog::Type | Catalog::Inherits => 2,
+            Catalog::Namespace | Catalog::Inherits => 2,
+            Catalog::Type => 5,
         }
     }
 }
@@ -238,7 +240,27 @@ impl NativeResponse<'_> {
     }
 }
 
-/// One value's chunk run as shadow holds it now
+/// Stored bytes `[offset, offset + len)` of a value of `size` bytes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToastRange {
+    pub value_id: u32,
+    pub size: usize,
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl ToastRange {
+    pub fn whole(value_id: u32, size: usize) -> Self {
+        Self {
+            value_id,
+            size,
+            offset: 0,
+            len: size,
+        }
+    }
+}
+
+/// One value range as shadow holds it now
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FetchedChunks {
     pub value: FetchedValue,
@@ -260,6 +282,11 @@ pub struct ScanResult {
     pub rows: Vec<Vec<Option<String>>>,
 }
 
+/// Bridge request latency in nanoseconds: 25us doubling to 819.2ms, which
+/// spans a local socket round trip through a caller queued behind a stalled
+/// worker. Slower requests land in `+Inf`
+pub type RequestLatency = Histogram<25_000, 16>;
+
 crate::atomic_stats! {
     pub struct BridgeStats {
         /// 1 while the last transport attempt succeeded
@@ -278,6 +305,8 @@ crate::atomic_stats! {
         pub requests: [AtomicU64; OP_COUNT],
         pub errors: [AtomicU64; OP_COUNT],
         pub request_nanos: [AtomicU64; OP_COUNT],
+        /// Distribution behind `request_nanos`
+        pub request_latency: [RequestLatency; OP_COUNT],
         /// Queued behind another caller's request on the one socket. Against
         /// `service_nanos` this is what says whether the worker is the
         /// limiter or the funnel in front of it is
@@ -334,6 +363,7 @@ pub struct Bridge {
     /// closed
     info: Hello,
     bufs: BufPool,
+    restart_wait: Duration,
     pub stats: Arc<BridgeStats>,
 }
 
@@ -379,6 +409,7 @@ impl Bridge {
             slots,
             next: AtomicUsize::new(0),
             info,
+            restart_wait: WORKER_RESTART_WAIT,
             stats,
         };
         for slot in &bridge.slots[1..] {
@@ -390,6 +421,12 @@ impl Bridge {
             .pool_size
             .store(bridge.slots.len() as u64, Ordering::Relaxed);
         Ok(bridge)
+    }
+
+    /// How long a call redials a worker that stopped listening
+    pub fn with_restart_wait(mut self, wait: Duration) -> Self {
+        self.restart_wait = wait;
+        self
     }
 
     /// `walshadow.socket_path`, ie slot 0
@@ -417,17 +454,33 @@ impl Bridge {
 
     /// Read stored TOAST chunks from one shadow relation in one round trip.
     /// `values` contains unique `(value_id, expected stored size)` pairs;
-    /// results come back one per value, in request order.
+    /// results come back one per value, in request order
+    pub async fn fetch_toast(
+        &self,
+        toast_relid: u32,
+        values: &[(u32, usize)],
+        min_replay_lsn: u64,
+    ) -> Result<Vec<FetchedChunks>, BridgeError> {
+        let ranges: Vec<ToastRange> = values
+            .iter()
+            .map(|&(id, size)| ToastRange::whole(id, size))
+            .collect();
+        self.fetch_toast_ranges(toast_relid, &ranges, min_replay_lsn)
+            .await
+    }
+
+    /// Results come back one per range, in request order. Mismatch reports
+    /// value position where chunk run broke.
     ///
     /// `min_replay_lsn` is minimum replay position. Value chunks precede
     /// referring record, so replay only needs to reach referrer. Returned bytes
     /// remain compressed for daemon to decode.
     ///
     /// Include newest chunk `xmin` for comparison with shadow store's xid ceiling
-    pub async fn fetch_toast(
+    pub async fn fetch_toast_ranges(
         &self,
         toast_relid: u32,
-        values: &[(u32, usize)],
+        values: &[ToastRange],
         min_replay_lsn: u64,
     ) -> Result<Vec<FetchedChunks>, BridgeError> {
         if values.is_empty() || values.len() > MAX_FETCH_VALUES {
@@ -436,13 +489,14 @@ impl Bridge {
                 values.len()
             )));
         }
-        let mut frame = request_frame(16 + values.len() * 8);
+        let mut frame = request_frame(16 + values.len() * 16);
         frame.extend_from_slice(&min_replay_lsn.to_be_bytes());
         frame.extend_from_slice(&toast_relid.to_be_bytes());
         frame.extend_from_slice(&(values.len() as u32).to_be_bytes());
-        for &(id, expected) in values {
-            frame.extend_from_slice(&id.to_be_bytes());
-            frame.extend_from_slice(&(expected as u32).to_be_bytes());
+        for r in values {
+            for field in [r.value_id as usize, r.size, r.offset, r.len] {
+                frame.extend_from_slice(&(field as u32).to_be_bytes());
+            }
         }
 
         let body = self.call(Op::FetchToast, frame).await?;
@@ -632,6 +686,21 @@ impl Bridge {
         Ok(stream)
     }
 
+    /// [`dial`](Self::dial) until a restarting worker listens again. Recovery
+    /// conflicts end workers too, as `ALTER DATABASE SET TABLESPACE` replay does
+    async fn redial(&self, slot: &Slot) -> Result<UnixStream, BridgeError> {
+        let deadline = tokio::time::Instant::now() + self.restart_wait;
+        (|| self.dial(slot))
+            .retry(
+                ExponentialBuilder::default()
+                    .with_min_delay(Duration::from_millis(100))
+                    .with_max_delay(Duration::from_secs(1))
+                    .without_max_times(),
+            )
+            .when(move |e| worker_absent(e) && tokio::time::Instant::now() < deadline)
+            .await
+    }
+
     async fn hello(stats: &BridgeStats, slot: &Slot) -> Result<(UnixStream, Hello), BridgeError> {
         let mut stream = UnixStream::connect(&slot.path).await?;
         widen_sockbufs(&stream);
@@ -709,7 +778,7 @@ impl Bridge {
         // Every op is read-only, so replaying one costs nothing
         if is_transport_error(&res) {
             self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
-            match self.dial(slot).await {
+            match self.redial(slot).await {
                 Ok(mut stream) => {
                     res = round_trip(&mut stream, &frame, &mut body).await;
                     if !is_transport_error(&res) {
@@ -758,7 +827,9 @@ impl Bridge {
 fn record<T>(stats: &BridgeStats, op: Op, started: Instant, res: &Result<T, BridgeError>) {
     let slot = op.slot();
     stats.requests[slot].fetch_add(1, Ordering::Relaxed);
-    stats.request_nanos[slot].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let nanos = started.elapsed().as_nanos() as u64;
+    stats.request_nanos[slot].fetch_add(nanos, Ordering::Relaxed);
+    stats.request_latency[slot].observe(nanos);
     if res.is_err() {
         stats.errors[slot].fetch_add(1, Ordering::Relaxed);
     }
@@ -773,6 +844,18 @@ fn record<T>(stats: &BridgeStats, op: Op, started: Instant, res: &Result<T, Brid
 
 fn is_transport_error<T>(res: &Result<T, BridgeError>) -> bool {
     matches!(res, Err(e) if e.is_transport())
+}
+
+/// Postmaster restarts an exited worker after its 5 s `bgw_restart_time`,
+/// see `pgext/worker.c`
+const WORKER_RESTART_WAIT: Duration = Duration::from_secs(15);
+
+/// Socket gone or not yet listening, as while a worker restarts
+fn worker_absent(e: &BridgeError) -> bool {
+    matches!(e, BridgeError::Io(e) if matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ))
 }
 
 /// Matches `WS_SOCKBUF_BYTES` in `pgext/worker.c`. A multi-megabyte frame
@@ -918,9 +1001,9 @@ pub struct ClassRow {
     pub oid: u32,
     pub relnamespace: u32,
     pub relname: String,
-    pub relkind: char,
-    pub relpersistence: char,
-    pub relreplident: char,
+    pub relkind: u8,
+    pub relpersistence: u8,
+    pub relreplident: u8,
     pub reltoastrelid: u32,
     /// `0` means database default, which the daemon resolves against
     /// `pg_database` as its SQL already does
@@ -961,8 +1044,8 @@ pub struct AttributeRow {
     pub attisdropped: bool,
     pub attbyval: bool,
     pub attlen: i16,
-    pub attalign: char,
-    pub attstorage: char,
+    pub attalign: u8,
+    pub attstorage: u8,
     /// `anyarray_out` form, `None` unless `atthasmissing`
     pub attmissingval: Option<String>,
 }
@@ -1056,6 +1139,9 @@ impl ScanRow for NamespaceRow {
 pub struct TypeRow {
     pub oid: u32,
     pub typname: String,
+    pub typbasetype: u32,
+    pub typtypmod: i32,
+    pub typelem: u32,
 }
 
 impl ScanRow for TypeRow {
@@ -1065,6 +1151,9 @@ impl ScanRow for TypeRow {
         Ok(Self {
             oid: field(row, 0)?.parse().map_err(|_| bad(row, 0))?,
             typname: field(row, 1)?.to_owned(),
+            typbasetype: field(row, 2)?.parse().map_err(|_| bad(row, 2))?,
+            typtypmod: field(row, 3)?.parse().map_err(|_| bad(row, 3))?,
+            typelem: field(row, 4)?.parse().map_err(|_| bad(row, 4))?,
         })
     }
 }
@@ -1091,13 +1180,12 @@ fn pg_bool(row: &[Option<String>], i: usize) -> Result<bool, BridgeError> {
     }
 }
 
-/// `charout` on a PG `"char"` column
-fn only_char(row: &[Option<String>], i: usize) -> Result<char, BridgeError> {
-    let mut cs = field(row, i)?.chars();
-    match (cs.next(), cs.next()) {
-        (Some(c), None) => Ok(c),
-        _ => Err(bad(row, i)),
-    }
+/// `"char"` sent as one raw byte by `ws_put_char`
+fn only_char(row: &[Option<String>], i: usize) -> Result<u8, BridgeError> {
+    let &[c] = field(row, i)?.as_bytes() else {
+        return Err(bad(row, i));
+    };
+    Ok(c)
 }
 
 // ----- framing -------------------------------------------------------------
@@ -1161,7 +1249,8 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Shadow is always initdb'd UTF8, and the SQL path constrains the same way
+/// Shadow is always initdb'd UTF8, and the SQL path constrains the same way.
+/// `ws_put_char` ignores encoding, so a high-bit `"char"` fails here
 fn text(b: &[u8]) -> Result<String, BridgeError> {
     simdutf8::basic::from_utf8(b)
         .map(str::to_owned)
@@ -1202,8 +1291,8 @@ pub(crate) mod tests {
         let parsed = ClassRow::parse(&row).unwrap();
         assert_eq!(parsed.oid, 16384);
         assert_eq!(parsed.relname, "t");
-        assert_eq!(parsed.relkind, 'r');
-        assert_eq!(parsed.relreplident, 'd');
+        assert_eq!(parsed.relkind, b'r');
+        assert_eq!(parsed.relreplident, b'd');
         assert_eq!(parsed.reltablespace, 0);
     }
 
@@ -1218,7 +1307,7 @@ pub(crate) mod tests {
         let parsed = AttributeRow::parse(&row).unwrap();
         assert_eq!(parsed.attnum, 1);
         assert!(parsed.attnotnull && parsed.attbyval && !parsed.attisdropped);
-        assert_eq!(parsed.attalign, 'i');
+        assert_eq!(parsed.attalign, b'i');
         assert_eq!(parsed.attmissingval, None);
     }
 
@@ -1524,6 +1613,141 @@ pub(crate) mod tests {
         assert_eq!(bridge.replay_lsn().await.unwrap(), 0xdead);
         assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 1);
         assert!(bridge.is_up());
+    }
+
+    /// Worker answers the daemon cannot frame: each a protocol error
+    #[tokio::test(flavor = "current_thread")]
+    async fn malformed_answers_are_protocol_errors() {
+        let ok = |parts: &[&[u8]]| [&[0u8][..], &parts.concat()].concat();
+        let scan_head = |nrows: u32, ncols: u16| {
+            ok(&[
+                &0u64.to_be_bytes(),
+                &0u64.to_be_bytes(),
+                &0u32.to_be_bytes(),
+                &0u32.to_be_bytes(),
+                &nrows.to_be_bytes(),
+                &ncols.to_be_bytes(),
+            ])
+        };
+        let one_value = |tag: u8| ok(&[&1u32.to_be_bytes(), &[tag], &[0; 8]]);
+        let (_tmp, path) = spawn_worker(vec![
+            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+            Some(ok(&[&2u32.to_be_bytes()])),
+            Some(one_value(9)),
+            Some(scan_head(0, 3)),
+            Some(scan_head(1000, 10)),
+        ]);
+        let bridge = Bridge::connect(&path).await.unwrap();
+        fn protocol<T>(r: Result<T, BridgeError>) -> String {
+            r.err().unwrap().to_string()
+        }
+        let fetch = || bridge.fetch_toast(1, &[(7, 1)], 0);
+        assert!(protocol(fetch().await).contains("answered 2 values for 1 asked"));
+        assert!(protocol(fetch().await).contains("result tag 9"));
+        let scan = || bridge.scan(Catalog::Class, 0, &[]);
+        assert!(protocol(scan().await).contains("projected 3 columns, client expects 10"));
+        assert!(protocol(scan().await).contains("1000 rows do not fit"));
+        assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 0);
+    }
+
+    /// Bad frames drop the socket; the one replay after reconnect fails too
+    #[tokio::test(flavor = "current_thread")]
+    async fn bad_frame_then_bad_status_after_reconnect() {
+        let (_tmp, path) = spawn_worker(vec![
+            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+            Some(Vec::new()),
+            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+            Some(vec![7]),
+        ]);
+        let bridge = Bridge::connect(&path).await.unwrap();
+        let err = bridge.replay_lsn().await.unwrap_err();
+        assert!(
+            matches!(&err, BridgeError::Protocol(m) if m == "response status 7"),
+            "{err:?}"
+        );
+        assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 1);
+    }
+
+    /// Worker exits and its socket goes with it until postmaster restarts it
+    #[tokio::test(flavor = "current_thread")]
+    async fn call_waits_out_a_worker_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bridge.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let gone = path.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 4];
+            for answer in [Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)), None] {
+                sock.read_exact(&mut hdr).await.unwrap();
+                let mut body = vec![0u8; u32::from_be_bytes(hdr) as usize];
+                sock.read_exact(&mut body).await.unwrap();
+                if let Some(resp) = answer {
+                    sock.write_all(&frame(resp)).await.unwrap();
+                }
+            }
+            drop(listener);
+            std::fs::remove_file(gone).unwrap();
+        });
+        let bridge = Bridge::connect(&path).await.unwrap();
+        let restart = async {
+            // Current-thread runtime: the first redial has failed by now
+            while bridge.stats.reconnects.load(Ordering::Relaxed) == 0 {
+                tokio::task::yield_now().await;
+            }
+            let listener = UnixListener::bind(&path).unwrap();
+            tokio::spawn(fake_worker(
+                listener,
+                vec![
+                    Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+                    Some(lsn_body(0x2000)),
+                ],
+            ));
+        };
+        let (lsn, ()) = tokio::join!(bridge.replay_lsn(), restart);
+        assert_eq!(lsn.unwrap(), 0x2000);
+        assert_eq!(bridge.stats.reconnects.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reconnect_refuses_changed_worker_identity() {
+        let mut other_db = hello_body(PROTO_VERSION, PROJECTION_VERSION);
+        let n = other_db.len();
+        other_db[n - 4..].copy_from_slice(&16385u32.to_be_bytes());
+        let (_tmp, path) = spawn_worker(vec![
+            Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+            None,
+            Some(other_db),
+        ]);
+        let bridge = Bridge::connect(&path).await.unwrap();
+        let err = bridge.replay_lsn().await.unwrap_err();
+        assert!(err.to_string().contains("worker identity changed"), "{err}");
+    }
+
+    #[test]
+    fn row_parsers_name_the_bad_column() {
+        let row = |cols: &[Option<&str>]| -> Vec<Option<String>> {
+            cols.iter().map(|c| c.map(str::to_owned)).collect()
+        };
+        let class = |cols: &[Option<&str>]| ClassRow::parse(&row(cols)).unwrap_err().to_string();
+        let good = ["1", "2", "t", "r", "p", "d", "0", "0", "1", "f"].map(Some);
+        let with = |i: usize, v: Option<&'static str>| {
+            let mut r = good;
+            r[i] = v;
+            r
+        };
+        assert!(class(&good[..3]).contains("column 3 missing"));
+        assert!(class(&with(0, None)).contains("column 0 is null"));
+        assert!(class(&with(0, Some("x"))).contains(r#"column 0 unparsable: "x""#));
+        assert!(class(&with(3, Some("rr"))).contains("column 3 unparsable"));
+        assert!(class(&with(9, Some("y"))).contains("column 9 unparsable"));
+        let index = row(&["1", "2", "t", "f", "1 x"].map(Some));
+        let err = IndexRow::parse(&index).unwrap_err().to_string();
+        assert!(err.contains(r#"column 4 unparsable: "1 x""#), "{err}");
+        let mut buf = 2u32.to_be_bytes().to_vec();
+        buf.extend_from_slice(&[0xff, 0xfe]);
+        let err = Cursor::at(&buf, 0).opt_str().unwrap_err();
+        assert!(err.to_string().contains("non-UTF8"), "{err}");
     }
 
     /// One poll sends the request, then the call drops before its answer

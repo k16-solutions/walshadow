@@ -18,14 +18,14 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use smallvec::SmallVec;
 use thiserror::Error;
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Mutex;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::server::{
@@ -38,7 +38,7 @@ use crate::pos::{
     SourceReceived,
 };
 use crate::record::{RecordBytesSink, SinkError};
-use ahash::{HashMap, HashMapExt};
+use foldhash::{HashMap, HashMapExt};
 
 /// libpq environment for shadow's walreceiver. This walsender speaks protocol
 /// 3.0 and sends no `NegotiateProtocolVersion`; PG 19 beta libpq greases every
@@ -83,16 +83,14 @@ impl Phase {
         }
     }
 
-    fn end(&mut self, switch: TimelineSwitch) -> bool {
-        if self.ended().is_some() {
-            return false;
-        }
+    /// Only a streaming connection reaches its switchpoint, though an overflow
+    /// on that same dispatch may already have marked it closing
+    fn end(&mut self, switch: TimelineSwitch) {
         *self = if self.is_closing() {
             Self::Closing(Some(switch))
         } else {
             Self::Ended(switch)
         };
-        true
     }
 
     fn close(&mut self) -> bool {
@@ -119,6 +117,7 @@ struct ConnState {
     /// `slow_threshold` until listener drains queue: reconnecting alone
     /// does not mean client is slow.
     backfill_queued: usize,
+    slow_counted: bool,
     phase: Phase,
 }
 
@@ -129,6 +128,7 @@ impl ConnState {
             flush_lsn: Pos::new(start_lsn),
             apply_lsn: Pos::new(start_lsn),
             backfill_queued: 0,
+            slow_counted: false,
             phase: Phase::Streaming(ends_at),
         }
     }
@@ -143,19 +143,25 @@ pub struct AggregateLsn {
     pub min_apply_lsn: Option<Pos<ShadowReplay>>,
     /// Connections past `START_REPLICATION`, the only ones carrying LSNs.
     pub active_connections: usize,
-    /// Monotonic count of sockets that entered the handshake. Above
-    /// `active_connections` means a client is connected but stalled before
-    /// `START_REPLICATION`, which reads as "nothing attached" otherwise.
-    pub accepted_total: u64,
-    /// Monotonic count of connections dropped by `slow_threshold`
-    /// overflow since process start.
-    pub dropped_total: u64,
+    pub socket_events: [u64; SocketEvent::COUNT],
+    /// Monotonic count of `START_REPLICATION` bytes replayed from the retained
+    /// wire buffer to reconnecting clients
+    pub backfill_bytes_total: u64,
+    /// Largest unsent send queue across connections, to read against
+    /// `slow_threshold`
+    pub send_queue_bytes: u64,
     /// Oldest branch an attached client is still reading: a historic
     /// connection is pinned to the branch its `ends_at` names, the rest to the
     /// served one. `None` with nothing attached. Beside the apply LSN it is
     /// what separates a shadow that followed a crossing from one that only
     /// survived it.
     pub replay_timeline: Option<u32>,
+}
+
+impl AggregateLsn {
+    pub fn accepted(&self) -> u64 {
+        self.socket_events[SocketEvent::Accepted.index()]
+    }
 }
 
 /// Why a `START_REPLICATION` gets an `ErrorResponse` instead of a stream
@@ -183,6 +189,15 @@ impl Refused {
             Self::Timeline(_) => "XX000",
             Self::Archived { .. } => crate::source_feed::SQLSTATE_UNDEFINED_FILE,
         }
+    }
+}
+
+crate::label_class! {
+    pub enum SocketEvent {
+        Accepted => "accepted",
+        ClosedSlowClient => "closed_slow_client",
+        ClosedByClient => "closed_by_client",
+        ClosedError => "closed_error",
     }
 }
 
@@ -219,10 +234,8 @@ pub struct ShadowStreamState {
     pub slow_threshold: usize,
     /// Populates `'w'`/`'k'` frame headers.
     pub server_wal_end: Pos<SourceReceived>,
-    /// Surfaced via [`AggregateLsn::dropped_total`] for the
-    /// `walshadow_shadow_stream_dropped_connections_total` gauge.
-    dropped_total: u64,
-    accepted_total: u64,
+    socket_events: [u64; SocketEvent::COUNT],
+    backfill_bytes_total: u64,
     /// Wire bytes `[wire_buf_start, server_wal_end]` not yet on disk, used to
     /// backfill a reconnect behind the live head (else it gets an unappliable
     /// gap and strands at segment boundaries). Spans up to two segments while
@@ -257,8 +270,8 @@ impl ShadowStreamState {
             send_queues: HashMap::new(),
             slow_threshold,
             server_wal_end: Pos::new(current_lsn),
-            dropped_total: 0,
-            accepted_total: 0,
+            socket_events: [0; SocketEvent::COUNT],
+            backfill_bytes_total: 0,
             wire_buf: Vec::new(),
             wire_buf_start: current_lsn,
             queued: Monotone::default(),
@@ -303,8 +316,17 @@ impl ShadowStreamState {
             min_flush_lsn: (active > 0).then_some(min_flush),
             min_apply_lsn: (active > 0).then_some(min_apply),
             active_connections: active,
-            accepted_total: self.accepted_total,
-            dropped_total: self.dropped_total,
+            socket_events: self.socket_events,
+            backfill_bytes_total: self.backfill_bytes_total,
+            send_queue_bytes: self
+                .send_queues
+                .iter()
+                .map(|(id, q)| {
+                    let backfill = self.connections.get(id).map_or(0, |c| c.backfill_queued);
+                    q.len().saturating_sub(backfill)
+                })
+                .max()
+                .unwrap_or(0) as u64,
             replay_timeline: (active > 0).then_some(branch),
         }
     }
@@ -313,8 +335,8 @@ impl ShadowStreamState {
     /// `register_connection`: per-connection state needs the `START_REPLICATION`
     /// LSN, and a placeholder would feed boundary holds a fabricated apply
     /// point.
-    pub fn note_accepted(&mut self) {
-        self.accepted_total += 1;
+    pub fn note_socket(&mut self, event: SocketEvent) {
+        self.socket_events[event.index()] += 1;
     }
 
     /// Refuse a `START_REPLICATION` this walsender cannot serve gap-free
@@ -493,18 +515,19 @@ impl ShadowStreamState {
     /// Mark a historic connection served through its switchpoint. The listener
     /// picks this up and ends the timeline on the wire.
     fn end_timeline_for(&mut self, id: u64, switch: TimelineSwitch) {
-        if let Some(c) = self.connections.get_mut(&id)
-            && c.phase.end(switch)
-        {
-            tracing::info!(
-                target: "walshadow::shadow_stream",
-                conn_id = id,
-                timeline = switch.timeline,
-                next_timeline = switch.next_timeline,
-                switch_lsn = format!("{:#X}", switch.ends_at),
-                "historic timeline served to its switchpoint",
-            );
-        }
+        self.connections
+            .get_mut(&id)
+            .expect("switchpoint reached by a registered connection")
+            .phase
+            .end(switch);
+        tracing::info!(
+            target: "walshadow::shadow_stream",
+            conn_id = id,
+            timeline = switch.timeline,
+            next_timeline = switch.next_timeline,
+            switch_lsn = format!("{:#X}", switch.ends_at),
+            "historic timeline served to its switchpoint",
+        );
         self.wake_listener();
     }
 
@@ -548,17 +571,20 @@ impl ShadowStreamState {
             });
             pos = end;
         }
-        if let Some(c) = self.connections.get_mut(&id) {
-            c.backfill_queued = self.send_queues.get(&id).map_or(0, Vec::len);
-        }
+        self.connections
+            .get_mut(&id)
+            .expect("backfill follows registration")
+            .backfill_queued = self.send_queues.get(&id).map_or(0, Vec::len);
+        self.backfill_bytes_total += backfill.len() as u64;
         self.advance_dispatched(id, Pos::new(server_wal_end));
     }
 
-    pub fn drop_connection(&mut self, id: u64) {
-        self.connections.remove(&id);
+    pub fn drop_connection(&mut self, id: u64) -> bool {
+        let overflowed = self.connections.remove(&id).is_some_and(|c| c.slow_counted);
         self.send_queues.remove(&id);
         // Removing laggard can raise aggregate and release hold
         self.applied.bump();
+        overflowed
     }
 
     /// Clear backfill count after listener drains queue.
@@ -615,16 +641,22 @@ impl ShadowStreamState {
     pub fn enqueue(&mut self, id: u64, framed: Vec<u8>) -> bool {
         let q = self.send_queues.entry(id).or_default();
         if q.len() + framed.len() > self.slow_threshold {
-            if let Some(c) = self.connections.get_mut(&id)
-                && c.phase.close()
-            {
-                self.dropped_total += 1;
-            }
-            self.send_queues.remove(&id);
+            self.overflow(id);
             return false;
         }
         q.extend_from_slice(&framed);
         true
+    }
+
+    fn overflow(&mut self, id: u64) {
+        let newly_closed = self.connections.get_mut(&id).is_some_and(|c| {
+            c.slow_counted = true;
+            c.phase.close()
+        });
+        if newly_closed {
+            self.note_socket(SocketEvent::ClosedSlowClient);
+        }
+        self.send_queues.remove(&id);
     }
 
     /// Append a CopyData envelope wrapping a `'w'`/`'k'` frame, built in-place.
@@ -649,13 +681,7 @@ impl ShadowStreamState {
         if let Some(cap) = cap
             && envelope_start.saturating_sub(backfill) + 1 + payload_len > cap
         {
-            q.truncate(envelope_start);
-            if let Some(c) = self.connections.get_mut(&id)
-                && c.phase.close()
-            {
-                self.dropped_total += 1;
-            }
-            self.send_queues.remove(&id);
+            self.overflow(id);
             return false;
         }
         q[envelope_start + 1..envelope_start + 5]
@@ -753,54 +779,55 @@ pub async fn spawn_listener(
     match addr {
         WalSenderAddr::Unix(path) => {
             let _ = tokio::fs::remove_file(&path).await;
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
+            // Root and empty paths have no parent, `""` is a no-op create
+            tokio::fs::create_dir_all(path.parent().unwrap_or(Path::new(""))).await?;
             let listener = UnixListener::bind(&path)?;
-            Ok(tokio::spawn(run_unix_listener(
-                listener,
-                state,
-                flush_interval,
-            )))
+            Ok(tokio::spawn(run_listener(listener, state, flush_interval)))
         }
         WalSenderAddr::Tcp(addr) => {
-            // SO_REUSEADDR: a prior bind in TIME_WAIT must not block
-            // restart with the same `--walsender-bind`.
-            let sock = match addr {
-                std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4().map_err(|e| {
-                    io::Error::new(e.kind(), format!("TcpSocket::new_v4 {addr}: {e}"))
-                })?,
-                std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6().map_err(|e| {
-                    io::Error::new(e.kind(), format!("TcpSocket::new_v6 {addr}: {e}"))
-                })?,
-            };
-            sock.set_reuseaddr(true)
-                .map_err(|e| io::Error::new(e.kind(), format!("set_reuseaddr {addr}: {e}")))?;
+            // SO_REUSEADDR (tokio sets it on unix): a prior bind in TIME_WAIT
+            // must not block restart with the same `--walsender-bind`
             tracing::info!(target: "walshadow::shadow_stream", %addr, "binding walsender");
-            sock.bind(addr)
+            let listener = TcpListener::bind(addr)
+                .await
                 .map_err(|e| io::Error::new(e.kind(), format!("bind {addr}: {e}")))?;
-            let listener = sock
-                .listen(1024)
-                .map_err(|e| io::Error::new(e.kind(), format!("listen {addr}: {e}")))?;
-            Ok(tokio::spawn(run_tcp_listener(
-                listener,
-                state,
-                flush_interval,
-            )))
+            Ok(tokio::spawn(run_listener(listener, state, flush_interval)))
         }
     }
 }
 
-async fn run_unix_listener(
-    listener: UnixListener,
+/// Walsender socket source, so the accept loop is shared across transports
+trait Listen: Send + 'static {
+    type Conn: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static;
+    fn accept_conn(&self) -> impl Future<Output = io::Result<Self::Conn>> + Send;
+}
+
+impl Listen for UnixListener {
+    type Conn = tokio::net::UnixStream;
+    async fn accept_conn(&self) -> io::Result<Self::Conn> {
+        Ok(self.accept().await?.0)
+    }
+}
+
+impl Listen for TcpListener {
+    type Conn = tokio::net::TcpStream;
+    async fn accept_conn(&self) -> io::Result<Self::Conn> {
+        let (sock, _) = self.accept().await?;
+        let _ = sock.set_nodelay(true);
+        Ok(sock)
+    }
+}
+
+/// Accept clients forever, backing off after a failed accept (eg EMFILE)
+async fn run_listener(
+    listener: impl Listen,
     state: Arc<Mutex<ShadowStreamState>>,
     flush_interval: Duration,
 ) {
     loop {
-        match listener.accept().await {
-            Ok((sock, _)) => {
-                let state = state.clone();
-                tokio::spawn(handle_unix_connection(sock, state, flush_interval));
+        match listener.accept_conn().await {
+            Ok(sock) => {
+                tokio::spawn(handle_connection(sock, state.clone(), flush_interval));
             }
             Err(e) => {
                 tracing::warn!(target: "walshadow", error = %e, "walsender listener accept failed");
@@ -810,41 +837,13 @@ async fn run_unix_listener(
     }
 }
 
-async fn run_tcp_listener(
-    listener: TcpListener,
+async fn handle_connection<S>(
+    sock: S,
     state: Arc<Mutex<ShadowStreamState>>,
     flush_interval: Duration,
-) {
-    loop {
-        match listener.accept().await {
-            Ok((sock, _)) => {
-                let _ = sock.set_nodelay(true);
-                let state = state.clone();
-                tokio::spawn(handle_tcp_connection(sock, state, flush_interval));
-            }
-            Err(e) => {
-                tracing::warn!(target: "walshadow", error = %e, "walsender listener accept failed");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-    }
-}
-
-async fn handle_unix_connection(
-    sock: UnixStream,
-    state: Arc<Mutex<ShadowStreamState>>,
-    flush_interval: Duration,
-) {
-    if let Err(e) = drive_connection(sock, state, flush_interval).await {
-        tracing::warn!(target: "walshadow", error = %e, "walsender connection ended");
-    }
-}
-
-async fn handle_tcp_connection(
-    sock: TcpStream,
-    state: Arc<Mutex<ShadowStreamState>>,
-    flush_interval: Duration,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
     if let Err(e) = drive_connection(sock, state, flush_interval).await {
         tracing::warn!(target: "walshadow", error = %e, "walsender connection ended");
     }
@@ -852,16 +851,36 @@ async fn handle_tcp_connection(
 
 /// Generic over the socket transport so unix + TCP share the logic.
 async fn drive_connection<S>(
-    mut sock: S,
+    sock: S,
     state: Arc<Mutex<ShadowStreamState>>,
     flush_interval: Duration,
 ) -> Result<(), ShadowStreamError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
+    let mut slow_counted = false;
+    let ended = serve_connection(sock, state.clone(), flush_interval, &mut slow_counted).await;
+    if !slow_counted {
+        state.lock().await.note_socket(match &ended {
+            Ok(event) => *event,
+            Err(_) => SocketEvent::ClosedError,
+        });
+    }
+    ended.map(|_| ())
+}
+
+async fn serve_connection<S>(
+    mut sock: S,
+    state: Arc<Mutex<ShadowStreamState>>,
+    flush_interval: Duration,
+    slow_counted: &mut bool,
+) -> Result<SocketEvent, ShadowStreamError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
     let identity = {
         let mut s = state.lock().await;
-        s.note_accepted();
+        s.note_socket(SocketEvent::Accepted);
         s.identity()
     };
 
@@ -889,7 +908,7 @@ where
                 let mut err = bytes::BytesMut::new();
                 server::encode_error_response(&mut err, refused.sqlstate(), &refused.to_string());
                 conn.write_framed(&err).await?;
-                return Ok(());
+                return Ok(SocketEvent::ClosedError);
             }
         };
         tracing::info!(
@@ -901,9 +920,10 @@ where
             "walsender START_REPLICATION accepted",
         );
         let outcome = run_connection_loop(&mut conn, state.clone(), id, flush_interval).await;
-        state.lock().await.drop_connection(id);
+        *slow_counted |= state.lock().await.drop_connection(id);
         match outcome? {
-            StreamOutcome::Closed => return Ok(()),
+            StreamOutcome::Closed => return Ok(SocketEvent::ClosedByClient),
+            StreamOutcome::Slow => return Ok(SocketEvent::ClosedSlowClient),
             StreamOutcome::TimelineEnded(switch) => {
                 conn.end_timeline(switch).await?;
                 let identity = state.lock().await.identity();
@@ -913,10 +933,20 @@ where
     }
 }
 
+fn client_hung_up(err: &ServerError) -> bool {
+    matches!(
+        err,
+        ServerError::Protocol(msg)
+            if msg == "client sent Terminate" || msg == "client sent CopyDone"
+    )
+}
+
 /// How one stream on a walsender connection finished.
 enum StreamOutcome {
-    /// Client gone, or the connection dropped for slowness
+    /// Client gone
     Closed,
+    /// Dropped for overflowing `slow_threshold`
+    Slow,
     /// Served through a historic branch's switchpoint; the client is owed the
     /// next-timeline result
     TimelineEnded(TimelineSwitch),
@@ -976,7 +1006,11 @@ where
                 }
             }
             frame = conn.try_recv_frame() => {
-                match frame? {
+                let frame = match frame {
+                    Err(e) if client_hung_up(&e) => return Ok(StreamOutcome::Closed),
+                    other => other?,
+                };
+                match frame {
                     Some(payload) => {
                         if let Some(status) = decode_standby_status(&payload) {
                             let mut s = state.lock().await;
@@ -1009,7 +1043,52 @@ where
             return Ok(StreamOutcome::TimelineEnded(switch));
         }
         if closing {
-            return Ok(StreamOutcome::Closed);
+            return Ok(StreamOutcome::Slow);
+        }
+    }
+}
+
+/// This walsender on a unix socket, standing in for a source PG
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_source {
+    use super::*;
+    use walrus::pg::replication::conn::PgConfig;
+    use walrus::pg::replication::tls::SslMode;
+
+    /// Serve `state` under `dir`, returning the source config that dials it
+    pub async fn listen_in(dir: &Path, state: Arc<Mutex<ShadowStreamState>>) -> PgConfig {
+        let socket = WalSenderAddr::Unix(dir.join("sock/.s.PGSQL.5432"));
+        spawn_listener(socket, state, Duration::from_millis(5))
+            .await
+            .unwrap();
+        PgConfig {
+            host: dir.join("sock").display().to_string(),
+            port: 5432,
+            user: "test".into(),
+            password: None,
+            database: "test".into(),
+            application_name: "fake-source".into(),
+            sslmode: SslMode::Disable,
+            tls: Default::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) struct FakeSource {
+        pub(crate) state: Arc<Mutex<ShadowStreamState>>,
+        pub(crate) cfg: PgConfig,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn serve(state: ShadowStreamState) -> FakeSource {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(state));
+        let cfg = listen_in(dir.path(), state.clone()).await;
+        FakeSource {
+            state,
+            cfg,
+            _dir: dir,
         }
     }
 }
@@ -1159,6 +1238,40 @@ mod tests {
             "nothing left on that branch"
         );
         assert_eq!(s.timeline_ended_for(id), Some(switch));
+        assert_eq!(
+            s.aggregate().replay_timeline,
+            Some(1),
+            "client owed the next-timeline result still reads the ancestor",
+        );
+    }
+
+    /// First accept fails, the loop backs off and accepts again
+    struct FailsOnce(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Listen for FailsOnce {
+        type Conn = tokio::io::DuplexStream;
+        async fn accept_conn(&self) -> io::Result<Self::Conn> {
+            if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+            }
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn failed_accept_backs_off_and_retries() {
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(fresh_state()));
+        let task = tokio::spawn(run_listener(
+            FailsOnce(accepts.clone()),
+            state,
+            Duration::from_millis(10),
+        ));
+        tokio::time::sleep(Duration::from_millis(49)).await;
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::Relaxed), 1);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        task.abort();
     }
 
     #[test]
@@ -1210,15 +1323,15 @@ mod tests {
     #[test]
     fn accepted_counts_sockets_short_of_start_replication() {
         let mut s = fresh_state();
-        s.note_accepted();
+        s.note_socket(SocketEvent::Accepted);
         let agg = s.aggregate();
-        assert_eq!(agg.accepted_total, 1);
+        assert_eq!(agg.accepted(), 1);
         assert_eq!(agg.active_connections, 0, "handshake carries no LSN");
         assert_eq!(agg.min_apply_lsn, None, "holds must not see a fake apply");
         s.register_connection(0x1000, 1, None)
             .expect("current timeline");
         let agg = s.aggregate();
-        assert_eq!(agg.accepted_total, 1, "monotonic, not decremented");
+        assert_eq!(agg.accepted(), 1, "monotonic, not decremented");
         assert_eq!(agg.active_connections, 1);
     }
 
@@ -1275,7 +1388,6 @@ mod tests {
         assert!(!s.enqueue(id, vec![0u8; 64]));
         assert!(s.connections[&id].phase.is_closing());
         assert!(!s.send_queues.contains_key(&id));
-        assert_eq!(s.aggregate().dropped_total, 1);
     }
 
     #[test]
@@ -1293,16 +1405,6 @@ mod tests {
         assert!(!s.enqueue(id, vec![0u8; 128]));
         assert!(s.connections[&id].phase.is_closing());
         assert_eq!(s.timeline_ended_for(id), Some(switch));
-    }
-
-    #[test]
-    fn dropped_total_increments_once_per_connection() {
-        let mut s = ShadowStreamState::new(1, "x".into(), 0, 64);
-        let id = s.register_connection(0, 1, None).expect("current timeline");
-        assert!(!s.enqueue(id, vec![0u8; 128]));
-        // second overflow on the closing slot must not double-count
-        assert!(!s.enqueue(id, vec![0u8; 128]));
-        assert_eq!(s.aggregate().dropped_total, 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1340,10 +1442,9 @@ mod tests {
         let mut out = Vec::new();
         while !q.is_empty() {
             let len = 1 + u32::from_be_bytes(q[1..5].try_into().unwrap()) as usize;
-            if q[5] == b'w' {
-                let lsn = u64::from_be_bytes(q[6..14].try_into().unwrap());
-                out.push((lsn, len - WIRE_HDR));
-            }
+            assert_eq!(q[5], b'w');
+            let lsn = u64::from_be_bytes(q[6..14].try_into().unwrap());
+            out.push((lsn, len - WIRE_HDR));
             q = &q[len..];
         }
         out
@@ -1405,6 +1506,82 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn backfill_is_counted_and_starts_below_the_buffer_are_refused() {
+        let state = Arc::new(Mutex::new(fresh_state()));
+        let mut sink = ShadowStreamSink::new(state.clone());
+        sink.on_wire_chunk(0x1000, b"AAAA").await.unwrap();
+        sink.on_segment_retired(0x1004).await.unwrap();
+        sink.on_wire_chunk(0x1004, b"CCCC").await.unwrap();
+        let mut s = state.lock().await;
+        s.register_connection(0x1008, 1, None).unwrap();
+        assert_eq!(s.aggregate().backfill_bytes_total, 0);
+        s.register_connection(0x1004, 1, None).unwrap();
+        assert_eq!(s.aggregate().backfill_bytes_total, 4);
+        assert!(matches!(
+            s.register_connection(0x1000, 1, None),
+            Err(Refused::Archived { .. })
+        ));
+        assert_eq!(s.aggregate().backfill_bytes_total, 4);
+    }
+
+    #[test]
+    fn send_queue_bytes_leaves_out_the_reconnect_backfill() {
+        let mut s = ShadowStreamState::new(1, "x".into(), 0, 64);
+        s.dispatch_wire(0, b"AAAABBBB");
+        let id = s.register_connection(4, 1, None).unwrap();
+        assert!(s.aggregate().backfill_bytes_total > 0);
+        assert_eq!(s.aggregate().send_queue_bytes, 0);
+        assert!(s.enqueue(id, vec![0u8; 10]));
+        assert_eq!(s.aggregate().send_queue_bytes, 10);
+    }
+
+    #[test]
+    fn send_queue_bytes_is_the_largest_queue() {
+        let mut s = ShadowStreamState::new(1, "x".into(), 0, 64);
+        let a = s.register_connection(0, 1, None).unwrap();
+        let b = s.register_connection(0, 1, None).unwrap();
+        assert!(s.enqueue(a, vec![0u8; 10]));
+        assert!(s.enqueue(b, vec![0u8; 30]));
+        assert_eq!(s.aggregate().send_queue_bytes, 30);
+        s.drain_send_queue(b);
+        assert_eq!(s.aggregate().send_queue_bytes, 10);
+    }
+
+    #[test]
+    fn orderly_client_exit_is_not_an_error() {
+        for msg in ["client sent Terminate", "client sent CopyDone"] {
+            assert!(client_hung_up(&ServerError::Protocol(msg.into())));
+        }
+        assert!(!client_hung_up(&ServerError::Protocol(
+            "client sent CopyFail".into()
+        )));
+    }
+
+    #[test]
+    fn dropping_an_overflowed_connection_reports_it() {
+        let mut s = ShadowStreamState::new(1, "x".into(), 0, 16);
+        let slow = s.register_connection(0, 1, None).unwrap();
+        let fine = s.register_connection(0, 1, None).unwrap();
+        s.overflow(slow);
+        s.overflow(slow);
+        let slow_closes = SocketEvent::ClosedSlowClient.index();
+        assert_eq!(s.aggregate().socket_events[slow_closes], 1);
+        assert!(s.drop_connection(slow));
+        assert!(!s.drop_connection(fine));
+    }
+
+    #[test]
+    fn socket_events_count_per_kind() {
+        let mut s = fresh_state();
+        s.note_socket(SocketEvent::ClosedSlowClient);
+        s.note_socket(SocketEvent::ClosedByClient);
+        s.note_socket(SocketEvent::ClosedByClient);
+        s.note_socket(SocketEvent::ClosedError);
+        assert_eq!(s.aggregate().socket_events, [0, 1, 2, 1]);
+        assert_eq!(SocketEvent::ClosedByClient.label(), "closed_by_client");
+    }
+
     /// A rebuilt `WalStream` replays its segment over retained bytes, which
     /// keeps `wire_buf_start` and the backfill gap-free
     #[tokio::test(flavor = "current_thread")]
@@ -1428,9 +1605,9 @@ mod tests {
         s.dispatch_wire(16, b"EEEEEEEE");
         s.swap_send_queue(id, &mut Vec::new());
         s.dispatch_wire(24, b"FFFFFFFF");
-        assert_eq!(s.aggregate().dropped_total, 0);
+        assert!(!s.connections[&id].phase.is_closing());
         s.dispatch_wire(32, b"GGGGGGGG");
-        assert_eq!(s.aggregate().dropped_total, 1);
+        assert!(s.connections[&id].phase.is_closing());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1453,5 +1630,216 @@ mod tests {
             .expect("current timeline");
         let q = s.drain_send_queue(cur).expect("in-progress backfill kept");
         assert_eq!(&q[WIRE_HDR..], b"BBBB", "no gap after trim");
+    }
+
+    #[test]
+    fn overflow_on_the_chunk_reaching_the_switchpoint_still_owes_the_end() {
+        let mut s = ShadowStreamState::new(1, "x".into(), 0, WIRE_HDR + 2);
+        let switch = TimelineSwitch {
+            timeline: 1,
+            ends_at: 4,
+            next_timeline: 2,
+        };
+        let id = s.register_connection(0, 1, Some(switch)).unwrap();
+        s.dispatch_wire(0, b"AAAABBBB");
+        assert!(s.connections[&id].phase.is_closing());
+        assert_eq!(s.timeline_ended_for(id), Some(switch));
+    }
+
+    #[test]
+    fn advertising_at_the_head_ends_an_idle_stream_once() {
+        let mut s = fresh_state();
+        let id = s.register_connection(0x1000, 1, None).unwrap();
+        s.advertise_timeline(2, 0x1000, HISTORY.to_vec());
+        let first = TimelineSwitch {
+            timeline: 1,
+            ends_at: 0x1000,
+            next_timeline: 2,
+        };
+        assert_eq!(s.timeline_ended_for(id), Some(first));
+        s.advertise_timeline(3, 0x1000, HISTORY.to_vec());
+        assert_eq!(
+            s.timeline_ended_for(id),
+            Some(first),
+            "an ended stream keeps the branch it was reading",
+        );
+    }
+
+    #[test]
+    fn seeding_a_known_history_keeps_the_first_bytes() {
+        let mut s = fresh_state();
+        s.seed_history(1, b"first".to_vec());
+        s.seed_history(1, b"second".to_vec());
+        assert_eq!(s.identity().histories, [(1, b"first".to_vec())]);
+    }
+
+    #[test]
+    fn an_empty_chunk_keeps_retained_bytes() {
+        let mut s = fresh_state();
+        s.dispatch_wire(0x1000, b"AAAA");
+        s.dispatch_wire(0x1000, b"");
+        let id = s.register_connection(0x1000, 1, None).unwrap();
+        assert_eq!(&s.drain_send_queue(id).unwrap()[WIRE_HDR..], b"AAAA");
+    }
+
+    /// A rebuilt `WalStream` replaying less than the head retains less; a
+    /// reconnect past the replay waits for it rather than reading a hole
+    #[test]
+    fn reconnect_past_a_short_replay_streams_once_replay_reaches_it() {
+        let mut s = fresh_state();
+        s.dispatch_wire(0x1000, b"AAAABBBB");
+        s.dispatch_wire(0x1000, b"AA");
+        let id = s.register_connection(0x1004, 1, None).unwrap();
+        assert!(s.drain_send_queue(id).is_none());
+        s.dispatch_wire(0x1002, b"AABBBBCC");
+        assert_eq!(
+            frames(&s.drain_send_queue(id).unwrap()),
+            [(0x1004, 6)],
+            "served from its own start",
+        );
+    }
+
+    #[test]
+    fn a_dropped_connection_ignores_late_traffic() {
+        let mut s = fresh_state();
+        let id = s.register_connection(0x1000, 1, None).unwrap();
+        s.drop_connection(id);
+        let applied = s.applied();
+        let quiet = applied.current();
+        s.observe_status(id, 0x2000, Pos::new(0x2000), Pos::new(0x2000));
+        s.advance_dispatched(id, Pos::new(0x2000));
+        assert_eq!(applied.current(), quiet);
+        assert!(s.drain_send_queue(id).is_none());
+        assert_eq!(s.aggregate().active_connections, 0);
+    }
+
+    /// Wait past `seen` registrations and drops, each of which bumps `applied`
+    async fn applied_past(state: &Mutex<ShadowStreamState>, seen: Pos<AppliedWake>) {
+        let applied = state.lock().await.applied();
+        applied.advance(seen).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unix_walsender_streams_and_notices_a_client_leave() {
+        use crate::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
+        let mut state = fresh_state();
+        state.dispatch_wire(0x1000, b"AAAA");
+        let source = fake_source::serve(state).await;
+        let mut feed = SourceFeed::connect(&source.cfg).await.unwrap();
+        let ident = feed.identify_system().await.unwrap();
+        assert_eq!((ident.system_id, ident.timeline), (12345, 1));
+        assert_eq!(feed.timeline_history(1).await.unwrap(), None);
+        feed.start_physical_replication(None, 0x1000, 1)
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let event = feed.next_event(StandbyStatus::default(), &mut buf).await;
+        assert!(
+            matches!(event, Ok(SourceEvent::Wal(c)) if c.start_lsn == 0x1000 && c.data == b"AAAA")
+        );
+        let seen = source.state.lock().await.applied().current();
+        drop(feed);
+        applied_past(&source.state, seen).await;
+        assert_eq!(source.state.lock().await.aggregate().active_connections, 0);
+    }
+
+    /// Bytes queued while a write is stuck on a full socket, by the same dispatch
+    /// that reaches the switchpoint, still go out ahead of the timeline end
+    #[tokio::test(flavor = "current_thread")]
+    async fn timeline_end_flushes_bytes_queued_during_a_write() {
+        use tokio::io::AsyncReadExt;
+        let state = Arc::new(Mutex::new(fresh_state()));
+        let id = {
+            let mut s = state.lock().await;
+            let id = s.register_connection(0x1000, 1, None).unwrap();
+            s.dispatch_wire(0x1000, &[0; 4096]);
+            id
+        };
+        let (mut client, server) = tokio::io::duplex(64);
+        let looped = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let mut conn = WalSenderConn::new(server);
+                run_connection_loop(&mut conn, state, id, Duration::from_secs(3600)).await
+            }
+        });
+        let mut first = [0; 1];
+        client.read_exact(&mut first).await.unwrap();
+        {
+            let mut s = state.lock().await;
+            s.advertise_timeline(2, 0x2004, HISTORY.to_vec());
+            s.dispatch_wire(0x2000, b"AAAABBBB");
+        }
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        let switch = TimelineSwitch {
+            timeline: 1,
+            ends_at: 0x2004,
+            next_timeline: 2,
+        };
+        assert!(matches!(
+            looped.await.unwrap(),
+            Ok(StreamOutcome::TimelineEnded(s)) if s == switch
+        ));
+        let wire = [&first[..], &rest].concat();
+        assert_eq!(frames(&wire), [(0x1000, 4096), (0x2000, 4)]);
+        assert!(wire.ends_with(b"AAAA"));
+    }
+
+    #[tokio::test]
+    async fn unix_walsender_drops_a_slow_client() {
+        use crate::source_feed::{SourceFeed, StandbyStatus};
+        let source = fake_source::serve(ShadowStreamState::new(1, "1".into(), 0, 64)).await;
+        let mut feed = SourceFeed::connect(&source.cfg).await.unwrap();
+        feed.start_physical_replication(None, 0, 1).await.unwrap();
+        applied_past(&source.state, Pos::ZERO).await;
+        source.state.lock().await.dispatch_wire(0, &[0; 128]);
+        applied_past(&source.state, Pos::new(1)).await;
+        assert_eq!(source.state.lock().await.aggregate().active_connections, 0);
+        let mut buf = Vec::new();
+        assert!(
+            feed.next_event(StandbyStatus::default(), &mut buf)
+                .await
+                .is_err()
+        );
+        let slow = SocketEvent::ClosedSlowClient.index();
+        for _ in 0..200 {
+            if source.state.lock().await.aggregate().socket_events[slow] == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("slow client close was never counted");
+    }
+
+    /// Refusals arrive inside CopyBoth with the SQLSTATE a PG walsender uses,
+    /// and only the archived one reads as a removed segment
+    #[tokio::test]
+    async fn unix_walsender_refusals_carry_pg_sqlstates() {
+        use crate::source_feed::{SourceFeed, StandbyStatus, is_wal_segment_removed};
+        let source = fake_source::serve(fresh_state()).await;
+        for (start, tli, removed) in [(0x1000, 7, false), (0, 1, true)] {
+            let mut feed = SourceFeed::connect(&source.cfg).await.unwrap();
+            feed.start_physical_replication(None, start, tli)
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            let err = feed
+                .next_event(StandbyStatus::default(), &mut buf)
+                .await
+                .unwrap_err();
+            assert_eq!(is_wal_segment_removed(&err), removed, "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_walsender_names_an_address_it_cannot_bind() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(fresh_state()));
+        let e = spawn_listener(WalSenderAddr::Tcp(addr), state, Duration::from_millis(5))
+            .await
+            .err();
+        assert!(e.is_some_and(|e| e.to_string().contains(&format!("bind {addr}"))));
     }
 }

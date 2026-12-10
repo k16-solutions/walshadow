@@ -152,31 +152,22 @@ ws_reject_non_socket(const char* path) {
  */
 static bool
 ws_path_has_listener(const char* path) {
-    struct sockaddr_un addr;
-    pgsocket fd;
-    bool alive;
-
-    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    pgsocket fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd == PGINVALID_SOCKET) {
         return true; /* cannot prove it is dead */
     }
 
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
     strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
-        alive = true;
-    } else {
-        alive = errno != ECONNREFUSED && errno != ENOENT;
-    }
+    bool alive = connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0 ||
+                 (errno != ECONNREFUSED && errno != ENOENT);
     closesocket(fd);
     return alive;
 }
 
 static pgsocket
 ws_listen(const char* path) {
-    struct sockaddr_un addr;
-    pgsocket fd;
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
 
     if (strlen(path) >= sizeof(addr.sun_path)) {
         ereport(
@@ -199,7 +190,7 @@ ws_listen(const char* path) {
     }
     (void)unlink(path);
 
-    fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    pgsocket fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd == PGINVALID_SOCKET) {
         ereport(
             ERROR,
@@ -208,8 +199,6 @@ ws_listen(const char* path) {
         );
     }
 
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
     strlcpy(addr.sun_path, path, sizeof(addr.sun_path));
     if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         int bind_errno = errno;
@@ -269,15 +258,12 @@ ws_create_wait_set(int nevents) {
  */
 static bool
 ws_wait_conn(WsConn* conn, int event, long timeout_ms) {
-    WaitEvent events[3];
-    int nready;
-    int i;
-
     ModifyWaitEvent(conn->io, WS_IO_POS_SOCKET, event, NULL);
-    nready = WaitEventSetWait(
+    WaitEvent events[3];
+    int nready = WaitEventSetWait(
         conn->io, timeout_ms, events, lengthof(events), PG_WAIT_EXTENSION
     );
-    for (i = 0; i < nready; i++) {
+    for (int i = 0; i < nready; i++) {
         if (events[i].pos != WS_IO_POS_LATCH) {
             continue;
         }
@@ -296,16 +282,12 @@ ws_wait_conn(WsConn* conn, int event, long timeout_ms) {
 
 static bool
 ws_read_exact(WsConn* conn, char* buf, size_t len) {
-    size_t got = 0;
-    TimestampTz deadline;
+    size_t got  = 0;
     pgsocket fd = conn->fd;
-
-    deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ws_io_timeout_ms);
+    TimestampTz deadline =
+        TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ws_io_timeout_ms);
     while (got < len) {
-        ssize_t r;
-        long wait_ms;
-
-        r = recv(fd, buf + got, len - got, 0);
+        ssize_t r = recv(fd, buf + got, len - got, 0);
         if (r > 0) {
             got += (size_t)r;
             continue;
@@ -323,7 +305,7 @@ ws_read_exact(WsConn* conn, char* buf, size_t len) {
             return false;
         }
 
-        wait_ms = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
+        long wait_ms = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
         if (wait_ms <= 0) {
             ereport(
                 LOG, (errmsg("walshadow: read timed out after %d ms", ws_io_timeout_ms))
@@ -340,15 +322,11 @@ ws_read_exact(WsConn* conn, char* buf, size_t len) {
 static bool
 ws_write_all(WsConn* conn, const char* buf, size_t len) {
     size_t sent = 0;
-    TimestampTz deadline;
     pgsocket fd = conn->fd;
-
-    deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ws_io_timeout_ms);
+    TimestampTz deadline =
+        TimestampTzPlusMilliseconds(GetCurrentTimestamp(), ws_io_timeout_ms);
     while (sent < len) {
-        ssize_t w;
-        long wait_ms;
-
-        w = send(fd, buf + sent, len - sent, 0);
+        ssize_t w = send(fd, buf + sent, len - sent, 0);
         if (w > 0) {
             sent += (size_t)w;
             continue;
@@ -366,7 +344,7 @@ ws_write_all(WsConn* conn, const char* buf, size_t len) {
             return false;
         }
 
-        wait_ms = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
+        long wait_ms = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
         if (wait_ms <= 0) {
             ereport(
                 LOG,
@@ -401,12 +379,6 @@ ws_handle_scan(StringInfo req, StringInfo resp) {
     uint64 boundary = pq_getmsgint64(req);
     uint32 noids    = pq_getmsgint(req, 4);
     Oid* oids       = NULL;
-    StringInfoData rows;
-    WsScanStats stats = { 0, 0, 0 };
-    uint64 lsn_start;
-    uint64 lsn_end;
-    WsScanLock lock;
-    uint32 i;
 
     if (noids > WS_MAX_SCAN_OIDS) {
         ereport(
@@ -420,12 +392,11 @@ ws_handle_scan(StringInfo req, StringInfo resp) {
 
     if (noids > 0) {
         oids = palloc_array(Oid, noids);
-        for (i = 0; i < noids; i++) {
+        for (uint32 i = 0; i < noids; i++) {
             oids[i] = (Oid)pq_getmsgint(req, 4);
         }
     }
 
-    initStringInfo(&rows);
     /*
      * Both LSNs go back for the caller to check against the boundary it parked
      * replay at. Equal but wrong is impossible: replay cannot rewind, and the
@@ -435,7 +406,8 @@ ws_handle_scan(StringInfo req, StringInfo resp) {
      * lock: reading without it needs replay to actually be where the caller
      * says, and that cannot be judged from the response.
      */
-    lsn_start = (uint64)GetXLogReplayRecPtr(NULL);
+    uint64 lsn_start = (uint64)GetXLogReplayRecPtr(NULL);
+    WsScanLock lock;
     if (boundary == 0) {
         lock = WS_SCAN_LOCK_WAIT;
     } else if (lsn_start == boundary) {
@@ -443,8 +415,11 @@ ws_handle_scan(StringInfo req, StringInfo resp) {
     } else {
         lock = WS_SCAN_LOCK_NOWAIT;
     }
+    StringInfoData rows;
+    initStringInfo(&rows);
+    WsScanStats stats = { 0 };
     ws_overlay_scan(cat, top, oids, (int)noids, lock, &rows, &stats);
-    lsn_end = (uint64)GetXLogReplayRecPtr(NULL);
+    uint64 lsn_end = (uint64)GetXLogReplayRecPtr(NULL);
 
     pq_sendbyte(resp, WS_STATUS_OK);
     pq_sendint64(resp, lsn_start);
@@ -518,11 +493,9 @@ ws_dispatch(StringInfo req, StringInfo resp) {
     }
     PG_CATCH();
     {
-        ErrorData* edata;
-
         HOLD_INTERRUPTS();
         MemoryContextSwitchTo(oldctx);
-        edata = CopyErrorData();
+        ErrorData* edata = CopyErrorData();
         FlushErrorState();
         if (in_xact) {
             AbortCurrentTransaction();
@@ -554,16 +527,10 @@ ws_dispatch(StringInfo req, StringInfo resp) {
 static bool
 ws_serve_request(WsConn* conn) {
     uint32 hdr;
-    uint32 len;
-    StringInfoData req;
-    StringInfoData resp;
-    MemoryContext oldctx;
-    bool ok = false;
-
     if (!ws_read_exact(conn, (char*)&hdr, sizeof(hdr))) {
         return false;
     }
-    len = pg_ntoh32(hdr);
+    uint32 len = pg_ntoh32(hdr);
 
     /* enlargeStringInfo ERRORs at MaxAllocSize, and that would happen outside
      * the request catch; reject before allocating */
@@ -576,16 +543,19 @@ ws_serve_request(WsConn* conn) {
         return false;
     }
 
-    oldctx = MemoryContextSwitchTo(ws_request_ctx);
+    MemoryContext oldctx = MemoryContextSwitchTo(ws_request_ctx);
 
+    StringInfoData req;
     initStringInfo(&req);
     enlargeStringInfo(&req, (int)len);
+    bool ok = false;
     if (ws_read_exact(conn, req.data, len)) {
         req.len       = (int)len;
         req.data[len] = '\0';
 
         /* resp is payload only; the dispatcher may reset it wholesale on
          * error, so the frame prefix cannot live in the same buffer */
+        StringInfoData resp;
         initStringInfo(&resp);
         ws_dispatch(&req, &resp);
 
@@ -611,12 +581,11 @@ ws_serve_request(WsConn* conn) {
 static WaitEventSet*
 ws_build_wait_set(pgsocket listen_fd, const WsConn* conns, int nconns) {
     WaitEventSet* set = ws_create_wait_set(nconns + WS_POS_CONN0);
-    int i;
 
     AddWaitEventToSet(set, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
     AddWaitEventToSet(set, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
     AddWaitEventToSet(set, WL_SOCKET_READABLE, listen_fd, NULL, NULL);
-    for (i = 0; i < nconns; i++) {
+    for (int i = 0; i < nconns; i++) {
         AddWaitEventToSet(set, WL_SOCKET_READABLE, conns[i].fd, NULL, NULL);
     }
     return set;
@@ -651,10 +620,7 @@ static uint64 ws_conn_gen = 0;
 
 static bool
 ws_accept(pgsocket listen_fd, WsConn* conns, int* nconns) {
-    pgsocket fd;
-    WsConn* conn;
-
-    fd = accept(listen_fd, NULL, NULL);
+    pgsocket fd = accept(listen_fd, NULL, NULL);
     if (fd == PGINVALID_SOCKET) {
         if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             ereport(
@@ -683,7 +649,7 @@ ws_accept(pgsocket listen_fd, WsConn* conns, int* nconns) {
     }
     ws_widen_sockbufs(fd);
 
-    conn = &conns[(*nconns)++];
+    WsConn* conn = &conns[(*nconns)++];
     ws_conn_gen++;
     conn->fd = fd;
     conn->io = ws_create_wait_set(3);
@@ -709,11 +675,6 @@ ws_serve_loop(pgsocket listen_fd) {
     uint64 set_gen    = 0;
 
     for (;;) {
-        WaitEvent events[WS_MAX_CONNS + WS_POS_CONN0];
-        int nready;
-        int i;
-        int serve = -1;
-
         CHECK_FOR_INTERRUPTS();
         if (ConfigReloadPending) {
             ConfigReloadPending = false;
@@ -730,11 +691,13 @@ ws_serve_loop(pgsocket listen_fd) {
             set     = ws_build_wait_set(listen_fd, conns, nconns);
             set_gen = ws_conn_gen;
         }
-        nready = WaitEventSetWait(
+        WaitEvent events[WS_MAX_CONNS + WS_POS_CONN0];
+        int nready = WaitEventSetWait(
             set, WS_IDLE_POLL_MS, events, lengthof(events), PG_WAIT_EXTENSION
         );
 
-        for (i = 0; i < nready; i++) {
+        int serve = -1;
+        for (int i = 0; i < nready; i++) {
             int pos = events[i].pos;
 
             if (pos == WS_POS_LATCH) {
@@ -826,9 +789,6 @@ ws_tenant_worker_main(Datum main_arg) {
 
 static void
 ws_bridge_run(const char* dbname, const char* path) {
-    pgsocket listen_fd;
-    char buf[32];
-
     pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
     pqsignal(SIGHUP, SignalHandlerForConfigReload);
     BackgroundWorkerUnblockSignals();
@@ -840,6 +800,7 @@ ws_bridge_run(const char* dbname, const char* path) {
      * relations, and standby lock replay is the startup process. A catalog
      * lock we cannot get is a hang against recovery, so bound it.
      */
+    char buf[32];
     snprintf(buf, sizeof(buf), "%d", ws_lock_timeout_ms);
     SetConfigOption("lock_timeout", buf, PGC_SUSET, PGC_S_OVERRIDE);
 
@@ -860,7 +821,7 @@ ws_bridge_run(const char* dbname, const char* path) {
         TopMemoryContext, "walshadow request", ALLOCSET_DEFAULT_SIZES
     );
 
-    listen_fd = ws_listen(path);
+    pgsocket listen_fd = ws_listen(path);
     ereport(
         LOG,
         (errmsg(
@@ -1038,12 +999,6 @@ ws_launcher_main(Datum main_arg) {
 
 void
 _PG_init(void) {
-    BackgroundWorker worker;
-    List* databases;
-    ListCell* cell;
-    char* raw;
-    int i;
-
     /*
      * Worker registration and its postmaster-scoped GUCs are only legal
      * during preload; a bare LOAD gets nothing.
@@ -1152,7 +1107,8 @@ _PG_init(void) {
         return;
     }
 
-    raw = pstrdup(ws_databases);
+    char* raw = pstrdup(ws_databases);
+    List* databases;
     if (!SplitIdentifierString(raw, ',', &databases)) {
         ereport(
             ERROR,
@@ -1180,19 +1136,20 @@ _PG_init(void) {
         );
     }
 
-    i = 0;
+    int i = 0;
+    ListCell* cell;
     foreach (cell, databases) {
         const char* dbname = (const char*)lfirst(cell);
-        int w;
 
-        for (w = 0; w < ws_bridge_workers; w++, i++) {
-            memset(&worker, 0, sizeof(worker));
-            worker.bgw_flags =
-                BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
-            /* Catalog reads need a database connection, so not before consistency */
-            worker.bgw_start_time   = BgWorkerStart_ConsistentState;
-            worker.bgw_restart_time = 5;
-            worker.bgw_main_arg     = Int32GetDatum(i);
+        for (int w = 0; w < ws_bridge_workers; w++, i++) {
+            BackgroundWorker worker = {
+                .bgw_flags =
+                    BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION,
+                /* Catalog reads need a database connection, so wait for consistency */
+                .bgw_start_time   = BgWorkerStart_ConsistentState,
+                .bgw_restart_time = 5,
+                .bgw_main_arg     = Int32GetDatum(i),
+            };
             strlcpy(worker.bgw_library_name, "walshadow", BGW_MAXLEN);
             strlcpy(worker.bgw_function_name, "ws_worker_main", BGW_MAXLEN);
             /* Preserve database name across worker restarts */
@@ -1205,13 +1162,14 @@ _PG_init(void) {
         }
     }
 
-    memset(&worker, 0, sizeof(worker));
-    worker.bgw_flags        = BGWORKER_SHMEM_ACCESS;
-    worker.bgw_start_time   = BgWorkerStart_ConsistentState;
-    worker.bgw_restart_time = 5;
-    strlcpy(worker.bgw_library_name, "walshadow", BGW_MAXLEN);
-    strlcpy(worker.bgw_function_name, "ws_launcher_main", BGW_MAXLEN);
-    strlcpy(worker.bgw_name, "walshadow tenant launcher", BGW_MAXLEN);
-    strlcpy(worker.bgw_type, "walshadow tenant launcher", BGW_MAXLEN);
-    RegisterBackgroundWorker(&worker);
+    BackgroundWorker launcher = {
+        .bgw_flags        = BGWORKER_SHMEM_ACCESS,
+        .bgw_start_time   = BgWorkerStart_ConsistentState,
+        .bgw_restart_time = 5,
+    };
+    strlcpy(launcher.bgw_library_name, "walshadow", BGW_MAXLEN);
+    strlcpy(launcher.bgw_function_name, "ws_launcher_main", BGW_MAXLEN);
+    strlcpy(launcher.bgw_name, "walshadow tenant launcher", BGW_MAXLEN);
+    strlcpy(launcher.bgw_type, "walshadow tenant launcher", BGW_MAXLEN);
+    RegisterBackgroundWorker(&launcher);
 }

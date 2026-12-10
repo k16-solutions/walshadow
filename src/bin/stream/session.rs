@@ -13,10 +13,11 @@ use tokio_util::task::TaskTracker;
 use walrus::pg::backup::format_pg_lsn;
 use walshadow::archive::Archive;
 use walshadow::boundary_hold::{AttachSlot, PendingDatabase, PendingDatabases};
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats};
-use walshadow::config::{CliOverrides, ConfigResolver, SourceConn};
+use walshadow::config::{CliOverrides, ConfigResolver};
 #[cfg(feature = "test-support")]
 use walshadow::crash_test;
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, SourceConn, ToastMode};
 use walshadow::manifest;
 use walshadow::metrics::{MetricsRegistry, RateEstimator};
 use walshadow::pg::socket_conninfo;
@@ -28,7 +29,7 @@ use walshadow::queueing_record_sink::{
     DEFAULT_QUEUEING_BATCH_SIZE, DEFAULT_QUEUEING_RECORD_SINK_CAPACITY,
 };
 use walshadow::record::{MetricsRecordSink, WAL_SEG_SIZE};
-use walshadow::retention::max_segment_end;
+use walshadow::retention::{DEFAULT_TRIM_INTERVAL, max_segment_end, remove_stale_temps};
 use walshadow::segment_sink::{DirSegmentSink, SegFsync};
 use walshadow::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
 use walshadow::timeline::TimelineHistory;
@@ -45,8 +46,9 @@ use crate::bootstrap::{
 };
 use crate::housekeeping::{SEGMENT_FSYNC_QUEUE, spawn_segment_fsync, trim_retention};
 use crate::metrics_publish::{
-    DbMetricSources, DrainResident, ShadowMetricsView, SourceSwap, StageCounters, TimelineView,
-    populate_metrics, shadow_apply_lag,
+    DbMetricSources, DrainResident, PumpClock, ShadowMetricsView, SourceSwap, StageCounters,
+    TimelineView, merge_worker_seconds, pipeline_worker_seconds, populate_metrics,
+    shadow_apply_lag,
 };
 use crate::runtime_cfg::{or_signal, sighup_reload};
 use crate::shadow_proc::{
@@ -56,16 +58,18 @@ use crate::shadow_proc::{
 use crate::sinks::DaemonSinks;
 use crate::source_db::{ATTACH_MARKER, list_databases};
 use crate::source_recovery::{
-    BARRIER_LOG_INTERVAL, FORK_FENCE_DRAIN, PROMOTION_POLL, PauseState, PromotionGate,
-    ReconnectBackoff, ResumePoint, SOURCE_SWAP_RETRY, SourcePath, SourceRecovery,
-    commit_fork_resume, connect_source_waiting, promotion_gate, resume_manifest,
-    resume_source_feed, stream_branch, swap_reason,
+    BARRIER_LOG_INTERVAL, PROMOTION_POLL, PauseState, PromotionGate, ReconnectBackoff, ResumePoint,
+    SOURCE_SWAP_RETRY, SourceModeStats, SourcePath, SourceRecovery, commit_fork_resume,
+    connect_source_waiting, persist_resume, promotion_gate, resume_manifest, resume_source_feed,
+    stream_branch, stream_error_kind, swap_reason,
 };
 use crate::tenant;
 
 /// Stall limit without tenants: a single pipeline has always been allowed
 /// to backpressure the pump indefinitely
 const NO_STALL_LIMIT: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+const CONFIG_LOG_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// Wait out an unreachable ClickHouse at boot rather than exit, which leaves
 /// a supervisor restart-looping the daemon until the destination returns
@@ -91,6 +95,157 @@ async fn ensure_boot_database_waiting(cfg: &EmitterConfig) -> Result<()> {
     Ok(())
 }
 
+/// Poll until a walreceiver streams from the walsender, or `timeout` passes
+async fn await_walreceiver(
+    shadow_state: &Mutex<walshadow::shadow_stream::ShadowStreamState>,
+    walsender_addr: std::net::SocketAddr,
+    timeout: Duration,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let agg = shadow_state.lock().await.aggregate();
+        if agg.active_connections > 0 {
+            break;
+        }
+        // `accepted` separates "shadow never dialed" from "shadow dialed
+        // and stalled in the handshake" — the latter reads as the former
+        // without it, since only START_REPLICATION registers a connection
+        let (secs, accepted) = (timeout.as_secs(), agg.accepted());
+        anyhow::ensure!(
+            start.elapsed() < timeout,
+            "no walreceiver streaming from walsender {walsender_addr} within \
+             {secs}s (accepted {accepted}, none sent START_REPLICATION); catalog-boundary \
+             holds require a live wire — point shadow's primary_conninfo here \
+             or raise --walsender-connect-timeout",
+        );
+        or_signal(shutdown, async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(())
+        })
+        .await?;
+    }
+    tracing::info!(
+        target: "walshadow",
+        wait = ?start.elapsed(),
+        "walsender connected — starting pump",
+    );
+    Ok(())
+}
+
+/// Followed databases in bridge socket order: `[source] dbname` plus every
+/// database-prefixed config key
+fn followed_databases(ch_config: Option<&EmitterConfig>, dbname: &str) -> Result<Vec<String>> {
+    let databases = match ch_config {
+        Some(cfg) if !cfg.databases.is_empty() => cfg.databases.clone(),
+        _ => vec![dbname.to_owned()],
+    };
+    let seats = walshadow::bridge::MAX_BRIDGE_DATABASES;
+    let named = databases.len();
+    anyhow::ensure!(
+        named <= seats,
+        "config names {named} source databases, the shadow bridge seats {seats}"
+    );
+    Ok(databases)
+}
+
+/// Manifest boot resumes from. Unreadable is fatal unless an operator override
+/// discards it, another cluster's is fatal regardless
+fn boot_manifest(
+    loaded: Result<Option<manifest::Manifest>, manifest::ManifestError>,
+    overridden: bool,
+    spill_dir: &std::path::Path,
+) -> Result<Option<manifest::Manifest>> {
+    match loaded {
+        Ok(m) => Ok(m),
+        Err(e @ manifest::ManifestError::ForeignSource { .. }) => Err(e.into()),
+        Err(e) if overridden => {
+            tracing::warn!(
+                target: "walshadow::manifest",
+                error = %e,
+                spill_dir = %spill_dir.display(),
+                "manifest unreadable; operator override discards it",
+            );
+            Ok(None)
+        }
+        Err(e) => anyhow::bail!(
+            "manifest at {} unreadable: {e}; restore it, or authorize \
+             recovery with --ignore-cursor / --start-lsn",
+            manifest::manifest_path(spill_dir).display(),
+        ),
+    }
+}
+
+/// Branch serving `aligned` on the source's history. `--ignore-cursor`
+/// adopts the live timeline when the stored one has no lineage there
+fn start_branch(
+    history: &mut TimelineHistory,
+    stored_timeline: u32,
+    aligned: Pos<Floor>,
+    live_timeline: u32,
+    ignore_cursor: bool,
+) -> Result<u32> {
+    if let Some(tli) = history.resume_branch(stored_timeline, aligned.get(), WAL_SEG_SIZE) {
+        return Ok(tli);
+    }
+    let serves = history.tli_of_segment(aligned.get(), WAL_SEG_SIZE);
+    anyhow::ensure!(
+        ignore_cursor,
+        "timeline_not_descendant: stored timeline {stored_timeline} does not reach \
+         {aligned} on live timeline {live_timeline}'s history (it serves {serves:?}); \
+         --ignore-cursor re-baselines onto the live branch",
+    );
+    tracing::warn!(
+        target: "walshadow",
+        stored_timeline,
+        live_timeline,
+        serves_start = serves,
+        "--ignore-cursor adopts the live timeline without a lineage proof",
+    );
+    *history = TimelineHistory::root(live_timeline);
+    Ok(live_timeline)
+}
+
+/// Same number, different branch: only the switchpoint tells a sibling from
+/// the branch artifacts came off. `stored_begin` 0 is a manifest that never
+/// recorded one
+fn check_branch_begin(
+    stored_timeline: u32,
+    stored_begin: u64,
+    live_begin: u64,
+    ignore_cursor: bool,
+) -> Result<()> {
+    match stored_begin {
+        0 if stored_timeline > 1 => tracing::warn!(
+            target: "walshadow",
+            stored_timeline,
+            live_begin = %format_pg_lsn(live_begin),
+            "manifest records no switchpoint for its branch, so a sibling sharing \
+             that number cannot be refused until the next manifest write",
+        ),
+        0 => {}
+        begin if begin != live_begin => {
+            anyhow::ensure!(
+                ignore_cursor,
+                "sibling_branch: source places timeline {stored_timeline} at {}, \
+                 walshadow's artifacts came off it from {}; the branch behind them is \
+                 absent from this source's history",
+                format_pg_lsn(live_begin),
+                format_pg_lsn(begin),
+            );
+            tracing::warn!(
+                target: "walshadow",
+                stored_timeline,
+                stored_begin = %format_pg_lsn(begin),
+                live_begin = %format_pg_lsn(live_begin),
+                "--ignore-cursor adopts a branch that begins somewhere else",
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Wait out tracked I/O on every exit, attach restart reopens same files
 /// in-process
 pub(crate) async fn run_session(
@@ -112,7 +267,7 @@ async fn session_body(
     args: &Args,
     metrics: &MetricsRegistry,
     reloader: &Arc<walshadow::control::Reloader>,
-    sighup: tokio::signal::unix::Signal,
+    mut sighup: tokio::signal::unix::Signal,
     shutdown: &CancellationToken,
     attach: &AttachSlot,
     io: &TaskTracker,
@@ -120,12 +275,13 @@ async fn session_body(
     // Clone the Arc-backed registry so the body's `&metrics` uses are unchanged.
     let metrics = metrics.clone();
     let mut tasks = SessionTasks::default();
+    let sighup = futures::stream::poll_fn(move |cx| sighup.poll_recv(cx));
     tasks.spawn("sighup reload", sighup_reload(sighup, reloader.clone()));
 
     let mut merged: toml::Table = match args.ch_config.as_deref() {
-        Some(p) => walshadow::ch_emitter::load_effective(p, cli_base(args))
+        Some(p) => walshadow::emitter_config::load_effective(p, cli_base(args))
             .await
-            .with_context(|| format!("load config {}", p.display()))?,
+            .context(format!("load config {}", p.display()))?,
         None => cli_base(args),
     };
     // Applied source endpoint. Boot resolves it file-over-CLI; a later reload
@@ -136,9 +292,12 @@ async fn session_body(
         source_conn.slot = args.slot.clone();
     }
     let mut cfg = source_conn.to_pg_config();
+    metrics
+        .update(|snap| snap.source_mode = walshadow::metrics::SourceMode::Reconnecting.one_hot())
+        .await;
     let mut feed = or_signal(
         shutdown,
-        connect_source_waiting(args, &mut source_conn, &mut cfg),
+        connect_source_waiting(args, &mut source_conn, &mut cfg, SOURCE_SWAP_RETRY),
     )
     .await?;
 
@@ -151,8 +310,8 @@ async fn session_body(
         "source identified",
     );
 
-    walshadow::ops::tenant_ctl::validate(&merged)?;
-    let mut tenants_cfg = walshadow::tenants::TenantsConfig::from_table(&merged)
+    walshadow::tenant::check::validate(&merged)?;
+    let mut tenants_cfg = walshadow::tenant::TenantsConfig::from_table(&merged)
         .context("parse [tenants] / [tenant.*]")?;
     if let Some(tcfg) = &tenants_cfg {
         let _ = TENANT_BRIDGES.set((tcfg.bridge_workers, tcfg.capacity));
@@ -178,6 +337,17 @@ async fn session_body(
             "following several source databases",
         );
     }
+    // One toastdb handle spans bootstrap and streaming, so its index loads once
+    let toastdb = ch_config
+        .as_ref()
+        .map(|cfg| walshadow::toastdb::migration::open_session(&cfg.toast))
+        .transpose()
+        .context("open toastdb")?
+        .flatten();
+    // A migration fills the store without serving reads from it
+    let toastdb_serves = ch_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.toast.mode == ToastMode::Local);
     // Before anything dials CH naming that database in its handshake — the
     // bootstrap insert tail is first, and its failure there reads as a
     // bootstrap fault rather than a missing destination
@@ -203,50 +373,7 @@ async fn session_body(
                 c.decoder_queue_capacity
             }),
     );
-    // Followed databases, in bridge socket order: `[source] dbname` plus
-    // every database-prefixed config key
-    let source_databases: Vec<String> = match ch_config.as_ref() {
-        Some(cfg) if !cfg.databases.is_empty() => cfg.databases.clone(),
-        _ => vec![source_conn.dbname.clone()],
-    };
-    anyhow::ensure!(
-        source_databases.len() <= walshadow::bridge::MAX_BRIDGE_DATABASES,
-        "config names {} source databases, the shadow bridge seats {}",
-        source_databases.len(),
-        walshadow::bridge::MAX_BRIDGE_DATABASES,
-    );
-    // Assign older TOAST mirrors and retire entries to sole followed database
-    // TODO(0.2.0): remove with adopt_legacy_mirrors and legacy ledger load
-    let legacy_owner: Option<u32> = if source_databases.len() == 1 {
-        let row = feed
-            .sql_client()
-            .await?
-            .query_one(
-                "SELECT oid::oid FROM pg_database WHERE datname = current_database()",
-                &[],
-            )
-            .await
-            .context("source database oid")?;
-        Some(row.get(0))
-    } else {
-        None
-    };
-    if let Some(cfg) = ch_config
-        .as_ref()
-        .filter(|c| c.snowflake.is_none())
-        .filter(|c| c.toast.mode == walshadow::ch_emitter::ToastMode::Clickhouse)
-    {
-        let renamed = walshadow::toast::adopt_legacy_mirrors(cfg, legacy_owner)
-            .await
-            .context("rename TOAST mirrors")?;
-        if renamed > 0 {
-            tracing::info!(
-                target: "walshadow",
-                renamed,
-                "renamed TOAST mirrors to include source database oid",
-            );
-        }
-    }
+    let source_databases = followed_databases(ch_config.as_ref(), &source_conn.dbname)?;
     // Cluster-wide sections ([bootstrap], [backup], [memory]) with tenants
     let cluster_cfg = match &tenants_cfg {
         Some(_) => Some(EmitterConfig::from_table(&merged).context("parse cluster config")?),
@@ -255,7 +382,7 @@ async fn session_body(
     let bootstrap_plan = resolve_bootstrap(args, ch_config.as_ref().or(cluster_cfg.as_ref()))?;
     let shadow_start = resolve_shadow_start(args, bootstrap_plan.mode)?;
     if ch_config.as_ref().is_some_and(|c| c.toast.mode.is_shadow())
-        && let ShadowStart::Resume(dir) = &shadow_start
+        && let ShadowStart::Resume(dir) | ShadowStart::Handoff(dir, _) = &shadow_start
     {
         walshadow::filter::shadow_relations::ShadowRelations::load(dir).await?;
     }
@@ -264,7 +391,7 @@ async fn session_body(
     if let Some(slot) = source_conn.slot.as_deref() {
         feed.ensure_physical_slot(slot)
             .await
-            .with_context(|| format!("ensure physical replication slot {slot}"))?;
+            .context(format!("ensure physical replication slot {slot}"))?;
         tracing::info!(target: "walshadow", slot, "physical replication slot ready");
     }
     // Uptime anchors here, ahead of bootstrap: an initial load is part of the
@@ -276,7 +403,7 @@ async fn session_body(
     // keeps inserter and TOAST totals from resetting at handoff
     let emitter_stats = Arc::new(EmitterStats::default());
     let mut bootstrap_metrics: Option<BootstrapMetrics> = None;
-    let mut bootstrap_handoff: Option<BootstrapHandoff> = if shadow_start.bootstraps() {
+    let mut bootstrap_handoff = if let ShadowStart::Bootstrap(_, attempt) = &shadow_start {
         if !args.skip_preflight {
             let source_sql = feed
                 .sql_client()
@@ -292,11 +419,6 @@ async fn session_body(
             .into_result()
             .context("pre-flight rejected bootstrap")?;
         }
-        let previous = if let ShadowStart::Rebootstrap(_, marker) = &shadow_start {
-            Some(marker.clone())
-        } else {
-            None
-        };
         let (handoff, stage) = or_signal(
             shutdown,
             run_bootstrap(
@@ -305,7 +427,7 @@ async fn session_body(
                 &mut feed,
                 args,
                 &bootstrap_plan,
-                previous,
+                attempt.clone(),
                 ch_config.clone(),
                 BootstrapObservers {
                     metrics: &metrics,
@@ -318,6 +440,8 @@ async fn session_body(
         .context("bootstrap")?;
         bootstrap_metrics = Some(stage);
         Some(handoff)
+    } else if let ShadowStart::Handoff(_, handoff) = &shadow_start {
+        Some(BootstrapHandoff::new(*handoff, None))
     } else {
         None
     };
@@ -345,29 +469,21 @@ async fn session_body(
                 .shadow
                 .write_standby_signal()
                 .context("write standby.signal")?;
-            walshadow::ops::stages::SHADOW_REPLAY
-                .measure(start_owned_shadow(
+            or_signal(
+                shutdown,
+                walshadow::ops::stages::SHADOW_REPLAY.measure(start_owned_shadow(
                     &owned.shadow,
                     bootstrap_end_lsn,
-                    Duration::from_secs(args.bootstrap_shadow_replay_timeout),
                     args.keep_shadow_running,
-                ))
-                .await?;
+                )),
+            )
+            .await?;
             owned
         }
     };
     let stand_in = stand_in_primary(&owned.shadow, &source_conn.dbname).await;
     let (owned, source_databases) = if let Some(name) = &stand_in {
-        let substituted: Vec<String> = source_databases
-            .iter()
-            .map(|db| {
-                if *db == source_conn.dbname {
-                    name.clone()
-                } else {
-                    db.clone()
-                }
-            })
-            .collect();
+        let substituted = substitute_database(&source_databases, &source_conn.dbname, name);
         tracing::warn!(
             target: "walshadow",
             absent = source_conn.dbname.as_str(),
@@ -393,11 +509,9 @@ async fn session_body(
             .shadow
             .write_standby_signal()
             .context("write standby.signal")?;
-        start_owned_shadow(
-            &owned.shadow,
-            None,
-            Duration::from_secs(args.bootstrap_shadow_replay_timeout),
-            args.keep_shadow_running,
+        or_signal(
+            shutdown,
+            start_owned_shadow(&owned.shadow, None, args.keep_shadow_running),
         )
         .await?;
         (owned, substituted)
@@ -411,13 +525,9 @@ async fn session_body(
         .or(cluster_cfg.as_ref())
         .and_then(|c| c.backup.clone())
         .map(Archive::open)
-        .transpose()?;
-    let start_lsn_override: Option<Pos<RawStart>> = args
-        .start_lsn
-        .as_deref()
-        .map(|s| walshadow::pg::parse_pg_lsn(s).context("--start-lsn"))
-        .transpose()?
-        .map(Pos::new);
+        .transpose()
+        .context("open backup archive")?;
+    let start_lsn_override: Option<Pos<RawStart>> = args.start_lsn.map(Pos::new);
 
     let live_identity = manifest::SourceIdentity {
         system_id: ident.system_id,
@@ -428,29 +538,9 @@ async fn session_body(
     // LSNs, not artifact ownership. Foreign system_id is fatal regardless
     // (retire/backfill ledgers would act on another cluster's state). A newer
     // live timeline is a promotion, proved against the source's history below.
-    let manifest_at_boot: Option<manifest::Manifest> =
-        match manifest::load(&args.spill_dir, &live_identity).await {
-            Ok(m) => m,
-            Err(e @ manifest::ManifestError::ForeignSource { .. }) => {
-                anyhow::bail!("{e}");
-            }
-            Err(e) if args.ignore_cursor || start_lsn_override.is_some() => {
-                tracing::warn!(
-                    target: "walshadow::manifest",
-                    error = %e,
-                    spill_dir = %args.spill_dir.display(),
-                    "manifest unreadable; operator override discards it",
-                );
-                None
-            }
-            Err(e) => {
-                anyhow::bail!(
-                    "manifest at {} unreadable: {e}; restore it, or authorize \
-                     recovery with --ignore-cursor / --start-lsn",
-                    manifest::manifest_path(&args.spill_dir).display(),
-                );
-            }
-        };
+    let loaded = manifest::load(&args.spill_dir, &live_identity).await;
+    let overridden = args.ignore_cursor || start_lsn_override.is_some();
+    let manifest_at_boot = boot_manifest(loaded, overridden, &args.spill_dir)?;
     // Precedence: explicit > bootstrap > manifest > greenfield head
     let manifest_at_boot = if args.ignore_cursor {
         None
@@ -515,29 +605,13 @@ async fn session_body(
         .or_else(|| manifest_at_boot.as_ref().map(|m| m.source.timeline))
         .unwrap_or(ident.timeline);
     let mut history = load_boot_history(&mut feed, ident.timeline, stored_timeline).await?;
-    let start_timeline = match history.resume_branch(stored_timeline, aligned.get(), WAL_SEG_SIZE) {
-        Some(tli) => tli,
-        None if args.ignore_cursor => {
-            let found = history.tli_of_segment(aligned.get(), WAL_SEG_SIZE);
-            tracing::warn!(
-                target: "walshadow",
-                stored_timeline,
-                live_timeline = ident.timeline,
-                serves_start = found,
-                "--ignore-cursor adopts the live timeline without a lineage proof",
-            );
-            history = TimelineHistory::root(ident.timeline);
-            ident.timeline
-        }
-        None => anyhow::bail!(
-            "timeline_not_descendant: stored timeline {stored_timeline} does not reach \
-             {} on live timeline {}'s history (it serves {:?}); \
-             --ignore-cursor re-baselines onto the live branch",
-            aligned,
-            ident.timeline,
-            history.tli_of_segment(aligned.get(), WAL_SEG_SIZE),
-        ),
-    };
+    let start_timeline = start_branch(
+        &mut history,
+        stored_timeline,
+        aligned,
+        ident.timeline,
+        args.ignore_cursor,
+    )?;
     // Backup passes replay archived WAL off the same branch, and outlive a
     // crossing, so they read the chain here rather than re-deriving it
     let (history_tx, history_rx) = watch::channel(Arc::new(history.clone()));
@@ -554,30 +628,26 @@ async fn session_body(
             .map(|m| m.source.timeline_begin.get())
             .unwrap_or(0)
     };
-    match stored_begin {
-        0 if stored_timeline > 1 => tracing::warn!(
-            target: "walshadow",
-            stored_timeline,
-            live_begin = %format_pg_lsn(live_begin),
-            "manifest records no switchpoint for its branch, so a sibling sharing \
-             that number cannot be refused until the next manifest write",
-        ),
-        0 => {}
-        begin if begin != live_begin && !args.ignore_cursor => anyhow::bail!(
-            "sibling_branch: source places timeline {stored_timeline} at {}, \
-             walshadow's artifacts came off it from {}; the branch behind them is \
-             absent from this source's history",
-            format_pg_lsn(live_begin),
-            format_pg_lsn(begin),
-        ),
-        begin if begin != live_begin => tracing::warn!(
-            target: "walshadow",
-            stored_timeline,
-            stored_begin = %format_pg_lsn(begin),
-            live_begin = %format_pg_lsn(live_begin),
-            "--ignore-cursor adopts a branch that begins somewhere else",
-        ),
-        _ => {}
+    check_branch_begin(
+        stored_timeline,
+        stored_begin,
+        live_begin,
+        args.ignore_cursor,
+    )?;
+    let resume_source = manifest::SourceIdentity {
+        system_id: live_identity.system_id,
+        timeline: start_timeline,
+        timeline_begin: Pos::new(history.begin_of(start_timeline).unwrap_or(0)),
+    };
+    if let Some(db) = &toastdb {
+        if toastdb_serves {
+            db.check_resume(&resume_source, aligned)
+                .context("check whether toastdb can resume at the restart position")?;
+        } else {
+            db.recover_migration(&resume_source, aligned)
+                .await
+                .context("recover the toastdb migration at the restart position")?;
+        }
     }
     if start_timeline != ident.timeline {
         tracing::info!(
@@ -619,7 +689,7 @@ async fn session_body(
         Duration::from_millis(50),
     )
     .await
-    .with_context(|| format!("bind walsender at {walsender_addr}"))?;
+    .context(format!("bind walsender at {walsender_addr}"))?;
     tasks.adopt("walsender listener", walsender_task);
     tracing::info!(target: "walshadow", addr = %walsender_addr, "walsender listening");
     stream.set_bytes_sink(Box::new(walshadow::shadow_stream::ShadowStreamSink::new(
@@ -679,27 +749,21 @@ async fn session_body(
     if stand_in.is_some() && tenants_cfg.is_none() {
         tokio::fs::write(args.spill_dir.join(ATTACH_MARKER), b"")
             .await
-            .with_context(|| format!("mark {} as attaching", args.spill_dir.display()))?;
+            .context(format!("mark {} as attaching", args.spill_dir.display()))?;
         let source_sql = feed
             .sql_client()
             .await
             .context("source sidecar sql for the absent database")?;
-        let visible_at = source_sql
-            .query_one("SELECT pg_current_wal_lsn()::text", &[])
+        let visible_at = walshadow::pg::current_wal_lsn(source_sql)
             .await
             .context("source WAL position for the absent database")?;
-        let visible_at = walshadow::pg::parse_pg_lsn(visible_at.get::<_, &str>(0))
-            .context("parse source WAL position")?;
+        let dbname = &source_conn.dbname;
+        let absent = format!("database {dbname} is configured but not on the source");
         let oid = *list_databases(source_sql)
             .await
             .context("list source databases")?
-            .get(source_conn.dbname.as_str())
-            .with_context(|| {
-                format!(
-                    "database {} is configured but not on the source",
-                    source_conn.dbname
-                )
-            })?;
+            .get(dbname.as_str())
+            .context(absent)?;
         pending_dbs.push(PendingDatabase {
             oid,
             name: source_conn.dbname.clone(),
@@ -725,6 +789,7 @@ async fn session_body(
     if let (Some(end_lsn), Some(resume)) = (bootstrap_end_lsn, bootstrap_resume_lsn) {
         let initial = manifest::Manifest {
             version: manifest::MANIFEST_VERSION,
+            horizon_xmin: None,
             // Shadow replayed through end_lsn before handoff, so its bound
             // never cuts below resume ≤ end_lsn
             floor: manifest::FloorInputs {
@@ -734,11 +799,7 @@ async fn session_body(
                 ..manifest::FloorInputs::default()
             }
             .floor(),
-            source: manifest::SourceIdentity {
-                system_id: live_identity.system_id,
-                timeline: start_timeline,
-                timeline_begin: Pos::new(history.begin_of(start_timeline).unwrap_or(0)),
-            },
+            source: resume_source.clone(),
             wal: manifest::WalBranch {
                 stream_timeline: start_timeline,
             },
@@ -751,16 +812,18 @@ async fn session_body(
                 shadow_flush: Pos::new(end_lsn),
             },
         };
+        if let Some(db) = &toastdb
+            && toastdb_serves
+        {
+            db.check_resume(&initial.source, initial.floor)
+                .context("validate toastdb before writing initial resume manifest")?;
+        }
         manifest::write(&args.spill_dir, &initial)
             .await
             .context("write initial resume manifest after bootstrap")?;
     }
 
-    let source_major = (feed.server_version_num() / 10000) as u32;
-    anyhow::ensure!(
-        (16..=19).contains(&source_major),
-        "source PG major {source_major} unsupported (commit-record sinval layout audited for 16-19)",
-    );
+    let source_major = supported_major(feed.server_version_num())?;
     // Decoder and reorder skip header-routed records; a pending database
     // attaches on any record's block locators. Named tenants never boot with
     // pending databases, and header-routed records name no database, so the
@@ -769,6 +832,24 @@ async fn session_body(
         stream.filter_mut().enable_header_routing();
     }
     let shadow_toast = ch_config.as_ref().is_some_and(|c| c.toast.mode.is_shadow());
+    if ch_config
+        .as_ref()
+        .is_some_and(|c| c.toast.pins_source_horizon())
+    {
+        // Saved xmin answers for manifest floor, not for a start pinned elsewhere
+        let saved = manifest_at_boot
+            .as_ref()
+            .filter(|_| !pinned)
+            .and_then(|m| m.horizon_xmin);
+        let pin = feed
+            .horizon_pin_seed(source_conn.slot.as_deref(), saved)
+            .await
+            .context("seed source horizon pin")?;
+        stream.filter_mut().set_horizon_pin(pin);
+    }
+    // Leave followed database free for `ALTER DATABASE … SET TABLESPACE`,
+    // which waits on no session. Later uses redial
+    feed.drop_sql_client();
     // Check TOAST availability for opt-in and configured relations
     let mut shadow_toast_held = None;
     if shadow_toast {
@@ -812,9 +893,10 @@ async fn session_body(
         span_tracing: args.otlp_endpoint.is_some()
             || std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok(),
         io: io.clone(),
+        metrics: metrics.clone(),
     };
     drop(history_rx);
-    let mut router = walshadow::tenant_router::TenantRouter::new(
+    let mut router = walshadow::tenant::router::TenantRouter::new(
         tenants_cfg
             .as_ref()
             .map_or(NO_STALL_LIMIT, |t| t.stall_timeout),
@@ -853,7 +935,7 @@ async fn session_body(
             let pending_oids: Vec<u32> = pending_dbs.iter().map(|p| p.oid).collect();
             let boot = tenant::TenantBoot {
                 args,
-                id: walshadow::tenants::LEGACY_TENANT.into(),
+                id: walshadow::tenant::LEGACY_TENANT.into(),
                 databases,
                 primary: primary_index,
                 dir: args.spill_dir.clone(),
@@ -868,7 +950,8 @@ async fn session_body(
                 lineage: lineage.clone(),
                 raw_start,
                 aligned,
-                expect_log: manifest_at_boot.is_some(),
+                // A crash after saving manifest can leave descriptor logs missing
+                expect_log: manifest_at_boot.is_some() && bootstrap_end_lsn.is_none(),
                 start_lsn_override,
                 history_rx: shared.history_rx.clone(),
                 shadow_state: shadow_state.clone(),
@@ -884,13 +967,14 @@ async fn session_body(
                 min_commit_lsn: 0,
                 priming: false,
                 activation_opt_ins: Default::default(),
-                legacy_owner,
                 pending: PendingDatabases::new(
                     std::mem::take(&mut pending_dbs),
                     connect_budget,
                     attach.clone(),
                 ),
                 io: io.clone(),
+                metrics: metrics.clone(),
+                toastdb: toastdb.clone().map(|db| (db, resume_source.clone())),
             };
             let (mut t, sink) = tenant::open_tenant(boot, Some(&mut tasks)).await?;
             // SIGHUP and `ctl reload` republish every database's scope
@@ -909,7 +993,7 @@ async fn session_body(
             for db in &t.db_oids {
                 stream.filter_mut().add_target_db(*db);
             }
-            router.attach(walshadow::tenant_router::RoutedTenant::new(
+            router.attach(walshadow::tenant::router::RoutedTenant::new(
                 t.id.clone(),
                 t.db_oids.iter().copied().chain(pending_oids).collect(),
                 0,
@@ -933,7 +1017,7 @@ async fn session_body(
             );
             reloader.set_resolvers(vec![resolver.clone()]).await;
             cluster_resolver = Some(resolver);
-            if let (walshadow::tenants::Registry::Sql { schema, poll }, Some(path)) =
+            if let (walshadow::tenant::Registry::Sql { schema, poll }, Some(path)) =
                 (&tcfg.registry, args.ch_config.clone())
             {
                 registry_poller = Some(tenant::spawn_registry_poller(
@@ -947,7 +1031,7 @@ async fn session_body(
             let active: Vec<_> = tcfg
                 .decls
                 .iter()
-                .filter(|d| d.desired == walshadow::tenants::Desired::Active)
+                .filter(|d| d.desired == walshadow::tenant::Desired::Active)
                 .collect();
             tenant::publish_tenant_bridges(
                 &shadow_lifecycle,
@@ -965,7 +1049,7 @@ async fn session_body(
                         for db in &t.db_oids {
                             stream.filter_mut().add_target_db(*db);
                         }
-                        router.attach(walshadow::tenant_router::RoutedTenant::new(
+                        router.attach(walshadow::tenant::router::RoutedTenant::new(
                             t.id.clone(),
                             t.db_oids.clone(),
                             from_lsn,
@@ -989,6 +1073,11 @@ async fn session_body(
             }
         }
     }
+    // Manifest and every tenant's descriptor logs now preserve the resume
+    // position, so the bootstrap marker can go
+    if bootstrap_end_lsn.is_some() {
+        walshadow::bootstrap_marker::BootstrapMarker::complete(shadow_start.data_dir()).await?;
+    }
     // Records the filter drops count under the boot tenant's decoder: the
     // single-database layout's one, or the first tenant's, since the filter
     // sees the stream before any routing
@@ -1006,20 +1095,27 @@ async fn session_body(
     let durable_lsn = Arc::new(Monotone::<FilterDurable>::new(Pos::new(
         stream.dispatched_lsn(),
     )));
-    let fsync_fatal = walshadow::pipeline::Fatal::new();
+    let fsync_fatal = walshadow::emit::pipeline::fatal::Fatal::new();
     let (fsync_tx, fsync_rx) = tokio::sync::mpsc::channel::<SegFsync>(SEGMENT_FSYNC_QUEUE);
-    let mut fsync_task = spawn_segment_fsync(
-        args.out_dir.clone(),
-        fsync_rx,
-        durable_lsn.clone(),
-        fsync_fatal.clone(),
-    );
+    // Prior session's writes joined in `run_session`, so no temp is live
+    let stale_temps = remove_stale_temps(&args.out_dir)
+        .await
+        .context("remove stale out-dir write temps")?;
+    if stale_temps > 0 {
+        tracing::info!(target: "walshadow::retention", count = stale_temps, "removed stale write temps");
+    }
     let mut segment_sink =
         DirSegmentSink::with_durability(args.out_dir.clone(), WAL_SEG_SIZE, fsync_tx, io.clone())
             .context("open out-dir")?;
+    let out_dir = std::fs::File::open(&args.out_dir).context("open out-dir for syncfs")?;
+    let mut fsync_task =
+        spawn_segment_fsync(out_dir, fsync_rx, durable_lsn.clone(), fsync_fatal.clone());
     // Pruners' floor for the crossing commit; each tenant's descriptor-log
     // GC follows the floors the pump publishes to it
     let gc_floor = Monotone::<Floor>::default();
+    if let Some(db) = &toastdb {
+        tasks.spawn("toastdb release", db.clone().release_on(gc_floor.watch()));
+    }
     let mut chunk_buf = Vec::with_capacity(64 * 1024);
 
     // Metrics endpoint + control socket + SIGHUP are process-lifetime (bound in
@@ -1043,6 +1139,7 @@ async fn session_body(
                 args.retention_bytes,
                 shadow_conninfo.clone(),
                 shadow_replay_lsn.clone(),
+                DEFAULT_TRIM_INTERVAL,
             ),
         );
     }
@@ -1056,38 +1153,13 @@ async fn session_body(
     // attachment fails startup: catalog-boundary holds require a live wire,
     // and archive-only operation can't stop publication at a mid-segment
     // commit (restore_command must never observe unreleased bytes).
-    {
-        let timeout = Duration::from_secs(args.walsender_connect_timeout);
-        let start = Instant::now();
-        loop {
-            let agg = shadow_state.lock().await.aggregate();
-            if agg.active_connections > 0 {
-                break;
-            }
-            // `accepted` separates "shadow never dialed" from "shadow dialed
-            // and stalled in the handshake" — the latter reads as the former
-            // without it, since only START_REPLICATION registers a connection
-            anyhow::ensure!(
-                start.elapsed() < timeout,
-                "no walreceiver streaming from walsender {walsender_addr} within \
-                 {}s (accepted {}, none sent START_REPLICATION); catalog-boundary \
-                 holds require a live wire — point shadow's primary_conninfo here \
-                 or raise --walsender-connect-timeout",
-                args.walsender_connect_timeout,
-                agg.accepted_total,
-            );
-            or_signal(shutdown, async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok(())
-            })
-            .await?;
-        }
-        tracing::info!(
-            target: "walshadow",
-            wait = ?start.elapsed(),
-            "walsender connected — starting pump",
-        );
-    }
+    await_walreceiver(
+        &shadow_state,
+        walsender_addr,
+        Duration::from_secs(args.walsender_connect_timeout),
+        shutdown,
+    )
+    .await?;
 
     let mut source_recovery = SourceRecovery {
         system_id: live_identity.system_id,
@@ -1096,7 +1168,9 @@ async fn session_body(
         floor: &resume_floor,
         prefetch: usize::from(args.archive_prefetch),
         backoff: ReconnectBackoff::default(),
+        mode_stats: SourceModeStats::default(),
     };
+    source_recovery.mode_stats.errors = metrics.snapshot().await.errors;
     let mut timeline_stats = TimelineStats {
         // Off the chain, so a restart after a crossing keeps reporting the fork
         // it resumed across instead of zero
@@ -1112,6 +1186,9 @@ async fn session_body(
         )
         .await
     {
+        source_recovery
+            .mode_stats
+            .note_stream_error(stream_error_kind(Some(&e)));
         path = source_recovery
             .attempt(
                 Some(e),
@@ -1125,6 +1202,7 @@ async fn session_body(
     }
 
     let mut segments_shipped = 0u64;
+    let mut config_logged: Option<Instant> = None;
     let mut prev_dispatched = stream.dispatched_lsn();
     let mut rate_estimator = RateEstimator::default();
     // Manifest write cadence. Slot safety doesn't ride on it: advertised
@@ -1132,6 +1210,8 @@ async fn session_body(
     // only delays slot advance, never overshoots it.
     let cursor_write_interval = Duration::from_secs(args.status_interval);
     let mut last_cursor_write: Option<Instant> = None;
+    // Horizon pin xmin in last manifest written
+    let mut horizon_saved: Option<u64> = None;
     // A shadow catching up through `restore_command` holds no stream, so its
     // replay has to be polled or the floor freezes
     let mut shadow_replay_poll = walshadow::ticker::Ticker::new(cursor_write_interval);
@@ -1176,8 +1256,16 @@ async fn session_body(
     // iterations so a source error mid-crossing retries the crossing: at the
     // ancestor's switchpoint an ordinary reconnect has nothing to ask for
     let mut crossing = CrossingState::default();
+    let mut pump_clock = PumpClock {
+        busy_secs: 0.0,
+        idle_secs: 0.0,
+        hold_secs: 0.0,
+        lap: Instant::now(),
+        waited_secs: 0.0,
+    };
     let mut barrier_logged: Option<Instant> = None;
-    let shutdown_reason = 'pump: loop {
+    let shutdown_reason = loop {
+        pump_clock.lap(record_sink.decoder_xact.send_wait_seconds());
         // Switch timelines at a switchpoint. Reconnecting may find a switchpoint
         // missing from `history`; use that connection to fetch updated history.
         if matches!(path, SourcePath::AtSwitchpoint) {
@@ -1226,6 +1314,9 @@ async fn session_body(
                         resume_lsn = %stream.next_lsn(),
                         "resuming the source stream failed — redialing",
                     );
+                    source_recovery
+                        .mode_stats
+                        .note_stream_error(stream_error_kind(Some(&e)));
                     path = SourcePath::Redial;
                     source_recovery.backoff.reset();
                 } else {
@@ -1329,12 +1420,12 @@ async fn session_body(
             if reloader.take_reconcile()
                 && let Some(path) = args.ch_config.as_deref()
             {
-                match walshadow::ch_emitter::load_effective(path, cli_base(args))
+                match walshadow::emitter_config::load_effective(path, cli_base(args))
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))
                     .and_then(|m| {
-                        walshadow::ops::tenant_ctl::validate(&m)?;
-                        walshadow::tenants::TenantsConfig::from_table(&m).map(|t| (m, t))
+                        walshadow::tenant::check::validate(&m)?;
+                        walshadow::tenant::TenantsConfig::from_table(&m).map(|t| (m, t))
                     }) {
                     Ok((next_merged, Some(next))) => {
                         let old = tenants_cfg.take().expect("tenants mode");
@@ -1431,7 +1522,7 @@ async fn session_body(
                 && let Some(id) = supervisor.next_attach()
                 && let Some(decl) = tcfg
                     .get(&id)
-                    .filter(|d| d.desired == walshadow::tenants::Desired::Active)
+                    .filter(|d| d.desired == walshadow::tenant::Desired::Active)
                 && !tenants.iter().any(|t| t.id == id)
             {
                 let attached = async {
@@ -1480,7 +1571,7 @@ async fn session_body(
                             stream.filter_mut().add_target_db(*db);
                         }
                         record_sink.decoder_xact.attach(
-                            walshadow::tenant_router::RoutedTenant::new(
+                            walshadow::tenant::router::RoutedTenant::new(
                                 t.id.clone(),
                                 t.db_oids.clone(),
                                 p0,
@@ -1571,18 +1662,7 @@ async fn session_body(
         {
             if polled_at.is_none_or(|t| t.elapsed() >= PROMOTION_POLL) {
                 *polled_at = Some(Instant::now());
-                promotion = match tokio::time::timeout(
-                    PROMOTION_POLL,
-                    promotion_gate(&mut feed, *pause_received),
-                )
-                .await
-                {
-                    Ok(gate) => gate,
-                    Err(_) => {
-                        feed.drop_sql_client();
-                        PromotionGate::unreachable()
-                    }
-                };
+                promotion = promotion_gate(&mut feed, *pause_received).await;
             }
         } else {
             promotion = PromotionGate::blocked("not_paused");
@@ -1608,7 +1688,7 @@ async fn session_body(
         let (drain_lsn, resume_safe_lsn) = (progress.drain, progress.resume_safe);
         let shadow_floor =
             manifest::ShadowFloor::new(shadow_toast, shadow_replay.get(), shadow_replay_seed);
-        let cur = resume_manifest(
+        let mut cur = resume_manifest(
             &history,
             &live_identity,
             resume_floor.get(),
@@ -1622,6 +1702,7 @@ async fn session_body(
                 emitter_ack: resume_safe_lsn,
                 shadow_flush: shadow_flush_lsn.get(),
             },
+            horizon_saved,
         );
         if last_cursor_write.is_none_or(|t| t.elapsed() >= cursor_write_interval) {
             for t in &tenants {
@@ -1632,7 +1713,12 @@ async fn session_body(
                     )
                 })?;
             }
-            let persisted = manifest::write(&args.spill_dir, &cur)
+            // Restart from this floor holds same xmin, source hears it below
+            // once manifest is durable
+            let pin = stream.filter_mut().horizon_pin_mut();
+            horizon_saved = pin.map(|p| p.advance(cur.floor.get()));
+            cur.horizon_xmin = horizon_saved;
+            let persisted = persist_resume(&args.spill_dir, &cur, toastdb.as_ref())
                 .await
                 .context("write resume manifest")?;
             #[cfg(feature = "test-support")]
@@ -1650,18 +1736,34 @@ async fn session_body(
         // flush caps physical slot's restart_lsn.
         // Manifest writes are cadence-gated above while keepalive replies inside
         // next_event can send this status at any time.
-        let status = StandbyStatus::bounded(
+        let mut status = StandbyStatus::bounded(
             received,
             resume_floor.get(),
             resume_safe_lsn,
             shadow_replay,
             shadow_floor,
         );
+        // Unpinned sessions release any xmin slot kept from an earlier one
+        let floor = status.flush_lsn.get();
+        let consumed = stream.next_lsn().get();
+        let pin = stream.filter_mut().horizon_pin_mut();
+        status.horizon_xmin = Some(pin.map_or(0, |p| {
+            if let Some(samples) = feed.horizon_samples() {
+                for (lsn, xmin) in samples {
+                    p.sample(lsn, xmin);
+                }
+            } else {
+                // Connection before this one may have sampled another timeline
+                p.forget_above(consumed);
+            }
+            p.advance(floor)
+        }));
         let dispatched_before = stream.dispatched_lsn();
         // Set inside the select arm, acted on once the chunk borrow is released
         let mut ancestor_ended = false;
         let archived_bytes;
         let mut archived_segment = false;
+        let waiting = Instant::now();
         let chunk = tokio::select! {
             biased;
             () = shutdown.cancelled() => break "signal",
@@ -1726,6 +1828,7 @@ async fn session_body(
                 res => {
                     let err = match res {
                         Err(e) => {
+                            source_recovery.mode_stats.note_stream_error(stream_error_kind(Some(&e)));
                             tracing::warn!(
                                 target: "walshadow",
                                 error = %e,
@@ -1735,6 +1838,7 @@ async fn session_body(
                             e
                         }
                         _ => {
+                            source_recovery.mode_stats.note_stream_error(stream_error_kind(None));
                             tracing::info!(
                                 target: "walshadow",
                                 resume_lsn = %stream.next_lsn(),
@@ -1759,6 +1863,7 @@ async fn session_body(
                 }
             },
         };
+        pump_clock.idle_secs += waiting.elapsed().as_secs_f64();
         let idle = chunk.is_none();
         let server_end = chunk
             .as_ref()
@@ -1766,14 +1871,53 @@ async fn session_body(
             .unwrap_or(received.get());
         if let Some(chunk) = chunk {
             let replay_started = Instant::now();
-            stream
-                .push(
-                    chunk.start_lsn,
-                    chunk.data,
-                    &mut record_sink,
-                    &mut segment_sink,
-                )
-                .await?;
+            let hold_before = hold_seconds(&tenants);
+            let push = stream.push(
+                chunk.start_lsn,
+                chunk.data,
+                &mut record_sink,
+                &mut segment_sink,
+            );
+            tokio::pin!(push);
+            loop {
+                let status_due = feed.parked_status_due();
+                tokio::select! {
+                    biased;
+                    result = &mut push => {
+                        result?;
+                        break;
+                    }
+                    () = async {
+                        shutdown.cancelled().await;
+                        // k16 fork: any tenant's catalog-boundary hold can park the pump
+                        let mut parked: futures::stream::FuturesUnordered<_> = tenants
+                            .iter()
+                            .map(|t| {
+                                let mut rx = t.boundary_hold_stats.parked.subscribe();
+                                async move {
+                                    let _ = rx.wait_for(|&parked| parked).await;
+                                }
+                            })
+                            .collect();
+                        if futures::StreamExt::next(&mut parked).await.is_none() {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        // Shadow may never replay the boundary, and a partial push
+                        // cannot publish a new resume cursor
+                        tracing::info!(target: "walshadow", "stopping during catalog boundary hold");
+                        return Ok(());
+                    }
+                    Some(err) = tasks.exited() => return Err(err),
+                    res = &mut fsync_task => return Err(task_stopped("segment fsync", res, &fsync_fatal)),
+                    () = async { tokio::time::sleep_until(status_due.unwrap()).await },
+                        if matches!(path, SourcePath::Live) && status_due.is_some() => {
+                        feed.send_parked_status(status).await;
+                    }
+                }
+            }
+            let held = hold_seconds(&tenants) - hold_before;
+            pump_clock.hold_secs += held;
             if archived_segment {
                 metrics
                     .update(|snap| {
@@ -1783,9 +1927,23 @@ async fn session_body(
                     .await;
             }
         }
+        source_recovery
+            .mode_stats
+            .observe(path.mode(paused, crossing.pending()));
         metrics
             .update(|snap| {
-                snap.pump_queue_wait_seconds_total = record_sink.decoder_xact.send_wait_seconds();
+                snap.source_mode = source_recovery.mode_stats.gauge();
+                snap.errors = source_recovery.mode_stats.errors;
+                // k16 fork: every tenant's queue, the first one's pipeline
+                merge_worker_seconds(
+                    &mut snap.worker_seconds,
+                    pipeline_worker_seconds(
+                        &pump_clock,
+                        record_sink.decoder_xact.send_wait_seconds(),
+                        record_sink.decoder_xact.queue_seconds(),
+                        tenants.first().and_then(|t| t.emitter_stats.as_deref()),
+                    ),
+                );
                 snap.archive_restore_active = 0;
                 if let SourcePath::Archive(reader) = &path {
                     snap.archive_restore_active = 1;
@@ -1878,35 +2036,14 @@ async fn session_body(
             && !crossing.awaiting_connection()
             && let Some(probed) = crossing.fork().cloned()
         {
-            // Both fork proofs read the decoder's view, so the pump-side queue
-            // drains first: a record still in flight answers for a frontier the
-            // decoder has not reached, which would read as a transaction left
-            // open at the fork
+            // Read before the guards: with the source arms parked, an empty
+            // queue stays empty, so the decoder's view they read is final
             record_sink
                 .decoder_xact
                 .flush()
                 .await
                 .context("flush queueing decoder sink at the fork")?;
-            let fence = Instant::now();
-            let in_flight = loop {
-                let n = record_sink.decoder_xact.in_flight();
-                if n == 0 || fence.elapsed() >= FORK_FENCE_DRAIN {
-                    break n;
-                }
-                tokio::select! {
-                    () = shutdown.cancelled() => break 'pump "signal",
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-            };
-            // Timeout stops queue drain only, fork guards remain authoritative
-            if in_flight != 0 {
-                tracing::warn!(
-                    target: "walshadow",
-                    in_flight,
-                    waited = ?fence.elapsed(),
-                    "fork fence gave up draining the pump queue — guards decide",
-                );
-            }
+            let pump_in_flight = record_sink.decoder_xact.in_flight();
             let (guards, resume_safe) = {
                 let progress = tenant::aggregate(&tenants, durable).await;
                 (
@@ -1922,6 +2059,7 @@ async fn session_body(
             // meanwhile, so a wait reads as a wait rather than a stall, and the
             // source has stopped producing so nothing queues up behind it
             let open = match (walshadow::transition::ForkBarrier {
+                pump_in_flight,
                 resume_safe_lsn: resume_safe,
                 shadow_apply_lsn: (shadow_replay.get() != 0).then_some(shadow_replay),
                 filter_durable: durable,
@@ -1953,7 +2091,12 @@ async fn session_body(
                     .chain(tenants.iter().filter_map(tenant::Tenant::gc_floor))
                     .collect();
                 let commit = async |resume: walshadow::transition::ForkResume| {
-                    commit_fork_resume(
+                    for t in &tenants {
+                        t.mirror_resolver.flush_mirror().await.with_context(|| {
+                            format!("tenant {}: flush TOAST mirror at timeline fork", t.id)
+                        })?;
+                    }
+                    let persisted = commit_fork_resume(
                         &args.spill_dir,
                         &live_identity,
                         resume,
@@ -1966,10 +2109,17 @@ async fn session_body(
                             emitter_ack: resume_safe,
                             shadow_flush: shadow_flush_lsn.get(),
                         },
-                        &resume_floor,
-                        &gc_floors,
+                        horizon_saved,
+                        resume_floor.get(),
+                        toastdb.as_ref(),
                     )
-                    .await
+                    .await?;
+                    // Descendant floor starts new position space
+                    resume_floor.rebase(persisted);
+                    for gc_floor in &gc_floors {
+                        gc_floor.rebase(persisted);
+                    }
+                    Ok(())
                 };
                 match switchover
                     .cross(
@@ -2097,7 +2247,7 @@ async fn session_body(
         let decoder_stats_default = walshadow::decoder_sink::DecoderStats::default();
         let decoder_stats: &walshadow::decoder_sink::DecoderStats =
             primary.map_or(&decoder_stats_default, |t| &*t.decoder_stats);
-        let emitter_stats: Option<&walshadow::ch_emitter::EmitterStats> =
+        let emitter_stats: Option<&walshadow::emit::stats::EmitterStats> =
             primary.and_then(|t| t.emitter_stats.as_deref());
         let boundary_hold_default = walshadow::boundary_hold::BoundaryHoldStats::default();
         let boundary_hold_stats =
@@ -2109,13 +2259,31 @@ async fn session_body(
         // drained, not the top-of-iteration values.
         let emitter_ack_for_metric = progress.emitter_ack;
         let drain_for_metric = xact_stats.drain_lsn;
+        let ack_commit_ts = primary.and_then(|t| t.ack_probe.borrow().ack_commit_ts);
+        let streaming =
+            path.mode(paused, crossing.pending()) == walshadow::metrics::SourceMode::Streaming;
+        let source_wal_end = streaming.then(|| feed.last_server_wal_end());
+        if config_logged.is_none_or(|t| t.elapsed() >= CONFIG_LOG_INTERVAL) {
+            config_logged = Some(Instant::now());
+            for resolver in tenants.iter().flat_map(|t| &t.config_resolvers) {
+                log_replication_config(
+                    &resolver.subscribe().borrow(),
+                    &source_conn.endpoint(),
+                    feed.server_version_num(),
+                    &ident.system_id,
+                );
+            }
+        }
         populate_metrics(
             &metrics,
             received,
+            source_wal_end,
             Pos::new(now_dispatched),
             shadow_replay,
             drain_for_metric,
             emitter_ack_for_metric,
+            ack_commit_ts,
+            stream.filter().stats().last_commit_ts,
             &record_sink.metrics,
             record_sink.decoder_xact.in_flight(),
             record_sink.decoder_xact.processed(),
@@ -2140,7 +2308,9 @@ async fn session_body(
             ShadowMetricsView {
                 apply_lag,
                 active_connections: shadow_agg.active_connections as u64,
-                dropped_total: shadow_agg.dropped_total,
+                socket_events: shadow_agg.socket_events,
+                backfill_bytes_total: shadow_agg.backfill_bytes_total,
+                send_queue_bytes: shadow_agg.send_queue_bytes,
             },
             boundary_hold_stats,
             tenants
@@ -2265,10 +2435,7 @@ async fn session_body(
         .close()
         .await
         .context("write final filtered segment")?;
-    let res = fsync_task.await;
-    if res.is_err() || fsync_fatal.is_set() {
-        return Err(task_stopped("segment fsync", res, &fsync_fatal));
-    }
+    task_finished("segment fsync", fsync_task.await, &fsync_fatal)?;
     drop(gc_floor);
     if let Some(task) = registry_poller.take() {
         task.abort();
@@ -2304,7 +2471,12 @@ async fn session_body(
     }
     let shadow_replay = shadow_replay_lsn.get();
     let durable = durable_lsn.get();
-    manifest::write(
+    if let Some(db) = &toastdb {
+        db.checkpoint()
+            .await
+            .context("checkpoint toastdb on shutdown")?;
+    }
+    persist_resume(
         &args.spill_dir,
         &resume_manifest(
             &history,
@@ -2320,7 +2492,9 @@ async fn session_body(
                 emitter_ack: resume_safe,
                 shadow_flush: shadow_flush_lsn.get(),
             },
+            horizon_saved,
         ),
+        toastdb.as_ref(),
     )
     .await
     .context("write shutdown resume manifest")?;
@@ -2328,11 +2502,21 @@ async fn session_body(
     tasks.shutdown().await
 }
 
+/// Source PG major, refusing any whose commit-record sinval layout is unaudited
+fn supported_major(server_version_num: i32) -> Result<u32> {
+    let major = (server_version_num / 10000) as u32;
+    anyhow::ensure!(
+        (16..=19).contains(&major),
+        "source PG major {major} unsupported (commit-record sinval layout audited for 16-19)",
+    );
+    Ok(major)
+}
+
 /// Session tasks meant to run until shutdown; any exit before it is fatal
 #[derive(Default)]
 pub(crate) struct SessionTasks {
     set: tokio::task::JoinSet<()>,
-    names: ahash::HashMap<tokio::task::Id, &'static str>,
+    names: foldhash::HashMap<tokio::task::Id, &'static str>,
 }
 
 impl SessionTasks {
@@ -2384,18 +2568,83 @@ impl SessionTasks {
     }
 }
 
+/// Seconds the pump spent parked at catalog boundaries, over every tenant
+fn hold_seconds(tenants: &[tenant::Tenant]) -> f64 {
+    tenants
+        .iter()
+        .map(|t| t.boundary_hold_stats.hold_seconds_total())
+        .sum()
+}
+
+fn log_replication_config(
+    cfg: &walshadow::config::ResolvedConfig,
+    source_endpoint: &str,
+    source_version_num: i32,
+    system_id: &dyn std::fmt::Display,
+) {
+    tracing::info!(
+        target: "walshadow::config",
+        event = "shadow config",
+        source_endpoint,
+        source_version_num,
+        system_id = %system_id,
+        source_dbname = %cfg.source.dbname,
+        tables = cfg.tables.len(),
+        namespaces = cfg.namespaces.len(),
+        paused = cfg.paused,
+        row_budget = cfg.row_budget,
+        byte_budget = cfg.byte_budget,
+    );
+    let mut tables: Vec<_> = cfg.tables.iter().collect();
+    tables.sort_by(|a, b| a.0.cmp(b.0));
+    for (rel, mapping) in tables {
+        tracing::info!(
+            target: "walshadow::config",
+            event = "table config",
+            source_table = %rel,
+            target_database = %mapping.target.database,
+            target_table = %mapping.target.table,
+            target_instance = mapping.target.instance.as_deref().unwrap_or(""),
+            columns = mapping.columns.len(),
+            tees = mapping.tees.len(),
+        );
+    }
+}
+
 /// Error for a task that stopped before its shutdown, preferring the fatal
 /// it set on the way out
 pub(crate) fn task_stopped(
     name: &str,
     res: Result<(), tokio::task::JoinError>,
-    fatal: &walshadow::pipeline::Fatal,
+    fatal: &walshadow::emit::pipeline::fatal::Fatal,
 ) -> anyhow::Error {
     match (fatal.message(), res) {
         (Some(msg), _) => anyhow::anyhow!("{name} failed: {msg}"),
         (None, Ok(())) => anyhow::anyhow!("{name} task exited"),
         (None, Err(e)) => anyhow::anyhow!("{name} task failed: {e}"),
     }
+}
+
+/// Join of a task told to finish, failing on a panic or a fatal it set
+fn task_finished(
+    name: &str,
+    res: Result<(), tokio::task::JoinError>,
+    fatal: &walshadow::emit::pipeline::fatal::Fatal,
+) -> Result<()> {
+    if res.is_err() || fatal.is_set() {
+        return Err(task_stopped(name, res, fatal));
+    }
+    Ok(())
+}
+
+fn substitute_database(databases: &[String], absent: &str, replacement: &str) -> Vec<String> {
+    let mut seen = foldhash::HashSet::default();
+    databases
+        .iter()
+        .map(|db| if db == absent { replacement } else { db })
+        .filter(|db| seen.insert(*db))
+        .map(str::to_owned)
+        .collect()
 }
 
 async fn stand_in_primary(shadow: &Arc<walshadow::shadow::Shadow>, absent: &str) -> Option<String> {
@@ -2416,7 +2665,21 @@ async fn stand_in_primary(shadow: &Arc<walshadow::shadow::Shadow>, absent: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use walshadow::ch_emitter::InstanceConfig;
+    use walshadow::emitter_config::InstanceConfig;
+
+    #[test]
+    fn stand_in_reuses_an_already_followed_database() {
+        for databases in [["late", "postgres", "early"], ["postgres", "late", "early"]] {
+            assert_eq!(
+                substitute_database(&databases.map(String::from), "late", "postgres"),
+                ["postgres", "early"]
+            );
+        }
+        assert_eq!(
+            substitute_database(&["early".into(), "late".into()], "late", "postgres"),
+            ["early", "postgres"]
+        );
+    }
 
     #[tokio::test]
     async fn boot_redials_clickhouse_that_drops_connections() {
@@ -2454,5 +2717,156 @@ mod tests {
             "{err}"
         );
         tasks.shutdown().await.expect("idle task aborts cleanly");
+    }
+
+    #[test]
+    fn supported_major_spans_audited_sinval_layouts() {
+        assert_eq!(supported_major(160_004).unwrap(), 16);
+        assert_eq!(supported_major(190_000).unwrap(), 19);
+        let err = supported_major(150_008).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "source PG major 15 unsupported (commit-record sinval layout audited for 16-19)"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopted_task_panic_propagates_and_fails_shutdown() {
+        let mut tasks = SessionTasks::default();
+        tasks.adopt("quits", tokio::spawn(async {}));
+        let err = tasks.exited().await.unwrap().to_string();
+        assert_eq!(err, "quits task exited");
+        tasks.adopt("panics", tokio::spawn(async { panic!("boom") }));
+        let err = tasks.exited().await.unwrap().to_string();
+        assert!(
+            err.starts_with("panics task failed") && err.ends_with("\"boom\""),
+            "{err}"
+        );
+        tasks.spawn("idle", std::future::pending());
+        tasks.spawn("panics", async { panic!("boom") });
+        tokio::task::yield_now().await;
+        let err = tasks.shutdown().await.unwrap_err().to_string();
+        assert!(
+            err.starts_with("panics task failed") && err.ends_with("\"boom\""),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_stopped_prefers_fatal_over_join_result() {
+        let fatal = walshadow::emit::pipeline::fatal::Fatal::new();
+        let exited = task_stopped("gc", Ok(()), &fatal).to_string();
+        assert_eq!(exited, "gc task exited");
+        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        let failed = task_stopped("gc", panicked, &fatal).to_string();
+        assert!(failed.starts_with("gc task failed") && failed.contains("boom"));
+        fatal.set("disk gone".into());
+        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        assert_eq!(
+            task_stopped("gc", panicked, &fatal).to_string(),
+            "gc failed: disk gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_task_fails_on_panic_or_fatal() {
+        let fatal = walshadow::emit::pipeline::fatal::Fatal::new();
+        task_finished("fsync", Ok(()), &fatal).unwrap();
+        let panicked = tokio::spawn(async { panic!("boom") }).await;
+        let err = task_finished("fsync", panicked, &fatal).unwrap_err();
+        assert!(err.to_string().starts_with("fsync task failed"), "{err}");
+        fatal.set("syncfs out-dir: EIO".into());
+        let err = task_finished("fsync", Ok(()), &fatal).unwrap_err();
+        assert_eq!(err.to_string(), "fsync failed: syncfs out-dir: EIO");
+    }
+
+    #[tokio::test]
+    async fn walreceiver_wait_names_the_walsender_when_none_attaches() {
+        let state = Mutex::new(walshadow::shadow_stream::ShadowStreamState::new(
+            1,
+            "1".into(),
+            0,
+            1,
+        ));
+        let addr = "127.0.0.1:5555".parse().unwrap();
+        let shutdown = CancellationToken::new();
+        let err = await_walreceiver(&state, addr, Duration::ZERO, &shutdown)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("walsender 127.0.0.1:5555 within 0s (accepted 0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn followed_databases_fit_bridge_seats() {
+        assert_eq!(followed_databases(None, "app").unwrap(), ["app"]);
+        let seats = walshadow::bridge::MAX_BRIDGE_DATABASES;
+        let mut cfg = EmitterConfig {
+            databases: (0..seats).map(|i| format!("db{i}")).collect(),
+            ..EmitterConfig::default()
+        };
+        assert_eq!(
+            followed_databases(Some(&cfg), "app").unwrap(),
+            cfg.databases
+        );
+        cfg.databases.push("one-more".into());
+        assert!(followed_databases(Some(&cfg), "app").is_err());
+    }
+
+    #[test]
+    fn boot_manifest_refuses_foreign_and_unreadable_unless_overridden() {
+        let spill = std::path::Path::new("/spill");
+        let identity = |system_id| manifest::SourceIdentity {
+            system_id,
+            timeline: 1,
+            timeline_begin: Pos::ZERO,
+        };
+        let foreign = || manifest::ManifestError::ForeignSource {
+            stored: identity(1),
+            live: identity(2),
+        };
+        assert!(boot_manifest(Ok(None), false, spill).unwrap().is_none());
+        let err = boot_manifest(Err(foreign()), true, spill).unwrap_err();
+        assert!(err.to_string().contains("another source"), "{err}");
+        let unreadable = || Err(manifest::ManifestError::Version(99));
+        let err = boot_manifest(unreadable(), false, spill).unwrap_err();
+        assert!(
+            err.to_string().contains("--ignore-cursor / --start-lsn"),
+            "{err}"
+        );
+        assert!(boot_manifest(unreadable(), true, spill).unwrap().is_none());
+    }
+
+    #[test]
+    fn start_branch_needs_lineage_unless_cursor_ignored() {
+        let promoted = || TimelineHistory::parse(2, b"1\t0/3000000\tpromoted\n").unwrap();
+        let aligned = Pos::new(0x400_0000);
+        let mut history = promoted();
+        assert_eq!(start_branch(&mut history, 2, aligned, 2, false).unwrap(), 2);
+        assert_eq!(history.entries().len(), 2);
+        let err = start_branch(&mut history, 3, aligned, 2, false).unwrap_err();
+        assert!(
+            err.to_string().starts_with("timeline_not_descendant"),
+            "{err}"
+        );
+        assert_eq!(start_branch(&mut history, 3, aligned, 2, true).unwrap(), 2);
+        assert_eq!(
+            history.entries().len(),
+            1,
+            "re-baselined onto a root history"
+        );
+    }
+
+    #[test]
+    fn branch_begin_refuses_sibling_unless_cursor_ignored() {
+        assert!(check_branch_begin(2, 0, 0x300_0000, false).is_ok());
+        assert!(check_branch_begin(1, 0, 0, false).is_ok());
+        assert!(check_branch_begin(2, 0x300_0000, 0x300_0000, false).is_ok());
+        let err = check_branch_begin(2, 0x300_0000, 0x500_0000, false).unwrap_err();
+        assert!(err.to_string().starts_with("sibling_branch"), "{err}");
+        assert!(check_branch_begin(2, 0x300_0000, 0x500_0000, true).is_ok());
     }
 }

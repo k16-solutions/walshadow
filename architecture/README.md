@@ -16,8 +16,8 @@ row decoding and uses PostgreSQL conversion for types it cannot decode locally
 Filtering preserves WAL positions while replacing unwanted records or blocks
 with valid placeholders. This keeps compatibility work in WAL transformation
 instead of requiring a PostgreSQL recovery fork. By default, shadow retains
-catalogs and recovery state, not ordinary user-table contents. Shadow TOAST mode
-also retains selected physical data, see [shadow TOAST storage](shadow-toast.md)
+catalogs and recovery state, not ordinary user-table contents. The deprecated
+[shadow TOAST mode](shadow-toast.md) also retains selected physical data
 
 ## Streaming topology
 
@@ -41,7 +41,7 @@ Physical WAL carries every database of the cluster, and shadow replays all
 their catalogs, so one pump and one slot can serve many source databases.
 Each [tenant](../docs/tenants.md) owns a descriptor log, transaction buffer,
 catalog capture, bridge pool, pipeline and destination for one database. The
-[router](../src/source/tenant_router.rs) sends each record to the tenant
+[router](../src/tenant/router.rs) sends each record to the tenant
 whose database wrote it (block locators, truncate payloads, commit dbinfo,
 boundary database) and broadcasts records that name none; idle tenants get
 position heartbeats so their acks move. The session's resume floor is the
@@ -50,25 +50,38 @@ least tenant resume floor. Tenant wiring lives in
 
 ## Commit pipeline
 
-![Commit pipeline: reorder places rows inline, one batcher feeds a conversion pool and ClickHouse inserters, and acknowledgements advance a contiguous watermark](workers.svg)
+![Commit pipeline: reorder plans column chunks, one batcher feeds a conversion and sealing pool, inserters send prepared blocks, and acknowledgements advance a contiguous watermark](workers.svg)
 
 `BufferingDecoderSink` and `ReorderSink` share one record-queue worker
-`ReorderSink` plans each commit and places its rows onto the batcher in order
-Batcher seals per-table batches. A separate conversion pool resolves PostgreSQL
-types before inserters send complete Native blocks. Conversion concurrency
-matches oracle capacity; `[ch].inserter_pool_size` sizes the inserter pool
+`ReorderSink` plans each commit and places it onto the batcher in order.
+Planning routes, validates and detoasts rows. Resident plans keep WAL bytes
+and an encode job handles several commits per outbox flush. Spilled plans
+encode column chunks before writing them. Batcher awaits jobs in order, merges
+chunks into Native blocks and groups blocks into per-table INSERTs. A
+separate conversion pool resolves PostgreSQL types, then serializes each block
+once and keeps prepared bytes until its INSERT is durable. Compression follows
+`[ch] compression`. Inserters use each batch's codec when dialing every
+destination. Conversion concurrency matches oracle capacity and
+`[ch].inserter_pool_size` sizes inserter pool
 Each inserter owns a ClickHouse connection and takes any ready batch
 
 Sequence numbers identify work slices, not necessarily whole transactions
 Only a commit's final slice publishes its LSN, after all earlier work finishes
 Bounded queues and a shared payload budget limit work in flight; transaction
-and plan data can spill to disk
+and plan data can spill to disk. Each tail's output pool holds batches from
+batcher to acknowledgement and reserves seal workspace apart from them, so
+conversion finishes however much output waits on inserters
 
-Queue worker runs on a dedicated thread and receives batches with heap decode
-started ahead of dispatch. It checks decoded results against descriptor history
-and decodes again if needed. Commits drain only their own transaction trees.
-Consecutive small commits can share row chunks while retaining separate
-acknowledgements
+Queue worker runs on a dedicated thread. A dispatcher scans each batch ahead of
+it to start TOAST store reads for values updated rows keep. Ordinary heap
+records stay WAL bytes under their record-time descriptor until commit;
+planning reads tuples in place, resolved external values patching them.
+Records resolved from stash at commit carry the same bytes under their resolved
+descriptor. Compressed inline values, numeric, JSONB, and fast defaults can
+need row scratch. Commits drain only their own
+transaction trees. Consecutive small commits can share column blocks while
+retaining separate acknowledgements. COPY and backup loads carry tuple bytes or
+COPY fields and encode their own column chunks
 
 ## Design boundaries
 
@@ -76,7 +89,7 @@ acknowledgements
 |---|---|---|
 | [Catalog capture and DDL](catalog.md) | Historical tuple layouts and ordered schema effects | [capture](../src/source/catalog_capture.rs), [reorder](../src/emit/pipeline/reorder.rs) |
 | [TOAST and type conversion](values.md) | Historical large values and PostgreSQL conversion | [resolver](../src/toast/resolver.rs), [oracle](../src/ops/oracle.rs) |
-| [Shadow TOAST storage](shadow-toast.md) | PostgreSQL-backed large values and physical WAL routing | [reader](../src/toast/shadow_store.rs), [filter](../src/filter/engine.rs) |
+| [Shadow TOAST storage](shadow-toast.md) | Deprecated PostgreSQL-backed value mode | [reader](../src/toast/shadow_store.rs), [filter](../src/filter/engine.rs) |
 | [Bootstrap](bootstrap.md) | Backup visibility, concurrent WAL, and initial-load publication | [backup](../src/backfill/backfill_bootstrap.rs), [window](../src/backfill/bootstrap_window.rs) |
 | [Restart and cleanup](recovery.md) | Durable progress, retained history, and timeline crossing | [manifest](../src/source/manifest.rs), [status loop](../src/bin/stream/session.rs) |
 

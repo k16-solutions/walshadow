@@ -111,9 +111,14 @@ Keep Snowflake credentials out of TOML. Choose one of:
 
 - `method = "oauth"` with `token_file` pointing to a file atomically replaced
   by an external OAuth refresh process. The transport reads it for each request.
-- `method = "jwt"` with `account`, `private_key_file`, and the corresponding
-  `SHA256:` public-key fingerprint. Use an unencrypted RSA PEM key readable only
-  by the daemon. The transport signs a short-lived JWT from the key file.
+  When the file contents change, streaming ingest re-discovers the ingest host
+  and exchanges a new scoped token.
+- `method = "jwt"` with `account` and `private_key_file` (an unencrypted PKCS#8
+  or PKCS#1 RSA PEM key readable only by the daemon). The transport derives the
+  `SHA256:` public-key fingerprint from the key and signs a short-lived JWT,
+  re-signing when the key file changes or Snowflake rejects the token. Set
+  `public_key_fingerprint` only to pin an expected `SHA256:` fingerprint;
+  omitting it lets the key file rotate without changing config.
 
 Use the AWS SDK's renewable credential chain (instance/task role, web identity,
 or configured profile) for S3; no AWS access key belongs in the Snowflake
@@ -121,7 +126,9 @@ configuration. The daemon needs `s3:PutObject` and `s3:GetObject` on its dedicat
 prefix. It writes checksum-named objects with conditional create and verifies
 an existing object's bytes before reusing it. Protect and back up the local
 state directory: outbox batches, pending rows, generation journals, and TOAST
-history must survive restarts. `snowflake.state.max_bytes` bounds logical
+history must survive restarts. Since TOAST history lives there, the `[toast]`
+local store (`mode = "local"` or `new_mode = "local"`) is refused for
+Snowflake. `snowflake.state.max_bytes` bounds logical
 outbox, pending-row, and TOAST bytes; RocksDB files, indexes, compaction space,
 and temporary Parquet files need additional free disk space. It is not a disk
 quota. Stage files are immutable and currently have no automatic deletion;
@@ -220,6 +227,15 @@ rejected row or unsupported schema transition. Keep the S3 prefix and local
 state together across restarts. A new daemon must use the same source identity,
 configuration fingerprint, and state directory; do not delete a staged object
 while its batch may still be retried.
+
+Snowflake plans each committed transaction in memory before it ships. Its WAL
+records and resolved TOAST values must fit the memory budget's admission share:
+`[memory] resident_payload_max` less its value reserve, or `[ch] plan_disk_max`
+if that is smaller. The default budget is half the host's or cgroup's memory.
+ClickHouse spills larger plans to disk as ClickHouse column chunks, which
+Snowflake can't read, so a larger transaction stops the daemon with an error
+naming `resident_payload_max`. Raise it, with memory to match, if your source
+commits transactions that large.
 
 ## Verification and qualification
 

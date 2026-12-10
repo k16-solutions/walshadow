@@ -24,14 +24,17 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use walrus::pg::walparser::RelFileNode;
-use walshadow::backup_page_walk::{BackfillTuple, CatalogMap};
+use walshadow::backfill::tuple::{BackfillTuple, TupleData};
+use walshadow::backup_page_walk::CatalogMap;
 use walshadow::ch::CompressionChoice;
-use walshadow::ch_emitter::{EmitterConfig, EmitterStats, InstanceConfig};
+use walshadow::datum::build;
+use walshadow::emit::pipeline::fatal::Fatal;
 use walshadow::emit::route::freeze_routes;
-use walshadow::heap_decoder::ColumnValue;
+use walshadow::emit::stats::EmitterStats;
+use walshadow::emitter_config::{EmitterConfig, InstanceConfig};
 use walshadow::mapping::{ColumnMapping, TableMapping, TableTarget};
 use walshadow::pipeline::batcher::BatcherMsg;
-use walshadow::pipeline::{Fatal, bootstrap, tail};
+use walshadow::pipeline::{bootstrap, tail};
 use walshadow::pos::{EmitterAck, Monotone, Pos};
 use walshadow::schema::{RelAttr, RelDescriptor, RelName, ReplIdent};
 use walshadow::toast::ToastResolver;
@@ -51,8 +54,8 @@ fn rel(rel_node: u32, name: &str) -> Arc<RelDescriptor> {
         toast_oid: 0,
         namespace_oid: 2200,
         rel_name: RelName::new("public", name),
-        kind: 'r',
-        persistence: 'p',
+        kind: b'r',
+        persistence: b'p',
         ancestors: Vec::new(),
         replident: ReplIdent::Default { pk_attnums: None },
         attributes: vec![RelAttr {
@@ -65,9 +68,10 @@ fn rel(rel_node: u32, name: &str) -> Arc<RelDescriptor> {
             type_name: "int4".into(),
             type_byval: true,
             type_len: 4,
-            type_align: 'i',
-            type_storage: 'p',
+            type_align: b'i',
+            type_storage: b'p',
             missing_default: None,
+            domain_elem: None,
         }],
     }
     .into()
@@ -100,7 +104,8 @@ fn tuple(rel_node: u32, id: i32) -> BackfillTuple {
         page_lsn: 0,
         blkno: 0,
         offnum: 0,
-        columns: vec![Some(ColumnValue::Int4(id))],
+        data: TupleData::from_cells(&[Some(build::int4(id))]),
+        pending: None,
     }
 }
 
@@ -134,9 +139,9 @@ async fn bootstrap_tail_fans_out_n2() {
             host: "127.0.0.1".into(),
             port: slot.ch_tcp,
             database: "walshadow_test".into(),
-            compression: CompressionChoice::None,
             ..Default::default()
         },
+        compression: CompressionChoice::None,
         row_budget: 4,
         flush_timeout: Duration::from_millis(50),
         ..Default::default()
@@ -185,8 +190,7 @@ async fn bootstrap_tail_fans_out_n2() {
         stats.clone(),
         ToastResolver::disabled(),
         bootstrap::Deferral::Rejected,
-        ahash::HashSet::default(),
-        false,
+        foldhash::HashSet::default(),
         None,
     ));
     let outcome = drain.await.expect("drain join").expect("drain ok");

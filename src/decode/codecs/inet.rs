@@ -12,13 +12,13 @@
 //! are NOT on disk: is_cidr comes from the column type OID (INETOID vs
 //! CIDROID), addr count is implied by family.
 
-use super::CodecError;
+use super::error::CodecError;
 use crate::ascii_buf::AsciiBuf;
 
 pub const PGSQL_AF_INET: u8 = 2;
 pub const PGSQL_AF_INET6: u8 = 3;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InetValue {
     pub family: u8,
     pub bits: u8,
@@ -234,6 +234,21 @@ mod tests {
             addr: [0; 16],
         };
         assert!(v.to_text().as_str().starts_with('?'));
+    }
+
+    /// RFC 5952 as PG applies it: a lone zero group stays, the first
+    /// longest run collapses
+    #[test]
+    fn inet_ipv6_collapses_only_the_first_longest_zero_run() {
+        let v6 = |groups: [u16; 8]| {
+            let mut body = vec![PGSQL_AF_INET6, 128];
+            groups
+                .iter()
+                .for_each(|g| body.extend_from_slice(&g.to_be_bytes()));
+            decode_inet(&body, false).unwrap().to_text()
+        };
+        assert_eq!(v6([1, 0, 1, 0, 0, 1, 1, 1]).as_str(), "1:0:1::1:1:1");
+        assert_eq!(v6([1, 0, 0, 1, 0, 0, 1, 1]).as_str(), "1::1:0:0:1:1");
     }
 
     #[test]
