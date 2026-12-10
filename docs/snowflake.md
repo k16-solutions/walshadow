@@ -120,6 +120,30 @@ Keep Snowflake credentials out of TOML. Choose one of:
   `public_key_fingerprint` only to pin an expected `SHA256:` fingerprint;
   omitting it lets the key file rotate without changing config.
 
+`account_url` accepts only HTTPS hosts with at least one DNS label under
+`snowflakecomputing.com` or `snowflakecomputing.cn` by default, rejecting bare
+suffixes and IP literals. Standard PrivateLink hosts
+(`<account>.<region>.privatelink.snowflakecomputing.com`) are already allowed by
+default; add `allowed_host_suffixes` only for custom DNS or proxies; Snowpipe
+Streaming ingest-host discovery requires the ingest host to sit under the same
+suffix that `account_url` matched.
+`[snowflake_policy]` can be set only from operator config files and the control
+socket (which is operator-trusted, like the files), never from tenant specs
+(`[tenant.<id>]`, `ctl tenant`) or SQL registry rows:
+
+```toml
+[snowflake_policy]
+allowed_host_suffixes = ["snowflake-proxy.example.internal"] # extra DNS suffixes for custom DNS or proxies
+credential_dir = "/run/secrets/walshadow"                    # confine token_file and private_key_file
+```
+
+When `credential_dir` is set, both `credential_dir` and each `token_file` or
+`private_key_file` must be absolute paths. Config load checks path shape
+lexically after resolving `.` and `..` without requiring credential files to
+exist yet; each credential read canonicalizes the target and requires a regular
+file inside the canonical `credential_dir`. Leaving `credential_dir` unset is
+opt-in and allows any path; production deployments set it.
+
 Use the AWS SDK's renewable credential chain (instance/task role, web identity,
 or configured profile) for S3; no AWS access key belongs in the Snowflake
 configuration. The daemon needs `s3:PutObject` and `s3:GetObject` on its dedicated

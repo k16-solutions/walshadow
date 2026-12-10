@@ -10,6 +10,7 @@ use crate::tenant::TenantsConfig;
 /// the daemon checks at boot, so an accepted change stays restart-safe
 pub fn validate(root: &Table) -> Result<()> {
     crate::tenant::reject_database_sections(root)?;
+    crate::snowflake::config::SnowflakePolicy::from_table(root)?;
     let Some(tenants) = TenantsConfig::from_table(root)? else {
         return check_destination(root, false);
     };
@@ -245,5 +246,137 @@ name = "{database}.INTERNAL.LOAD_STAGE"
                 "{converging}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn snowflake_policy_applies_to_tenants_and_cannot_be_overridden_by_them() {
+        validate(&root(&format!(
+            "{CLUSTER}[snowflake_policy]\nallowed_host_suffixes = [\"snowflake-proxy.example.internal\"]\n"
+        )))
+        .unwrap();
+        assert!(
+            validate(&root(&format!(
+                "{CLUSTER}[snowflake_policy]\nallowed_host_suffixes = [\"com\"]\n"
+            )))
+            .is_err()
+        );
+
+        let foreign = format!(
+            "{CLUSTER}{}",
+            snowflake_tenant("acme", "ACME_DB", "WALSHADOW_INTERNAL", "").replace(
+                "https://acme-test.snowflakecomputing.com",
+                "https://x.snowflakecomputing.com.example.net"
+            )
+        );
+        let err = format!("{:#}", validate(&root(&foreign)).unwrap_err());
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(
+            err.contains("x.snowflakecomputing.com.example.net"),
+            "{err}"
+        );
+
+        let ip_tenant = format!(
+            "{CLUSTER}{}",
+            snowflake_tenant("acme", "ACME_DB", "WALSHADOW_INTERNAL", "").replace(
+                "https://acme-test.snowflakecomputing.com",
+                "https://127.0.0.1"
+            )
+        );
+        let err = format!("{:#}", validate(&root(&ip_tenant)).unwrap_err());
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains("127.0.0.1"), "{err}");
+
+        let custom_dns = format!(
+            "{CLUSTER}[snowflake_policy]\nallowed_host_suffixes = [\"snowflake-proxy.example.internal\"]\n{}",
+            snowflake_tenant("acme", "ACME_DB", "WALSHADOW_INTERNAL", "").replace(
+                "https://acme-test.snowflakecomputing.com",
+                "https://acct.snowflake-proxy.example.internal"
+            )
+        );
+        validate(&root(&custom_dns)).unwrap();
+
+        let tenant_policy = format!(
+            "{CLUSTER}{}",
+            snowflake_tenant(
+                "acme",
+                "ACME_DB",
+                "WALSHADOW_INTERNAL",
+                "[tenant.acme.snowflake_policy]\nallowed_host_suffixes = [\"evil.example.net\"]\n"
+            )
+        );
+        assert!(validate(&root(&tenant_policy)).is_err());
+
+        let tenant_suffix_in_sf = format!(
+            "{CLUSTER}{}",
+            snowflake_tenant("acme", "ACME_DB", "WALSHADOW_INTERNAL", "").replace(
+                "database = \"ACME_DB\"",
+                "database = \"ACME_DB\"\nallowed_host_suffixes = [\"evil.example.net\"]"
+            )
+        );
+        assert!(validate(&root(&tenant_suffix_in_sf)).is_err());
+    }
+
+    #[test]
+    fn credential_dir_checks_shape_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("secrets");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let good = allowed.join("acme.tok");
+        let missing = allowed.join("late.tok");
+        let detached_deleted = allowed.join("detached.tok");
+        let bad = outside.join("other.tok");
+        std::fs::write(&good, "ok-token\n").unwrap();
+        std::fs::write(&bad, "FORBIDDEN_SECRET_DATA\n").unwrap();
+
+        let policy = format!(
+            "{CLUSTER}[snowflake_policy]\ncredential_dir = {:?}\n",
+            allowed.to_str().unwrap()
+        );
+        let tenant_with = |id: &str, db: &str, path: &std::path::Path, extra: &str| {
+            snowflake_tenant(id, db, "WALSHADOW_INTERNAL", extra)
+                .replace("/run/secrets/snowflake", path.to_str().unwrap())
+        };
+
+        let multi = root(&format!(
+            "{policy}{}{}{}",
+            tenant_with("acme", "ACME_DB", &good, ""),
+            tenant_with("late", "LATE_DB", &missing, ""),
+            tenant_with("gone", "GONE_DB", &detached_deleted, "").replace(
+                "dbname = \"gone_db\"",
+                "dbname = \"gone_db\"\nstate = \"detached\""
+            ),
+        ));
+        validate(&multi).unwrap();
+
+        let tenants = TenantsConfig::from_table(&multi).unwrap().unwrap();
+        assert_eq!(
+            tenants.get("gone").unwrap().desired,
+            crate::tenant::Desired::Detached
+        );
+
+        let traversal = allowed.join("..").join("outside").join("other.tok");
+        for escaped in [bad.as_path(), traversal.as_path()] {
+            let cfg = format!("{policy}{}", tenant_with("acme", "ACME_DB", escaped, ""));
+            let err = format!("{:#}", validate(&root(&cfg)).unwrap_err());
+            assert!(err.contains("tenant acme"), "{err}");
+            assert!(err.contains(&escaped.display().to_string()), "{err}");
+            assert!(!err.contains("FORBIDDEN_SECRET_DATA"), "{err}");
+        }
+
+        let tenant_cred_dir = format!(
+            "{CLUSTER}{}",
+            snowflake_tenant(
+                "acme",
+                "ACME_DB",
+                "WALSHADOW_INTERNAL",
+                &format!(
+                    "[tenant.acme.snowflake_policy]\ncredential_dir = {:?}\n",
+                    outside.to_str().unwrap()
+                )
+            )
+        );
+        assert!(validate(&root(&tenant_cred_dir)).is_err());
     }
 }

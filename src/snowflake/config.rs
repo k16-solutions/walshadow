@@ -1,9 +1,37 @@
 //! Destination-specific configuration. Credentials are referenced, never embedded.
-use super::http::{AuthConfig, HttpConfig};
-use anyhow::{Context, Result, ensure};
+use super::http::{
+    AuthConfig, HttpConfig, match_allowed_host_suffix, resolve_credential_dir_lexical,
+    validate_credential_path_lexical,
+};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SnowflakePolicy {
+    #[serde(default)]
+    pub allowed_host_suffixes: Vec<String>,
+    #[serde(default)]
+    pub credential_dir: Option<PathBuf>,
+}
+
+impl SnowflakePolicy {
+    pub fn from_table(root: &toml::Table) -> Result<Self> {
+        let Some(value) = root.get("snowflake_policy") else {
+            return Ok(Self::default());
+        };
+        let policy: Self = value.clone().try_into().context("[snowflake_policy]")?;
+        for suffix in &policy.allowed_host_suffixes {
+            validate_host_suffix(suffix)?;
+        }
+        if let Some(dir) = &policy.credential_dir {
+            resolve_credential_dir_lexical(dir)?;
+        }
+        Ok(policy)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +101,8 @@ pub struct SnowflakeConfig {
     /// Table type of landing tables created from now on
     #[serde(default)]
     pub landing_tables: LandingTables,
+    #[serde(skip)]
+    pub policy: SnowflakePolicy,
 }
 
 /// Landing tables hold each batch between ingestion and its MERGE, then are
@@ -211,6 +241,22 @@ impl DestinationConfig {
     }
 
     pub fn from_table(root: &toml::Table) -> Result<Self> {
+        let policy = SnowflakePolicy::from_table(root)?;
+        let mut dest = Self::parse_table(root)?;
+        if let Some(config) = &mut dest.snowflake {
+            config.policy = policy;
+            config.validate()?;
+        }
+        Ok(dest)
+    }
+
+    pub fn snowflake_fingerprint(root: &toml::Table) -> Result<Option<String>> {
+        Ok(Self::parse_table(root)?
+            .snowflake
+            .map(|config| config.fingerprint()))
+    }
+
+    fn parse_table(root: &toml::Table) -> Result<Self> {
         #[derive(Default, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Selection {
@@ -245,7 +291,6 @@ impl DestinationConfig {
                     .context("Snowflake destination requires [snowflake]")?
                     .clone()
                     .try_into()?;
-                config.validate()?;
                 Ok(Self {
                     kind: selection.kind,
                     snowflake: Some(config),
@@ -258,9 +303,11 @@ impl DestinationConfig {
 impl SnowflakeConfig {
     pub fn validate(&self) -> Result<()> {
         let url = url::Url::parse(&self.account_url)?;
+        let Some(host) = url.host() else {
+            bail!("account_url must be a credential-free HTTPS origin");
+        };
         ensure!(
             url.scheme() == "https"
-                && url.host_str().is_some()
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
@@ -268,6 +315,7 @@ impl SnowflakeConfig {
                 && (url.path().is_empty() || url.path() == "/"),
             "account_url must be a credential-free HTTPS origin"
         );
+        validate_account_host(host, &self.policy.allowed_host_suffixes)?;
         for (label, value) in [
             ("user", &self.user),
             ("role", &self.role),
@@ -350,7 +398,7 @@ impl SnowflakeConfig {
                 "invalid schema mapping"
             );
         }
-        match &self.auth {
+        let cred_path = match &self.auth {
             Authentication::Jwt {
                 account,
                 private_key_file,
@@ -366,11 +414,18 @@ impl SnowflakeConfig {
                         "JWT public_key_fingerprint must start with SHA256:"
                     );
                 }
+                private_key_file
             }
-            Authentication::Oauth { token_file } => ensure!(
-                !token_file.as_os_str().is_empty(),
-                "OAuth token_file required"
-            ),
+            Authentication::Oauth { token_file } => {
+                ensure!(
+                    !token_file.as_os_str().is_empty(),
+                    "OAuth token_file required"
+                );
+                token_file
+            }
+        };
+        if let Some(dir) = &self.policy.credential_dir {
+            validate_credential_path_lexical(cred_path, dir)?;
         }
         Ok(())
     }
@@ -431,8 +486,48 @@ impl SnowflakeConfig {
             role: Some(self.role.clone()),
             statement_timeout: std::time::Duration::from_secs(self.statement_timeout_secs),
             sql_async: self.sql_async,
+            credential_dir: self.policy.credential_dir.clone(),
+            allowed_host_suffixes: self.policy.allowed_host_suffixes.clone(),
         })
     }
+}
+
+fn validate_host_suffix(suffix: &str) -> Result<()> {
+    let lower = suffix.to_ascii_lowercase();
+    ensure!(
+        lower.contains('.')
+            && lower.parse::<std::net::IpAddr>().is_err()
+            && lower.split('.').all(is_valid_dns_label),
+        "[snowflake_policy] invalid allowed_host_suffixes entry {suffix:?}"
+    );
+    Ok(())
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn validate_account_host(host: url::Host<&str>, allowed_suffixes: &[String]) -> Result<()> {
+    let domain = match host {
+        url::Host::Domain(domain) => domain,
+        url::Host::Ipv4(ip) => {
+            bail!("Snowflake account_url host {ip} is an IP address; use an allowed hostname")
+        }
+        url::Host::Ipv6(ip) => {
+            bail!("Snowflake account_url host [{ip}] is an IP address; use an allowed hostname")
+        }
+    };
+    ensure!(
+        match_allowed_host_suffix(domain, allowed_suffixes).is_some(),
+        "Snowflake account_url host {domain:?} is not under an allowed host suffix"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -538,6 +633,242 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn account_url_host_allowlist_enforces_dns_labels_and_rejects_ips() {
+        let with_url = |url: &str, policy: &str| {
+            format!(
+                "{policy}\n{}",
+                SNOWFLAKE.replace("https://acme-test.snowflakecomputing.com", url)
+            )
+        };
+
+        for ok_url in [
+            "https://acme-test.snowflakecomputing.com",
+            "https://acme.privatelink.snowflakecomputing.com",
+            "https://acme.cn-northwest-1.snowflakecomputing.cn",
+            "https://ACME-TEST.SNOWFLAKECOMPUTING.COM",
+            "https://acme-test.snowflakecomputing.com:443/",
+        ] {
+            assert!(
+                DestinationConfig::parse(&with_url(ok_url, "")).is_ok(),
+                "rejected valid url {ok_url}"
+            );
+        }
+
+        assert!(DestinationConfig::parse(&with_url("mailto:user@example.com", "")).is_err());
+
+        for (bad_url, expected_host) in [
+            ("https://snowflakecomputing.com", "snowflakecomputing.com"),
+            ("https://snowflakecomputing.cn", "snowflakecomputing.cn"),
+            ("https://evil.example.com", "evil.example.com"),
+            (
+                "https://snowflakecomputing.com.evil.net",
+                "snowflakecomputing.com.evil.net",
+            ),
+            (
+                "https://x.snowflakecomputing.com.example.net",
+                "x.snowflakecomputing.com.example.net",
+            ),
+            (
+                "https://evilsnowflakecomputing.com",
+                "evilsnowflakecomputing.com",
+            ),
+            (
+                "https://acme.snowflakecomputing.com.",
+                "acme.snowflakecomputing.com.",
+            ),
+            ("https://127.0.0.1", "127.0.0.1"),
+            ("https://[::1]", "[::1]"),
+            ("https://[2001:db8::1]", "[2001:db8::1]"),
+        ] {
+            let err = format!(
+                "{:#}",
+                DestinationConfig::parse(&with_url(bad_url, "")).unwrap_err()
+            );
+            assert!(err.contains(expected_host), "{bad_url}: {err}");
+        }
+
+        let policy = "[snowflake_policy]\nallowed_host_suffixes = [\"snowflake-proxy.example.internal\", \"CUSTOM.CORP\"]\n";
+        for ok_url in [
+            "https://acct.snowflake-proxy.example.internal",
+            "https://ACCT.CUSTOM.CORP",
+            "https://acme-test.snowflakecomputing.com",
+            "https://acme.cn-northwest-1.snowflakecomputing.cn",
+        ] {
+            assert!(
+                DestinationConfig::parse(&with_url(ok_url, policy)).is_ok(),
+                "rejected allowed suffix url {ok_url}"
+            );
+        }
+        for bad_url in [
+            "https://snowflake-proxy.example.internal",
+            "https://CUSTOM.CORP",
+            "https://snowflake-proxy.example.internal.evil.net",
+            "https://evilsnowflake-proxy.example.internal",
+            "https://10.0.0.1",
+        ] {
+            assert!(
+                DestinationConfig::parse(&with_url(bad_url, policy)).is_err(),
+                "accepted disallowed url {bad_url}"
+            );
+        }
+
+        for bad_suffix in [
+            "",
+            ".snowflake-proxy.example.internal",
+            "snowflake-proxy.example.internal.",
+            "com",
+            "*.snowflake-proxy.example.internal",
+            "127.0.0.1",
+            "a..b",
+            "-bad.internal",
+        ] {
+            let cfg = with_url(
+                "https://acme-test.snowflakecomputing.com",
+                &format!("[snowflake_policy]\nallowed_host_suffixes = [\"{bad_suffix}\"]\n"),
+            );
+            assert!(
+                DestinationConfig::parse(&cfg).is_err(),
+                "accepted bad suffix {bad_suffix:?}"
+            );
+        }
+
+        for misplaced in [
+            "allowed_host_suffixes = [\"snowflake-proxy.example.internal\"]",
+            "credential_dir = \"/run/secrets\"",
+        ] {
+            let cfg = SNOWFLAKE.replace(
+                "database = \"REPLICA\"",
+                &format!("database = \"REPLICA\"\n{misplaced}"),
+            );
+            assert!(
+                DestinationConfig::parse(&cfg).is_err(),
+                "accepted misplaced {misplaced}"
+            );
+        }
+        assert!(
+            DestinationConfig::parse(&format!(
+                "[snowflake_policy]\nunknown_key = true\n{SNOWFLAKE}"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn credential_dir_enforces_lexical_containment_without_requiring_files() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("secrets");
+        let nested = allowed.join("nested");
+        let sibling = root.path().join("secrets-evil");
+        let outside = root.path().join("outside");
+        for dir in [&allowed, &nested, &sibling, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let inside_tok = allowed.join("oauth.tok");
+        let nested_key = nested.join("key.p8");
+        let missing_inside = allowed.join("late-mounted.tok");
+        let curdir_inside = allowed.join(".").join("late-mounted.tok");
+        let sibling_tok = sibling.join("tok");
+        let outside_secret = outside.join("secret");
+        std::fs::write(&inside_tok, "tok\n").unwrap();
+        std::fs::write(&nested_key, "key\n").unwrap();
+        std::fs::write(&sibling_tok, "SIBLING_SECRET_CONTENT\n").unwrap();
+        std::fs::write(&outside_secret, "OUTSIDE_SECRET_CONTENT\n").unwrap();
+
+        let policy = format!(
+            "[snowflake_policy]\ncredential_dir = {:?}\n",
+            allowed.to_str().unwrap()
+        );
+        let oauth_cfg = |path: &std::path::Path| {
+            format!(
+                "{policy}{}",
+                SNOWFLAKE.replace("/run/secrets/snowflake", path.to_str().unwrap())
+            )
+        };
+        let jwt_cfg = |path: &std::path::Path| {
+            format!(
+                "{policy}{}",
+                SNOWFLAKE.replace(
+                    "method = \"oauth\"\ntoken_file = \"/run/secrets/snowflake\"",
+                    &format!(
+                        "method = \"jwt\"\naccount = \"ACME\"\nprivate_key_file = {:?}\npublic_key_fingerprint = \"SHA256:abc\"",
+                        path.to_str().unwrap()
+                    )
+                )
+            )
+        };
+
+        let parsed = DestinationConfig::parse(&oauth_cfg(&inside_tok))
+            .unwrap()
+            .snowflake
+            .unwrap();
+        let http = parsed.http_config().unwrap();
+        assert_eq!(http.credential_dir, Some(allowed.clone()));
+        assert!(http.allowed_host_suffixes.is_empty());
+        assert!(DestinationConfig::parse(&oauth_cfg(&missing_inside)).is_ok());
+        assert!(DestinationConfig::parse(&oauth_cfg(&curdir_inside)).is_ok());
+        assert!(DestinationConfig::parse(&jwt_cfg(&nested_key)).is_ok());
+        assert!(DestinationConfig::parse(&jwt_cfg(&missing_inside)).is_ok());
+
+        let missing_dir = root.path().join("not-yet-mounted").join("secrets");
+        let missing_dir_cfg = format!(
+            "[snowflake_policy]\ncredential_dir = {:?}\n{}",
+            missing_dir.to_str().unwrap(),
+            SNOWFLAKE.replace(
+                "/run/secrets/snowflake",
+                missing_dir.join("acme.tok").to_str().unwrap()
+            )
+        );
+        assert!(DestinationConfig::parse(&missing_dir_cfg).is_ok());
+        let missing_dir_escape = format!(
+            "[snowflake_policy]\ncredential_dir = {:?}\n{}",
+            missing_dir.to_str().unwrap(),
+            SNOWFLAKE.replace(
+                "/run/secrets/snowflake",
+                missing_dir.join("..").join("other.tok").to_str().unwrap()
+            )
+        );
+        assert!(DestinationConfig::parse(&missing_dir_escape).is_err());
+
+        let traversal = allowed.join("..").join("outside").join("secret");
+        let deep_traversal = allowed
+            .join("nested")
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("secret");
+
+        for bad in [
+            outside_secret.as_path(),
+            sibling_tok.as_path(),
+            traversal.as_path(),
+            deep_traversal.as_path(),
+            std::path::Path::new("relative/token"),
+            allowed.as_path(),
+            &allowed.join("."),
+        ] {
+            for cfg in [oauth_cfg(bad), jwt_cfg(bad)] {
+                let err = format!("{:#}", DestinationConfig::parse(&cfg).unwrap_err());
+                assert!(err.contains(&bad.display().to_string()), "{err}");
+                assert!(!err.contains("OUTSIDE_SECRET_CONTENT"), "{err}");
+                assert!(!err.contains("SIBLING_SECRET_CONTENT"), "{err}");
+            }
+        }
+
+        for bad_dir in [
+            "relative/secrets".to_string(),
+            inside_tok.display().to_string(),
+            inside_tok.join("sub").display().to_string(),
+        ] {
+            let cfg = format!("[snowflake_policy]\ncredential_dir = {bad_dir:?}\n{SNOWFLAKE}");
+            assert!(
+                DestinationConfig::parse(&cfg).is_err(),
+                "accepted bad credential_dir {bad_dir:?}"
+            );
+        }
     }
 
     #[test]

@@ -377,16 +377,13 @@ impl TenantDecl {
         if self.dbname != other.dbname {
             return Ok(true);
         }
-        let a =
-            crate::snowflake::config::DestinationConfig::from_table(&self.effective_table(root))?;
-        let b = crate::snowflake::config::DestinationConfig::from_table(
+        let a = crate::snowflake::config::DestinationConfig::snowflake_fingerprint(
+            &self.effective_table(root),
+        )?;
+        let b = crate::snowflake::config::DestinationConfig::snowflake_fingerprint(
             &other.effective_table(other_root),
         )?;
-        Ok(match (a.snowflake, b.snowflake) {
-            (Some(a), Some(b)) => a.fingerprint() != b.fingerprint(),
-            (None, None) => false,
-            _ => true,
-        })
+        Ok(a != b)
     }
 }
 
@@ -655,5 +652,67 @@ mod tests {
         });
         s.store(dir.path()).await.unwrap();
         assert_eq!(TenantState::load(dir.path()).await.unwrap(), Some(s));
+    }
+
+    #[test]
+    fn identity_comparison_does_not_touch_filesystem_or_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("replaced-with-file");
+        std::fs::write(&not_a_dir, "not a dir").unwrap();
+
+        let make_root = |cred_dir: &Path, token_file: &str| {
+            root(&format!(
+                r#"
+[source]
+host = "pg"
+dbname = "postgres"
+[tenants]
+[snowflake_policy]
+credential_dir = {:?}
+[tenant.acme]
+dbname = "acme_db"
+[tenant.acme.destination]
+kind = "snowflake"
+[tenant.acme.snowflake]
+account_url = "https://acme-test.snowflakecomputing.com"
+user = "REPLICATOR"
+role = "REPLICATION"
+warehouse = "INGEST"
+database = "ACME_DB"
+[tenant.acme.snowflake.auth]
+method = "oauth"
+token_file = {:?}
+[tenant.acme.snowflake.state]
+directory = "/var/lib/walshadow/snowflake/acme"
+max_bytes = 10737418240
+[tenant.acme.snowflake.stage]
+bucket = "replication"
+prefix = "acme/"
+region = "us-east-1"
+name = "ACME_DB.INTERNAL.LOAD_STAGE"
+"#,
+                cred_dir.to_str().unwrap(),
+                token_file,
+            ))
+        };
+
+        let old_root = make_root(&not_a_dir, "/nonexistent/old/acme.tok");
+        let next_root = make_root(dir.path(), "/nonexistent/new/acme.tok");
+        let old = TenantsConfig::from_table(&old_root)
+            .unwrap()
+            .unwrap()
+            .get("acme")
+            .unwrap()
+            .clone();
+        let next = TenantsConfig::from_table(&next_root)
+            .unwrap()
+            .unwrap()
+            .get("acme")
+            .unwrap()
+            .clone();
+        assert!(
+            !old.identity_differs_across(&next, &old_root, &next_root)
+                .unwrap()
+        );
     }
 }
