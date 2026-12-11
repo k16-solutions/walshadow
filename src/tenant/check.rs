@@ -1,91 +1,241 @@
 //! Config checks for declared tenants, run at boot, on reload and before a
 //! control verb lands a change
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow};
 use toml::Table;
 
-use crate::tenant::TenantsConfig;
+use crate::snowflake::{Keyed, serde_key};
+use crate::tenant::{Registry, TenantDecl, TenantsConfig};
 
 /// Every tenant parses and every tenant's effective config parses: what
 /// the daemon checks at boot, so an accepted change stays restart-safe
 pub fn validate(root: &Table) -> Result<()> {
-    crate::tenant::reject_database_sections(root)?;
-    crate::snowflake::config::SnowflakePolicy::from_table(root)?;
-    let Some(tenants) = TenantsConfig::from_table(root)? else {
-        return check_destination(root, false);
-    };
-    for decl in &tenants.decls {
-        check_destination(&decl.effective_table(root), true)
-            .with_context(|| format!("tenant {}", decl.id))?;
+    if let Some(err) = validate_all(root).1.into_iter().next() {
+        return Err(err);
     }
-    ensure_distinct_destinations(root, &tenants)
+    Ok(())
+}
+
+pub(crate) fn extract_error_key(err: &anyhow::Error) -> Option<String> {
+    if let Some(keyed) = err.chain().find_map(|e| e.downcast_ref::<Keyed>()) {
+        return Some(keyed.key.clone());
+    }
+    emitter_error_key(&format!("{err:#}"))
+}
+
+fn emitter_error_key(msg: &str) -> Option<String> {
+    let rest = msg.strip_prefix("config: ")?;
+    serde_key(rest).or_else(|| {
+        rest.strip_prefix('`')
+            .and_then(|after| after.split_once('`'))
+            .map(|(k, _)| k.to_owned())
+    })
+}
+
+fn prefix_tenant_error(id: &str, err: anyhow::Error) -> anyhow::Error {
+    let key = extract_error_key(&err).map_or_else(
+        || format!("tenant.{id}"),
+        |sub| format!("tenant.{id}.{sub}"),
+    );
+    anyhow::Error::new(Keyed::wrap(key, format!("tenant {id}"), err))
+}
+
+pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error>) {
+    let mut errors = Vec::new();
+    let clean_owned;
+    let clean = if let Err(e) = crate::tenant::reject_database_sections(root) {
+        errors.push(e);
+        let mut t = root.clone();
+        t.remove("database");
+        clean_owned = t;
+        &clean_owned
+    } else {
+        root
+    };
+    // Every destination check parses the policy again; report it once
+    let policy_ok = match crate::snowflake::config::SnowflakePolicy::from_table(clean) {
+        Ok(_) => true,
+        Err(e) => {
+            errors.push(e);
+            false
+        }
+    };
+
+    let (tenants, mut tenant_errors) = TenantsConfig::parse_all(clean);
+    errors.append(&mut tenant_errors);
+    let Some(tenants) = tenants else {
+        if policy_ok {
+            check_destination_all(clean, false, &mut errors);
+        }
+        return (None, errors);
+    };
+
+    let mut cluster = clean.clone();
+    cluster.remove("tenant");
+    cluster.remove("tenants");
+    for section in crate::tenant::TENANT_SECTIONS {
+        cluster.remove(*section);
+    }
+    if let Err(e) = crate::emitter_config::EmitterConfig::from_table(&cluster) {
+        // Tenants inherit the cluster sections, so checking them against a
+        // partial base reports errors that are not there and misses real ones
+        errors.push(anyhow!("{e}"));
+        return (Some(tenants.registry), errors);
+    }
+    if !policy_ok {
+        return (Some(tenants.registry), errors);
+    }
+
+    for decl in &tenants.decls {
+        let mut per_tenant = Vec::new();
+        check_destination_all(&decl.effective_table(&cluster), true, &mut per_tenant);
+        for err in per_tenant {
+            errors.push(prefix_tenant_error(&decl.id, err));
+        }
+    }
+    check_distinct_destinations(&cluster, &tenants.decls, &mut errors);
+    (Some(tenants.registry), errors)
 }
 
 /// The destination section and table rules parse, and a Snowflake
 /// destination uses no ClickHouse-only routing
-fn check_destination(root: &Table, tenant: bool) -> Result<()> {
-    let dest =
-        crate::snowflake::config::DestinationConfig::from_table(root).context("destination")?;
-    let cfg = crate::emitter_config::EmitterConfig::from_table(root).map_err(|e| anyhow!("{e}"))?;
-    if dest.snowflake.is_some() {
-        crate::snowflake::config::check_snowflake_routing(&cfg)?;
+fn check_destination_all(root: &Table, tenant: bool, errors: &mut Vec<anyhow::Error>) {
+    let dest = match crate::snowflake::config::DestinationConfig::from_table(root)
+        .context("destination")
+    {
+        Ok(dest) => Some(dest),
+        Err(e) => {
+            errors.push(e);
+            None
+        }
+    };
+    let cfg = match crate::emitter_config::EmitterConfig::from_table(root) {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            errors.push(anyhow!("{e}"));
+            None
+        }
+    };
+    if let Some(cfg) = cfg.as_ref() {
+        if dest.as_ref().is_some_and(|d| d.snowflake.is_some()) {
+            if let Err(e) = crate::snowflake::config::check_snowflake_routing(cfg) {
+                errors.push(e);
+            }
+        } else if tenant && cfg.toast.uses_local() {
+            let key = if cfg.toast.mode == crate::emitter_config::ToastMode::Local {
+                "toast.mode"
+            } else {
+                "toast.new_mode"
+            };
+            // The session owns a local store's floor, cover and release
+            errors.push(anyhow::Error::new(Keyed::new(
+                key,
+                "the [toast] local store is single-database only",
+            )));
+        }
     }
-    // The session owns a local store's floor, cover and release
-    ensure!(
-        !tenant || !cfg.toast.uses_local(),
-        "the [toast] local store is single-database only"
-    );
-    Ok(())
 }
 
 /// Tenants own disjoint destinations: two tenants writing one Snowflake
 /// database (whatever their internal schemas), one ClickHouse database or
 /// one state directory would collide on tables, channels, receipts and
 /// state locks
-fn ensure_distinct_destinations(root: &Table, tenants: &TenantsConfig) -> Result<()> {
+fn check_distinct_destinations(
+    root: &Table,
+    decls: &[TenantDecl],
+    errors: &mut Vec<anyhow::Error>,
+) {
     let mut seen_snowflake = std::collections::BTreeMap::new();
     let mut seen_state = std::collections::BTreeMap::new();
     let mut seen_ch = std::collections::BTreeMap::new();
-    for decl in &tenants.decls {
+    for decl in decls {
         let eff = decl.effective_table(root);
-        let dest = crate::snowflake::config::DestinationConfig::from_table(&eff)?;
+        let Ok(dest) = crate::snowflake::config::DestinationConfig::from_table(&eff) else {
+            continue;
+        };
         if let Some(sf) = dest.snowflake {
             let key = (
                 sf.account_url.to_ascii_lowercase(),
                 sf.database.to_ascii_uppercase(),
             );
             if let Some(other) = seen_snowflake.insert(key, decl.id.clone()) {
-                bail!(
-                    "tenants {other} and {} share Snowflake database {}; give each tenant \
-                     its own database",
-                    decl.id,
-                    sf.database,
-                );
+                errors.push(anyhow::Error::new(Keyed::new(
+                    format!("tenant.{}.snowflake.database", decl.id),
+                    format!(
+                        "tenants {other} and {} share Snowflake database {}; give each tenant \
+                         its own database",
+                        decl.id, sf.database,
+                    ),
+                )));
             }
             if let Some(other) = seen_state.insert(sf.state.directory.clone(), decl.id.clone()) {
-                bail!(
-                    "tenants {other} and {} share Snowflake state directory {}",
-                    decl.id,
-                    sf.state.directory.display()
-                );
+                errors.push(anyhow::Error::new(Keyed::new(
+                    format!("tenant.{}.snowflake.state.directory", decl.id),
+                    format!(
+                        "tenants {other} and {} share Snowflake state directory {}",
+                        decl.id,
+                        sf.state.directory.display()
+                    ),
+                )));
             }
-        } else if eff.contains_key("ch") {
-            let cfg = crate::emitter_config::EmitterConfig::from_table(&eff)
-                .map_err(|e| anyhow!("tenant {}: {e}", decl.id))?;
+        } else if eff.contains_key("ch")
+            && let Ok(cfg) = crate::emitter_config::EmitterConfig::from_table(&eff)
+        {
             for (endpoint, database) in crate::tenant::clickhouse_scopes(&cfg) {
                 let key = (endpoint.clone(), database.clone());
                 if let Some(other) = seen_ch.insert(key, decl.id.clone()) {
-                    bail!(
-                        "tenants {other} and {} both reach ClickHouse database {database} on \
-                         {endpoint}; give each tenant its own databases, including \
-                         `[ch] database`, namespace and table overrides, instances and tees",
-                        decl.id,
-                    );
+                    errors.push(anyhow::Error::new(Keyed::new(
+                        format!("tenant.{}.{}", decl.id, ch_database_key(&cfg, &database)),
+                        format!(
+                            "tenants {other} and {} both reach ClickHouse database {database} on \
+                             {endpoint}; give each tenant its own databases, including \
+                             `[ch] database`, namespace and table overrides, instances and tees",
+                            decl.id,
+                        ),
+                    )));
                 }
             }
         }
     }
-    Ok(())
+}
+
+/// The section that names `database`, so a collision points at the file
+/// declaring it rather than at `[ch]`
+fn ch_database_key(cfg: &crate::emitter_config::EmitterConfig, database: &str) -> String {
+    if cfg.conn.database == database {
+        return "ch.database".into();
+    }
+    if let Some(name) = cfg
+        .instances
+        .iter()
+        .find_map(|(name, inst)| (inst.database == database).then_some(name))
+    {
+        return format!("ch.instances.{name}.database");
+    }
+    if let Some(ns) = cfg
+        .namespaces
+        .iter()
+        .filter(|(_, ns)| ns.target_database.as_deref() == Some(database))
+        .map(|(name, _)| name)
+        .min()
+    {
+        return format!("namespace.{ns}.target_database");
+    }
+    cfg.table_entries
+        .iter()
+        .find_map(|(rel, _, rule)| {
+            let table = format!("table.{}.{}", rel.namespace, rel.name);
+            if rule.target_database.as_deref() == Some(database) {
+                Some(format!("{table}.target_database"))
+            } else {
+                rule.tee
+                    .iter()
+                    .flatten()
+                    .any(|tee| tee.database.as_deref() == Some(database))
+                    .then(|| format!("{table}.tee"))
+            }
+        })
+        .unwrap_or("ch".to_owned())
 }
 
 #[cfg(test)]

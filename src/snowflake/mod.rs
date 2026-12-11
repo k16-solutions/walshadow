@@ -23,3 +23,63 @@ mod sql_tests;
 pub(crate) mod test_support;
 #[cfg(test)]
 mod types_tests;
+
+#[derive(Debug)]
+pub struct Keyed {
+    pub key: String,
+    pub message: String,
+    source: Option<anyhow::Error>,
+}
+
+impl Keyed {
+    pub fn new(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    pub fn wrap(
+        key: impl Into<String>,
+        message: impl Into<String>,
+        source: impl Into<anyhow::Error>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            message: message.into(),
+            source: Some(source.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for Keyed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Keyed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.as_deref().map(|e| e as _)
+    }
+}
+
+fn backtick_after<'a>(msg: &'a str, marker: &str) -> Option<&'a str> {
+    let rest = msg.split_once(marker)?.1;
+    rest.split_once('`').map(|(k, _)| k)
+}
+
+pub(crate) fn serde_key(msg: &str) -> Option<String> {
+    let base = msg
+        .rsplit_once(" in `")
+        .and_then(|(_, rest)| rest.split_once('`').map(|(k, _)| k));
+    let field =
+        backtick_after(msg, "unknown field `").or_else(|| backtick_after(msg, "missing field `"));
+    match (base, field) {
+        (Some(b), Some(f)) => Some(format!("{b}.{f}")),
+        (Some(b), None) => Some(b.to_owned()),
+        (None, Some(f)) => Some(f.to_owned()),
+        (None, None) => None,
+    }
+}
