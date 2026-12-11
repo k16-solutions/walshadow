@@ -24,7 +24,7 @@ pub(crate) fn extract_error_key(err: &anyhow::Error) -> Option<String> {
 }
 
 fn emitter_error_key(msg: &str) -> Option<String> {
-    let rest = msg.strip_prefix("config: ").unwrap_or(msg);
+    let rest = msg.strip_prefix("config: ")?;
     serde_key(rest).or_else(|| {
         rest.strip_prefix('`')
             .and_then(|after| after.split_once('`'))
@@ -52,14 +52,21 @@ pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error
     } else {
         root
     };
-    if let Err(e) = crate::snowflake::config::SnowflakePolicy::from_table(clean) {
-        errors.push(e);
-    }
+    // Every destination check parses the policy again; report it once
+    let policy_ok = match crate::snowflake::config::SnowflakePolicy::from_table(clean) {
+        Ok(_) => true,
+        Err(e) => {
+            errors.push(e);
+            false
+        }
+    };
 
     let (tenants, mut tenant_errors) = TenantsConfig::parse_all(clean);
     errors.append(&mut tenant_errors);
     let Some(tenants) = tenants else {
-        check_destination_all(clean, false, &mut errors);
+        if policy_ok {
+            check_destination_all(clean, false, &mut errors);
+        }
         return (None, errors);
     };
 
@@ -69,24 +76,24 @@ pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error
     for section in crate::tenant::TENANT_SECTIONS {
         cluster.remove(*section);
     }
-    let cluster_ok = match crate::emitter_config::EmitterConfig::from_table(&cluster) {
-        Ok(_) => true,
-        Err(e) => {
-            errors.push(anyhow!("{e}"));
-            false
-        }
-    };
+    if let Err(e) = crate::emitter_config::EmitterConfig::from_table(&cluster) {
+        // Tenants inherit the cluster sections, so checking them against a
+        // partial base reports errors that are not there and misses real ones
+        errors.push(anyhow!("{e}"));
+        return (Some(tenants.registry), errors);
+    }
+    if !policy_ok {
+        return (Some(tenants.registry), errors);
+    }
 
-    let empty = Table::new();
-    let base = if cluster_ok { &cluster } else { &empty };
     for decl in &tenants.decls {
         let mut per_tenant = Vec::new();
-        check_destination_all(&decl.effective_table(base), true, &mut per_tenant);
+        check_destination_all(&decl.effective_table(&cluster), true, &mut per_tenant);
         for err in per_tenant {
             errors.push(prefix_tenant_error(&decl.id, err));
         }
     }
-    check_distinct_destinations(base, &tenants.decls, &mut errors);
+    check_distinct_destinations(&cluster, &tenants.decls, &mut errors);
     (Some(tenants.registry), errors)
 }
 
@@ -178,7 +185,7 @@ fn check_distinct_destinations(
                 let key = (endpoint.clone(), database.clone());
                 if let Some(other) = seen_ch.insert(key, decl.id.clone()) {
                     errors.push(anyhow::Error::new(Keyed::new(
-                        format!("tenant.{}.ch", decl.id),
+                        format!("tenant.{}.{}", decl.id, ch_database_key(&cfg, &database)),
                         format!(
                             "tenants {other} and {} both reach ClickHouse database {database} on \
                              {endpoint}; give each tenant its own databases, including \
@@ -190,6 +197,45 @@ fn check_distinct_destinations(
             }
         }
     }
+}
+
+/// The section that names `database`, so a collision points at the file
+/// declaring it rather than at `[ch]`
+fn ch_database_key(cfg: &crate::emitter_config::EmitterConfig, database: &str) -> String {
+    if cfg.conn.database == database {
+        return "ch.database".into();
+    }
+    if let Some(name) = cfg
+        .instances
+        .iter()
+        .find_map(|(name, inst)| (inst.database == database).then_some(name))
+    {
+        return format!("ch.instances.{name}.database");
+    }
+    if let Some(ns) = cfg
+        .namespaces
+        .iter()
+        .filter(|(_, ns)| ns.target_database.as_deref() == Some(database))
+        .map(|(name, _)| name)
+        .min()
+    {
+        return format!("namespace.{ns}.target_database");
+    }
+    cfg.table_entries
+        .iter()
+        .find_map(|(rel, _, rule)| {
+            let table = format!("table.{}.{}", rel.namespace, rel.name);
+            if rule.target_database.as_deref() == Some(database) {
+                Some(format!("{table}.target_database"))
+            } else {
+                rule.tee
+                    .iter()
+                    .flatten()
+                    .any(|tee| tee.database.as_deref() == Some(database))
+                    .then(|| format!("{table}.tee"))
+            }
+        })
+        .unwrap_or("ch".to_owned())
 }
 
 #[cfg(test)]

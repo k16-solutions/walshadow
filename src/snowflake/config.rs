@@ -4,7 +4,7 @@ use super::http::{
     validate_credential_path_lexical,
 };
 use super::{Keyed, serde_key};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -23,12 +23,22 @@ impl SnowflakePolicy {
         let Some(value) = root.get("snowflake_policy") else {
             return Ok(Self::default());
         };
-        let policy: Self = value.clone().try_into().context("[snowflake_policy]")?;
+        let policy: Self = value.clone().try_into().map_err(|e: toml::de::Error| {
+            let msg = crate::toml_de::message(e);
+            let key = serde_key(&msg).map_or_else(
+                || "snowflake_policy".into(),
+                |k| format!("snowflake_policy.{k}"),
+            );
+            Keyed::wrap(key, "[snowflake_policy]", anyhow::Error::msg(msg))
+        })?;
         for suffix in &policy.allowed_host_suffixes {
-            validate_host_suffix(suffix)?;
+            validate_host_suffix(suffix).map_err(|e| {
+                Keyed::new("snowflake_policy.allowed_host_suffixes", format!("{e:#}"))
+            })?;
         }
         if let Some(dir) = &policy.credential_dir {
-            resolve_credential_dir_lexical(dir)?;
+            resolve_credential_dir_lexical(dir)
+                .map_err(|e| Keyed::new("snowflake_policy.credential_dir", format!("{e:#}")))?;
         }
         Ok(policy)
     }
@@ -373,7 +383,8 @@ impl SnowflakeConfig {
                 "account_url must be a credential-free HTTPS origin",
             )
         );
-        validate_account_host(host, &self.policy.allowed_host_suffixes)?;
+        validate_account_host(host, &self.policy.allowed_host_suffixes)
+            .map_err(|e| Keyed::new("snowflake.account_url", format!("{e:#}")))?;
         for (label, value) in [
             ("user", &self.user),
             ("role", &self.role),
@@ -509,7 +520,7 @@ impl SnowflakeConfig {
                 Keyed::new(key, "invalid schema mapping")
             );
         }
-        let cred_path = match &self.auth {
+        let (cred_key, cred_path) = match &self.auth {
             Authentication::Jwt {
                 account,
                 private_key_file,
@@ -538,18 +549,19 @@ impl SnowflakeConfig {
                         )
                     );
                 }
-                private_key_file
+                ("snowflake.auth.private_key_file", private_key_file)
             }
             Authentication::Oauth { token_file } => {
                 ensure!(
                     !token_file.as_os_str().is_empty(),
                     Keyed::new("snowflake.auth.token_file", "OAuth token_file required")
                 );
-                token_file
+                ("snowflake.auth.token_file", token_file)
             }
         };
         if let Some(dir) = &self.policy.credential_dir {
-            validate_credential_path_lexical(cred_path, dir)?;
+            validate_credential_path_lexical(cred_path, dir)
+                .map_err(|e| Keyed::new(cred_key, format!("{e:#}")))?;
         }
         Ok(())
     }

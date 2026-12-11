@@ -64,7 +64,8 @@ and destination checks boot and reload run without connecting to PostgreSQL or
 Snowflake. Checks needing CLI arguments, files or connections (key and state
 files, the TOAST dir, the bridge database seat limit, bootstrap resolution) run
 only at startup. It prints errors with file and key to stderr and exits
-non-zero on failure.
+non-zero on failure, including when neither the path nor its `.d` fragments
+exist.
 
 `database` and `internal_schema` take ASCII letters, digits and underscores
 only, because Snowpipe Streaming addresses them by name. The stage bucket,

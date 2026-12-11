@@ -195,6 +195,16 @@ pub async fn validate_config(path: &Path) -> ValidationReport {
         }
     }
 
+    if errors.is_empty() && loaded_files.is_empty() {
+        errors.push(ValidationError {
+            file: Some(path.to_path_buf()),
+            key: None,
+            message: format!(
+                "not found and no {}/*.toml fragments found; nothing to validate",
+                dir.display()
+            ),
+        });
+    }
     if !errors.is_empty() {
         return ValidationReport {
             errors,
@@ -202,15 +212,7 @@ pub async fn validate_config(path: &Path) -> ValidationReport {
         };
     }
 
-    let mut report = validate_merged(&root, &sources, &loaded_files, path);
-    if loaded_files.is_empty() {
-        report.notes.push(format!(
-            "{} not found and no {}/*.toml fragments found; nothing was loaded",
-            path.display(),
-            dir.display()
-        ));
-    }
-    report
+    validate_merged(&root, &sources, &loaded_files, path)
 }
 
 fn validate_merged(
@@ -467,19 +469,29 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
     async fn missing_base_unreadable_and_malformed_files_match_boot_and_omit_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("walshadow.toml");
-        let empty_report = check_file_parity(&missing).await;
-        assert!(empty_report.is_ok());
-        assert_eq!(empty_report.notes.len(), 1, "{:?}", empty_report.notes);
+        // Boot starts on an empty config here; a gate with a mistyped path must fail
+        let empty_report = validate_config(&missing).await;
+        assert_eq!(empty_report.errors.len(), 1, "{:?}", empty_report.errors);
+        assert_eq!(
+            empty_report.errors[0].file.as_deref(),
+            Some(missing.as_path())
+        );
         assert!(
-            empty_report.notes[0].contains("nothing was loaded"),
+            empty_report.errors[0]
+                .message
+                .contains("nothing to validate"),
             "{}",
-            empty_report.notes[0]
+            empty_report.errors[0]
         );
         let mut out = Vec::new();
         let mut err = Vec::new();
-        assert!(run(&missing, &mut out, &mut err).await);
-        assert!(String::from_utf8(out).unwrap().starts_with("note: "));
-        assert!(err.is_empty());
+        assert!(!run(&missing, &mut out, &mut err).await);
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("nothing to validate")
+        );
 
         let confd = dir.path().join("walshadow.d");
         tokio::fs::create_dir(&confd).await.unwrap();
@@ -829,7 +841,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
             ("60-tenant-b.toml", "tenant.b.dbname"),
             ("60-tenant-b.toml", "tenant.b.snowflake.database"),
             ("60-tenant-b.toml", "tenant.b.snowflake.state.directory"),
-            ("60-tenant-d.toml", "tenant.d.ch"),
+            ("60-tenant-d.toml", "tenant.d.ch.database"),
         ] {
             assert!(
                 coll.errors.iter().any(|e| {
@@ -886,6 +898,146 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
             override_rep.errors[0].key.as_deref(),
             Some("tenant.acme.snowflake.account_url")
         );
+    }
+
+    #[test]
+    fn clickhouse_collisions_name_the_section_declaring_the_database() {
+        let base = "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\n";
+        let tenant_c =
+            "[tenant.c]\ndbname = \"c_db\"\n[tenant.c.ch]\nhost = \"ch\"\ndatabase = \"shared\"\n";
+        let tenant_d =
+            "[tenant.d]\ndbname = \"d_db\"\n[tenant.d.ch]\nhost = \"ch\"\ndatabase = \"d\"\n";
+        for (override_toml, key) in [
+            (
+                "[tenant.d.ch.instances.archive]\nhost = \"ch\"\ndatabase = \"shared\"\n",
+                "tenant.d.ch.instances.archive.database",
+            ),
+            (
+                "[tenant.d.namespace.audit]\ntarget_database = \"shared\"\n",
+                "tenant.d.namespace.audit.target_database",
+            ),
+            (
+                "[tenant.d.table.public.t]\nreplicate = true\ntarget_database = \"shared\"\n",
+                "tenant.d.table.public.t.target_database",
+            ),
+            (
+                "[tenant.d.table.public.t]\nreplicate = true\n\
+                 tee = [{ database = \"shared\", table = \"t_copy\" }]\n",
+                "tenant.d.table.public.t.tee",
+            ),
+        ] {
+            let report = check_layers(&[
+                ("walshadow.toml", base),
+                ("60-tenant-c.toml", tenant_c),
+                ("60-tenant-d.toml", tenant_d),
+                ("75-override.toml", override_toml),
+            ]);
+            assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+            assert_eq!(report.errors[0].key.as_deref(), Some(key));
+            assert_eq!(
+                report.errors[0].file.as_deref(),
+                Some(Path::new("75-override.toml"))
+            );
+        }
+    }
+
+    #[test]
+    fn snowflake_policy_errors_are_keyed_reported_once_and_kept_when_cluster_fails() {
+        let tenants = ["a", "b", "c"]
+            .map(|id| snowflake_tenant(id, &format!("{}_DB", id.to_uppercase()), ""))
+            .concat();
+        let bad_suffix = check_toml(&format!(
+            "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n\
+             [snowflake_policy]\nallowed_host_suffixes = [\"bad\"]\n[tenants]\n{tenants}"
+        ));
+        assert_eq!(bad_suffix.errors.len(), 1, "{:?}", bad_suffix.errors);
+        assert_eq!(
+            bad_suffix.errors[0].key.as_deref(),
+            Some("snowflake_policy.allowed_host_suffixes")
+        );
+        assert_eq!(
+            bad_suffix.errors[0].file.as_deref(),
+            Some(Path::new("walshadow.toml"))
+        );
+
+        let typo = check_toml(&format!(
+            "[snowflake_policy]\nallowed_host_sufixes = [\"example.internal\"]\n{}",
+            snowflake_body("DB", "/s", "p", "")
+        ));
+        assert_eq!(typo.errors.len(), 1, "{:?}", typo.errors);
+        assert_eq!(
+            typo.errors[0].key.as_deref(),
+            Some("snowflake_policy.allowed_host_sufixes")
+        );
+        assert_eq!(
+            typo.errors[0].file.as_deref(),
+            Some(Path::new("walshadow.toml"))
+        );
+
+        let relative_dir = check_toml(&format!(
+            "[snowflake_policy]\ncredential_dir = \"secrets\"\n{}",
+            snowflake_body("DB", "/s", "p", "")
+        ));
+        assert_eq!(relative_dir.errors.len(), 1, "{:?}", relative_dir.errors);
+        assert_eq!(
+            relative_dir.errors[0].key.as_deref(),
+            Some("snowflake_policy.credential_dir")
+        );
+
+        let outside_dir = check_toml(&format!(
+            "[snowflake_policy]\ncredential_dir = \"/etc/walshadow\"\n{}",
+            snowflake_body("DB", "/s", "p", "")
+        ));
+        assert_eq!(outside_dir.errors.len(), 1, "{:?}", outside_dir.errors);
+        assert_eq!(
+            outside_dir.errors[0].key.as_deref(),
+            Some("snowflake.auth.token_file")
+        );
+
+        let internal = snowflake_tenant("a", "A_DB", "").replace(
+            "https://acme-test.snowflakecomputing.com/",
+            "https://acme.example.internal/",
+        );
+        let unlisted_host = check_layers(&[
+            (
+                "walshadow.toml",
+                "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n[tenants]\n",
+            ),
+            ("60-tenant-a.toml", &internal),
+        ]);
+        assert_eq!(unlisted_host.errors.len(), 1, "{:?}", unlisted_host.errors);
+        assert_eq!(
+            unlisted_host.errors[0].key.as_deref(),
+            Some("tenant.a.snowflake.account_url")
+        );
+        assert_eq!(
+            unlisted_host.errors[0].file.as_deref(),
+            Some(Path::new("60-tenant-a.toml"))
+        );
+
+        let key_outside = snowflake_tenant("a", "A_DB", "");
+        let cred = check_layers(&[
+            (
+                "walshadow.toml",
+                "[source]\nhost = \"pg\"\ndbname = \"postgres\"\n\
+                 [snowflake_policy]\ncredential_dir = \"/etc/walshadow\"\n[tenants]\n",
+            ),
+            ("60-tenant-a.toml", &key_outside),
+        ]);
+        assert_eq!(cred.errors.len(), 1, "{:?}", cred.errors);
+        assert_eq!(
+            cred.errors[0].key.as_deref(),
+            Some("tenant.a.snowflake.auth.private_key_file")
+        );
+
+        // A broken cluster section leaves tenants unchecked rather than
+        // checked without [snowflake_policy]
+        let bad_cluster = check_toml(&format!(
+            "[source]\nsslmode = \"bogus\"\n\
+             [snowflake_policy]\nallowed_host_suffixes = [\"example.internal\"]\n[tenants]\n{internal}"
+        ));
+        assert_eq!(bad_cluster.errors.len(), 1, "{:?}", bad_cluster.errors);
+        assert_eq!(bad_cluster.errors[0].key.as_deref(), Some("source.sslmode"));
     }
 
     #[tokio::test]
