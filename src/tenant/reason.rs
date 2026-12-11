@@ -4,6 +4,7 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3600;
+pub const DEFAULT_OPEN_ATTACH_BACKOFF_SECS: u64 = 60;
 
 crate::label_class! {
     #[derive(Serialize, Deserialize)]
@@ -35,6 +36,15 @@ pub struct EvictionBackoff {
 }
 
 impl EvictionBackoff {
+    pub fn for_reason(configured: Option<Self>, reason: Option<DetachReason>) -> Option<Self> {
+        configured.or_else(|| {
+            matches!(reason, Some(DetachReason::Open | DetachReason::Attach)).then_some(Self {
+                initial: Duration::from_secs(DEFAULT_OPEN_ATTACH_BACKOFF_SECS),
+                max: Duration::from_secs(DEFAULT_MAX_BACKOFF_SECS),
+            })
+        })
+    }
+
     pub fn from_secs(initial_secs: Option<u64>, max_secs: Option<u64>) -> Result<Option<Self>> {
         match (initial_secs, max_secs) {
             (None, None) => Ok(None),

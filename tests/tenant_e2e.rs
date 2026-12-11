@@ -878,8 +878,8 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
             .and_then(|v| v.as_integer())
             .context("detached_at missing")? as u64;
         ensure!(
-            state_c.get("next_retry_at").is_none(),
-            "auto-retry should be off by default: {state_c:?}"
+            state_c.get("next_retry_at").and_then(|v| v.as_integer()) == Some((detached_at + 60) as i64),
+            "attach failures should retry after the default backoff: {state_c:?}"
         );
         let attach_failures = h
             .stderr()

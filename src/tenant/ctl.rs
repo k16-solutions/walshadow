@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use toml::{Table, Value};
 
-use crate::control::{Reloader, SharedCtx, ok, ok_toml};
+use crate::control::{SharedCtx, ok, ok_toml};
 use crate::tenant::{
     Registry, TenantDecl, TenantsConfig, decls_from_rows, format_utc_secs, registry_ddl,
     validate_id,
@@ -39,19 +39,6 @@ pub fn registry_mirror_path(config: &Path) -> PathBuf {
 
 async fn merged(ctx: &SharedCtx) -> Result<Table> {
     Ok(crate::emitter_config::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
-}
-
-impl Reloader {
-    pub fn request_tenant_attach(&self, id: &str) {
-        self.force_attach
-            .lock()
-            .expect("force_attach lock")
-            .insert(id.to_string());
-    }
-
-    pub fn take_tenant_attaches(&self) -> std::collections::BTreeSet<String> {
-        std::mem::take(&mut *self.force_attach.lock().expect("force_attach lock"))
-    }
 }
 
 /// The verbs as methods: `ops::control` dispatches to them without naming
@@ -152,6 +139,7 @@ async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
     let decl = TenantDecl::parse(&id, &tenant_body)?;
     let root = merged(ctx).await?;
     let tenants = tenants_of(&root)?;
+    let is_new = tenants.get(&id).is_none();
     match tenants.registry {
         Registry::Config => {
             let path = tenant_fragment_path(&ctx.ch_config, &id);
@@ -196,6 +184,10 @@ async fn put(ctx: &SharedCtx, body: &Table) -> Result<String> {
             mirror_registry(&ctx.ch_config, &root, &schema).await?;
         }
     }
+    if is_new || decl.desired == crate::tenant::Desired::Detached {
+        ctx.reloader
+            .set_tenant_attach(&id, decl.desired == crate::tenant::Desired::Active);
+    }
     ctx.reloader.reload().await?;
     Ok(ok())
 }
@@ -224,6 +216,7 @@ async fn remove(ctx: &SharedCtx, body: &Table) -> Result<String> {
             mirror_registry(&ctx.ch_config, &root, &schema).await?;
         }
     }
+    ctx.reloader.set_tenant_attach(&id, false);
     ctx.reloader.reload().await?;
     Ok(ok())
 }
@@ -266,9 +259,8 @@ async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<String> {
             mirror_registry(&ctx.ch_config, &root, &schema).await?;
         }
     }
-    if next.desired == crate::tenant::Desired::Active {
-        ctx.reloader.request_tenant_attach(&id);
-    }
+    ctx.reloader
+        .set_tenant_attach(&id, next.desired == crate::tenant::Desired::Active);
     ctx.reloader.reload().await?;
     Ok(ok())
 }
@@ -492,17 +484,43 @@ mod tests {
         detach_body.insert("id".into(), "acme".into());
         detach_body.insert("state".into(), "detached".into());
         ctx.tenant_state(&detach_body).await.unwrap();
-        assert!(ctx.reloader.take_reconcile());
-        assert!(ctx.reloader.take_tenant_attaches().is_empty());
+        assert_eq!(ctx.reloader.take_reconcile(), Some(Default::default()));
 
         let mut attach_body = Table::new();
         attach_body.insert("id".into(), "acme".into());
         attach_body.insert("state".into(), "active".into());
         ctx.tenant_state(&attach_body).await.unwrap();
-        assert!(ctx.reloader.take_reconcile());
         assert_eq!(
-            ctx.reloader.take_tenant_attaches(),
-            std::collections::BTreeSet::from(["acme".to_string()])
+            ctx.reloader.take_reconcile(),
+            Some(std::collections::BTreeSet::from(["acme".to_string()]))
         );
+        assert_eq!(ctx.reloader.take_reconcile(), None);
+        ctx.reloader.reload().await.unwrap();
+        assert_eq!(ctx.reloader.take_reconcile(), Some(Default::default()));
+    }
+
+    #[tokio::test]
+    async fn remove_and_add_coalesces_into_a_forced_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_with_config(
+            dir.path(),
+            "[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\n",
+        )
+        .await;
+        let body: Table = toml::from_str(
+            "[tenant.acme]\ndbname = 'acme_db'\n[tenant.acme.ch]\nhost = 'ch'\ndatabase = 'acme'\n",
+        )
+        .unwrap();
+        let id: Table = toml::from_str("id = 'acme'").unwrap();
+        let force = Some(std::collections::BTreeSet::from(["acme".to_string()]));
+        ctx.tenant_put(&body).await.unwrap();
+        assert_eq!(ctx.reloader.take_reconcile(), force);
+        ctx.tenant_put(&body).await.unwrap();
+        assert_eq!(ctx.reloader.take_reconcile(), Some(Default::default()));
+        ctx.tenant_remove(&id).await.unwrap();
+        ctx.tenant_put(&body).await.unwrap();
+        assert_eq!(ctx.reloader.take_reconcile(), force);
+        ctx.tenant_remove(&id).await.unwrap();
+        assert_eq!(ctx.reloader.take_reconcile(), Some(Default::default()));
     }
 }

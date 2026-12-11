@@ -526,7 +526,8 @@ impl TenantState {
             let count = prior_evictions.saturating_add(1);
             self.quarantined = true;
             self.eviction_count = count;
-            self.next_retry_at = backoff.map(|b| now.saturating_add(b.delay(count).as_secs()));
+            self.next_retry_at = EvictionBackoff::for_reason(backoff, Some(class))
+                .map(|b| now.saturating_add(b.delay(count).as_secs()));
         } else {
             self.quarantined = false;
             self.eviction_count = 0;

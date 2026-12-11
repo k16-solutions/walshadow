@@ -5,7 +5,7 @@
 //! `50-api.toml` unless `--control-fragment` names another, keeping
 //! operator-owned config read-only. PeerDB shim consumes this protocol
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,8 +37,7 @@ pub struct Reloader {
     /// scope of the same document
     resolvers: Mutex<Vec<Arc<crate::config::ConfigResolver>>>,
     tenants: Mutex<std::collections::BTreeMap<String, Arc<crate::config::ConfigResolver>>>,
-    reconcile: std::sync::atomic::AtomicBool,
-    pub(crate) force_attach: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    reconcile: std::sync::Mutex<Option<BTreeSet<String>>>,
 }
 
 impl Reloader {
@@ -76,10 +75,19 @@ impl Reloader {
         }
     }
 
-    /// Whether a reload happened since the last call
-    pub fn take_reconcile(&self) -> bool {
-        self.reconcile
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    /// Reconcile and force-attach requests since the last call
+    pub fn take_reconcile(&self) -> Option<BTreeSet<String>> {
+        self.reconcile.lock().expect("reconcile lock").take()
+    }
+
+    pub(crate) fn set_tenant_attach(&self, id: &str, force: bool) {
+        let mut request = self.reconcile.lock().expect("reconcile lock");
+        let attaches = request.get_or_insert_with(BTreeSet::new);
+        if force {
+            attaches.insert(id.to_string());
+        } else {
+            attaches.remove(id);
+        }
     }
 
     /// Live reconfigure: re-read the merged config + republish. No restart.
@@ -90,7 +98,9 @@ impl Reloader {
     /// turn
     pub async fn reload(&self) -> anyhow::Result<Vec<String>> {
         self.reconcile
-            .store(true, std::sync::atomic::Ordering::Release);
+            .lock()
+            .expect("reconcile lock")
+            .get_or_insert_with(BTreeSet::new);
         let resolvers = self.resolvers.lock().await.clone();
         for r in &resolvers {
             r.reload()

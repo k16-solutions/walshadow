@@ -1500,6 +1500,7 @@ pub(crate) async fn apply_reconcile(
     next_merged: toml::Table,
     shadow_lifecycle: &ShadowLifecycle,
     ctx: &mut SessionRefs<'_>,
+    force_attach: &std::collections::BTreeSet<String>,
 ) {
     use std::collections::BTreeMap;
     use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
@@ -1507,7 +1508,6 @@ pub(crate) async fn apply_reconcile(
     let old = tenants_cfg.take().expect("tenants mode");
     let old_merged = std::mem::replace(merged, next_merged);
     let next = tenants_cfg.insert(next);
-    let force_attach = ctx.reloader.take_tenant_attaches();
     let mut persisted = BTreeMap::new();
     for d in &next.decls {
         if ctx.tenants.iter().any(|t| t.id == d.id) {
@@ -1524,7 +1524,7 @@ pub(crate) async fn apply_reconcile(
                     target: "walshadow::tenant",
                     tenant = %d.id,
                     error = %format!("{e:#}"),
-                    "could not load tenant state during reconcile",
+                    "could not load tenant state during reconcile; repair it or run `ctl tenant attach`",
                 );
                 persisted.insert(d.id.clone(), PersistedState::Unreadable);
             }
@@ -1540,7 +1540,7 @@ pub(crate) async fn apply_reconcile(
             root: merged,
         },
         ctx.tenants.iter().map(|t| t.id.as_str()),
-        &force_attach,
+        force_attach,
         &persisted,
     );
     for (id, ev) in std::mem::take(&mut plan.detach) {

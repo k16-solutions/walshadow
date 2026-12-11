@@ -1412,7 +1412,7 @@ async fn session_body(
         if tenants_cfg.is_some() {
             // A reload (control socket, SIGHUP) may add, remove, detach or
             // re-bind tenants; tenant resolvers already took their own knobs
-            if reloader.take_reconcile()
+            if let Some(force_attach) = reloader.take_reconcile()
                 && let Some(path) = args.ch_config.as_deref()
             {
                 match walshadow::emitter_config::load_effective(path, cli_base(args))
@@ -1438,6 +1438,7 @@ async fn session_body(
                             next_merged,
                             &shadow_lifecycle,
                             &mut ctx,
+                            &force_attach,
                         )
                         .await;
                     }

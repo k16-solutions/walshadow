@@ -33,7 +33,7 @@ slot = "walshadow_cluster"
 [tenants]
 stall_timeout_secs = 300     # evict a tenant whose queue refuses records this long
 max_lag_bytes = 21474836480  # evict a tenant trailing the pump by more (optional)
-# retry_initial_backoff_secs = 60  # auto-retry evicted tenants (off by default)
+# retry_initial_backoff_secs = 60  # auto-retry all evictions (open/attach retry by default)
 # retry_max_backoff_secs = 3600    # backoff cap, default max(initial, 3600)
 decoder_pool_size = 2        # per-tenant pool defaults
 inserter_pool_size = 2
@@ -200,25 +200,34 @@ rest:
 
 An evicted tenant is detached and quarantined: it stops holding WAL, and
 `tenant.toml` persists the reason class, full reason text, detach time,
-quarantine state and next retry time. By default it stays detached across
-config reloads, SIGHUP, registry polls and daemon restarts. Fixing the config
-and reloading does not re-attach a quarantined tenant; `ctl tenant attach`,
-removing and re-adding the tenant, setting `state = "detached"` and back, or a
-scheduled retry clears quarantine and re-attaches with fresh initial loads.
+quarantine state and next retry time. Stall, lag and pipeline errors remain
+quarantined by default across config reloads, SIGHUP, registry polls and daemon
+restarts. Open and attach failures retry automatically with exponential backoff
+starting at 60 seconds and capped at 3600 seconds, so a temporary outage does
+not require operator intervention for every tenant. Fixing the config and
+reloading does not immediately re-attach a quarantined tenant. `ctl tenant
+attach`, `ctl tenant remove` followed by `ctl tenant add`, a detach observed by
+the session followed by setting `state = "active"`, or a scheduled retry clears
+quarantine and re-attaches with fresh initial loads. Direct registry or config
+edits that remove and re-add a tenant between reconciles require
+`ctl tenant attach`.
 Legacy `tenant.toml` files without quarantine fields re-attach once after
 upgrade without migration. The other tenants never stop.
 
 Set `[tenants] retry_initial_backoff_secs` (and optionally
 `retry_max_backoff_secs`, default `max(retry_initial_backoff_secs, 3600)`) to
-retry quarantined tenants automatically with exponential backoff capped at the
-max. The next retry time persists in `tenant.toml` across restarts. The
-backoff count resets only after the tenant stays active for
-`retry_max_backoff_secs` (or 3600s when backoff is off), or on operator
-clear (`ctl tenant attach`, removing and re-adding, or setting
-`state = "detached"` and back). Operator detaches (`ctl tenant detach` or
-`state = "detached"`) are not evictions and never auto-retry.
+retry all quarantined tenants automatically with exponential backoff capped at the
+max, overriding the default for open and attach failures. The next retry time
+persists in `tenant.toml` across restarts. The backoff count resets only after
+the tenant stays active for `retry_max_backoff_secs` (or 3600s when no backoff
+is configured), or on an operator clear as described above. Operator detaches (`ctl tenant detach` or
+`state = "detached"`) are not evictions and never auto-retry. Clearing quarantine
+on an already detached tenant retains its last recorded detach reason and time,
+including an earlier eviction reason.
 
 `ctl tenant list` shows the detach timestamp and reason for detached tenants.
+A tenant with an unreadable state file reports phase `unreadable` and cannot
+attach or retry until a reload reads the state or an operator runs `ctl tenant attach`.
 
 `ack_after = "outbox"` (Snowflake) acknowledges a batch once it is fsynced
 in the tenant's local outbox and applies it in the background. A Snowflake
@@ -252,11 +261,11 @@ aggregate across tenants:
   of the attached tenant with the lowest ack LSN (taking the maximum timestamp
   when several share that LSN).
 
-Every declared tenant (`priming`, `active`, `pending` or `detached`) exports:
+Every declared tenant (`priming`, `active`, `pending`, `detached` or `unreadable`) exports:
 
 | Metric | Meaning |
 |---|---|
-| `walshadow_tenant_info{tenant,dbname,phase,destination}` | `priming`, `active`, `pending` or `detached`, and `clickhouse` or `snowflake` |
+| `walshadow_tenant_info{tenant,dbname,phase,destination}` | `priming`, `active`, `pending`, `detached` or `unreadable`, and `clickhouse` or `snowflake` |
 | `walshadow_tenant_detach_reason{tenant,reason}` | `1` for a detached tenant's reason (`stall`, `lag`, `error`, `open`, `attach`, `operator`), `0` otherwise |
 | `walshadow_tenant_evictions_total{tenant,reason}` | Cumulative evictions by cause (`stall`, `lag`, `error`, `open`, `attach`) |
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
