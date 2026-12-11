@@ -314,13 +314,14 @@ impl Harness {
     ) -> Result<String> {
         let deadline = Instant::now() + timeout;
         loop {
-            let body = fx::http_get(self.metrics_addr, "/metrics")?;
-            if ready(&body) {
-                return Ok(body);
-            }
+            let last = match fx::http_get(self.metrics_addr, "/metrics") {
+                Ok(body) if ready(&body) => return Ok(body),
+                Ok(body) => body,
+                Err(e) => format!("scrape error: {e:#}"),
+            };
             if Instant::now() >= deadline {
                 bail!(
-                    "metrics never met condition:\n{body}\n{}",
+                    "metrics never met condition:\n{last}\n{}",
                     tail(&self.stderr())
                 );
             }

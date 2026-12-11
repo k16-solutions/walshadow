@@ -636,7 +636,8 @@ fn build_tenant_metrics(t: &AttachedTenantMetrics<'_>) -> TenantMetrics {
 #[derive(Default)]
 struct GaugeTotals {
     drain_lsn: Option<Pos<Drain>>,
-    min_ack: Option<(u64, Option<i64>)>,
+    min_ack: Option<(u64, i64)>,
+    max_idle_ack_ts: Option<i64>,
     stalled_lsn: u64,
     xact_active: u64,
     xact_bytes_in_memory: u64,
@@ -664,16 +665,25 @@ impl GaugeTotals {
             let pos = Pos::new(view.decoder_commit_lsn);
             self.drain_lsn = Some(self.drain_lsn.map_or(pos, |cur| cur.min(pos)));
         }
-        let ack_lsn = t.ack.ack_lsn.get();
-        match self.min_ack {
-            None => self.min_ack = Some((ack_lsn, t.ack.ack_commit_ts)),
-            Some((cur_lsn, _)) if ack_lsn < cur_lsn => {
-                self.min_ack = Some((ack_lsn, t.ack.ack_commit_ts));
+        if let Some(ts) = t.ack.ack_commit_ts {
+            let idle_heartbeat = t.ack.all_done()
+                && view.xacts_active == 0
+                && t.ack.trailing_held > t.ack.watermark_lsn;
+            if idle_heartbeat {
+                self.max_idle_ack_ts = self.max_idle_ack_ts.max(Some(ts));
+            } else {
+                let ack_lsn = t.ack.ack_lsn.get();
+                match self.min_ack {
+                    None => self.min_ack = Some((ack_lsn, ts)),
+                    Some((cur_lsn, _)) if ack_lsn < cur_lsn => {
+                        self.min_ack = Some((ack_lsn, ts));
+                    }
+                    Some((cur_lsn, cur_ts)) if ack_lsn == cur_lsn => {
+                        self.min_ack = Some((cur_lsn, cur_ts.max(ts)));
+                    }
+                    Some(_) => {}
+                }
             }
-            Some((cur_lsn, cur_ts)) if ack_lsn == cur_lsn => {
-                self.min_ack = Some((cur_lsn, cur_ts.max(t.ack.ack_commit_ts)));
-            }
-            Some(_) => {}
         }
         self.stalled_lsn = self.stalled_lsn.max(ld(&t.boundary_hold.stalled_lsn));
         self.xact_active += view.xacts_active;
@@ -702,7 +712,8 @@ impl GaugeTotals {
 
     fn write_into(self, snap: &mut MetricsSnapshot, peak: u64) {
         snap.decoder_commit_lsn = self.drain_lsn.unwrap_or(Pos::ZERO);
-        snap.emitter_ack_commit_timestamp_seconds = self.min_ack.and_then(|(_, ts)| ts);
+        snap.emitter_ack_commit_timestamp_seconds =
+            self.min_ack.map(|(_, ts)| ts).or(self.max_idle_ack_ts);
         snap.catalog_boundary_stalled_lsn = self.stalled_lsn;
         snap.xact_active = self.xact_active;
         snap.xact_bytes_in_memory = self.xact_bytes_in_memory;
@@ -1504,6 +1515,9 @@ mod tests {
         assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(2_000_000));
 
         agg.apply(&mut snap, &[fast(), stalled(None)], None, &db_label);
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(10_000_000));
+
+        agg.apply(&mut snap, &[stalled(None)], None, &db_label);
         assert_eq!(snap.emitter_ack_commit_timestamp_seconds, None);
 
         let caught_up = TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
@@ -1512,6 +1526,131 @@ mod tests {
         }));
         agg.apply(&mut snap, &[caught_up, fast()], None, &db_label);
         assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(10_000_000));
+    }
+
+    #[tokio::test]
+    async fn ack_timestamp_skips_idle_heartbeat_tenants_but_keeps_lagging_ones() {
+        use std::sync::Arc;
+
+        use crate::emit::pipeline::ack::{self, IncompleteSeq};
+        use crate::emit::pipeline::fatal::Fatal;
+        use crate::pos::{EmitterAck, Monotone};
+
+        let ack_active = Arc::new(Monotone::<EmitterAck>::default());
+        let (handle_active, col_active) = ack::spawn(ack_active, Fatal::new());
+        let mut probe_active = handle_active.probe();
+
+        let ack_idle = Arc::new(Monotone::<EmitterAck>::default());
+        let (handle_idle, col_idle) = ack::spawn(ack_idle, Fatal::new());
+        let mut probe_idle = handle_idle.probe();
+
+        // Idle tenant committed long ago, then advanced via router heartbeats.
+        let mut idle_seqs = handle_idle.seqs(0);
+        idle_seqs.mark(0x1000, Some(1_000_000));
+        handle_idle.wait_through(1).await.unwrap();
+        handle_idle.trailing(0x4000);
+        while probe_idle.borrow().ack_lsn < Pos::new(0x4000) {
+            probe_idle.changed().await.unwrap();
+        }
+        let idle_snap = *probe_idle.borrow();
+        assert_eq!(idle_snap.watermark_lsn, Pos::new(0x1000));
+        assert_eq!(idle_snap.trailing_held, Pos::new(0x4000));
+        assert_eq!(idle_snap.ack_lsn, Pos::new(0x4000));
+
+        // Active tenant committed at 0x5000 (on_idle_advance also sets trailing == 0x5000).
+        let mut active_seqs = handle_active.seqs(0);
+        active_seqs.mark(0x5000, Some(10_000_000));
+        handle_active.wait_through(1).await.unwrap();
+        handle_active.trailing(0x5000);
+        while probe_active.borrow().trailing_held < Pos::new(0x5000) {
+            probe_active.changed().await.unwrap();
+        }
+        let active_snap = *probe_active.borrow();
+        assert_eq!(active_snap.watermark_lsn, Pos::new(0x5000));
+        assert_eq!(active_snap.trailing_held, Pos::new(0x5000));
+
+        let dec = DecoderStats::default();
+        let hold = BoundaryHoldStats::default();
+        let mut agg = TenantAggregator::default();
+        let mut snap = MetricsSnapshot::default();
+        let make = |id: &'static str, dbname: &'static str, ack_snap, xacts_active| {
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                ack: ack_snap,
+                xact_stats: XactBufferStats {
+                    xacts_active,
+                    ..Default::default()
+                },
+                ..attached(id, dbname, "active", &dec, &hold)
+            }))
+        };
+
+        // Idle tenant sits at lower ack_lsn (0x4000 < 0x5000) with an old
+        // timestamp, but its ack came from a heartbeat: active tenant wins.
+        agg.apply(
+            &mut snap,
+            &[
+                make("idle", "globex_db", idle_snap, 0),
+                make("active", "acme_db", active_snap, 0),
+            ],
+            None,
+            &db_label,
+        );
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(10_000_000));
+
+        // If every tenant advances on heartbeats, fall back to the newest
+        // acknowledged commit timestamp across idle tenants.
+        handle_active.trailing(0x6000);
+        while probe_active.borrow().ack_lsn < Pos::new(0x6000) {
+            probe_active.changed().await.unwrap();
+        }
+        let active_now_idle = *probe_active.borrow();
+        agg.apply(
+            &mut snap,
+            &[
+                make("idle", "globex_db", idle_snap, 0),
+                make("active", "acme_db", active_now_idle, 0),
+            ],
+            None,
+            &db_label,
+        );
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(10_000_000));
+
+        // A tenant that previously heartbeated but now has an incomplete seq
+        // or open buffered xact is lagging, not idle, so it pins the timestamp.
+        let stalled_seq = AckSnapshot {
+            oldest_incomplete: Some(IncompleteSeq {
+                seq: 1,
+                commit_lsn: Pos::new(0x4100),
+                rows: Some(10),
+                acked: 0,
+            }),
+            ..idle_snap
+        };
+        agg.apply(
+            &mut snap,
+            &[
+                make("stalled", "globex_db", stalled_seq, 0),
+                make("active", "acme_db", active_snap, 0),
+            ],
+            None,
+            &db_label,
+        );
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(1_000_000));
+
+        agg.apply(
+            &mut snap,
+            &[
+                make("stalled_xact", "globex_db", idle_snap, 1),
+                make("active", "acme_db", active_snap, 0),
+            ],
+            None,
+            &db_label,
+        );
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(1_000_000));
+
+        drop((idle_seqs, handle_idle, active_seqs, handle_active));
+        col_idle.await.unwrap();
+        col_active.await.unwrap();
     }
 
     #[tokio::test]

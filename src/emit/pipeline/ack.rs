@@ -134,6 +134,8 @@ pub struct AckSnapshot {
     /// Events for retired seqs, benign: inserter batches straddle retirement
     pub late: u64,
     pub ack_lsn: Pos<EmitterAck>,
+    /// Highest publishing commit LSN retired from the map
+    pub watermark_lsn: Pos<EmitterAck>,
 }
 
 impl AckSnapshot {
@@ -330,6 +332,7 @@ impl AckState {
             wedged: self.wedged,
             late: self.late,
             ack_lsn: self.emitter_ack.get(),
+            watermark_lsn: Pos::new(self.watermark),
         }
     }
 

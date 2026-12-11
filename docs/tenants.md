@@ -230,7 +230,11 @@ aggregate across tenants:
   drain position across attached tenants.
 - `walshadow_commit_timestamp_seconds{at="ack"}` reports the commit timestamp
   of the attached tenant with the lowest ack LSN (taking the maximum timestamp
-  when several share that LSN).
+  when several share that LSN), skipping tenants without an acknowledged commit
+  and idle tenants whose ack moved past their last commit on heartbeats while
+  any active or lagging tenant has a timestamp. When every attached tenant with
+  a timestamp is idle on heartbeats, it reports the newest acknowledged commit
+  timestamp among them.
 
 Every declared tenant (`priming`, `active`, `pending` or `detached`) exports:
 
