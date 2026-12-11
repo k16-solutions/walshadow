@@ -263,19 +263,24 @@ impl Harness {
     /// name, holds exactly `rows` live rows, all
     /// from `db`
     async fn wait_rows(&self, id: &str, db: &str, rows: u64, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
         let sql = format!(
             "SELECT count(), countIf(startsWith(note, '{db}-')) \
              FROM tenant_{id}.app_orders FINAL WHERE _is_deleted = 0"
         );
+        self.wait_query(&sql, &format!("{rows}\t{rows}"), timeout)
+            .await
+    }
+
+    async fn wait_query(&self, sql: &str, want: &str, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
         loop {
-            let got = self.ch.query(&sql).unwrap_or_default();
-            if got.trim() == format!("{rows}\t{rows}") {
+            let got = self.ch.query(sql).unwrap_or_default();
+            if got.trim() == want {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "tenant {id}: want {rows} rows from {db}, have {:?}\n{}",
+                    "{sql}: want {want:?}, have {:?}\n{}",
                     got.trim(),
                     tail(&self.stderr())
                 );
@@ -737,10 +742,13 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     h.start().unwrap();
     h.wait_rows("a", "app_a", 72, t).await.unwrap();
     h.wait_rows("c", "app_c", 53, t).await.unwrap();
-    let note =
-        h.ch.query("SELECT note FROM tenant_c.app_orders FINAL WHERE _is_deleted = 0 AND id = 1")
-            .unwrap();
-    assert_eq!(note.trim(), "app_c-updated");
+    h.wait_query(
+        "SELECT note FROM tenant_c.app_orders FINAL WHERE _is_deleted = 0 AND id = 1",
+        "app_c-updated",
+        t,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         h.state("a").unwrap().get("phase").and_then(|v| v.as_str()),
         Some("active")
