@@ -1050,6 +1050,7 @@ pub(crate) struct Supervisor {
     priming: std::collections::HashMap<String, Priming>,
     /// Attaches waiting on shadow replay, not retried before their instant
     retry_at: std::collections::HashMap<String, Instant>,
+    pub tracker: walshadow::tenant::lifecycle::TenantTracker,
     metrics: walshadow::tenant::metrics::TenantAggregator,
 }
 
@@ -1060,6 +1061,11 @@ impl Supervisor {
         }
     }
 
+    fn queue_attach_now(&mut self, id: &str) {
+        self.retry_at.remove(id);
+        self.queue_attach(id);
+    }
+
     /// Queue `id` again once `after` passes: each attempt flushes the router
     /// and dials shadow, so a database replay has yet to create is not
     /// retried every chunk
@@ -1068,14 +1074,26 @@ impl Supervisor {
         self.queue_attach(id);
     }
 
-    /// First queued tenant whose retry, if any, is due
-    pub fn next_attach(&mut self) -> Option<String> {
+    /// First queued tenant whose retry, if any, is due, or one due backoff retry
+    pub fn next_attach(
+        &mut self,
+        tcfg: &walshadow::tenant::TenantsConfig,
+        tenants: &[Tenant],
+    ) -> Option<String> {
         let now = Instant::now();
-        let at = self
-            .attach_queue
-            .iter()
-            .position(|id| self.retry_at.get(id).is_none_or(|t| *t <= now))?;
-        let id = self.attach_queue.remove(at)?;
+        if let Some(at) = self.attach_queue.iter().position(|id| {
+            !self.tracker.has_unreadable_state(id)
+                && self.retry_at.get(id).is_none_or(|t| *t <= now)
+        }) {
+            let id = self.attach_queue.remove(at)?;
+            self.retry_at.remove(&id);
+            return Some(id);
+        }
+        let id = self.tracker.next_due_retry(
+            tcfg,
+            tenants.iter().map(|t| t.id.as_str()),
+            walshadow::tenant::now_unix_secs(),
+        )?;
         self.retry_at.remove(&id);
         Some(id)
     }
@@ -1086,11 +1104,8 @@ impl Supervisor {
         self.priming.remove(id);
     }
 
-    /// Reopen a tenant that was active before this boot. `None`: it has no
-    /// usable state (new, priming, detached, or its database changed) and
-    /// attaches afresh once the pump runs
     #[allow(clippy::too_many_arguments)]
-    pub async fn boot_existing(
+    pub async fn boot_decl(
         &mut self,
         shared: &SessionShared,
         args: &Args,
@@ -1101,14 +1116,30 @@ impl Supervisor {
         aligned: Pos<Floor>,
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<Option<(Tenant, BoundaryHoldSink, u64)>> {
-        use walshadow::tenant::{Phase, TenantState, tenant_dir};
+        use walshadow::tenant::lifecycle::BootAction;
+        use walshadow::tenant::{now_unix_secs, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
-        let Some(state) = TenantState::load(&dir).await? else {
-            return Ok(None);
-        };
-        if state.phase != Phase::Active || state.dbname != decl.dbname || args.ignore_cursor {
-            return Ok(None);
+        let (action, state) = self
+            .tracker
+            .boot_persisted(
+                &args.spill_dir,
+                decl,
+                args.ignore_cursor,
+                tenants.retry_backoff,
+                now_unix_secs(),
+            )
+            .await;
+        match action {
+            BootAction::Detached { .. }
+            | BootAction::Quarantined { .. }
+            | BootAction::Unreadable => return Ok(None),
+            BootAction::Attach => {
+                self.queue_attach(&decl.id);
+                return Ok(None);
+            }
+            BootAction::Resume => {}
         }
+        let state = state.expect("Resume implies persisted state");
         let emitter = shared.tenant_emitter(args, merged, tenants, decl).await?;
         let from = state.attached_lsn;
         let mut boot = shared.boot(
@@ -1164,14 +1195,9 @@ impl Supervisor {
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<(Tenant, BoundaryHoldSink)> {
         use walshadow::tenant::{Phase, TenantState, tenant_dir};
-        let dir = tenant_dir(&args.spill_dir, &decl.id);
-        // A fresh attachment owns none of an earlier one's history or ledgers
-        if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
-            tokio::fs::remove_dir_all(&dir)
-                .await
-                .with_context(|| format!("clear tenant dir {}", dir.display()))?;
-        }
         let emitter = shared.tenant_emitter(args, merged, tenants, decl).await?;
+        let dir = tenant_dir(&args.spill_dir, &decl.id);
+        self.tracker.prepare_attach_dir(&dir, decl).await?;
         // The tenant's descriptor history and floor both start at the attachment
         let mut boot = shared.boot(
             args,
@@ -1189,6 +1215,7 @@ impl Supervisor {
         let mut state = TenantState::new(&decl.id, &decl.dbname, t.db_oid);
         state.phase = Phase::Priming;
         state.attached_lsn = p0;
+        state.eviction_count = self.tracker.pending_eviction_count(&decl.id);
         state.store(&dir).await?;
         if let Some(r) = &t.config_resolver {
             reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
@@ -1259,14 +1286,15 @@ impl Supervisor {
         out
     }
 
-    /// Persist `reason` as the tenant's detached state
+    /// Persist `ev` as the tenant's detached state
     pub async fn record_detached(
         &mut self,
         spill_dir: &Path,
+        tcfg: &walshadow::tenant::TenantsConfig,
         decl: &walshadow::tenant::TenantDecl,
-        reason: String,
+        ev: walshadow::tenant::router::Eviction,
     ) {
-        use walshadow::tenant::{Phase, TenantState, tenant_dir};
+        use walshadow::tenant::{TenantState, now_unix_secs, tenant_dir};
         self.forget(&decl.id);
         let dir = tenant_dir(spill_dir, &decl.id);
         let mut state = TenantState::load(&dir)
@@ -1274,8 +1302,13 @@ impl Supervisor {
             .ok()
             .flatten()
             .unwrap_or_else(|| TenantState::new(&decl.id, &decl.dbname, 0));
-        state.phase = Phase::Detached;
-        state.reason = Some(reason);
+        self.tracker.record_detached(
+            &decl.id,
+            &mut state,
+            ev,
+            now_unix_secs(),
+            tcfg.retry_backoff,
+        );
         if let Err(e) = state.store(&dir).await {
             tracing::error!(
                 target: "walshadow::tenant",
@@ -1329,7 +1362,7 @@ async fn resolve_start_lsn(cfg: &PgConfig) -> Result<u64> {
 /// every in-scope table opts in with its initial load, bounded at the next
 /// barrier past `start`. Persisted before publication, so a restart resumes
 /// unfinished loads
-pub(crate) async fn activate(
+async fn activate(
     t: &Tenant,
     args: &Args,
     merged: &toml::Table,
@@ -1376,7 +1409,7 @@ pub(crate) async fn activate(
     state.phase = Phase::Active;
     state.start_lsn = start;
     state.start_tables = tables.clone();
-    state.reason = None;
+    state.clear_detach();
     state.store(&t.dir).await?;
     if let Some(resolver) = &t.config_resolver {
         resolver.set_activation(walshadow::config::Activation {
@@ -1451,40 +1484,197 @@ pub(crate) async fn pinning(tenants: &[Tenant]) -> Option<(&Tenant, AckSnapshot)
     None
 }
 
+pub(crate) struct SessionRefs<'a> {
+    pub tenants: &'a mut Vec<Tenant>,
+    pub router: &'a mut walshadow::tenant::router::TenantRouter,
+    pub stream: &'a mut WalStream,
+    pub supervisor: &'a mut Supervisor,
+    pub reloader: &'a walshadow::control::Reloader,
+    pub spill_dir: &'a Path,
+}
+
+pub(crate) async fn apply_reconcile(
+    tenants_cfg: &mut Option<walshadow::tenant::TenantsConfig>,
+    merged: &mut toml::Table,
+    next: walshadow::tenant::TenantsConfig,
+    next_merged: toml::Table,
+    shadow_lifecycle: &ShadowLifecycle,
+    ctx: &mut SessionRefs<'_>,
+    force_attach: &std::collections::BTreeSet<String>,
+) {
+    use std::collections::BTreeMap;
+    use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
+    use walshadow::tenant::{TenantState, tenant_dir};
+    let old = tenants_cfg.take().expect("tenants mode");
+    let old_merged = std::mem::replace(merged, next_merged);
+    let next = tenants_cfg.insert(next);
+    let mut persisted = BTreeMap::new();
+    for d in &next.decls {
+        if ctx.tenants.iter().any(|t| t.id == d.id) {
+            continue;
+        }
+        let dir = tenant_dir(ctx.spill_dir, &d.id);
+        match TenantState::load(&dir).await {
+            Ok(Some(state)) => {
+                persisted.insert(d.id.clone(), PersistedState::Loaded(state));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(
+                    target: "walshadow::tenant",
+                    tenant = %d.id,
+                    error = %format!("{e:#}"),
+                    "could not load tenant state during reconcile; repair it or run `ctl tenant attach`",
+                );
+                persisted.insert(d.id.clone(), PersistedState::Unreadable);
+            }
+        }
+    }
+    let mut plan = ctx.supervisor.tracker.reconcile(
+        ReconcileConfig {
+            tenants: &old,
+            root: &old_merged,
+        },
+        ReconcileConfig {
+            tenants: next,
+            root: merged,
+        },
+        ctx.tenants.iter().map(|t| t.id.as_str()),
+        force_attach,
+        &persisted,
+    );
+    for (id, ev) in std::mem::take(&mut plan.detach) {
+        detach(&id, ev, true, next, ctx).await;
+        if next.get(&id).is_none() {
+            ctx.supervisor.tracker.forget_detached(&id);
+        }
+    }
+    ctx.supervisor
+        .tracker
+        .persist_reconcile_plan(ctx.spill_dir, &mut plan)
+        .await;
+    for id in &plan.clear_quarantine {
+        if !plan.attach.contains(id) {
+            ctx.supervisor.forget(id);
+        }
+    }
+    for id in plan.attach {
+        if force_attach.contains(&id) {
+            ctx.supervisor.queue_attach_now(&id);
+        } else {
+            ctx.supervisor.queue_attach(&id);
+        }
+    }
+    if let Err(e) = publish_tenant_bridges(shadow_lifecycle, wanted_databases(next)).await {
+        tracing::warn!(
+            target: "walshadow::tenant",
+            error = %format!("{e:#}"),
+            "publishing tenant bridges failed",
+        );
+    }
+}
+
+pub(crate) async fn evict_tenants(
+    tcfg: &walshadow::tenant::TenantsConfig,
+    ctx: &mut SessionRefs<'_>,
+) {
+    use walshadow::tenant::router::Eviction;
+    use walshadow::tenant::{DetachReason, now_unix_secs};
+    ctx.supervisor
+        .tracker
+        .settle_healthy(ctx.spill_dir, now_unix_secs(), tcfg.retry_backoff)
+        .await;
+    let mut evict = ctx.router.evictions();
+    let head = ctx.router.last_record_end();
+    for t in ctx.tenants.iter() {
+        let limit = tcfg
+            .get(&t.id)
+            .and_then(|d| d.max_lag_bytes)
+            .or(tcfg.max_lag_bytes);
+        if let Some(limit) = limit
+            && !evict.iter().any(|(id, _)| id == &t.id)
+        {
+            let lag = head.saturating_sub(t.resume_safe().await.get());
+            if lag > limit {
+                evict.push((
+                    t.id.clone(),
+                    Eviction::new(
+                        DetachReason::Lag,
+                        format!("fell {lag} bytes behind the pump, over its {limit} limit"),
+                    ),
+                ));
+            }
+        }
+    }
+    for (id, ev) in evict {
+        detach(&id, ev, false, tcfg, ctx).await;
+    }
+}
+
+pub(crate) async fn activate_primed(
+    supervisor: &mut Supervisor,
+    tenants: &[Tenant],
+    args: &Args,
+    merged: &toml::Table,
+    tcfg: &walshadow::tenant::TenantsConfig,
+    router: &mut walshadow::tenant::router::TenantRouter,
+) {
+    use walshadow::tenant::router::Eviction;
+    use walshadow::tenant::{DetachReason, now_unix_secs};
+    let head = router.last_record_end();
+    for (id, start) in supervisor.primed(head) {
+        let Some(t) = tenants.iter().find(|t| t.id == id) else {
+            continue;
+        };
+        let Some(decl) = tcfg.get(&id) else {
+            continue;
+        };
+        match activate(t, args, merged, decl, start).await {
+            Ok(_) => supervisor.tracker.on_active(&id, now_unix_secs()),
+            Err(e) => {
+                tracing::error!(
+                    target: "walshadow::tenant",
+                    tenant = %id,
+                    error = %format!("{e:#}"),
+                    "tenant activation failed; evicting",
+                );
+                router.mark_evicted(
+                    &id,
+                    Eviction::new(DetachReason::Error, format!("activation failed: {e:#}")),
+                );
+            }
+        }
+    }
+}
+
 /// Take a tenant out of the session: stop routing to it, stop following its
 /// database, stop its pipeline (drained when `graceful` and it finishes
-/// within `drain_limit`), and persist it detached with `reason`
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn detach(
+/// within `stall_timeout`), and persist it detached with `ev`
+async fn detach(
     id: &str,
-    reason: String,
+    ev: walshadow::tenant::router::Eviction,
     graceful: bool,
-    drain_limit: Duration,
-    tenants: &mut Vec<Tenant>,
-    router: &mut walshadow::tenant::router::TenantRouter,
-    stream: &mut WalStream,
-    supervisor: &mut Supervisor,
-    reloader: &walshadow::control::Reloader,
-    spill_dir: &Path,
-    decl: Option<&walshadow::tenant::TenantDecl>,
+    tcfg: &walshadow::tenant::TenantsConfig,
+    ctx: &mut SessionRefs<'_>,
 ) {
-    let routed = router.detach(id);
+    let routed = ctx.router.detach(id);
     let queue_counters = routed.as_ref().map(|r| r.sink.inner.counters());
-    reloader.set_tenant_resolver(id, None).await;
-    let Some(at) = tenants.iter().position(|t| t.id == id) else {
+    ctx.reloader.set_tenant_resolver(id, None).await;
+    let Some(at) = ctx.tenants.iter().position(|t| t.id == id) else {
         if let Some(counters) = &queue_counters {
-            router.retire(counters.into());
+            ctx.router.retire(counters.into());
         }
-        supervisor.forget(id);
+        ctx.supervisor.forget(id);
         return;
     };
-    let db_names: HashMap<u32, String> = tenants
+    let db_names: HashMap<u32, String> = ctx
+        .tenants
         .iter()
         .flat_map(|t| t.db_oids.iter().map(move |&oid| (oid, t.dbname.clone())))
         .collect();
-    let t = tenants.remove(at);
+    let t = ctx.tenants.remove(at);
     for db in &t.db_oids {
-        stream.filter_mut().remove_target_db(*db);
+        ctx.stream.filter_mut().remove_target_db(*db);
     }
     let dbname = t.dbname.clone();
     let xact_buffer = t.xact_buffer.clone();
@@ -1494,7 +1684,7 @@ pub(crate) async fn detach(
     let emitter_stats = t.emitter_stats.clone();
     let boundary_hold_stats = t.boundary_hold_stats.clone();
     let sink = routed.map(|r| r.sink);
-    let deadline = tokio::time::Instant::now() + drain_limit;
+    let deadline = tokio::time::Instant::now() + tcfg.stall_timeout;
     let mut drained = false;
     if graceful {
         let drain = async {
@@ -1525,7 +1715,7 @@ pub(crate) async fn detach(
         t.abandon();
     }
     if let Some(counters) = &queue_counters {
-        router.retire(counters.into());
+        ctx.router.retire(counters.into());
     }
     let xact_stats = if drained {
         tokio::time::timeout_at(deadline, xact_buffer.lock())
@@ -1537,7 +1727,7 @@ pub(crate) async fn detach(
     };
     {
         let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
-        supervisor.metrics.retire(
+        ctx.supervisor.metrics.retire(
             id,
             &walshadow::tenant::metrics::RetiredTenant {
                 xact_stats: xact_stats.as_ref(),
@@ -1551,7 +1741,7 @@ pub(crate) async fn detach(
         );
     }
     let fallback;
-    let decl = match decl {
+    let decl = match tcfg.get(id) {
         Some(d) => d,
         None => {
             fallback = walshadow::tenant::TenantDecl {
@@ -1568,64 +1758,13 @@ pub(crate) async fn detach(
     tracing::warn!(
         target: "walshadow::tenant",
         tenant = %id,
-        reason = %reason,
+        reason_class = ev.reason.label(),
+        reason = %ev.detail,
         "tenant detached; it no longer holds WAL, and re-attaching resyncs it",
     );
-    supervisor.record_detached(spill_dir, decl, reason).await;
-}
-
-/// What a reload changes in the tenant set
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct ReconcilePlan {
-    pub detach: Vec<(String, String)>,
-    pub attach: Vec<String>,
-}
-
-/// Diff the old and new declarations against the attached tenants. A
-/// changed database or destination identity detaches and re-attaches: the
-/// tenant's durable state is bound to both
-pub(crate) fn reconcile_plan<'a>(
-    old: &walshadow::tenant::TenantsConfig,
-    next: &walshadow::tenant::TenantsConfig,
-    old_root: &toml::Table,
-    next_root: &toml::Table,
-    attached: impl Iterator<Item = &'a str>,
-) -> ReconcilePlan {
-    use walshadow::tenant::Desired;
-    let attached: std::collections::BTreeSet<&str> = attached.collect();
-    let mut plan = ReconcilePlan::default();
-    for id in &attached {
-        match next.get(id) {
-            None => plan
-                .detach
-                .push((id.to_string(), "removed from config".into())),
-            Some(d) if d.desired == Desired::Detached => plan
-                .detach
-                .push((id.to_string(), "detached by operator".into())),
-            Some(d) => {
-                let rebind = old
-                    .get(id)
-                    .map(|o| {
-                        o.identity_differs_across(d, old_root, next_root)
-                            .unwrap_or(true)
-                    })
-                    .unwrap_or(false);
-                if rebind {
-                    plan.detach.push((
-                        id.to_string(),
-                        "database or destination identity changed; re-attaching".into(),
-                    ));
-                    plan.attach.push(id.to_string());
-                }
-            }
-        }
-    }
-    for d in &next.decls {
-        if d.desired == Desired::Active && !attached.contains(d.id.as_str()) {
-            plan.attach.push(d.id.clone());
-        }
-    }
-    plan
+    ctx.supervisor
+        .record_detached(ctx.spill_dir, tcfg, decl, ev)
+        .await;
 }
 
 /// Databases shadow should serve bridges for
@@ -1758,20 +1897,20 @@ pub(crate) async fn publish_metrics(
     let mut snap = staged.snapshot().await;
     let head = router.last_record_end();
     let mut entries = Vec::with_capacity(config.decls.len());
+    let mut lifecycle = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
         let destination = decl
             .destination_kind()
             .expect("tenant destination validated on load");
         let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
+            let view = supervisor.tracker.unattached_metrics(decl);
             entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Inactive {
                 id: &decl.id,
                 dbname: &decl.dbname,
-                phase: match decl.desired {
-                    walshadow::tenant::Desired::Detached => "detached",
-                    walshadow::tenant::Desired::Active => "pending",
-                },
+                phase: view.phase,
                 destination,
             });
+            lifecycle.push(view);
             continue;
         };
         let sample =
@@ -1804,6 +1943,11 @@ pub(crate) async fn publish_metrics(
                 boundary_hold: t.boundary_hold_stats.as_ref(),
             }),
         ));
+        lifecycle.push(walshadow::metrics::TenantMetrics {
+            id: t.id.clone(),
+            evictions: supervisor.tracker.evictions(&t.id),
+            ..Default::default()
+        });
     }
     let db_name = |oid: u32| {
         tenants
@@ -1815,6 +1959,16 @@ pub(crate) async fn publish_metrics(
     supervisor
         .metrics
         .apply(&mut snap, &entries, bootstrap_oracle, &db_name);
+    for view in &mut snap.tenants {
+        let Some(l) = lifecycle.iter_mut().find(|l| l.id == view.id) else {
+            continue;
+        };
+        view.detach_reason = l.detach_reason;
+        view.detach_detail = l.detach_detail.take();
+        view.detached_at = l.detached_at;
+        view.next_retry_at = l.next_retry_at;
+        view.evictions = l.evictions;
+    }
     metrics.set(snap).await;
 }
 
@@ -1938,4 +2092,49 @@ fn spawn_snowflake_maintenance(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use walshadow::tenant::TenantsConfig;
+    use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
+
+    #[test]
+    fn unreadable_reload_blocks_queued_attachment_until_forced() {
+        let root: toml::Table =
+            toml::from_str("[tenants]\n[tenant.a]\ndbname = 'a_db'\n[tenant.b]\ndbname = 'b_db'\n")
+                .unwrap();
+        let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let reconcile = ReconcileConfig {
+            tenants: &cfg,
+            root: &root,
+        };
+        let mut supervisor = Supervisor::default();
+        supervisor.retry_attach("a", Duration::ZERO);
+        supervisor.queue_attach("b");
+        let unreadable = BTreeMap::from([("a".to_string(), PersistedState::Unreadable)]);
+        let plan = supervisor.tracker.reconcile(
+            reconcile,
+            reconcile,
+            std::iter::empty(),
+            &BTreeSet::new(),
+            &unreadable,
+        );
+        assert!(!plan.attach.iter().any(|id| id == "a"));
+        assert_eq!(supervisor.next_attach(&cfg, &[]), Some("b".into()));
+        assert_eq!(supervisor.next_attach(&cfg, &[]), None);
+
+        let plan = supervisor.tracker.reconcile(
+            reconcile,
+            reconcile,
+            std::iter::empty(),
+            &BTreeSet::from(["a".to_string()]),
+            &unreadable,
+        );
+        assert!(plan.attach.iter().any(|id| id == "a"));
+        supervisor.queue_attach_now("a");
+        assert_eq!(supervisor.next_attach(&cfg, &[]), Some("a".into()));
+    }
 }

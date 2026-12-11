@@ -630,6 +630,12 @@ fn build_tenant_metrics(t: &AttachedTenantMetrics<'_>) -> TenantMetrics {
         oracle_rows_total: or(|s| &s.rows),
         oracle_errors_total: or(|s| &s.errors),
         oracle_conversion_errors_total: or(|s| &s.conversion_errors),
+        // Detach state and eviction counts come from the tenant tracker
+        detach_reason: None,
+        detach_detail: None,
+        detached_at: None,
+        next_retry_at: None,
+        evictions: Default::default(),
     }
 }
 
