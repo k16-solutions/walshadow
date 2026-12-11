@@ -26,6 +26,7 @@
 
 pub mod check;
 pub mod ctl;
+pub mod metrics;
 pub mod router;
 
 use std::collections::BTreeMap;
@@ -360,6 +361,10 @@ impl TenantDecl {
         root
     }
 
+    pub fn destination_kind(&self) -> Result<crate::snowflake::config::DestinationKind> {
+        crate::snowflake::config::DestinationKind::from_table(&self.body)
+    }
+
     /// Changing any of these changes what the tenant's durable state is
     /// bound to, so it needs a detach and a fresh attach, never a reload
     pub fn identity_differs(&self, other: &Self, root: &toml::Table) -> Result<bool> {
@@ -582,6 +587,29 @@ mod tests {
         assert_eq!(acme.dbname, "acme_db");
         assert_eq!(acme.max_lag_bytes, Some(100));
         assert_eq!(acme.initial_load, "copy");
+        assert_eq!(
+            acme.destination_kind().unwrap(),
+            crate::snowflake::config::DestinationKind::ClickHouse
+        );
+        let sf_root = root(
+            "[tenant.sf]\ndbname = 'sf_db'\n\
+             [tenant.sf.destination]\nkind = 'snowflake'\n\
+             [tenant.sf.snowflake]\n\
+             account_url = 'https://acme-test.snowflakecomputing.com'\n\
+             user = 'U'\nrole = 'R'\nwarehouse = 'W'\ndatabase = 'SF_DB'\n\
+             [tenant.sf.snowflake.auth]\nmethod = 'oauth'\ntoken_file = '/run/sf'\n\
+             [tenant.sf.snowflake.state]\ndirectory = '/tmp/sf'\nmax_bytes = 1024\n\
+             [tenant.sf.snowflake.stage]\nbucket = 'b'\nprefix = 'sf/'\nregion = 'us-east-1'\nname = 'SF_DB.INTERNAL.S'\n",
+        );
+        let sf = TenantsConfig::from_table(&sf_root).unwrap().unwrap();
+        assert_eq!(
+            sf.get("sf").unwrap().destination_kind().unwrap(),
+            crate::snowflake::config::DestinationKind::Snowflake
+        );
+        let bad_dest =
+            root("[tenant.bad]\ndbname = 'b'\n[tenant.bad.destination]\nkind = 'bogus'\n");
+        let bad = TenantsConfig::from_table(&bad_dest).unwrap().unwrap();
+        assert!(bad.get("bad").unwrap().destination_kind().is_err());
         let eff = acme.effective_table(&r);
         assert!(!eff.contains_key("tenant") && !eff.contains_key("tenants"));
         assert_eq!(eff["source"]["dbname"].as_str(), Some("acme_db"));

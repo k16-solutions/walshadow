@@ -210,11 +210,37 @@ receipt.
 
 ## Monitor
 
-Every tenant reports under a `tenant` label:
+Every tenant reports under a `tenant` label, and daemon-wide pipeline metrics
+aggregate across tenants:
+
+- Counters, histograms and `walshadow_worker_seconds_total` sum attached
+  tenants plus a session baseline folded in on detach, so detaching or
+  re-attaching a tenant never resets an aggregate counter. Shared emitter
+  counters (`walshadow_emitter_rows_total`, `walshadow_emitter_blocks_total`,
+  `walshadow_emitter_xacts_total`, `walshadow_emitter_unsupported_relations_total`)
+  sum separately per `destination` label, keeping a retired baseline per
+  destination.
+- `walshadow_oracle_*_total` also includes the bootstrap oracle, so it can
+  exceed the sum of `walshadow_tenant_oracle_*_total`.
+- Gauges sum attached tenants only.
+- `walshadow_resident_payload_peak_bytes` tracks the maximum of its prior
+  value, the summed current residency across ticks and every tenant's own
+  budget peak, so it never reads below one tenant's peak.
+- `walshadow_position_lsn{at="decoder_commit"}` takes the minimum non-zero
+  drain position across attached tenants.
+- `walshadow_commit_timestamp_seconds{at="ack"}` reports the commit timestamp
+  of the attached tenant with the lowest ack LSN (taking the maximum timestamp
+  when several share that LSN), skipping tenants without an acknowledged commit
+  and idle tenants whose ack moved past their last commit on heartbeats while
+  any active or lagging tenant has a timestamp. When every attached tenant with
+  a timestamp is idle on heartbeats, it reports the newest acknowledged commit
+  timestamp among them.
+
+Every declared tenant (`priming`, `active`, `pending` or `detached`) exports:
 
 | Metric | Meaning |
 |---|---|
-| `walshadow_tenant_info{tenant,dbname,phase}` | `priming`, `active`, `pending` or `detached` |
+| `walshadow_tenant_info{tenant,dbname,phase,destination}` | `priming`, `active`, `pending` or `detached`, and `clickhouse` or `snowflake` |
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |
@@ -241,6 +267,25 @@ fsync, so both series measure commit to outbox durability rather than commit to
 Snowflake apply; they can keep advancing during a Snowflake outage while the
 outbox accepts batches, and acknowledgments stall once the outbox reaches
 `state.max_bytes`.
+
+Attached tenants (`priming` and `active`) also export:
+
+| Metric | Meaning |
+|---|---|
+| `walshadow_tenant_decoder_commit_lsn` | Highest commit drained for this tenant |
+| `walshadow_tenant_xact_bytes_in_memory` | Allocated bytes across buffered transactions |
+| `walshadow_tenant_spill_xacts_active` | Buffered transactions with active spill files |
+| `walshadow_tenant_spill_bytes_active` | Bytes held in active transaction spill files |
+| `walshadow_tenant_drain_resident_bytes` | Resident bytes inside an active commit drain |
+| `walshadow_tenant_toast_xact_spool_bytes` | Bytes in transaction TOAST body spool files |
+| `walshadow_tenant_resident_payload_bytes` | Bytes held by live memory-budget permits |
+| `walshadow_tenant_memory_budget_waits_total` | Budget acquisitions that waited for release |
+| `walshadow_tenant_memory_budget_overshoots_total` | Requests admitted above a budget compartment |
+| `walshadow_tenant_buffer_bytes{tenant,buffer}` | Insert pipeline `insert_output` and `batcher_open` bytes |
+| `walshadow_tenant_oracle_blocks_total` | Oracle Native blocks returned and validated |
+| `walshadow_tenant_oracle_rows_total` | Rows carried by oracle blocks |
+| `walshadow_tenant_oracle_errors_total` | Oracle request, transport or validation failures |
+| `walshadow_tenant_oracle_conversion_errors_total` | Oracle requests failed on an unconvertible PG Datum |
 
 Alert on `walshadow_tenant_lag_bytes` approaching `max_lag_bytes`, and on
 `phase="detached"` for a tenant you expect active.

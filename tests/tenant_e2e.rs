@@ -309,23 +309,23 @@ impl Harness {
 
     async fn wait_metrics(
         &self,
-        pred: impl Fn(&str) -> bool,
-        what: &str,
         timeout: Duration,
+        mut ready: impl FnMut(&str) -> bool,
     ) -> Result<String> {
         let deadline = Instant::now() + timeout;
         loop {
-            let body = fx::http_get(self.metrics_addr, "/metrics").unwrap_or_default();
-            if pred(&body) {
-                return Ok(body);
-            }
+            let last = match fx::http_get(self.metrics_addr, "/metrics") {
+                Ok(body) if ready(&body) => return Ok(body),
+                Ok(body) => body,
+                Err(e) => format!("scrape error: {e:#}"),
+            };
             if Instant::now() >= deadline {
                 bail!(
-                    "metrics never satisfied {what}\n{body}\n{}",
+                    "metrics never met condition:\n{last}\n{}",
                     tail(&self.stderr())
                 );
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 }
@@ -423,15 +423,9 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
         "explicit tables stay out of scope while priming"
     );
     let idle_metrics = h
-        .wait_metrics(
-            |m| {
-                m.contains(
-                    "walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1",
-                )
-            },
-            "tenant a active",
-            t,
-        )
+        .wait_metrics(t, |m| {
+            m.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\",destination=\"clickhouse\"} 1")
+        })
         .await
         .unwrap();
     assert!(
@@ -506,22 +500,88 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
         assert!(listed.lines().any(|l| l.starts_with(id)), "{listed}");
     }
     let metrics = h
-        .wait_metrics(
-            |m| {
-                fx::parse_metric(
-                    m,
-                    "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
-                )
-                .is_some()
-                    && fx::parse_metric(
-                        m,
-                        "walshadow_tenant_replication_latency_seconds_count{tenant=\"a\"}",
-                    )
-                    .is_some_and(|n| n > 0)
-            },
-            "tenant a ack_commit_timestamp_seconds and replication_latency_seconds_count",
-            t,
+        .wait_metrics(Duration::from_secs(10), |body| {
+            body.contains(
+                "walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\",destination=\"clickhouse\"} 1",
+            )
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"a\"}")
+                    .is_some_and(|n| n >= 81)
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"b\"}")
+                    .is_some_and(|n| n >= 60)
+                && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}")
+                    .is_some_and(|n| n >= 51)
+        })
+        .await
+        .unwrap();
+    let rows_a = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"a\"}",
+    )
+    .unwrap();
+    let rows_b = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"b\"}",
+    )
+    .unwrap();
+    let rows_c = fx::parse_metric(
+        &metrics,
+        "walshadow_tenant_rows_emitted_total{tenant=\"c\"}",
+    )
+    .unwrap();
+    let rows_total = fx::parse_metric(
+        &metrics,
+        "walshadow_emitter_rows_total{destination=\"clickhouse\"}",
+    )
+    .unwrap();
+    assert_ne!(rows_a, rows_c, "{metrics}");
+    assert_eq!(rows_total, rows_a + rows_b + rows_c, "{metrics}");
+    let mut min_commit = u64::MAX;
+    for id in ["a", "b", "c"] {
+        let commit = fx::parse_metric(
+            &metrics,
+            &format!("walshadow_tenant_decoder_commit_lsn{{tenant=\"{id}\"}}"),
         )
+        .unwrap();
+        assert!(
+            commit > 0,
+            "tenant {id} decoder_commit_lsn zero:\n{metrics}"
+        );
+        min_commit = min_commit.min(commit);
+        assert!(
+            fx::parse_metric(
+                &metrics,
+                &format!("walshadow_tenant_xact_bytes_in_memory{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing xact_bytes_in_memory:\n{metrics}"
+        );
+        assert!(
+            fx::parse_metric(
+                &metrics,
+                &format!("walshadow_tenant_resident_payload_bytes{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing resident_payload_bytes:\n{metrics}"
+        );
+    }
+    assert_eq!(
+        fx::parse_metric(&metrics, "walshadow_position_lsn{at=\"decoder_commit\"}"),
+        Some(min_commit),
+        "{metrics}"
+    );
+    let metrics = h
+        .wait_metrics(t, |m| {
+            fx::parse_metric(
+                m,
+                "walshadow_tenant_ack_commit_timestamp_seconds{tenant=\"a\"}",
+            )
+            .is_some()
+                && fx::parse_metric(
+                    m,
+                    "walshadow_tenant_replication_latency_seconds_count{tenant=\"a\"}",
+                )
+                .is_some_and(|n| n > 0)
+        })
         .await
         .unwrap();
     let now = SystemTime::now()
@@ -529,7 +589,7 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
         .unwrap()
         .as_secs();
     assert!(
-        metrics.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\"} 1"),
+        metrics.contains("walshadow_tenant_info{tenant=\"a\",dbname=\"app_a\",phase=\"active\",destination=\"clickhouse\"} 1"),
         "{metrics}"
     );
     let ts = fx::parse_metric(
@@ -575,6 +635,66 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     h.wait_rows("b", "app_b", 60, Duration::from_secs(1))
         .await
         .unwrap();
+    let after = h
+        .wait_metrics(Duration::from_secs(10), |body| {
+            body.contains(
+                "walshadow_tenant_info{tenant=\"b\",dbname=\"app_b\",phase=\"detached\",destination=\"clickhouse\"} 1",
+            ) && fx::parse_metric(body, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}")
+                .is_some_and(|n| n > rows_c)
+        })
+        .await
+        .unwrap();
+    let rows_a_after =
+        fx::parse_metric(&after, "walshadow_tenant_rows_emitted_total{tenant=\"a\"}").unwrap();
+    let rows_c_after =
+        fx::parse_metric(&after, "walshadow_tenant_rows_emitted_total{tenant=\"c\"}").unwrap();
+    let rows_total_after = fx::parse_metric(
+        &after,
+        "walshadow_emitter_rows_total{destination=\"clickhouse\"}",
+    )
+    .unwrap();
+    assert_ne!(rows_a_after, rows_c_after, "{after}");
+    assert_eq!(
+        rows_total_after,
+        rows_a_after + rows_c_after + rows_b,
+        "{after}"
+    );
+    assert!(rows_total_after > rows_total, "{after}");
+    assert!(
+        !after.contains("walshadow_tenant_xact_bytes_in_memory{tenant=\"b\"}"),
+        "{after}"
+    );
+    let mut min_commit_after = u64::MAX;
+    for id in ["a", "c"] {
+        let commit = fx::parse_metric(
+            &after,
+            &format!("walshadow_tenant_decoder_commit_lsn{{tenant=\"{id}\"}}"),
+        )
+        .unwrap();
+        assert!(commit > 0, "tenant {id} decoder_commit_lsn zero:\n{after}");
+        min_commit_after = min_commit_after.min(commit);
+        assert!(
+            fx::parse_metric(
+                &after,
+                &format!("walshadow_tenant_xact_bytes_in_memory{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing xact_bytes_in_memory:\n{after}"
+        );
+        assert!(
+            fx::parse_metric(
+                &after,
+                &format!("walshadow_tenant_resident_payload_bytes{{tenant=\"{id}\"}}"),
+            )
+            .is_some(),
+            "tenant {id} missing resident_payload_bytes:\n{after}"
+        );
+    }
+    assert_eq!(
+        fx::parse_metric(&after, "walshadow_position_lsn{at=\"decoder_commit\"}"),
+        Some(min_commit_after),
+        "{after}"
+    );
     // A reload with nothing changed reconciles to the same tenant set
     h.sighup().unwrap();
     c.batch_execute("INSERT INTO app.orders VALUES (53, 'app_c-after-reload')")
