@@ -453,3 +453,51 @@ groups:
         annotations:
           summary: A tagged Snowflake query failed in the one-hour history window ending 45m ago. Check query history by tenant and kind.
           runbook_url: *snowflake
+
+  - name: walshadow.J.reconciliation.history
+    interval: 15m
+    rules:
+      - record: walshadow:reconcile:success_15m
+        expr: |
+          max by (cluster, tenant, schema, table) (
+            max_over_time(walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile"}[30m])
+          )
+      - record: walshadow:reconcile:mismatch_15m
+        expr: |
+          max by (cluster, tenant, schema, table) (
+            max_over_time(walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile"}[30m])
+          )
+
+  - name: walshadow.J.reconciliation
+    rules:
+      - record: walshadow:reconcile:last_success_timestamp
+        expr: |
+          max by (cluster, tenant, schema, table) (
+            max_over_time(walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile"}[30m])
+            or max_over_time(walshadow:reconcile:success_15m[2d])
+          ) >= walshadow:reconcile:enabled_timestamp
+      - record: walshadow:reconcile:last_mismatch_timestamp
+        expr: |
+          (max by (cluster, tenant, schema, table) (
+            max_over_time(walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile"}[30m])
+            or max_over_time(walshadow:reconcile:mismatch_15m[2d])
+          ) > 0) >= walshadow:reconcile:enabled_timestamp
+      - alert: ReconciliationMismatch
+        expr: |
+          (time() - walshadow:reconcile:last_mismatch_timestamp < 90)
+          or (
+            (walshadow:reconcile:last_mismatch_timestamp == walshadow:reconcile:last_success_timestamp)
+            and (time() - walshadow:reconcile:last_success_timestamp < 2 * walshadow:reconcile:interval_seconds)
+          )
+        labels: *tenant_page
+        annotations:
+          summary: Reconciliation confirmed a difference after settlement. Check replay and delivery before comparing again.
+          runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#investigate-a-reconciliation-mismatch
+      - alert: ReconciliationNotRunning
+        expr: |
+          time() - (walshadow:reconcile:last_success_timestamp or walshadow:reconcile:enabled_timestamp)
+          >= 2 * walshadow:reconcile:interval_seconds
+        labels: *tenant_ticket
+        annotations:
+          summary: No settled comparison in two configured intervals. Check the reconciliation runner and reader access.
+          runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#restore-scheduled-reconciliation

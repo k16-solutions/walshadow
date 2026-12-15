@@ -2,11 +2,14 @@ import argparse
 import json
 import re
 import subprocess
+import sys
+import tomllib
 from collections import defaultdict
 from pathlib import Path
 
 import yaml
 from prometheus_client.openmetrics.parser import text_string_to_metric_families
+from reconcile import METRICS, Schedule
 
 ROOT = Path(__file__).resolve().parent
 DOCS = "https://github.com/k16-solutions/walshadow/blob/main/docs/"
@@ -113,10 +116,17 @@ def check_dashboards():
 
 
 def check_metrics(exposition, expressions):
+    schedule = Schedule(tomllib.loads((ROOT / "reconcile.toml").read_text()))
+    job = schedule.jobs[0]
+    job.report = job.labels | dict.fromkeys(METRICS, 1)
     samples = defaultdict(list)
     for family in text_string_to_metric_families(exposition):
         for sample in family.samples:
             samples[sample.name].append(sample.labels)
+
+    for family in schedule.collect():
+        for sample in family.samples:
+            samples[sample.name].append(sample.labels | {"job": "walshadow-reconcile"})
 
     required = defaultdict(set)
     for expr in expressions:
@@ -131,12 +141,14 @@ def check_metrics(exposition, expressions):
             ):
                 continue
             required[name].update(re.findall(r"(\w+)\s*[=!]", selector))
+    for name in METRICS:
+        required[name].update(("tenant", "schema", "table"))
     required["walshadow_tenant_info"].add("dbname")
     required["walshadow_tenant_buffer_bytes"].add("buffer")
     required["walshadow_tenant_replication_latency_seconds_bucket"].add("le")
     required["walshadow_tenant_evictions_total"].add("reason")
     if missing := required.keys() - samples.keys():
-        raise ValueError(f"Daemon is missing metrics: {sorted(missing)}")
+        raise ValueError(f"Missing monitoring metrics: {sorted(missing)}")
     for name, labels in required.items():
         for series in samples[name]:
             if missing := (labels - {"cluster", "pod"}) - series.keys():
@@ -156,7 +168,7 @@ def check_metrics(exposition, expressions):
         if missing := expected - {series[label] for series in samples[name]}:
             raise ValueError(f"{name}: missing {label} values {sorted(missing)}")
     print(
-        f"Checked {len(required)} daemon metrics against OpenMetrics samples",
+        f"Checked {len(required)} daemon and reconciliation metrics against samples",
         flush=True,
     )
 
@@ -180,6 +192,9 @@ if __name__ == "__main__":
         )
     )
     check_metrics(exposition, expressions)
+    subprocess.run(
+        [sys.executable, "-m", "unittest", "test_reconcile"], cwd=ROOT, check=True
+    )
     subprocess.run(
         ["promtool", "check", "rules", "--lint-fatal", "rules.yaml"],
         cwd=ROOT,

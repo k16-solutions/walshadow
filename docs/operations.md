@@ -189,6 +189,61 @@ Choose thresholds from workload's normal lag and retained-WAL budget
 Grafana reads walshadow metrics only. It does not connect to source or
 ClickHouse
 
+## Schedule read-only reconciliation
+
+Build `cargo build --release --locked --manifest-path tools/reconcile/Cargo.toml`.
+Put `walshadow-reconcile` on PATH and install `prometheus-client` from
+[monitoring requirements](../monitoring/requirements.txt). Copy
+[reconcile.toml](../monitoring/reconcile.toml) outside the repo. Give each
+tenant and PostgreSQL schema a [reader config](../tools/reconcile/example.toml)
+with a standby, SELECT-only roles and absolute credential paths. Map each
+table to a size. Set intervals up to one day, longer than two scans and
+settlement. Size row and byte limits for the full table.
+
+```bash
+python3 monitoring/reconcile.py /etc/walshadow/schedule.toml inventory reconciliation.rules.yaml
+promtool check rules --lint-fatal reconciliation.rules.yaml
+python3 monitoring/reconcile.py /etc/walshadow/schedule.toml run
+```
+
+Opt in by loading the generated inventory alongside [rules.yaml](../monitoring/rules.yaml)
+in Prometheus. Keep one inventory file per schedule. When tables change,
+pass the same file to `inventory` and reload Prometheus. The command replaces
+the file atomically and keeps the original start time for each cluster,
+tenant, schema and table. Removing a table and adding it back starts a new
+interval. Leave the file in place across runner restarts.
+
+Scrape `127.0.0.1:9492/metrics` as `walshadow-reconcile` with `cluster`
+matching the schedule. Scrape and evaluate every 15s. Retain more than 48h
+of Prometheus history for daily jobs. The rules combine the last 30 minutes
+of scrapes with maxima recorded every 15 minutes to bridge gaps without
+scanning two days of raw samples.
+Run one copy per schedule. It starts at most two comparisons at once and
+skips missed ticks for busy tables.
+
+## Investigate a reconciliation mismatch
+
+`ReconciliationMismatch` pages on a difference that survives the CLI's
+second read (exit 1). The runner keeps `walshadow_reconcile_last_mismatch_timestamp`
+even when a comparison returns equal before the next scrape. The page stays
+active for at least 90s from confirmation to cover scrape and evaluation
+delays and Alertmanager's default 30s group wait. After that, a newer equal
+result or two intervals without a settled result clears it. A missed scrape
+alone does not clear it.
+
+Check the latest `walshadow_reconcile_mismatched_rows`, standby replay,
+tenant delivery lag, reader mapping and the public view. Repeat the read-only
+comparison with the same limits and settlement delay. Escalate persistent
+differences before repair.
+
+## Restore scheduled reconciliation
+
+`ReconciliationNotRunning` tickets after two table intervals since the last
+settled result or the table's first inventory entry. Check the runner,
+scrape labels, reader access, timeouts and scan limits. Errors (exit 2)
+and changing rows (exit 3) leave the last result untouched. Confirm
+`walshadow_reconcile_last_success_timestamp` advances on exit 0 or 1.
+
 ## Pause and resume
 
 ```bash

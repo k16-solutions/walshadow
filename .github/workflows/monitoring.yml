@@ -6,6 +6,7 @@ on:
       - .github/workflows/monitoring.yml
       - monitoring/**
       - tools/heartbeat/**
+      - tools/reconcile/**
       - src/**/*.rs
       - build.rs
       - docs/configuration.md
@@ -31,6 +32,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
+      WALSHADOW_REQUIRE_TOOLS: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -69,8 +71,9 @@ jobs:
       - name: Check dashboards and alert rules against daemon metrics
         run: |
           cargo build --locked --bin walshadow-stream --example monitoring-fixture
+          cargo build --locked --manifest-path tools/reconcile/Cargo.toml --target-dir target
           target/debug/examples/monitoring-fixture > "$RUNNER_TEMP/daemon.metrics"
-          python3 monitoring/check.py --metrics "$RUNNER_TEMP/daemon.metrics"
+          PATH="$PWD/target/debug:$PATH" python3 monitoring/check.py --metrics "$RUNNER_TEMP/daemon.metrics"
           echo "$PWD/target/debug" >> "$GITHUB_PATH"
 
       - name: Verify heartbeat authorization and exporter queries
