@@ -183,7 +183,14 @@ pub fn router(app: Arc<App>) -> Router {
             "/metrics",
             get(|State(app): State<Arc<App>>| async move {
                 match app.store.metrics(chrono::Utc::now().timestamp()) {
-                    Ok(body) => body.into_response(),
+                    Ok(body) => (
+                        [(
+                            header::CONTENT_TYPE,
+                            "text/plain; version=0.0.4; charset=utf-8",
+                        )],
+                        body,
+                    )
+                        .into_response(),
                     Err(e) => error(e),
                 }
             }),
