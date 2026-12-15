@@ -52,6 +52,8 @@ mod tracing_setup;
 // k16 fork: the tenant feature's half of the binary; see FORK.md
 #[path = "../../tenant/bin/stream/tenant.rs"]
 mod tenant;
+#[path = "../../tenant/bin/stream/validate.rs"]
+mod validate;
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -95,6 +97,9 @@ fn main() -> Result<()> {
             init_tracing(None);
             walshadow::init::run(opts).await
         });
+    }
+    if let Some(r) = validate::dispatch(&argv) {
+        return r;
     }
     let args = Args::parse();
     runtime(args.worker_threads)?.block_on(daemon(args))
