@@ -333,7 +333,8 @@ pub fn numeric_from_text(text: &str) -> Option<Vec<u8>> {
         .map(|g| g.iter().fold(0i16, |acc, b| acc * 10 + i16::from(b - b'0')))
         .collect();
     let weight = i32::try_from((int_pad + int.len()) / 4).ok()? - 1;
-    Some(numeric_body(neg, weight, dscale, &digits))
+    let (weight, digits) = crate::hardening::numeric_parts(weight, &digits)?;
+    Some(numeric_body(neg, i32::from(weight), dscale, digits))
 }
 
 /// Finite value times `10^scale`, fractional digits past `scale` dropped.

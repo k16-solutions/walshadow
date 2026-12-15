@@ -266,7 +266,7 @@ async fn resolve_batches(
                 (sealer, b)
             })
             .await
-            .expect("seal does not panic");
+            .map_err(|e| format!("seal task for {}: {e}", meta.table_key))?;
             sealer = back;
             let b = b.map_err(|e| format!("seal block: {e}"))?;
             stats
@@ -368,6 +368,8 @@ async fn resolve_oracle(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    include!("../../hardening/ext/emit/pipeline/resolver_tests.rs");
+
     use super::*;
     use crate::decode::datum::build;
     use crate::decode::heap_decoder::{CommittedTuple, DecodedHeap, DecodedTuple, HeapOp};
