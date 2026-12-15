@@ -35,6 +35,14 @@ async fn projected_config_keeps_last_valid_snapshot_and_redacts_rejection() -> R
     let root = dir.path().join("walshadow.toml");
     let fragments = root.with_extension("d");
     fs::create_dir(&fragments)?;
+    let accepted = dir.path().join("live/40-live.toml");
+    fs::create_dir(accepted.parent().unwrap())?;
+    fs::write(&accepted, "")?;
+    symlink(&accepted, fragments.join("40-live.toml"))?;
+    symlink(
+        dir.path().join("..data/40-live.toml"),
+        root.with_extension("live"),
+    )?;
     let config = "[ch]\nhost = 'local'\n[source]\ndbname = 'app'\n";
     fs::write(&root, config)?;
     let base = EmitterConfig::from_table(&config.parse()?)?;
@@ -52,19 +60,22 @@ async fn projected_config_keeps_last_valid_snapshot_and_redacts_rejection() -> R
         socket.clone(),
         SharedCtx {
             fragment: control::fragment_path(&root, control::DEFAULT_FRAGMENT)?,
-            ch_config: root,
+            ch_config: root.clone(),
             cli_base: toml::Table::new(),
             metrics: MetricsRegistry::new(),
             reloader: reloader.clone(),
         },
     )?;
     ensure!(fs::metadata(&socket)?.permissions().mode() & 0o777 == 0o600);
-    let mut early = tokio::net::UnixStream::connect(&socket).await?;
-    early.write_all(b"reload\n").await?;
-    early.shutdown().await?;
-    let mut reply = String::new();
-    early.read_to_string(&mut reply).await?;
-    ensure!(reply.starts_with("PENDING "));
+    let reload = async || -> Result<String> {
+        let mut stream = tokio::net::UnixStream::connect(&socket).await?;
+        stream.write_all(b"reload\n").await?;
+        stream.shutdown().await?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await?;
+        Ok(reply)
+    };
+    ensure!(reload().await? == "OK pending\n");
     reloader.set_resolvers(vec![resolver]).await;
     let project = |version: &str, body: &str| -> Result<()> {
         let path = dir.path().join(version);
@@ -75,11 +86,19 @@ async fn projected_config_keeps_last_valid_snapshot_and_redacts_rejection() -> R
         fs::rename(next, dir.path().join("..data"))?;
         Ok(())
     };
+    project("broken", "password = 'synthetic-secret")?;
+    let reply = reload().await?;
+    ensure!(reply.starts_with("ERR ") && !reply.contains("synthetic-secret"));
+    project("invalid", "[ch]\nport = 70000\n")?;
+    ensure!(reload().await?.starts_with("ERR "));
     project("v1", "[stream]\npaused = true\n")?;
-    symlink(
-        dir.path().join("..data/40-live.toml"),
-        fragments.join("40-live.toml"),
-    )?;
+    let blocked = accepted.with_extension("toml.tmp");
+    fs::create_dir(&blocked)?;
+    ensure!(reload().await?.starts_with("ERR "));
+    ensure!(!snapshot.borrow().paused);
+    ensure!(fs::read(&accepted)?.is_empty());
+    ensure!(!reloader.take_reconcile());
+    fs::remove_dir(blocked)?;
     let addr = format!("127.0.0.1:{}", fx::reserve_port());
     let log = dir.path().join("reload.stderr");
     let child = fx::ChildGuard::new(
@@ -111,16 +130,23 @@ async fn projected_config_keeps_last_valid_snapshot_and_redacts_rejection() -> R
     };
     let valid = until("walshadow_config_reload_success 1").await?;
     ensure!(snapshot.borrow().paused);
+    ensure!(reloader.take_reconcile());
+    ensure!(fs::read_to_string(&accepted)? == "[stream]\npaused = true\n");
     ensure!(!valid.contains("walshadow_config_reload_last_success_timestamp_seconds 0"));
     project("v2", "[stream]\npaused = synthetic-secret\n")?;
     let invalid = until("walshadow_config_reload_failures_total 1").await?;
     ensure!(snapshot.borrow().paused);
     ensure!(invalid.contains("walshadow_config_reload_success 0"));
     ensure!(!invalid.contains("synthetic-secret"));
+    ensure!(!reloader.take_reconcile());
+    let restart = walshadow::emitter_config::load_merged(&root).await?;
+    ensure!(restart["stream"]["paused"].as_bool() == Some(true));
+    ensure!(EmitterConfig::from_table(&restart).is_ok());
     project("v3", "[stream]\npaused = false\n")?;
     let fixed = until("walshadow_config_reload_success 1").await?;
     ensure!(fixed.contains("walshadow_config_reload_attempts_total 3"));
     ensure!(!snapshot.borrow().paused);
+    ensure!(fs::read_to_string(&accepted)? == "[stream]\npaused = false\n");
     ensure!(http.get(format!("http://{addr}/")).send().await?.status() == 404);
     fs::remove_file(&socket)?;
     let stalled = tokio::net::UnixListener::bind(&socket)?;

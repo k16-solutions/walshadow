@@ -32,10 +32,7 @@ async fn debounces_rotations_retries_io_and_waits_for_a_new_version_after_reject
         let mut request = String::new();
         stream.read_to_string(&mut request).await.unwrap();
         assert_eq!(request, "reload\n");
-        stream
-            .write_all(b"PENDING no resolver yet\n")
-            .await
-            .unwrap();
+        stream.write_all(b"OK pending\n").await.unwrap();
         let (mut stream, _) = listener.accept().await.unwrap();
         assert_eq!(stats.last_success.get(), 0);
         assert_eq!(stats.attempts.get(), 1);
@@ -57,6 +54,15 @@ async fn debounces_rotations_retries_io_and_waits_for_a_new_version_after_reject
         assert_eq!(stats.failures.get(), 3);
         assert!(stats.success.get());
         assert!(stats.last_success.get() > 0);
+        let last = stats.last_success.get();
+        rotate("v4");
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"OK pending\n").await.unwrap();
+        let (_retry, _) = listener.accept().await.unwrap();
+        assert!(stats.success.get());
+        assert_eq!(stats.last_success.get(), last);
+        assert_eq!(stats.attempts.get(), 4);
+        assert_eq!(stats.failures.get(), 3);
     };
     tokio::select! {
         result = watch(&args, &stats) => panic!("{result:?}"),

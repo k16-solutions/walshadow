@@ -41,7 +41,7 @@ impl Stats {
              # HELP walshadow_config_reload_last_success_timestamp_seconds Unix time of the last successful reload, zero until first success.\n\
              # TYPE walshadow_config_reload_last_success_timestamp_seconds gauge\n\
              walshadow_config_reload_last_success_timestamp_seconds {}\n\
-             # HELP walshadow_config_reload_success One if the latest reload succeeded, zero otherwise.\n\
+             # HELP walshadow_config_reload_success One if the last completed reload succeeded, zero on failure or before completion.\n\
              # TYPE walshadow_config_reload_success gauge\n\
              walshadow_config_reload_success {}\n",
             self.attempts.get(),
@@ -62,11 +62,16 @@ async fn reload(path: &Path, request: &[u8]) -> io::Result<Reply> {
     let mut stream = UnixStream::connect(path).await?;
     stream.write_all(request).await?;
     stream.shutdown().await?;
-    let mut reply = [0; 3];
-    stream.read_exact(&mut reply).await?;
-    Ok(match &reply {
-        b"OK\n" | b"OK " => Reply::Applied,
-        b"PEN" => Reply::Pending,
+    let mut reply = Vec::new();
+    BufReader::new(stream.take(12))
+        .read_until(b'\n', &mut reply)
+        .await?;
+    if reply.len() < 3 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(match reply.as_slice() {
+        b"OK pending\n" => Reply::Pending,
+        [b'O', b'K', b'\n' | b' ', ..] => Reply::Applied,
         _ => Reply::Rejected,
     })
 }
@@ -95,7 +100,6 @@ async fn watch(args: &Args, stats: &Stats) -> anyhow::Result<()> {
         )
         .await;
         if matches!(result, Ok(Ok(Reply::Pending))) {
-            stats.success.set(false);
             due = Some(Instant::now() + Duration::from_secs(15));
             continue;
         }

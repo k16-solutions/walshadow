@@ -51,7 +51,7 @@ tenantRegistry:
   inserterPoolSize: 2
   stallTimeoutSeconds: 300
   maxLagBytes: ""
-  copyConcurrency: 1
+  # copyConcurrency: 8
   residentPayloadMax: ""
 
 # Tenant fragments, keyed by tenant id. Each value is TOML text holding that
@@ -88,7 +88,7 @@ reloader:
       cpu: 25m
       memory: 32Mi
 
-# Config fragments live on an emptyDir, so changes made at runtime with
+# Except for the accepted liveConfig, fragments live on an emptyDir. Changes with
 # `ctl apply` or `ctl tenant` last until the pod is recreated. Make lasting
 # changes here.
 

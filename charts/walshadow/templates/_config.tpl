@@ -23,7 +23,11 @@ credential_dir = "/run/secrets/walshadow"
 
 [bootstrap]
 mode = "direct"
+{{- if .Values.trial.enabled }}
+copy_concurrency = 1
+{{- else if $tenants.copyConcurrency }}
 copy_concurrency = {{ $tenants.copyConcurrency | int }}
+{{- end }}
 {{- with $tenants.residentPayloadMax }}
 
 [memory]

@@ -1588,8 +1588,16 @@ pub async fn load_effective(
     ch_config: &std::path::Path,
     base: toml::Table,
 ) -> Result<toml::Table, EmitterError> {
-    let mut root = base;
-    merge_tables(&mut root, load_merged(ch_config).await?);
+    load_effective_with(ch_config, base, None).await
+}
+
+pub(crate) async fn load_effective_with(
+    ch_config: &std::path::Path,
+    mut root: toml::Table,
+    over: Option<(&std::path::Path, &toml::Table)>,
+) -> Result<toml::Table, EmitterError> {
+    let files = load_merged_with(ch_config, over).await?;
+    merge_tables(&mut root, files);
     Ok(root)
 }
 
