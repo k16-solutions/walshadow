@@ -49,6 +49,7 @@ separate validation.
 cargo build --release --bin walshadow-stream
 cp config/snowflake.toml /etc/walshadow/snowflake.toml
 # Edit PostgreSQL/Snowflake identifiers, paths, stage location, and selected tables.
+walshadow-stream validate --config /etc/walshadow/snowflake.toml
 ```
 
 The example is [config/snowflake.toml](../config/snowflake.toml). Select exactly
@@ -56,6 +57,15 @@ one destination with `[destination] kind = "snowflake"`; do not include `[ch]`.
 `walshadow-stream init` currently writes ClickHouse configuration, so edit the
 Snowflake TOML directly. Use `--config` (the existing `--ch-config` spelling is
 an alias) to supply the file.
+
+`walshadow-stream validate --config <path>` loads root config, sibling `.d`
+fragments in lexical order and tenant declarations, running the config-parsing
+and destination checks boot and reload run without connecting to PostgreSQL or
+Snowflake. Checks needing CLI arguments, files or connections (key and state
+files, the TOAST dir, the bridge database seat limit, bootstrap resolution) run
+only at startup. It prints errors with file and key to stderr and exits
+non-zero on failure, including when neither the path nor its `.d` fragments
+exist.
 
 `database` and `internal_schema` take ASCII letters, digits and underscores
 only, because Snowpipe Streaming addresses them by name. The stage bucket,
@@ -244,6 +254,14 @@ rejected row or unsupported schema transition. Keep the S3 prefix and local
 state together across restarts. A new daemon must use the same source identity,
 configuration fingerprint, and state directory; do not delete a staged object
 while its batch may still be retried.
+
+In the single-database Snowflake layout, `walshadow_replication_latency_seconds`
+and `walshadow_commit_timestamp_seconds{at="ack"}` measure commit-to-acknowledgment
+latency and freshness as on ClickHouse. With `ack_after = "outbox"`, acknowledgment
+happens on local outbox fsync, so those metrics measure commit to outbox durability
+rather than commit to Snowflake apply; they can keep advancing during a Snowflake
+outage while the outbox accepts batches, and acknowledgments stall once the outbox
+reaches `state.max_bytes`.
 
 Snowflake plans each committed transaction in memory before it ships. Its WAL
 records and resolved TOAST values must fit the memory budget's admission share:
