@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+check=false
+if [[ ${1:-} == --check ]]; then
+  check=true
+  shift
+fi
+if [[ $# != 2 || ! $1 =~ ^(staging|production)$ || -z $2 ]]; then
+  echo 'usage: terraform output -json shared | ./values.sh [--check] <staging|production> <generated-directory>' >&2
+  exit 2
+fi
+
+target=$2/$1
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir -p "$tmp/values/helm"
+
+jq -es --arg env "$1" '
+  def fields($names): keys == ($names | split(" ") | sort);
+  if length == 1 and (.[0] |
+    fields("environment helm_values tenant_api") and .environment == $env and
+    (.helm_values | length > 0) and
+    (.helm_values | keys) == ([.tenant_api.clusters[].release] | sort) and
+    all(.helm_values | to_entries[];
+      (.key | test("^[a-z0-9][a-z0-9-]{0,49}\\z")) and
+      (.value | fields("automountServiceAccountToken serviceAccount")) and
+      (.value.serviceAccount | fields("annotations create name")) and
+      (.value.serviceAccount.annotations | fields("eks.amazonaws.com/role-arn"))) and
+    (.tenant_api |
+      fields("environment clusters stage snowflake") and .environment == $env and
+      (.stage | fields("bucket root_prefix region kms_key_arn")) and
+      all(.clusters[]; fields("namespace prefix release")) and
+      (.snowflake |
+        fields("account organization network_policy provisioner_role provisioner_secret_name storage_integration warehouses") and
+        (.provisioner_secret_name | startswith("walshadow/" + $env + "/")) and
+        all(.warehouses[]; type == "string"))))
+  then .[0] else error("expected the named shared output for " + $env) end
+' > "$tmp/shared.json"
+
+jq -S '.tenant_api' "$tmp/shared.json" > "$tmp/values/tenant-api.json"
+jq -r '.helm_values | keys[]' "$tmp/shared.json" | while read -r release; do
+  jq -S --arg release "$release" '.helm_values[$release]' "$tmp/shared.json" > "$tmp/values/helm/$release.json"
+done
+
+if ! "$check"; then
+  mkdir -p "$target/helm"
+  mv -f -- "$tmp/values/tenant-api.json" "$target/"
+  mv -f -- "$tmp/values/helm/"*.json "$target/helm/"
+else
+  diff -qr -- "$target" "$tmp/values"
+fi
