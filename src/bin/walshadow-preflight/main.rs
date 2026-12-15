@@ -19,7 +19,7 @@ use walshadow::source_feed::open_sql_client;
 use walshadow::tenant::{self, LEGACY_TENANT, Registry, TenantsConfig};
 
 #[derive(Parser)]
-#[command(version = walshadow::VERSION, about = "Check PostgreSQL sources for Snowflake onboarding. Prints JSON and exits nonzero on blockers. No replication connection or slot needed.")]
+#[command(name = "walshadow-preflight", version = walshadow::VERSION, about = "Check PostgreSQL sources for Snowflake onboarding. Prints JSON and exits nonzero on blockers. No replication connection or slot needed.")]
 struct Args {
     #[arg(
         long,

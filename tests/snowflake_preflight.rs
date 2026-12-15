@@ -6,6 +6,19 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+#[test]
+fn version_names_the_preflight_executable() {
+    let output = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-preflight").unwrap())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        format!("walshadow-preflight {}", walshadow::VERSION)
+    );
+}
+
 fn check(path: &Path, args: &[&str], code: i32) -> Value {
     let output = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-preflight").unwrap())
         .arg("--config")
