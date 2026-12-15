@@ -12,6 +12,7 @@ Use remaining guides as needed:
 - [Snowflake destination](snowflake.md), configuration, recovery, and qualification
 - [Tenants](tenants.md), many client databases through one daemon and slot
 - [Configuration](configuration.md), connection settings and live control
+- [Source credentials file](source-credentials.md), the source login read from a mounted secret and rotated without restart
 - [Table selection](table-selection.md), replication scope and initial load
 - [Several databases](multi-database.md), replicating several databases of one cluster as tenants
 - [Destination tables](destination-tables.md), generated ClickHouse schema and

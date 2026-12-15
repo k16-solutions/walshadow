@@ -352,7 +352,8 @@ impl HorizonSampler {
 
 impl SourceFeed {
     pub async fn connect(cfg: &PgConfig) -> Result<Self> {
-        let conn = ReplicationConn::connect(cfg).await?;
+        // k16 fork: the login of `[source] credentials_file`, read now
+        let conn = crate::source_credentials::connect_replication(cfg).await?;
         Ok(Self {
             conn,
             cfg: cfg.clone(),
@@ -799,15 +800,17 @@ pub async fn seed_all_databases(
 /// with `/`, TLS-or-plain TCP otherwise. Shared with the COPY backfiller
 /// ([`crate::backfill::copy_backfill`]), which opens its own session per backfill.
 pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
+    // k16 fork: the login of `[source] credentials_file`, read now
+    let login = crate::source_credentials::resolve(cfg).await?;
     let mut tp_cfg = tokio_postgres::Config::new();
     tp_cfg
-        .user(cfg.user.as_str())
+        .user(login.user.as_str())
         .dbname(cfg.database.as_str())
         .application_name(format!("{}-sql", cfg.application_name))
         // Stream already TLS-wrapped (or plain); tokio-postgres must
         // not retry SSLRequest over it.
         .ssl_mode(TpSslMode::Disable);
-    if let Some(pw) = &cfg.password {
+    if let Some(pw) = &login.password {
         tp_cfg.password(pw.as_str());
     }
 
@@ -833,7 +836,10 @@ pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
         }
     };
 
-    let (client, conn) = tp_cfg.connect_raw(stream, NoTls).await?;
+    let (client, conn) = tp_cfg
+        .connect_raw(stream, NoTls)
+        .await
+        .map_err(|err| crate::source_credentials::connect_error(cfg, err.into()))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });

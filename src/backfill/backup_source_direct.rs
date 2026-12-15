@@ -22,7 +22,7 @@ use walrus::pg::backup::{format_pg_lsn, tarball};
 use walrus::pg::replication::base_backup::{
     BackupEvent, BaseBackupOpts, ChannelReader, run_base_backup,
 };
-use walrus::pg::replication::conn::{PgConfig, ReplicationConn};
+use walrus::pg::replication::conn::PgConfig;
 
 use crate::backfill::backup_source::{
     BackupSink, BackupSource, EndInfo, PumpStats, PumpTarget, StartInfo, pump_tar_to_sink,
@@ -63,7 +63,8 @@ impl BackupSource for DirectSource {
             "DirectSource: a WAL leg replaces the archive's WAL, request WAL false"
         );
 
-        let conn = ReplicationConn::connect(&source)
+        // k16 fork: the login of `[source] credentials_file`, read now
+        let conn = crate::source_credentials::connect_replication(&source)
             .await
             .context("DirectSource: connect to source PG for BASE_BACKUP")?;
 
