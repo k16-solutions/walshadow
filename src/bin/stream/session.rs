@@ -942,7 +942,7 @@ async fn session_body(
     // Cluster knobs (pause, source endpoint) with tenants: a destination-less
     // resolver over the cluster sections, which the control socket reloads
     let mut cluster_resolver: Option<Arc<ConfigResolver>> = None;
-    let mut registry_poller: Option<tokio::task::JoinHandle<()>> = None;
+    let mut registry_poller = None;
     match &tenants_cfg {
         None => {
             // Same document per database, scoped to that database's entries;
@@ -1061,6 +1061,7 @@ async fn session_body(
                     schema.clone(),
                     *poll,
                     reloader.clone(),
+                    io,
                 ));
             }
             tenant::publish_tenant_bridges(&shadow_lifecycle, tenant::wanted_databases(tcfg))
@@ -2464,9 +2465,7 @@ async fn session_body(
         .context("write final filtered segment")?;
     task_finished("segment fsync", fsync_task.await, &fsync_fatal)?;
     drop(gc_floor);
-    if let Some(task) = registry_poller.take() {
-        task.abort();
-    }
+    drop(registry_poller);
     // Drain every tenant: queueing worker so enqueued-but-undispatched
     // records run through decoder + xact_drain, then the pipeline cascade
     // (batcher force-flush → inserters to EndOfStream → ack collector) so no
