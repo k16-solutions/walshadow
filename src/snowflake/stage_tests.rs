@@ -6,6 +6,7 @@ fn config() -> StageConfig {
     StageConfig {
         bucket: "test-bucket".into(),
         prefix: "walshadow/stage".into(),
+        run_prefix: None,
         region: "us-east-2".into(),
         stage_name: "DB.PUBLIC.STAGE".into(),
         max_file_bytes: 1024 * 1024,
@@ -116,6 +117,23 @@ fn parquet_roundtrip_is_deterministic_and_has_all_fields() {
         .downcast_ref::<BooleanArray>()
         .unwrap();
     assert!(active.value(0));
+}
+
+#[test]
+fn stage_run_prefix_is_shared_by_the_object_key_and_copy_path() {
+    let mut cfg = config();
+    let (_, original) = encode_batch(&cfg, "batch-1", &schema(), &[row()]).unwrap();
+    cfg.run_prefix = Some("trial_c2-1".into());
+    let (_, isolated) = encode_batch(&cfg, "batch-1", &schema(), &[row()]).unwrap();
+    assert_eq!(isolated.sha256, original.sha256);
+    assert_eq!(
+        isolated.relative_path,
+        format!("trial_c2-1/{}", original.relative_path)
+    );
+    assert_eq!(
+        isolated.key,
+        format!("walshadow/stage/{}", isolated.relative_path)
+    );
 }
 
 #[test]

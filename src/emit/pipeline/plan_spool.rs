@@ -880,6 +880,7 @@ impl PlanWriter {
     }
 
     fn write_chunk(&mut self, table: u32, chunk: &EncodedChunk) -> Result<()> {
+        Self::wire_count("row count", chunk.rows)?;
         let frame = &mut self.frame;
         frame.clear();
         frame.extend_from_slice(&[0; 4]);
@@ -892,7 +893,7 @@ impl PlanWriter {
                 cap: self.cap,
             });
         }
-        let len = (frame.len() - 4) as u32;
+        let len = Self::wire_count("frame length", frame.len() - 4)?;
         frame[..4].copy_from_slice(&len.to_le_bytes());
         let (out, _) = self.file.as_mut().expect("frames require a spool file");
         out.write_all(frame)?;
@@ -1266,8 +1267,13 @@ fn read_frame(f: &mut FileInput, tables: &[PlanTable]) -> Result<EncodedChunk> {
     )?)
 }
 
+#[path = "../../hardening/ext/emit/pipeline/plan_spool.rs"]
+mod hardening;
+
 #[cfg(test)]
 mod tests {
+    include!("../../hardening/ext/emit/pipeline/plan_spool_tests.rs");
+
     use super::*;
     use crate::decode::datum::{Datum, build};
     use crate::decode::heap_decoder::{CommittedTuple, DecodedHeap, DecodedTuple};

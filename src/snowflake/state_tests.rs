@@ -656,6 +656,21 @@ fn candidate_scan_starts_at_the_oldest_outstanding_sequence() {
     );
 }
 
+#[test]
+fn toast_gc_rejects_short_truncate_keys() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1 << 20).unwrap();
+    let toast = state.toast_store();
+    let marker = b"toast-truncate/00000001/0000000000000001";
+    for len in 15..marker.len() {
+        let key = &marker[..len];
+        state.db.put(key, 1u64.to_le_bytes()).unwrap();
+        let error = toast.gc_below(1).unwrap_err();
+        assert!(error.to_string().contains("corrupt TOAST truncate key"));
+        state.db.delete(key).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn toast_gc_keeps_only_what_reads_above_the_floor_can_see() {
     let dir = tempdir().unwrap();
