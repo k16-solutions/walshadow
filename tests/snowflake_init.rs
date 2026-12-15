@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 use walshadow::init::{CH_URL_ENV, PG_URL_ENV};
-use walshadow::snowflake::config::DestinationConfig;
+use walshadow::snowflake::config::{DestinationConfig, SnowflakeConfig};
 
 #[test]
 fn init_help_keeps_connection_urls_private() {
@@ -155,7 +155,13 @@ fn snowflake_init_needs_only_postgres_and_validates_after_editing() {
     let snowflake = example.get_mut("snowflake").unwrap();
     snowflake["account_url"] = "".into();
     snowflake["stage"]["bucket"] = "".into();
-    assert_eq!(root["snowflake"], example["snowflake"]);
+    let settings = |doc: &toml::Table| {
+        doc["snowflake"]
+            .clone()
+            .try_into::<SnowflakeConfig>()
+            .unwrap()
+    };
+    assert_eq!(settings(&root), settings(&example));
     assert!(DestinationConfig::from_table(&root).is_err());
 
     let sf = root.get_mut("snowflake").unwrap();
