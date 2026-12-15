@@ -7,9 +7,11 @@ on:
       - monitoring/**
       - tools/heartbeat/**
       - src/**/metrics*.rs
+      - src/ops/metrics/**
       - src/ops/log_events.rs
       - src/ops/stages.rs
       - src/tenant/lifecycle.rs
+      - src/tenant/reason.rs
       - docs/configuration.md
       - docs/operations.md
       - docs/snowflake.md
