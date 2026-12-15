@@ -18,7 +18,7 @@ pub struct GenerationSqlPlan {
     pub show_storage_sql: String,
     pub view_marker: String,
     pub retire_storage_sql: String,
-    base: TableSqlPlan,
+    pub(super) base: TableSqlPlan,
     source_hash: String,
 }
 

@@ -45,10 +45,12 @@ impl SnowflakeRuntime {
         let _guard = lock.lock().await;
         let record = self.prepare_generation_journal(&schema, snapshot_lsn, operation_id)?;
         let plan = self.generation_sql_plan(&schema, record.generation_id)?;
+        let tag = self.plan_tag(&plan.base, StatementKind::Ddl);
         self.http
             .execute_sql(
                 &plan.create_storage_sql,
                 request_id(operation_id, "prepare-storage"),
+                tag,
             )
             .await?;
         Ok(record)
@@ -483,8 +485,9 @@ impl SnowflakeRuntime {
                 plan.replay_live_sql(source, record.snapshot_lsn)
             }
             .map_err(anyhow::Error::msg)?;
+            let tag = self.plan_tag(&plan.base, StatementKind::Merge);
             self.http
-                .execute_sql(&sql, request_id(operation_id, "replay-live"))
+                .execute_sql(&sql, request_id(operation_id, "replay-live"), tag)
                 .await?;
             self.switch_view(operation_id, &schema, &plan).await?;
         }
@@ -704,11 +707,13 @@ impl SnowflakeRuntime {
         schema: &TableSchema,
         plan: &GenerationSqlPlan,
     ) -> Result<()> {
+        let tag = self.plan_tag(&plan.base, StatementKind::Ddl);
         if let Err(error) = self
             .http
             .execute_sql(
                 &plan.view_switch_sql,
                 request_id(operation_id, "switch-view"),
+                tag,
             )
             .await
         {
@@ -764,13 +769,22 @@ impl SnowflakeRuntime {
         schema: &TableSchema,
         _plan: &GenerationSqlPlan,
     ) -> Result<Option<String>> {
+        let tag = QueryTag {
+            tenant: &self.tenant,
+            schema: Some(&schema.database),
+            table: Some(&schema.table),
+            kind: StatementKind::Verify,
+        };
         let result = self
             .http
-            .execute_sql_once(&format!(
-                "SHOW VIEWS LIKE {} IN SCHEMA {}",
-                super::super::sql::quote_literal(&schema.table),
-                super::super::sql::quote_ident(&schema.database).map_err(anyhow::Error::msg)?
-            ))
+            .execute_sql_once(
+                &format!(
+                    "SHOW VIEWS LIKE {} IN SCHEMA {}",
+                    super::super::sql::quote_literal(&schema.table),
+                    super::super::sql::quote_ident(&schema.database).map_err(anyhow::Error::msg)?
+                ),
+                tag,
+            )
             .await?;
         let names = result_column(&result.row_type, "name")?;
         let comments = result_column(&result.row_type, "comment")?;
@@ -790,7 +804,11 @@ impl SnowflakeRuntime {
     }
 
     pub(super) async fn storage_exists(&self, plan: &GenerationSqlPlan) -> Result<bool> {
-        let result = self.http.execute_sql_once(&plan.show_storage_sql).await?;
+        let tag = self.plan_tag(&plan.base, StatementKind::Verify);
+        let result = self
+            .http
+            .execute_sql_once(&plan.show_storage_sql, tag)
+            .await?;
         let names = result_column(&result.row_type, "name")?;
         let expected = plan
             .storage_table
@@ -882,6 +900,7 @@ mod tests {
             config,
             state,
             source_identity: "1".into(),
+            tenant: "acme".into(),
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),

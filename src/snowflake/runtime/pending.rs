@@ -311,6 +311,7 @@ mod tests {
             config,
             state,
             source_identity: "1".into(),
+            tenant: "acme".into(),
             http,
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
