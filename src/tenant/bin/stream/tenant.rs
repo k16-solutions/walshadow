@@ -1120,7 +1120,7 @@ impl Supervisor {
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<Option<(Tenant, BoundaryHoldSink, u64)>> {
         use walshadow::tenant::lifecycle::BootAction;
-        use walshadow::tenant::{now_unix_secs, tenant_dir};
+        use walshadow::tenant::tenant_dir;
         let dir = tenant_dir(&args.spill_dir, &decl.id);
         let (action, state) = self
             .tracker
@@ -1129,7 +1129,6 @@ impl Supervisor {
                 decl,
                 args.ignore_cursor,
                 tenants.retry_backoff,
-                now_unix_secs(),
             )
             .await;
         match action {

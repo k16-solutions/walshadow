@@ -255,7 +255,6 @@ impl TenantTracker {
         state: Option<&PersistedState>,
         ignore_cursor: bool,
         backoff: Option<EvictionBackoff>,
-        now: u64,
     ) -> BootAction {
         if matches!(state, Some(PersistedState::Unreadable)) {
             self.unreadable.insert(decl.id.clone());
@@ -310,7 +309,7 @@ impl TenantTracker {
                 decl.id.clone(),
                 RetryState {
                     eviction_count: s.eviction_count,
-                    active_since: resume.then_some(now),
+                    active_since: None,
                     settle_after: 0,
                 },
             );
@@ -328,7 +327,6 @@ impl TenantTracker {
         decl: &TenantDecl,
         ignore_cursor: bool,
         backoff: Option<EvictionBackoff>,
-        now: u64,
     ) -> (BootAction, Option<TenantState>) {
         let dir = tenant_dir(spill_dir, &decl.id);
         let persisted = match TenantState::load(&dir).await {
@@ -344,7 +342,7 @@ impl TenantTracker {
                 Some(PersistedState::Unreadable)
             }
         };
-        let action = self.boot_action(decl, persisted.as_ref(), ignore_cursor, backoff, now);
+        let action = self.boot_action(decl, persisted.as_ref(), ignore_cursor, backoff);
         let resumed = match action {
             BootAction::Detached {
                 clear_quarantine: true,
@@ -1246,8 +1244,7 @@ mod tests {
                     spill.path(),
                     cfg_on.get("a").unwrap(),
                     false,
-                    cfg_on.retry_backoff,
-                    1005,
+                    cfg_on.retry_backoff
                 )
                 .await
                 .0,
@@ -1264,8 +1261,7 @@ mod tests {
                     spill.path(),
                     cfg_off.get("a").unwrap(),
                     false,
-                    cfg_off.retry_backoff,
-                    1005,
+                    cfg_off.retry_backoff
                 )
                 .await
                 .0,
@@ -1443,8 +1439,7 @@ mod tests {
                 cfg.get("a").unwrap(),
                 loaded.as_ref(),
                 false,
-                cfg.retry_backoff,
-                1005,
+                cfg.retry_backoff
             ),
             BootAction::Quarantined {
                 update_next_retry: None,
@@ -1534,7 +1529,7 @@ mod tests {
         let mut tracker = TenantTracker::default();
         let decl = cfg.get("a").unwrap();
         tracker
-            .boot_persisted(spill.path(), decl, false, cfg.retry_backoff, 1005)
+            .boot_persisted(spill.path(), decl, false, cfg.retry_backoff)
             .await;
         let mut plan = tracker.reconcile(
             rc(&cfg, &root),
@@ -1563,7 +1558,7 @@ mod tests {
 
         let mut restarted = TenantTracker::default();
         restarted
-            .boot_persisted(spill.path(), decl, false, cfg.retry_backoff, 1021)
+            .boot_persisted(spill.path(), decl, false, cfg.retry_backoff)
             .await;
         assert_eq!(
             TenantState::load(&dir)
@@ -1584,6 +1579,35 @@ mod tests {
     }
 
     #[test]
+    fn slow_failed_resume_preserves_consecutive_evictions() {
+        let (_, cfg) = parse(
+            "[tenants]\nretry_initial_backoff_secs = 10\nretry_max_backoff_secs = 60\n[tenant.a]\ndbname = 'a_db'",
+        );
+        let mut state = TenantState::new("a", "a_db", 10);
+        state.phase = Phase::Active;
+        state.eviction_count = 2;
+        let mut tracker = TenantTracker::default();
+        assert_eq!(
+            tracker.boot_action(
+                cfg.get("a").unwrap(),
+                Some(&PersistedState::Loaded(state.clone())),
+                false,
+                cfg.retry_backoff
+            ),
+            BootAction::Resume
+        );
+        tracker.record_detached(
+            "a",
+            &mut state,
+            Eviction::new(DetachReason::Open, "resume failed"),
+            1100,
+            cfg.retry_backoff,
+        );
+        assert_eq!(state.eviction_count, 3);
+        assert_eq!(state.next_retry_at, Some(1140));
+    }
+
+    #[test]
     fn boot_action_covers_resume_attach_detached_and_mid_retry_states() {
         let (_, cfg) = parse(
             "[tenants]\n\
@@ -1595,7 +1619,7 @@ mod tests {
         let b = cfg.get("b").unwrap();
 
         assert_eq!(
-            tracker.boot_action(a, None, false, None, 1000),
+            tracker.boot_action(a, None, false, None),
             BootAction::Attach
         );
 
@@ -1604,13 +1628,13 @@ mod tests {
         active.eviction_count = 2;
         let active_p = PersistedState::Loaded(active);
         assert_eq!(
-            tracker.boot_action(a, Some(&active_p), false, None, 1000),
+            tracker.boot_action(a, Some(&active_p), false, None),
             BootAction::Resume
         );
         assert_eq!(tracker.pending_eviction_count("a"), 2);
         let mut tracker = TenantTracker::default();
         assert_eq!(
-            tracker.boot_action(a, Some(&active_p), true, None, 1000),
+            tracker.boot_action(a, Some(&active_p), true, None),
             BootAction::Attach
         );
         assert_eq!(tracker.pending_eviction_count("a"), 2);
@@ -1621,13 +1645,13 @@ mod tests {
         priming.eviction_count = 3;
         let priming_p = PersistedState::Loaded(priming);
         assert_eq!(
-            tracker.boot_action(a, Some(&priming_p), false, None, 1000),
+            tracker.boot_action(a, Some(&priming_p), false, None),
             BootAction::Attach
         );
         assert_eq!(tracker.pending_eviction_count("a"), 3);
 
         assert_eq!(
-            tracker.boot_action(b, None, false, None, 1000),
+            tracker.boot_action(b, None, false, None),
             BootAction::Detached {
                 clear_quarantine: false,
             }
@@ -1647,7 +1671,7 @@ mod tests {
         );
         let det_p = PersistedState::Loaded(det);
         assert_eq!(
-            tracker.boot_action(b, Some(&det_p), false, None, 1000),
+            tracker.boot_action(b, Some(&det_p), false, None),
             BootAction::Detached {
                 clear_quarantine: false,
             }
@@ -1732,7 +1756,7 @@ mod tests {
         let mut restarted = TenantTracker::default();
         let persisted_p = PersistedState::Loaded(persisted);
         assert_eq!(
-            restarted.boot_action(decl, Some(&persisted_p), false, cfg.retry_backoff, 1031),
+            restarted.boot_action(decl, Some(&persisted_p), false, cfg.retry_backoff),
             BootAction::Attach
         );
         assert_eq!(restarted.pending_eviction_count("a"), 2);
@@ -1811,8 +1835,7 @@ mod tests {
                     spill.path(),
                     cfg_long.get("a").unwrap(),
                     false,
-                    cfg_long.retry_backoff,
-                    1020,
+                    cfg_long.retry_backoff
                 )
                 .await
                 .0,
@@ -1845,8 +1868,7 @@ mod tests {
                     spill.path(),
                     cfg_off.get("a").unwrap(),
                     false,
-                    cfg_off.retry_backoff,
-                    1005,
+                    cfg_off.retry_backoff
                 )
                 .await
                 .0,
@@ -1862,8 +1884,7 @@ mod tests {
                     spill.path(),
                     cfg_long.get("a").unwrap(),
                     false,
-                    cfg_long.retry_backoff,
-                    1020,
+                    cfg_long.retry_backoff
                 )
                 .await
                 .0,
@@ -2044,13 +2065,7 @@ mod tests {
             assert_eq!(state.next_retry_at, Some(1060));
             let mut restarted = TenantTracker::default();
             assert_eq!(
-                restarted.boot_action(
-                    decl,
-                    Some(&PersistedState::Loaded(state)),
-                    false,
-                    None,
-                    1001
-                ),
+                restarted.boot_action(decl, Some(&PersistedState::Loaded(state)), false, None),
                 BootAction::Quarantined {
                     update_next_retry: None
                 }
@@ -2130,8 +2145,7 @@ mod tests {
                     spill.path(),
                     cfg_det.get("a").unwrap(),
                     false,
-                    cfg_det.retry_backoff,
-                    1020,
+                    cfg_det.retry_backoff
                 )
                 .await
                 .0,
@@ -2343,8 +2357,7 @@ mod tests {
                     spill.path(),
                     cfg_on.get("b").unwrap(),
                     false,
-                    cfg_on.retry_backoff,
-                    1005,
+                    cfg_on.retry_backoff
                 )
                 .await
                 .0,
@@ -2374,7 +2387,7 @@ mod tests {
         let mut boot_missing = TenantTracker::default();
         assert_eq!(
             boot_missing
-                .boot_persisted(spill.path(), cfg_off.get("a").unwrap(), false, None, 1000)
+                .boot_persisted(spill.path(), cfg_off.get("a").unwrap(), false, None)
                 .await,
             (BootAction::Attach, None)
         );
@@ -2397,17 +2410,20 @@ mod tests {
                 cfg_c.get("c").unwrap(),
                 false,
                 cfg_c.retry_backoff,
-                1000,
             )
             .await;
         assert_eq!(action, BootAction::Resume);
         assert_eq!(resumed.unwrap().db_oid, 12);
         assert_eq!(boot_c.pending_eviction_count("c"), 1);
+        assert!(boot_c.healthy_retries(1100, cfg_c.retry_backoff).is_empty());
+        boot_c.on_active("c", 1100);
+        assert!(boot_c.healthy_retries(1159, cfg_c.retry_backoff).is_empty());
+        assert_eq!(boot_c.healthy_retries(1160, cfg_c.retry_backoff), ["c"]);
 
         std::fs::set_permissions(&dir_c, std::fs::Permissions::from_mode(0o500)).unwrap();
         assert!(
             boot_c
-                .settle_healthy(spill.path(), 1060, cfg_c.retry_backoff)
+                .settle_healthy(spill.path(), 1160, cfg_c.retry_backoff)
                 .await
                 .is_empty()
         );
@@ -2415,13 +2431,13 @@ mod tests {
         std::fs::set_permissions(&dir_c, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             boot_c
-                .settle_healthy(spill.path(), 1060, cfg_c.retry_backoff)
+                .settle_healthy(spill.path(), 1160, cfg_c.retry_backoff)
                 .await,
             Vec::<String>::new()
         );
         assert_eq!(
             boot_c
-                .settle_healthy(spill.path(), 1120, cfg_c.retry_backoff)
+                .settle_healthy(spill.path(), 1220, cfg_c.retry_backoff)
                 .await,
             ["c"]
         );
@@ -2447,7 +2463,7 @@ mod tests {
         let mut boot_det_c = TenantTracker::default();
         assert_eq!(
             boot_det_c
-                .boot_persisted(spill.path(), cfg_det_c.get("c").unwrap(), false, None, 1000)
+                .boot_persisted(spill.path(), cfg_det_c.get("c").unwrap(), false, None)
                 .await
                 .0,
             BootAction::Detached {
@@ -2739,8 +2755,7 @@ mod tests {
                     spill.path(),
                     cfg.get("a").unwrap(),
                     false,
-                    cfg.retry_backoff,
-                    1000,
+                    cfg.retry_backoff
                 )
                 .await,
             (BootAction::Unreadable, None)
@@ -2762,8 +2777,7 @@ mod tests {
                     spill.path(),
                     cfg.get("b").unwrap(),
                     false,
-                    cfg.retry_backoff,
-                    1000,
+                    cfg.retry_backoff
                 )
                 .await,
             (
