@@ -84,6 +84,8 @@ pub struct HttpConfig {
     /// result, instead of letting Snowflake answer a fast read or idempotent
     /// DDL in the submission itself
     pub sql_async: bool,
+    pub primary_role_only: bool,
+    pub run_prefix: Option<String>,
     pub credential_dir: Option<PathBuf>,
     pub allowed_host_suffixes: Vec<String>,
 }
@@ -251,8 +253,10 @@ impl SnowflakeHttp {
         ensure!(
             next.account_url == current.account_url
                 && next.database == current.database
-                && next.schema == current.schema,
-            "Snowflake endpoint, database and schema are bound to durable state"
+                && next.schema == current.schema
+                && next.primary_role_only == current.primary_role_only
+                && next.run_prefix == current.run_prefix,
+            "Snowflake endpoint, database, schema, primary_role_only and stage.run_prefix are bound to durable state"
         );
         *self.config.write().unwrap() = std::sync::Arc::new(next);
         Ok(())
@@ -443,14 +447,10 @@ impl SnowflakeHttp {
         one_shot: bool,
         tag: QueryTag<'_>,
     ) -> Result<SqlResult> {
-        let (handle, body) = self
-            .submit_sql(sql, None, request_id, one_shot, tag)
-            .await?;
-        ensure!(
-            body.get("statementHandles").is_none(),
-            "multi-statement response requires execute_sql_multi"
-        );
-        self.result_for_handle(&handle, Some(body)).await
+        self.execute_statements(sql, 1, request_id, one_shot, tag)
+            .await?
+            .pop()
+            .context("missing SQL statement result")
     }
 
     /// Executes an explicit multi-statement request in one Snowflake session.
@@ -465,41 +465,65 @@ impl SnowflakeHttp {
             statements.len() >= 2 && statements.iter().all(|s| !s.trim().is_empty()),
             "invalid multi-statement SQL"
         );
-        let sql = statements.join(";\n");
+        self.execute_statements(
+            &statements.join(";\n"),
+            statements.len(),
+            request_id,
+            false,
+            tag,
+        )
+        .await
+    }
+
+    async fn execute_statements(
+        &self,
+        sql: &str,
+        count: usize,
+        request_id: Uuid,
+        one_shot: bool,
+        tag: QueryTag<'_>,
+    ) -> Result<Vec<SqlResult>> {
+        ensure!(!sql.trim().is_empty(), "empty Snowflake SQL");
+        let primary_role_only = self.cfg().primary_role_only;
+        let prefixed = primary_role_only.then(|| format!("USE SECONDARY ROLES NONE;\n{sql}"));
+        let statement = prefixed.as_deref().unwrap_or(sql);
+        let total = count + usize::from(primary_role_only);
         let (handle, body) = self
-            .submit_sql(&sql, Some(statements.len()), request_id, false, tag)
+            .submit_sql(statement, total, request_id, one_shot, tag)
             .await?;
+        if total == 1 {
+            ensure!(
+                body.get("statementHandles").is_none(),
+                "multi-statement response requires execute_sql_multi"
+            );
+            return Ok(vec![self.result_for_handle(&handle, Some(body)).await?]);
+        }
         let handles = body
             .get("statementHandles")
             .and_then(Value::as_array)
             .context("missing individual SQL statement handles")?;
         ensure!(
-            handles.len() == statements.len(),
+            handles.len() == total,
             "SQL statement handle count mismatch"
         );
         let mut seen = std::collections::HashSet::new();
+        let parent = Uuid::parse_str(&handle)?;
         let mut individual_handles = Vec::with_capacity(handles.len());
         for value in handles {
             let individual = value
                 .as_str()
                 .context("invalid individual statement handle")?;
-            ensure!(
-                Uuid::parse_str(individual).is_ok(),
-                "invalid individual statement UUID"
-            );
-            ensure!(
-                individual != handle,
-                "invalid duplicate parent statement handle"
-            );
-            ensure!(
-                seen.insert(individual),
-                "duplicate individual statement handle"
-            );
+            let id = Uuid::parse_str(individual).context("invalid individual statement UUID")?;
+            ensure!(id != parent, "invalid duplicate parent statement handle");
+            ensure!(seen.insert(id), "duplicate individual statement handle");
             individual_handles.push(individual);
         }
-        let mut results = Vec::with_capacity(individual_handles.len());
-        for individual in individual_handles {
-            results.push(self.result_for_handle(individual, None).await?);
+        let mut results = Vec::with_capacity(count);
+        for (index, individual) in individual_handles.into_iter().enumerate() {
+            let result = self.result_for_handle(individual, None).await?;
+            if !primary_role_only || index > 0 {
+                results.push(result);
+            }
         }
         Ok(results)
     }
@@ -507,12 +531,11 @@ impl SnowflakeHttp {
     async fn submit_sql(
         &self,
         sql: &str,
-        count: Option<usize>,
+        count: usize,
         request_id: Uuid,
         one_shot: bool,
         tag: QueryTag<'_>,
     ) -> Result<(String, Value)> {
-        ensure!(!sql.trim().is_empty(), "empty Snowflake SQL");
         let query_tag = tag.encode();
         let request_id = self.sql_request_id(request_id);
         let mut response = None;
@@ -545,7 +568,7 @@ impl SnowflakeHttp {
             }
             let mut parameters = serde_json::Map::new();
             parameters.insert("query_tag".into(), Value::String(query_tag.clone()));
-            if let Some(count) = count {
+            if count > 1 {
                 parameters.insert(
                     "MULTI_STATEMENT_COUNT".into(),
                     Value::String(count.to_string()),
@@ -606,6 +629,10 @@ impl SnowflakeHttp {
             attempt += 1;
             let url = self.url(&format!("/api/v2/statements/{handle}"))?;
             (status, body) = self.sql_get(url).await?;
+            ensure!(
+                required_str(&body, "statementHandle")? == handle,
+                "SQL parent statement handle mismatch"
+            );
         }
         Ok((handle, body))
     }
@@ -615,9 +642,15 @@ impl SnowflakeHttp {
         // The same source operation can be tested against multiple isolated
         // destinations by one Snowflake user. SQL API retries are account-side;
         // their IDs must not reuse a receipt from a different database/schema.
-        let context = serde_json::to_vec(&(operation, &self.cfg().database, &self.cfg().schema))
+        let config = self.cfg();
+        let context = serde_json::to_vec(&(operation, &config.database, &config.schema))
             .expect("serializable SQL request context");
-        let digest = Sha256::digest(context);
+        let mut hash = Sha256::new();
+        hash.update(context);
+        if config.primary_role_only {
+            hash.update(b"primary_role_only");
+        }
+        let digest = super::scoped_digest(hash, config.run_prefix.as_deref());
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&digest[..16]);
         Uuid::from_bytes(bytes)
@@ -632,7 +665,15 @@ impl SnowflakeHttp {
             loop {
                 let url = self.url(&format!("/api/v2/statements/{handle}"))?;
                 let (status, body) = self.sql_get(url).await?;
+                ensure!(
+                    required_str(&body, "statementHandle")? == handle,
+                    "SQL result handle mismatch"
+                );
                 if status == StatusCode::OK {
+                    ensure!(
+                        body.get("statementHandles").is_none(),
+                        "unexpected nested SQL statement handles"
+                    );
                     break body;
                 }
                 ensure!(
@@ -648,10 +689,6 @@ impl SnowflakeHttp {
                 attempt += 1;
             }
         };
-        ensure!(
-            required_str(&body, "statementHandle")? == handle,
-            "SQL result handle mismatch"
-        );
         let metadata = body
             .get("resultSetMetaData")
             .context("missing SQL result metadata")?;
@@ -671,6 +708,10 @@ impl SnowflakeHttp {
                 .append_pair("partition", &i.to_string());
             let (part_status, part) = self.sql_get(url).await?;
             ensure!(part_status == StatusCode::OK, "SQL partition not ready");
+            ensure!(
+                part.get("statementHandle").is_none_or(|id| id == handle),
+                "SQL partition handle mismatch"
+            );
             rows.extend(parse_rows(&part)?);
         }
         Ok(SqlResult {

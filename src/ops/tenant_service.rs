@@ -16,13 +16,14 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use hmac::{Hmac, Mac};
+use tokio_postgres::error::SqlState;
 use toml::{Table, Value};
 
 use crate::control::{PublishError, PublishOpts, ReloadCause, ReloadTx, SharedCtx};
-use crate::tenant::registry::{mirror_registry, tenant_fragment_path};
+use crate::tenant::registry::{mirror_registry, registry_transaction, tenant_fragment_path};
 use crate::tenant::{
     Change, Desired, Phase, RebindFence, Registry, Resource, TenantDecl, TenantState,
-    TenantsConfig, classify_change, decls_from_rows, registry_ddl, tenant_dir, validate_id,
+    TenantsConfig, classify_change, decls_from_rows, tenant_dir, validate_id,
 };
 
 pub use crate::ops::service_error::{ServiceError, ServiceResult};
@@ -597,19 +598,10 @@ impl TenantService {
         }
     }
 
-    async fn registry_client(&self) -> ServiceResult<tokio_postgres::Client> {
-        let root =
-            crate::emitter_config::load_effective(&self.ctx.ch_config, self.ctx.cli_base.clone())
-                .await
-                .map_err(ServiceError::internal)?;
-        let client = crate::control::pg_connect(&root, None)
+    async fn registry_root(&self) -> ServiceResult<Table> {
+        crate::emitter_config::load_effective(&self.ctx.ch_config, self.ctx.cli_base.clone())
             .await
-            .map_err(|e| ServiceError::new(503, "registry_unavailable", format!("{e:#}")))?;
-        client
-            .batch_execute("SET statement_timeout = '10s'")
-            .await
-            .map_err(ServiceError::internal)?;
-        Ok(client)
+            .map_err(ServiceError::internal)
     }
 
     async fn registry_row(
@@ -617,20 +609,19 @@ impl TenantService {
         schema: &str,
         id: &str,
     ) -> ServiceResult<Option<(String, String, String)>> {
-        let client = self.registry_client().await?;
-        client
-            .batch_execute(&registry_ddl(schema))
-            .await
-            .map_err(ServiceError::internal)?;
+        let root = self.registry_root().await?;
         let s = crate::pg::quote_ident(schema);
-        let row = client
-            .query_opt(
-                &format!("SELECT dbname, spec, state FROM {s}.tenant WHERE id = $1"),
-                &[&id],
-            )
-            .await
-            .map_err(ServiceError::internal)?;
-        Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+        registry_transaction(&root, schema, async |tx| {
+            let row = tx
+                .query_opt(
+                    &format!("SELECT dbname, spec, state FROM {s}.tenant WHERE id = $1"),
+                    &[&id],
+                )
+                .await?;
+            Ok((row.map(|r| (r.get(0), r.get(1), r.get(2))), true))
+        })
+        .await
+        .map_err(registry_unavailable)
     }
 
     /// Write `next`, or remove the tenant, only if the record is still what
@@ -760,27 +751,8 @@ impl TenantService {
         from: Option<&(String, String, String)>,
         to: Option<&(String, String, String)>,
     ) -> ServiceResult<()> {
-        let mut client = self.registry_client().await?;
-        client
-            .batch_execute(&registry_ddl(schema))
-            .await
-            .map_err(ServiceError::internal)?;
+        let root = self.registry_root().await?;
         let s = crate::pg::quote_ident(schema);
-        let txn = client.transaction().await.map_err(ServiceError::internal)?;
-        let current = txn
-            .query_opt(
-                &format!("SELECT dbname, spec, state FROM {s}.tenant WHERE id = $1 FOR UPDATE"),
-                &[&id],
-            )
-            .await
-            .map_err(ServiceError::internal)?
-            .map(|r| {
-                (
-                    r.get::<_, String>(0),
-                    r.get::<_, String>(1),
-                    r.get::<_, String>(2),
-                )
-            });
         let conflict = || {
             if from.is_none() && to.is_some() {
                 ServiceError::new(409, "exists", format!("tenant {id} already exists"))
@@ -790,51 +762,86 @@ impl TenantService {
         };
         // Every refusal rolls back before it returns: the row lock goes
         // now, not whenever the dropped transaction's ROLLBACK is sent
-        if current.as_ref() != from {
-            let _ = txn.rollback().await;
-            return Err(conflict());
-        }
-        let touched = match (from, to) {
-            (_, None) => txn
-                .execute(&format!("DELETE FROM {s}.tenant WHERE id = $1"), &[&id])
-                .await,
-            (None, Some((dbname, spec, state))) => txn
-                .execute(
-                    &format!(
-                        "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
-                         VALUES ($1, $2, $3, $4, now()) ON CONFLICT (id) DO NOTHING"
-                    ),
-                    &[&id, dbname, spec, state],
+        registry_transaction(&root, schema, async |txn| {
+            let current = txn
+                .query_opt(
+                    &format!("SELECT dbname, spec, state FROM {s}.tenant WHERE id = $1 FOR UPDATE"),
+                    &[&id],
                 )
-                .await,
-            (Some((d0, s0, st0)), Some((dbname, spec, state))) => txn
-                .execute(
-                    &format!(
-                        "UPDATE {s}.tenant SET dbname = $5, spec = $6, state = $7, updated_at = now() \
-                         WHERE id = $1 AND dbname = $2 AND spec = $3 AND state = $4"
-                    ),
-                    &[&id, d0, s0, st0, dbname, spec, state],
-                )
-                .await,
-        };
-        let touched = match touched {
-            Ok(n) => n,
-            Err(e) => {
-                let _ = txn.rollback().await;
-                return Err(ServiceError::new(
-                    422,
-                    "invalid_config",
-                    format!("registry write: {e}"),
-                ));
+                .await?
+                .map(|r| {
+                    (
+                        r.get::<_, String>(0),
+                        r.get::<_, String>(1),
+                        r.get::<_, String>(2),
+                    )
+                });
+            if current.as_ref() != from {
+                return Ok((Err(conflict()), false));
             }
-        };
-        if touched != 1 && !(from.is_none() && to.is_none()) {
-            let _ = txn.rollback().await;
-            return Err(conflict());
-        }
-        txn.commit().await.map_err(ServiceError::internal)?;
-        Ok(())
+            let touched = match (from, to) {
+                (_, None) => {
+                    txn.execute(&format!("DELETE FROM {s}.tenant WHERE id = $1"), &[&id])
+                        .await
+                }
+                (None, Some((dbname, spec, state))) => {
+                    txn.execute(
+                        &format!(
+                            "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
+                             VALUES ($1, $2, $3, $4, now()) ON CONFLICT (id) DO NOTHING"
+                        ),
+                        &[&id, dbname, spec, state],
+                    )
+                    .await
+                }
+                (Some((d0, s0, st0)), Some((dbname, spec, state))) => {
+                    txn.execute(
+                        &format!(
+                            "UPDATE {s}.tenant SET dbname = $5, spec = $6, state = $7, \
+                             updated_at = now() \
+                             WHERE id = $1 AND dbname = $2 AND spec = $3 AND state = $4"
+                        ),
+                        &[&id, d0, s0, st0, dbname, spec, state],
+                    )
+                    .await
+                }
+            };
+            // Deferred checks run now, under the statement timeout, not at commit
+            let touched = match touched {
+                Ok(n) => txn
+                    .batch_execute("SET CONSTRAINTS ALL IMMEDIATE")
+                    .await
+                    .map(|()| n),
+                Err(e) => Err(e),
+            };
+            let touched = match touched {
+                Ok(n) => n,
+                Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => return Err(e),
+                Err(e) => {
+                    let code = e.code().map_or("unknown", |c| c.code());
+                    return Ok((
+                        Err(ServiceError::new(
+                            422,
+                            "invalid_config",
+                            format!("the tenant registry refused the write (SQLSTATE {code})"),
+                        )),
+                        false,
+                    ));
+                }
+            };
+            if touched != 1 && !(from.is_none() && to.is_none()) {
+                return Ok((Err(conflict()), false));
+            }
+            Ok((Ok(()), true))
+        })
+        .await
+        .map_err(registry_unavailable)?
     }
+}
+
+/// A registry pass that could not run, or ran out of time
+fn registry_unavailable(e: anyhow::Error) -> ServiceError {
+    ServiceError::new(503, "registry_unavailable", format!("{e:#}"))
 }
 
 /// What the audit records of one mutation carry

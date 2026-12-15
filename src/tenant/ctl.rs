@@ -247,6 +247,7 @@ fn single_tenant(body: &Table) -> Result<(String, Table)> {
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::*;
     use crate::tenant::registry::tenant_fragment_path;
@@ -266,6 +267,140 @@ mod tests {
             mutation_lock: crate::control::mutation_lock(),
             spill_dir: None,
         }
+    }
+
+    /// The reload lock is free: a pass that waits on it would take it now
+    fn reload_free(ctx: &SharedCtx) -> bool {
+        use futures::FutureExt;
+        ctx.reloader.begin().now_or_never().is_some()
+    }
+
+    async fn poll_registry(ctx: &SharedCtx, config: &Path) -> Result<bool> {
+        let tx = ctx.reloader.begin().await;
+        crate::tenant::registry::mirror_registry(&tx, config, &ctx.cli_base, "walshadow").await
+    }
+
+    #[tokio::test]
+    async fn stalled_registry_releases_the_connection_and_reload_lock() {
+        use futures::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{advance, pause, resume, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("walshadow.toml");
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &config,
+            format!(
+                "[source]\nhost = '127.0.0.1'\nport = {port}\nsslmode = 'disable'\n\
+                 user = 'test'\ndbname = 'postgres'\n[tenants]\nregistry = 'sql'\n"
+            ),
+        )
+        .unwrap();
+        let mirror = crate::tenant::registry::registry_mirror_path(&config);
+        let prior =
+            "[tenant.a]\ndbname = 'app_a'\n[tenant.a.ch]\nhost = 'localhost'\ndatabase = 'a'\n";
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        std::fs::write(&mirror, prior).unwrap();
+        let ctx = ctx_for(&config);
+        let generation = ctx.reloader.current().generation;
+        let accept = async |after_login: bool| {
+            timeout(Duration::from_secs(3), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let len = socket.read_u32().await.unwrap() as usize;
+                socket.read_exact(&mut vec![0; len - 4]).await.unwrap();
+                if after_login {
+                    socket
+                        .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                        .await
+                        .unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+                }
+                socket
+            })
+            .await
+            .unwrap()
+        };
+        let stall = async |after_login: bool| {
+            let mut socket = accept(after_login).await;
+            assert!(!reload_free(&ctx));
+            pause();
+            advance(Duration::from_secs(10)).await;
+            resume();
+            timeout(Duration::from_secs(2), socket.read_to_end(&mut Vec::new()))
+                .await
+                .expect("registry deadline left the connection open")
+                .unwrap();
+        };
+        let (poll, _) = tokio::join!(poll_registry(&ctx, &config), stall(false));
+        assert_eq!(
+            poll.unwrap_err().to_string(),
+            "tenant registry SQL timed out"
+        );
+        assert!(reload_free(&ctx));
+        let state = "id = 'a'\nstate = 'detached'".parse().unwrap();
+        let put = prior.parse().unwrap();
+        let actor = Actor::default();
+        for change in [
+            ctx.tenant_put(&put, &actor).boxed(),
+            ctx.tenant_state(&state, &actor).boxed(),
+            ctx.tenant_remove(&state, &actor).boxed(),
+        ] {
+            let (result, _) = tokio::join!(change, stall(true));
+            let err = result.unwrap_err().to_string();
+            assert_eq!(
+                err, "tenant registry SQL timed out (registry_unavailable)",
+                "{err}"
+            );
+            assert!(reload_free(&ctx));
+            assert_eq!(ctx.reloader.current().generation, generation);
+        }
+        for (after_login, expected) in [
+            (false, "connect to tenant registry failed"),
+            (true, "tenant registry connection failed"),
+        ] {
+            let (result, _) = tokio::join!(poll_registry(&ctx, &config), async {
+                drop(accept(after_login).await)
+            });
+            assert_eq!(format!("{:#}", result.unwrap_err()), expected);
+        }
+        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), prior);
+        assert!(!mirror.with_extension("tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn registry_poll_and_ctl_queue_before_reading_the_registry() {
+        async fn check<T: std::fmt::Debug>(
+            ctx: &SharedCtx,
+            operation: impl Future<Output = Result<T>>,
+        ) {
+            let held = ctx.reloader.begin().await;
+            let mut operation = std::pin::pin!(operation);
+            assert!(futures::poll!(operation.as_mut()).is_pending());
+            drop(held);
+            assert!(
+                !reload_free(ctx),
+                "registry operation bypassed the reload lock"
+            );
+            let err = operation.await.unwrap_err().to_string();
+            assert!(err.starts_with("source host not set"), "{err}");
+            assert!(reload_free(ctx));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("walshadow.toml");
+        let tenant =
+            "[tenant.a]\ndbname = 'app_a'\n[tenant.a.ch]\nhost = 'localhost'\ndatabase = 'a'\n";
+        std::fs::write(&config, format!("[tenants]\nregistry = 'sql'\n{tenant}")).unwrap();
+        let ctx = ctx_for(&config);
+        let state = "id = 'a'\nstate = 'detached'".parse().unwrap();
+        let actor = Actor::default();
+        check(&ctx, ctx.tenant_put(&tenant.parse().unwrap(), &actor)).await;
+        check(&ctx, ctx.tenant_state(&state, &actor)).await;
+        check(&ctx, ctx.tenant_remove(&state, &actor)).await;
+        check(&ctx, poll_registry(&ctx, &config)).await;
     }
 
     #[tokio::test]

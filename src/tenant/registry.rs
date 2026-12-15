@@ -2,8 +2,11 @@
 //! fragments and the SQL registry's mirror
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+use tokio_postgres::Transaction;
+use tokio_postgres::error::SqlState;
 use toml::Table;
 
 use crate::control::ReloadTx;
@@ -21,6 +24,73 @@ pub fn registry_mirror_path(config: &Path) -> PathBuf {
     config.with_extension("d").join("70-registry.toml")
 }
 
+/// A whole registry pass, connection included, ends by then, so a stalled
+/// source never holds the reload lock
+const DEADLINE: Duration = Duration::from_secs(5);
+
+/// A failed registry pass. Carries no server message: a constraint error
+/// can quote the row, credentials included
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    #[error("connect to tenant registry failed")]
+    Connect,
+    #[error("tenant registry SQL timed out")]
+    TimedOut,
+    #[error("tenant registry SQL failed (SQLSTATE {0})")]
+    Sql(String),
+    #[error("tenant registry connection failed")]
+    Connection,
+}
+
+impl From<tokio_postgres::Error> for RegistryError {
+    fn from(e: tokio_postgres::Error) -> Self {
+        match e.code() {
+            Some(&SqlState::QUERY_CANCELED) => Self::TimedOut,
+            Some(code) => Self::Sql(code.code().to_owned()),
+            None => Self::Connection,
+        }
+    }
+}
+
+/// Run `work` in one transaction on its own source connection, with the
+/// registry table ensured. Statements and idle time are bounded, and the
+/// whole pass by [`DEADLINE`]. `work` says whether to commit
+pub(crate) async fn registry_transaction<T>(
+    root: &Table,
+    schema: &str,
+    work: impl AsyncFnOnce(&Transaction<'_>) -> Result<(T, bool), tokio_postgres::Error>,
+) -> Result<T> {
+    let source = crate::control::pg_source(root)?;
+    let pass = async {
+        let (mut client, connection) = crate::source_feed::sql_connection(&source.to_pg_config())
+            .await
+            .map_err(|_| RegistryError::Connect)?;
+        let transaction = async move {
+            let tx = client.transaction().await?;
+            tx.batch_execute(&format!(
+                "SET LOCAL statement_timeout = '2s'; \
+                 SET LOCAL idle_in_transaction_session_timeout = '2s';\n{}",
+                registry_ddl(schema)
+            ))
+            .await?;
+            let (out, commit) = work(&tx).await?;
+            if commit {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+            Ok(out)
+        };
+        tokio::try_join!(transaction, connection)
+            .map(|(out, ())| out)
+            .map_err(RegistryError::from)
+    };
+    let out = tokio::time::timeout(DEADLINE, pass)
+        .await
+        .map_err(|_| RegistryError::TimedOut)??;
+    Ok(out)
+}
+
 /// Rewrite the registry mirror from the rows; returns whether it changed.
 /// The daemon polls this, so rows edited straight in SQL also take effect.
 /// `_tx` proves the reload lock is held: every mirror writer serializes on it
@@ -31,20 +101,21 @@ pub async fn mirror_registry(
     schema: &str,
 ) -> Result<bool> {
     let root = crate::emitter_config::load_effective(config, cli_base.clone()).await?;
-    let client = crate::control::pg_connect(&root, None).await?;
-    client.batch_execute(&registry_ddl(schema)).await?;
     let s = crate::pg::quote_ident(schema);
-    let rows = client
-        .query(
-            &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
-            &[],
-        )
-        .await
-        .context("read tenant registry")?;
-    let rows: Vec<(String, String, String, String)> = rows
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-        .collect();
+    let rows = registry_transaction(&root, schema, async |tx| {
+        let rows = tx
+            .query(
+                &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
+                &[],
+            )
+            .await?;
+        let rows: Vec<(String, String, String, String)> = rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        Ok((rows, true))
+    })
+    .await?;
     write_registry_mirror(config, cli_base, schema, &rows).await
 }
 
