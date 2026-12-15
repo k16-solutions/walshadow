@@ -101,7 +101,7 @@ const TEST_TAG: QueryTag<'static> = QueryTag {
 };
 
 #[test]
-fn query_tag_serializes_all_kinds_escapes_identifiers_and_omits_absent_table() {
+fn query_tag_serializes_all_kinds_escapes_identifiers_and_omits_absent_table() -> Result<()> {
     for (kind, expected) in [
         (StatementKind::Merge, "merge"),
         (StatementKind::Copy, "copy"),
@@ -116,7 +116,7 @@ fn query_tag_serializes_all_kinds_escapes_identifiers_and_omits_absent_table() {
             table: None,
             kind,
         }
-        .encode();
+        .encode()?;
         let parsed: Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(parsed, json!({"tenant": "acme", "kind": expected}));
         assert!(parsed.get("schema").is_none());
@@ -128,30 +128,31 @@ fn query_tag_serializes_all_kinds_escapes_identifiers_and_omits_absent_table() {
         table: Some("t\\1\n"),
         kind: StatementKind::Ddl,
     }
-    .encode();
+    .encode()?;
     let parsed: Value = serde_json::from_str(&escaped).unwrap();
     assert_eq!(
         parsed,
         json!({"tenant": "acme", "schema": "my\"ns", "table": "t\\1\n", "kind": "ddl"})
     );
+    Ok(())
 }
 
 #[test]
-fn query_tag_distinguishes_dotted_schema_and_table_identifiers() {
+fn query_tag_distinguishes_dotted_schema_and_table_identifiers() -> Result<()> {
     let a = QueryTag {
         tenant: "acme",
         schema: Some("sales.eu"),
         table: Some("orders"),
         kind: StatementKind::Merge,
     }
-    .encode();
+    .encode()?;
     let b = QueryTag {
         tenant: "acme",
         schema: Some("sales"),
         table: Some("eu.orders"),
         kind: StatementKind::Merge,
     }
-    .encode();
+    .encode()?;
     assert_ne!(a, b);
     assert_eq!(
         serde_json::from_str::<Value>(&a).unwrap(),
@@ -161,6 +162,7 @@ fn query_tag_distinguishes_dotted_schema_and_table_identifiers() {
         serde_json::from_str::<Value>(&b).unwrap(),
         json!({"tenant": "acme", "schema": "sales", "table": "eu.orders", "kind": "merge"})
     );
+    Ok(())
 }
 
 #[test]
@@ -188,27 +190,29 @@ fn rejects_non_https_and_credential_urls() {
 }
 
 #[tokio::test]
-async fn sql_retry_receipts_are_stable_within_a_destination_and_isolated_between_destinations() {
+async fn sql_retry_receipts_are_stable_within_a_destination_and_isolated_between_destinations()
+-> Result<()> {
     let url = Url::parse("http://127.0.0.1:1/").unwrap();
     let first = client(url.clone()).await;
     let restarted = client(url).await;
     let operation = Uuid::new_v4();
-    let receipt = first.sql_request_id(operation);
-    assert_eq!(receipt, restarted.sql_request_id(operation));
+    let receipt = first.sql_request_id(operation)?;
+    assert_eq!(receipt, restarted.sql_request_id(operation)?);
     first.edit_config(|c| c.database = Some("OTHER_DB".into()));
-    assert_ne!(receipt, first.sql_request_id(operation));
+    assert_ne!(receipt, first.sql_request_id(operation)?);
     first.edit_config(|c| c.database = Some("DB".into()));
     first.edit_config(|c| c.schema = Some("OTHER_SCHEMA".into()));
-    assert_ne!(receipt, first.sql_request_id(operation));
-    assert_ne!(receipt, restarted.sql_request_id(Uuid::new_v4()));
+    assert_ne!(receipt, first.sql_request_id(operation)?);
+    assert_ne!(receipt, restarted.sql_request_id(Uuid::new_v4())?);
+    Ok(())
 }
 
 #[tokio::test]
-async fn run_prefix_separates_sql_retries_and_refuses_live_toggles() {
+async fn run_prefix_separates_sql_retries_and_refuses_live_toggles() -> Result<()> {
     let url = Url::parse("http://127.0.0.1:1/").unwrap();
     let original = client(url.clone()).await;
     let operation = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
-    let legacy = original.sql_request_id(operation);
+    let legacy = original.sql_request_id(operation)?;
     assert_eq!(legacy.to_string(), "c17317fd-ed50-0827-9fdf-98739f13fce4");
     let first = client(url.clone()).await;
     first.edit_config(|c| c.run_prefix = Some("trial_a".into()));
@@ -216,35 +220,37 @@ async fn run_prefix_separates_sql_retries_and_refuses_live_toggles() {
     restarted.edit_config(|c| c.run_prefix = Some("trial_a".into()));
     let next = client(url).await;
     next.edit_config(|c| c.run_prefix = Some("trial_b".into()));
-    let receipt = first.sql_request_id(operation);
+    let receipt = first.sql_request_id(operation)?;
     assert_ne!(legacy, receipt);
-    assert_eq!(receipt, restarted.sql_request_id(operation));
-    assert_ne!(receipt, next.sql_request_id(operation));
+    assert_eq!(receipt, restarted.sql_request_id(operation)?);
+    assert_ne!(receipt, next.sql_request_id(operation)?);
     assert!(first.update_config((*next.cfg()).clone()).is_err());
     assert!(original.update_config((*first.cfg()).clone()).is_err());
-    assert_eq!(first.sql_request_id(operation), receipt);
+    assert_eq!(first.sql_request_id(operation)?, receipt);
+    Ok(())
 }
 
 #[tokio::test]
-async fn primary_role_only_separates_request_ids_and_refuses_live_toggles() {
+async fn primary_role_only_separates_request_ids_and_refuses_live_toggles() -> Result<()> {
     let url = Url::parse("http://127.0.0.1:1/").unwrap();
     let default = client(url.clone()).await;
     let operation = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
-    let original = default.sql_request_id(operation);
+    let original = default.sql_request_id(operation)?;
     assert_eq!(original.to_string(), "c17317fd-ed50-0827-9fdf-98739f13fce4");
     let mut next = (*default.cfg()).clone();
     next.primary_role_only = true;
     assert!(default.update_config(next).is_err());
-    assert_eq!(default.sql_request_id(operation), original);
+    assert_eq!(default.sql_request_id(operation)?, original);
     let restricted = client(url.clone()).await;
     restricted.edit_config(|c| c.primary_role_only = true);
     let restarted = client(url).await;
     restarted.edit_config(|c| c.primary_role_only = true);
-    let scoped = restricted.sql_request_id(operation);
+    let scoped = restricted.sql_request_id(operation)?;
     assert_ne!(scoped, original);
-    assert_eq!(restarted.sql_request_id(operation), scoped);
+    assert_eq!(restarted.sql_request_id(operation)?, scoped);
     assert!(restricted.update_config((*default.cfg()).clone()).is_err());
-    assert_eq!(restricted.sql_request_id(operation), scoped);
+    assert_eq!(restricted.sql_request_id(operation)?, scoped);
+    Ok(())
 }
 
 const ROLE_PARENT: &str = r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","statementHandles":["22222222-2222-4222-8222-222222222222","33333333-3333-4333-8333-333333333333"]}"#;
@@ -252,7 +258,7 @@ const ROLE_PREFIX: &str = r#"{"statementHandle":"22222222-2222-4222-8222-2222222
 const ROLE_QUERY: &str = r#"{"statementHandle":"33333333-3333-4333-8333-333333333333","resultSetMetaData":{"rowType":[{"name":"VALUE"}],"partitionInfo":[{}]},"data":[["result"]]}"#;
 
 #[tokio::test]
-async fn primary_role_only_returns_the_query_for_one_shot_and_durable_sql() {
+async fn primary_role_only_returns_the_query_for_one_shot_and_durable_sql() -> Result<()> {
     for one_shot in [true, false] {
         let (url, task) = server(vec![
             (503, "unavailable"),
@@ -297,7 +303,7 @@ async fn primary_role_only_returns_the_query_for_one_shot_and_durable_sql() {
             .next()
             .unwrap();
         if !one_shot {
-            assert_eq!(first_id, client.sql_request_id(operation).to_string());
+            assert_eq!(first_id, client.sql_request_id(operation)?.to_string());
         }
         for (attempt, request) in requests[..2].iter().enumerate() {
             assert!(request.starts_with("POST /api/v2/statements?"));
@@ -310,7 +316,7 @@ async fn primary_role_only_returns_the_query_for_one_shot_and_durable_sql() {
                 format!("USE SECONDARY ROLES NONE;\n{sql}")
             );
             assert_eq!(body["parameters"]["MULTI_STATEMENT_COUNT"], "2");
-            assert_eq!(body["parameters"]["query_tag"], TEST_TAG.encode());
+            assert_eq!(body["parameters"]["query_tag"], TEST_TAG.encode()?);
             assert_eq!(body["role"], "REPLICATION");
             assert_eq!(body["warehouse"], "WH");
         }
@@ -321,10 +327,11 @@ async fn primary_role_only_returns_the_query_for_one_shot_and_durable_sql() {
             requests[3].starts_with("GET /api/v2/statements/33333333-3333-4333-8333-333333333333")
         );
     }
+    Ok(())
 }
 
 #[tokio::test]
-async fn primary_role_only_polls_one_transaction_and_keeps_its_result_order() {
+async fn primary_role_only_polls_one_transaction_and_keeps_its_result_order() -> Result<()> {
     let (url, task) = server(vec![
         (202, r#"{"statementHandle":"11111111-1111-4111-8111-111111111111"}"#),
         (200, r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","statementHandles":["22222222-2222-4222-8222-222222222222","33333333-3333-4333-8333-333333333333","44444444-4444-4444-8444-444444444444"]}"#),
@@ -362,11 +369,12 @@ async fn primary_role_only_polls_one_transaction_and_keeps_its_result_order() {
         "USE SECONDARY ROLES NONE;\nBEGIN;\nCOMMIT"
     );
     assert_eq!(body["parameters"]["MULTI_STATEMENT_COUNT"], "3");
-    assert_eq!(body["parameters"]["query_tag"], tag.encode());
-    assert!(requests[0].contains(&format!("requestId={}", client.sql_request_id(id))));
+    assert_eq!(body["parameters"]["query_tag"], tag.encode()?);
+    assert!(requests[0].contains(&format!("requestId={}", client.sql_request_id(id)?)));
     assert!(requests[0].contains("async=true"));
     assert!(requests[0].contains("retry=true"));
     assert!(requests[6].contains("partition=1"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -471,7 +479,7 @@ async fn primary_role_only_rejects_incomplete_mismatched_and_failed_statements()
 }
 
 #[tokio::test]
-async fn sql_polls_and_reads_all_partitions_with_context() {
+async fn sql_polls_and_reads_all_partitions_with_context() -> Result<()> {
     let handle = "11111111-1111-4111-8111-111111111111";
     let (url, task) = server(vec![
         (202, r#"{"statementHandle":"11111111-1111-4111-8111-111111111111"}"#),
@@ -484,7 +492,7 @@ async fn sql_polls_and_reads_all_partitions_with_context() {
     assert_eq!(result.statement_handle, handle);
     assert_eq!(result.rows.len(), 2);
     let requests = task.await.unwrap();
-    assert!(requests[0].contains(&format!("requestId={}", client.sql_request_id(id))));
+    assert!(requests[0].contains(&format!("requestId={}", client.sql_request_id(id)?)));
     assert!(requests[0].contains("\"warehouse\":\"WH\""));
     let body = request_json(&requests[0]);
     assert!(body["parameters"].get("MULTI_STATEMENT_COUNT").is_none());
@@ -493,10 +501,11 @@ async fn sql_polls_and_reads_all_partitions_with_context() {
         json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
     );
     assert!(requests[2].contains("partition=1"));
+    Ok(())
 }
 
 #[tokio::test]
-async fn retry_keeps_request_id_and_restart_safe_retry_flag() {
+async fn retry_keeps_request_id_and_restart_safe_retry_flag() -> Result<()> {
     let (url, task) = server(vec![
         (503, "upstream unavailable"),
         (200, r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","resultSetMetaData":{"rowType":[],"partitionInfo":[{}]},"data":[]}"#),
@@ -505,11 +514,8 @@ async fn retry_keeps_request_id_and_restart_safe_retry_flag() {
     let id = Uuid::new_v4();
     client.execute_sql("SELECT 1", id, TEST_TAG).await.unwrap();
     let requests = task.await.unwrap();
-    assert!(
-        requests
-            .iter()
-            .all(|request| request.contains(&format!("requestId={}", client.sql_request_id(id))))
-    );
+    let expected = format!("requestId={}", client.sql_request_id(id)?);
+    assert!(requests.iter().all(|request| request.contains(&expected)));
     assert!(requests[0].contains("retry=true"));
     assert!(requests[1].contains("retry=true"));
     for request in &requests {
@@ -518,6 +524,7 @@ async fn retry_keeps_request_id_and_restart_safe_retry_flag() {
             json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
         );
     }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1895,7 +1902,7 @@ async fn seed_stale_credentials(client: &SnowflakeHttp, key_path: &std::path::Pa
 }
 
 #[tokio::test]
-async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() {
+async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("key.p8");
     std::fs::write(&key_path, KEY_1_PKCS8).unwrap();
@@ -1910,7 +1917,7 @@ async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() {
     .await;
     let client = jwt_client(url, key_path.clone(), None);
     let op_id = Uuid::new_v4();
-    let expected_request_id = format!("requestId={}", client.sql_request_id(op_id));
+    let expected_request_id = format!("requestId={}", client.sql_request_id(op_id)?);
 
     seed_stale_credentials(&client, &key_path).await;
     client
@@ -1946,6 +1953,7 @@ async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() {
         verify_jwt(&bearer_token(&requests[3]), KEY_1_PUB).iss,
         format!("ORG-ACCT.REPLICATOR.{KEY_1_FP}")
     );
+    Ok(())
 }
 
 #[tokio::test]

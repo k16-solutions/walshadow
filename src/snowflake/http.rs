@@ -40,8 +40,8 @@ pub struct QueryTag<'a> {
 }
 
 impl QueryTag<'_> {
-    pub fn encode(&self) -> String {
-        serde_json::to_string(self).expect("serializable query tag")
+    pub fn encode(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
     }
 }
 
@@ -535,8 +535,8 @@ impl SnowflakeHttp {
         one_shot: bool,
         tag: QueryTag<'_>,
     ) -> Result<(String, Value)> {
-        let query_tag = tag.encode();
-        let request_id = self.sql_request_id(request_id);
+        let query_tag = tag.encode()?;
+        let request_id = self.sql_request_id(request_id)?;
         let mut response = None;
         let mut submitted = std::time::Instant::now();
         let mut refreshed_auth = false;
@@ -636,14 +636,13 @@ impl SnowflakeHttp {
         Ok((handle, body))
     }
 
-    fn sql_request_id(&self, operation: Uuid) -> Uuid {
+    fn sql_request_id(&self, operation: Uuid) -> serde_json::Result<Uuid> {
         use sha2::{Digest, Sha256};
         // The same source operation can be tested against multiple isolated
         // destinations by one Snowflake user. SQL API retries are account-side;
         // their IDs must not reuse a receipt from a different database/schema.
         let config = self.cfg();
-        let context = serde_json::to_vec(&(operation, &config.database, &config.schema))
-            .expect("serializable SQL request context");
+        let context = serde_json::to_vec(&(operation, &config.database, &config.schema))?;
         let mut hash = Sha256::new();
         hash.update(context);
         if config.primary_role_only {
@@ -652,7 +651,7 @@ impl SnowflakeHttp {
         let digest = super::scoped_digest(hash, config.run_prefix.as_deref());
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&digest[..16]);
-        Uuid::from_bytes(bytes)
+        Ok(Uuid::from_bytes(bytes))
     }
 
     async fn result_for_handle(&self, handle: &str, initial: Option<Value>) -> Result<SqlResult> {
@@ -1341,11 +1340,11 @@ fn canonicalize_existing_prefix(
                 return Ok(Some(canonical));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = cursor.file_name() else {
+                let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) else {
                     return Ok(None);
                 };
                 tail.push(name.to_os_string());
-                cursor = cursor.parent().expect("non-root path has parent");
+                cursor = parent;
             }
             Err(e) => {
                 return Err(e).with_context(|| format!("{} cannot be resolved", label.display()));
@@ -1359,10 +1358,8 @@ fn resolve_path_for_policy(path: &Path, require_dir: bool) -> Result<PathBuf> {
         return Ok(resolved);
     }
     let normalized = normalize_lexical(path);
-    Ok(
-        canonicalize_existing_prefix(&normalized, path, require_dir)?
-            .expect("normalized absolute path resolves from root"),
-    )
+    canonicalize_existing_prefix(&normalized, path, require_dir)?
+        .with_context(|| format!("{} cannot be resolved", path.display()))
 }
 
 pub(super) fn resolve_credential_dir_lexical(dir: &Path) -> Result<PathBuf> {

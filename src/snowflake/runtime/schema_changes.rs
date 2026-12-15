@@ -562,7 +562,10 @@ impl SnowflakeRuntime {
     }
 
     async fn count_rows(&self, table: &str, plan: &TableSqlPlan) -> Result<u64> {
-        let sql = format!("SELECT COUNT(*) AS C FROM {table}");
+        let sql = format!(
+            "SELECT COUNT(*) AS C FROM IDENTIFIER({})",
+            quote_literal(table)
+        );
         let result = self
             .http
             .execute_sql_once(&sql, self.plan_tag(plan, StatementKind::Verify))
@@ -1027,6 +1030,26 @@ mod tests {
         assert!(
             SchemaProjection::new(&old, &dropped_key, &desc(), &SchemaDiff::default()).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn generation_counts_treat_the_qualified_table_as_one_identifier() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let response = r#"{"statementHandle":"00000000-0000-0000-0000-000000000001","resultSetMetaData":{"rowType":[{"name":"C"}],"partitionInfo":[{}]},"data":[["17"]]}"#;
+        let (runtime, requests) =
+            SnowflakeRuntime::for_test(dir.path(), vec![(200, response)]).await;
+        let plan = TableSqlPlan::new(&schema(vec![(1, "id")]), "tenant's.data").unwrap();
+        assert_eq!(runtime.count_rows(&plan.state_table, &plan).await?, 17);
+        let requests = requests.await?;
+        let body = crate::snowflake::http::tests::request_json(&requests[0]);
+        assert_eq!(
+            body["statement"],
+            format!(
+                "SELECT COUNT(*) AS C FROM IDENTIFIER({})",
+                quote_literal(&plan.state_table)
+            )
+        );
+        Ok(())
     }
 
     #[tokio::test]
