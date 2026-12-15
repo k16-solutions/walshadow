@@ -426,6 +426,7 @@ fn sampling_refuses_a_sequential_scan_of_a_sparse_heap() {
             r#"
             CREATE ROLE inspector LOGIN;
             ALTER ROLE inspector SET enable_tidscan = off;
+            ALTER ROLE inspector SET random_page_cost = 100000;
             CREATE TABLE sparse (id integer PRIMARY KEY, value float, pad char(1024))
                 WITH (autovacuum_enabled = false);
             INSERT INTO sparse SELECT n, 'NaN', 'x' FROM generate_series(1,5000) n;
@@ -467,9 +468,7 @@ fn sampling_refuses_a_sequential_scan_of_a_sparse_heap() {
             .unwrap(),
         "0"
     );
-    source
-        .psql_one("ALTER ROLE inspector RESET enable_tidscan")
-        .unwrap();
+    source.psql_one("ALTER ROLE inspector RESET ALL").unwrap();
     let bounded = check(&path, &["--sample-rows", "10"], 0);
     assert_eq!(bounded["tenants"][0]["sampled_tables"], 1);
     assert_eq!(bounded["tenants"][0]["sampled_rows"], 0);
