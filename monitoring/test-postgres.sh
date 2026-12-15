@@ -7,9 +7,15 @@ export PGHOST=$work PGUSER=postgres PGDATABASE=postgres HOME=$work
 unset PGSERVICE PGOPTIONS PGPORT PGPASSWORD PGPASSFILE
 exporter_pid=
 cleanup() {
+    local status=$?
     if [[ -n "$exporter_pid" ]]; then
         kill "$exporter_pid" 2>/dev/null || true
         wait "$exporter_pid" || true
+    fi
+    if (( status != 0 )); then
+        for log in "$work"/{init,postgres,exporter}.log "$work/metrics"; do
+            if [[ -f "$log" ]]; then tail -n 80 "$log" >&2; fi
+        done
     fi
     if [[ -f "$work/pg/postmaster.pid" ]]; then
         pg_ctl -D "$work/pg" -w -m immediate stop
@@ -43,7 +49,6 @@ scrape() {
         sleep 0.03
     done
     if [[ -z "$port" ]] || ! curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:$port/metrics" > "$work/metrics"; then
-        cat "$work/exporter.log"
         exit 1
     fi
     kill "$exporter_pid"
