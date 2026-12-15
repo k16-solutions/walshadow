@@ -39,47 +39,7 @@ Each replicated relation is one `[[tables]]` entry:
 Healthy steady state has `drain`, `emitter_ack`, and `shadow_replay` moving
 toward `source_received`. Short differences are expected while batches flush
 
-## Monitor with Prometheus and Grafana
-
-Use [the scrape example](../monitoring/prometheus.yml) for one source.
-Replace the target addresses and labels. Give every job the same `cluster`,
-the source cluster ID. Repeat the target groups for other sources. For
-Kubernetes discovery, set `job`, `cluster` and `walshadow_release` with
-endpoint relabelings and keep `namespace` and `pod` on the daemon and
-reloader. Scrape each endpoint once. Remove the reloader target if disabled.
-Set the same `kubernetes_cluster` label on the daemon, reloader,
-kube-state-metrics and kubelet volume scrapes for each Kubernetes cluster.
-Use distinct values across clusters, even when namespace and release names match.
-Keep `cluster` for the PostgreSQL source on Walshadow jobs.
-
-1. Run postgres_exporter 0.18.1 against the primary with
-   `--extend.query-path=monitoring/postgres-exporter.yaml`. Use the read-only
-   login settings at the top of [the query file](../monitoring/postgres-exporter.yaml).
-   Set `walshadow.monitor_slot` on that login to the expected physical slot.
-2. Install `monitoring/requirements.txt` in a Python 3.12 virtual environment.
-   Set up separate read-only Snowflake connector profiles as described in
-   [heartbeat.toml](../monitoring/heartbeat.toml) and
-   [account.toml](../monitoring/account.toml). Match tenant IDs and quoted view
-   names to the replication configuration. Run each example command on the
-   Prometheus host, the exporters bind to loopback by default.
-3. For an authorized staging source, apply [role.sql](../tools/heartbeat/role.sql)
-   once and provision its restricted login separately. Run
-   `psql -v replication_role=NAME -f tools/heartbeat/install.sql` in each approved
-   tenant database. Use [the writer config](../tools/heartbeat/example.toml)
-   for both the writer and heartbeat exporter. Review and apply the replication
-   rules from `python3 -m tools.heartbeat.writer CONFIG tables`. Once the view
-   exists, run `python3 -m tools.heartbeat.writer CONFIG --authorization /run/heartbeat/authorization.toml run`
-   with a [separately provisioned authorization file](../tools/heartbeat/authorization.example.toml).
-   The writer updates each row every 15 seconds. A timestamp over one second
-   ahead of the exporter fails the probe. Check both clocks before investigating delivery.
-4. Put [rules.yaml](../monitoring/rules.yaml) next to the Prometheus config.
-   Run `promtool check config monitoring/prometheus.yml` against the edited
-   example, reload Prometheus and verify `up{cluster="staging-pg-a"}` with
-   your cluster ID. Check every configured tenant reports
-   `heartbeat_probe_success == 1` and a nonnegative age.
-5. In Grafana, import all five [dashboard JSON files](../monitoring/dashboards)
-   with their original UIDs. Open the fleet dashboard, select the Prometheus
-   data source and source cluster, then follow its links to the other views.
+For tenant dashboards and alerts, see [Monitor with Prometheus and Grafana](tenants.md#monitor-with-prometheus-and-grafana).
 
 WAL positions are one family, `walshadow_position_lsn{at}`, all from
 walshadow's own view and all written in one status tick:
@@ -188,61 +148,6 @@ Choose thresholds from workload's normal lag and retained-WAL budget
 
 Grafana reads walshadow metrics only. It does not connect to source or
 ClickHouse
-
-## Schedule read-only reconciliation
-
-Build `cargo build --release --locked --manifest-path tools/reconcile/Cargo.toml`.
-Put `walshadow-reconcile` on PATH and install `prometheus-client` from
-[monitoring requirements](../monitoring/requirements.txt). Copy
-[reconcile.toml](../monitoring/reconcile.toml) outside the repo. Give each
-tenant and PostgreSQL schema a [reader config](../tools/reconcile/example.toml)
-with a standby, SELECT-only roles and absolute credential paths. Map each
-table to a size. Set intervals up to one day, longer than two scans and
-settlement. Size row and byte limits for the full table.
-
-```bash
-python3 monitoring/reconcile.py /etc/walshadow/schedule.toml inventory reconciliation.rules.yaml
-promtool check rules --lint-fatal reconciliation.rules.yaml
-python3 monitoring/reconcile.py /etc/walshadow/schedule.toml run
-```
-
-Opt in by loading the generated inventory alongside [rules.yaml](../monitoring/rules.yaml)
-in Prometheus. Keep one inventory file per schedule. When tables change,
-pass the same file to `inventory` and reload Prometheus. The command replaces
-the file atomically and keeps the original start time for each cluster,
-tenant, schema and table. Removing a table and adding it back starts a new
-interval. Leave the file in place across runner restarts.
-
-Scrape `127.0.0.1:9492/metrics` as `walshadow-reconcile` with `cluster`
-matching the schedule. Scrape and evaluate every 15s. Retain more than 48h
-of Prometheus history for daily jobs. The rules combine the last 30 minutes
-of scrapes with maxima recorded every 15 minutes to bridge gaps without
-scanning two days of raw samples.
-Run one copy per schedule. It starts at most two comparisons at once and
-skips missed ticks for busy tables.
-
-## Investigate a reconciliation mismatch
-
-`ReconciliationMismatch` pages on a difference that survives the CLI's
-second read (exit 1). The runner keeps `walshadow_reconcile_last_mismatch_timestamp`
-even when a comparison returns equal before the next scrape. The page stays
-active for at least 90s from confirmation to cover scrape and evaluation
-delays and Alertmanager's default 30s group wait. After that, a newer equal
-result or two intervals without a settled result clears it. A missed scrape
-alone does not clear it.
-
-Check the latest `walshadow_reconcile_mismatched_rows`, standby replay,
-tenant delivery lag, reader mapping and the public view. Repeat the read-only
-comparison with the same limits and settlement delay. Escalate persistent
-differences before repair.
-
-## Restore scheduled reconciliation
-
-`ReconciliationNotRunning` tickets after two table intervals since the last
-settled result or the table's first inventory entry. Check the runner,
-scrape labels, reader access, timeouts and scan limits. Errors (exit 2)
-and changing rows (exit 3) leave the last result untouched. Confirm
-`walshadow_reconcile_last_success_timestamp` advances on exit 0 or 1.
 
 ## Pause and resume
 

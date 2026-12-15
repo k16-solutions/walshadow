@@ -118,40 +118,54 @@ class Exporter:
         self.tenants, self.views = validate_config(config)
         self.connection = config["connection_name"]
         self.role = config["role"]
-        self.warehouse = config["warehouse"]
+        self.probe_warehouse = config["warehouse"]
+        self.client = None
         if self.views:
             self.interval = 15
         else:
+            self.warehouse = config["account"].get(
+                "monitored_warehouse", self.probe_warehouse
+            )
+            if not isinstance(self.warehouse, str) or not self.warehouse.strip():
+                raise ValueError("Set monitored_warehouse to the replication warehouse")
+            quote_identifier(self.warehouse)
             self.budget = float(config["account"]["warehouse_budget_credits"])
             if not math.isfinite(self.budget) or self.budget <= 0:
                 raise ValueError("Set a positive warehouse_budget_credits")
             self.interval = 900
         self.snapshot = None
 
+    def close(self):
+        from snowflake import connector
+
+        if self.client is not None:
+            client, self.client = self.client, None
+            try:
+                client.close()
+            except (connector.Error, OSError) as error:
+                logger.warning("Snowflake disconnect failed (%s)", type(error).__name__)
+
     def refresh(self):
         from snowflake import connector
 
         timeout = 8 if self.views else 45
         try:
-            with (
-                closing(
-                    connector.connect(
-                        connection_name=self.connection,
-                        warehouse=self.warehouse,
-                        role=self.role,
-                        paramstyle="qmark",
-                        login_timeout=5,
-                        query_timeout=timeout,
-                        request_timeout=5,
-                        session_parameters={
-                            "QUERY_TAG": "walshadow_monitor",
-                            "STATEMENT_TIMEOUT_IN_SECONDS": timeout,
-                            "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS": timeout,
-                        },
-                    )
-                ) as connection,
-                closing(connection.cursor()) as cursor,
-            ):
+            if self.client is None:
+                self.client = connector.connect(
+                    connection_name=self.connection,
+                    warehouse=self.probe_warehouse,
+                    role=self.role,
+                    paramstyle="qmark",
+                    login_timeout=5,
+                    query_timeout=timeout,
+                    request_timeout=5,
+                    session_parameters={
+                        "QUERY_TAG": "walshadow_monitor",
+                        "STATEMENT_TIMEOUT_IN_SECONDS": timeout,
+                        "STATEMENT_QUEUED_TIMEOUT_IN_SECONDS": timeout,
+                    },
+                )
+            with closing(self.client.cursor()) as cursor:
                 if self.views:
                     data = read_heartbeats(
                         cursor, self.views, time.monotonic() + timeout
@@ -162,9 +176,12 @@ class Exporter:
                         HISTORY, [self.warehouse, json.dumps(self.tenants)]
                     ).fetchall()
                     data = credits, rows
-                self.snapshot = time.monotonic(), data
+            self.snapshot = time.monotonic(), data
+            if self.views and not data:
+                self.close()
         except (connector.Error, OSError) as error:
             self.snapshot = None
+            self.close()
             logger.warning("Snowflake probe failed (%s)", type(error).__name__)
 
     def collect(self):
@@ -254,10 +271,11 @@ def main():
     registry = CollectorRegistry()
     registry.register(exporter)
     start_http_server(args.port, addr=args.listen, registry=registry)
-    while True:
-        start = time.monotonic()
-        exporter.refresh()
-        time.sleep(max(0, start + exporter.interval - time.monotonic()))
+    with closing(exporter):
+        while True:
+            start = time.monotonic()
+            exporter.refresh()
+            time.sleep(max(0, start + exporter.interval - time.monotonic()))
 
 
 if __name__ == "__main__":

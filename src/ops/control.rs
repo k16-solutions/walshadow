@@ -5,7 +5,7 @@
 //! `50-api.toml` unless `--control-fragment` names another, keeping
 //! operator-owned config read-only. PeerDB shim consumes this protocol
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ pub struct Reloader {
     /// scope of the same document
     resolvers: Mutex<Vec<Arc<crate::config::ConfigResolver>>>,
     tenants: Mutex<std::collections::BTreeMap<String, Arc<crate::config::ConfigResolver>>>,
-    reconcile: std::sync::Mutex<Option<BTreeSet<String>>>,
+    reconcile: tenant::ReconcileRequest,
     pub(crate) fragment_lock: Mutex<()>,
 }
 
@@ -76,21 +76,6 @@ impl Reloader {
         }
     }
 
-    /// Reconcile and force-attach requests since the last call
-    pub fn take_reconcile(&self) -> Option<BTreeSet<String>> {
-        self.reconcile.lock().expect("reconcile lock").take()
-    }
-
-    pub(crate) fn set_tenant_attach(&self, id: &str, force: bool) {
-        let mut request = self.reconcile.lock().expect("reconcile lock");
-        let attaches = request.get_or_insert_with(BTreeSet::new);
-        if force {
-            attaches.insert(id.to_string());
-        } else {
-            attaches.remove(id);
-        }
-    }
-
     /// Live reconfigure: re-read the merged config + republish. No restart.
     /// Return databases the config now names that this process does not
     /// follow: shadow registers its bridge workers at startup, so they need a
@@ -98,10 +83,7 @@ impl Reloader {
     /// last snapshot; the first error is reported after every tenant had its
     /// turn
     pub async fn reload(&self) -> anyhow::Result<Vec<String>> {
-        self.reconcile
-            .lock()
-            .expect("reconcile lock")
-            .get_or_insert_with(BTreeSet::new);
+        self.request_reconcile();
         let resolvers = self.resolvers.lock().await.clone();
         for r in &resolvers {
             r.reload()
@@ -1575,3 +1557,6 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
     }
 }
+
+#[path = "../tenant/ext/ops/control.rs"]
+mod tenant;

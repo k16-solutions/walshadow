@@ -52,8 +52,9 @@ class ExporterTest(unittest.TestCase):
         self.assertEqual(
             options["session_parameters"]["STATEMENT_TIMEOUT_IN_SECONDS"], 8
         )
-        self.connect.return_value.close.assert_called_once()
+        self.connect.return_value.close.assert_not_called()
         self.cursor.close.assert_called_once()
+        self.assertEqual(options["warehouse"], "WALSHADOW_MONITOR_XS")
         with (
             patch.object(exporter.time, "monotonic", return_value=25),
             patch.object(exporter.time, "time", return_value=1000),
@@ -96,13 +97,37 @@ class ExporterTest(unittest.TestCase):
         self.cursor.execute.return_value.fetchall.return_value = [("acme", 123)]
         probe.refresh()
         self.assertIn("heartbeat_freshness_seconds{", self.scrape(probe))
-        self.connect.side_effect = connector.OperationalError("sensitive detail")
+        self.cursor.execute.side_effect = connector.OperationalError("sensitive detail")
         with self.assertLogs(exporter.logger, level="WARNING") as logs:
             probe.refresh()
         self.assertNotIn("sensitive detail", str(logs.output))
+        self.connect.assert_called_once()
+        self.connect.return_value.close.assert_called_once()
         data = self.scrape(probe)
         self.assertIn('heartbeat_probe_success{tenant="acme"} 0.0', data)
         self.assertNotIn("heartbeat_freshness_seconds{", data)
+
+        self.cursor.execute.side_effect = None
+        probe.refresh()
+        self.assertEqual(self.connect.call_count, 2)
+        self.assertIn("heartbeat_freshness_seconds{", self.scrape(probe))
+
+    def test_reuses_sessions_and_drops_failed_logins(self):
+        probe = exporter.Exporter(self.config)
+        self.connect.side_effect = connector.OperationalError("sensitive login")
+        with self.assertLogs(exporter.logger, level="WARNING") as logs:
+            probe.refresh()
+        self.assertNotIn("sensitive login", str(logs.output))
+        self.connect.side_effect = None
+        self.cursor.execute.return_value.fetchall.return_value = [("acme", 123)]
+        probe.refresh()
+        probe.refresh()
+        self.assertEqual(self.connect.call_count, 2)
+        self.assertEqual(self.cursor.close.call_count, 2)
+        self.connect.return_value.close.assert_not_called()
+        probe.close()
+        probe.close()
+        self.connect.return_value.close.assert_called_once()
 
     def test_missing_and_empty_views_do_not_hide_other_tenants(self):
         self.config["views"].update(
@@ -139,6 +164,9 @@ class ExporterTest(unittest.TestCase):
             ("acme", "merge", 12, 1, 2.5, 1000)
         ]
         probe.refresh()
+        self.assertEqual(
+            self.connect.call_args.kwargs["warehouse"], "WALSHADOW_MONITOR_XS"
+        )
         self.assertEqual(
             self.cursor.execute.call_args_list,
             [
@@ -216,6 +244,11 @@ class ExporterTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             exporter.Exporter(self.config | {"views": []})
         account = configuration("account")
+        account["account"]["monitored_warehouse"] = " "
+        with self.assertRaises(ValueError):
+            exporter.Exporter(account)
+        del account["account"]["monitored_warehouse"]
+        self.assertEqual(exporter.Exporter(account).warehouse, account["warehouse"])
         account["account"]["warehouse_budget_credits"] = 0
         with self.assertRaises(ValueError):
             exporter.Exporter(account)
@@ -233,6 +266,7 @@ class ExporterTest(unittest.TestCase):
         self.assertEqual(
             self.connect.call_args.kwargs["connection_name"], "walshadow_heartbeat"
         )
+        self.connect.return_value.close.assert_called_once()
         self.assertEqual(server.call_args.args, (9490,))
         self.assertEqual(server.call_args.kwargs["addr"], "127.0.0.1")
         registry = server.call_args.kwargs["registry"]

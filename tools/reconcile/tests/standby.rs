@@ -162,8 +162,6 @@ fn withhold_results_when_progress_changes_during_reads() {
     with_standby(|pg| {
         let tick = metrics(pg);
         let (_, text) = tick(3);
-        let mut flags = ORACLE.to_owned();
-        flags.push("--prometheus");
         for changed in [
             tick(1).1,
             text.replace("source_timeline 1", "source_timeline 2"),
@@ -179,7 +177,7 @@ fn withhold_results_when_progress_changes_during_reads() {
             let out = pg.run(
                 &pg.standby,
                 TABLE,
-                &flags,
+                ORACLE,
                 [
                     tick(1),
                     tick(2),
@@ -542,22 +540,28 @@ fn require_stable_differences_for_a_second_pass() {
         let out = pg.run(
             &pg.standby,
             TABLE,
-            &["--prometheus", "--rows-per-second", "2"],
+            &["--rows-per-second", "2"],
             vec![metadata(), page(heartbeat())],
             0,
         );
-        let labels = r#"{tenant="fixture",schema="public",table="airbyte_heartbeat"}"#;
-        assert!(out.contains(&format!("walshadow_reconcile_mismatched_rows{labels} 0")));
-        assert!(out.contains(&format!(
-            "walshadow_reconcile_last_success_timestamp{labels} "
-        )));
-        let duration = out
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix(&format!("walshadow_reconcile_duration_seconds{labels} "))
-            })
-            .unwrap();
-        assert!(duration.parse::<f64>().unwrap() >= 1.0);
+        let result = report(out);
+        let table = &result["tables"][0];
+        assert_eq!(table["tenant"], "fixture");
+        assert_eq!(table["schema"], "public");
+        assert_eq!(table["table"], "airbyte_heartbeat");
+        assert_eq!(table["walshadow_reconcile_mismatched_rows"], 0);
+        assert!(
+            table["walshadow_reconcile_last_success_timestamp"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            table["walshadow_reconcile_duration_seconds"]
+                .as_f64()
+                .unwrap()
+                >= 1.0
+        );
 
         let drift = [metadata(), page(changed), metadata(), page(heartbeat())]
             .into_iter()
@@ -757,29 +761,28 @@ fn reject_missing_context_without_showing_supplied_arguments() {
             .contains("public.airbyte_heartbeat")
     );
     let args = [
-        "--config",
-        SENTINEL,
-        "--tenant",
-        "fixture",
-        "--table",
-        TABLE,
-        "--prometheus",
+        "--config", SENTINEL, "--tenant", "fixture", "--table", TABLE,
     ];
-    for extra in [
-        &[][..],
-        &["--snowflake-database", "TRIAL"],
-        &[
-            "--snowflake-database",
-            "TRIAL",
-            "--snowflake-schema",
-            "TEST",
-        ],
-    ] {
+    let context = [
+        "--snowflake-database",
+        "TRIAL",
+        "--snowflake-schema",
+        "TEST",
+    ];
+    let removed = [context.as_slice(), &["--prometheus"]].concat();
+    for extra in [&[][..], &context[..2], &removed] {
         let out = cli().args(args).args(extra).output().unwrap();
         assert_eq!(out.status.code(), Some(2));
         assert!(out.stdout.is_empty());
         let message = String::from_utf8(out.stderr).unwrap();
         assert!(!message.contains(SENTINEL));
-        assert_eq!(report(message)["status"], "error");
+        assert_eq!(report(message)["error"], "invalid arguments, see --help");
     }
+    let missing = cli().args(args).args(context).output().unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(missing.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&missing.stdout).unwrap(),
+        json!({"status": "error", "error": "cannot read config"})
+    );
 }

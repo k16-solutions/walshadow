@@ -143,9 +143,50 @@ class ScheduleTest(unittest.TestCase):
                 "--max-rows": "100000",
                 "--max-mib": "128",
                 "--timeout-secs": "900",
+                "--settle-secs": "30",
             },
         )
         self.assertNotIn("--oracle", job.command)
+
+    def test_cli_uses_the_validated_deadlines_even_with_default_settings(self):
+        self.assertIn("--timeout-secs=300", self.small.command)
+        self.assertIn("--settle-secs=30", self.small.command)
+        self.assertEqual(self.small.timeout, 305)
+        self.config["sizes"]["small"].update(timeout_secs=15, settle_secs=4)
+        job = reconcile.Schedule(self.config).jobs[0]
+        self.assertIn("--timeout-secs=15", job.command)
+        self.assertIn("--settle-secs=4", job.command)
+        self.assertEqual(job.timeout, 20)
+
+    def test_cli_errors_explain_the_failed_run_without_replacing_the_last_report(self):
+        self.small.report = comparison()["tables"][0]
+        before = self.small.report
+        with patch("reconcile.subprocess.run") as run:
+            run.return_value.returncode = 2
+            for message in (
+                "cannot read config",
+                "PostgreSQL cursor timeout",
+                "run timeout",
+            ):
+                run.return_value.stdout = json.dumps(
+                    {"status": "error", "error": message}
+                )
+                with self.assertLogs(reconcile.logger) as logs:
+                    self.small.refresh(10)
+                self.assertIn(message, str(logs.output))
+                self.assertIs(self.small.report, before)
+            for payload in (
+                {"status": "equal", "error": "secret"},
+                {"status": "error", "error": {"token": "secret"}},
+                {"status": "error", "error": "postgres://user:secret@host"},
+                {"status": "error", "error": "cannot read config\nsecret"},
+                {"status": "error", "error": "secret", "tables": []},
+            ):
+                run.return_value.stdout = json.dumps(payload)
+                with self.assertLogs(reconcile.logger) as logs:
+                    self.small.refresh(10)
+                self.assertNotIn("secret", str(logs.output))
+                self.assertIs(self.small.report, before)
 
     def test_comparison_cli_accepts_all_scheduled_limits(self):
         self.config["sizes"]["small"] = reconcile.LIMITS
@@ -269,6 +310,8 @@ class ScheduleTest(unittest.TestCase):
             (reader, {"snowflake_database": "--oracle"}),
             (reader, {"snowflake_schema": "db.schema"}),
             (reader, {"tenant": "bad\nlabel"}),
+            (reader, {"tenant": "Acme"}),
+            (reader, {"tenant": "a" * 64}),
             (reader, {"schema": "other.public"}),
             (reader, {"tables": {"_ws_internal": "small"}}),
             (reader, {"tables": {"orders": "unconfigured"}}),

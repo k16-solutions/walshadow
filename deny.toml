@@ -32,6 +32,7 @@ confidence-threshold = 0.8
 exceptions = [
     { crate = "walshadow", allow = ["AGPL-3.0-only"] },
     { crate = "walshadow-bench", allow = ["AGPL-3.0-only"] },
+    { crate = "walshadow-reconcile", allow = ["AGPL-3.0-only"] },
 ]
 
 [bans]

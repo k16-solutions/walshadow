@@ -21,6 +21,53 @@ ROOT = Path(__file__).resolve().parent
 ROLE = "walshadow_heartbeat_writer"
 
 
+class WriterSettings(unittest.TestCase):
+    def setUp(self):
+        self.config = tomllib.loads((ROOT / "example.toml").read_text())
+        self.policy = ROOT / "authorization.example.toml"
+
+    def test_interval_is_configurable_without_allowing_faster_writes(self):
+        self.config.pop("interval_seconds", None)
+        self.assertEqual(writer.Writer(self.policy, self.config).interval, 15)
+        self.config["interval_seconds"] = 120
+        self.assertEqual(writer.Writer(self.policy, self.config).interval, 120)
+        for delay in (0, 14, -1, True, 1.5, "60", 10**20):
+            with self.subTest(delay=delay), self.assertRaises(ValueError):
+                writer.Writer(self.policy, self.config | {"interval_seconds": delay})
+
+    def test_only_committed_rows_succeed_and_sessions_are_reused(self):
+        client = writer.Writer(self.policy, self.config)
+        with (
+            patch.object(subprocess, "Popen") as popen,
+            patch.object(select, "select", return_value=([1], [], [])),
+            patch.object(
+                os,
+                "read",
+                side_effect=[
+                    b"1\n",
+                    b"committed\n",
+                    b"committed\n",
+                    b"1\n",
+                    b"",
+                    b"1\ncommitted\n",
+                ],
+            ),
+            patch("builtins.print") as output,
+        ):
+            self.assertTrue(client.write("acme"))
+            self.assertFalse(client.write("acme"))
+            output.assert_called_with("tenant=acme heartbeat=missing_row", flush=True)
+            self.assertFalse(client.write("acme"))
+            output.assert_called_with("tenant=acme heartbeat=write_failed", flush=True)
+            popen.assert_called_once()
+            popen.return_value.kill.assert_called_once()
+            self.assertTrue(client.write("acme"))
+            self.assertEqual(popen.call_count, 2)
+            client.close()
+            self.assertEqual(popen.return_value.kill.call_count, 2)
+            self.assertFalse(client.sessions)
+
+
 class Heartbeat(unittest.TestCase):
     @classmethod
     def sql(cls, database, statement, *, check=True):
@@ -275,15 +322,33 @@ class Heartbeat(unittest.TestCase):
                 finally:
                     self.sql("acme", revoke)
 
+    def test_reused_session_rechecks_privileges_and_reconnects(self):
+        client = writer.Writer(self.authorization, self.config)
+        self.addCleanup(client.close)
+        self.assertTrue(client.write("acme"))
+        first = client.sessions["acme"]
+        self.assertTrue(client.write("acme"))
+        self.assertIs(first, client.sessions["acme"])
+        before = self.timestamp("acme")
+        self.sql("acme", f"GRANT CREATE ON SCHEMA public TO {ROLE}")
+        try:
+            self.assertFalse(client.write("acme"))
+            self.assertEqual(self.timestamp("acme"), before)
+            self.assertIsNotNone(first.poll())
+        finally:
+            self.sql("acme", f"REVOKE CREATE ON SCHEMA public FROM {ROLE}")
+        self.assertTrue(client.write("acme"))
+        self.assertIsNot(first, client.sessions["acme"])
+
     def test_redirected_session_cannot_update_another_database(self):
         before = self.timestamp("production")
         client = writer.Writer(self.authorization, self.config)
-        run = subprocess.run
+        popen = subprocess.Popen
 
         def redirect(command, *, env, **options):
-            return run(command, env=env | {"PGDATABASE": "production"}, **options)
+            return popen(command, env=env | {"PGDATABASE": "production"}, **options)
 
-        with patch.object(subprocess, "run", redirect):
+        with patch.object(subprocess, "Popen", redirect):
             self.assertFalse(client.write("acme"))
         self.assertEqual(self.timestamp("production"), before)
 
@@ -301,13 +366,14 @@ class Heartbeat(unittest.TestCase):
     def test_timeout_reports_only_tenant_and_status(self):
         client = writer.Writer(self.authorization, self.config)
         with (
-            patch.object(
-                subprocess, "run", side_effect=subprocess.TimeoutExpired("redacted", 5)
-            ) as run,
+            patch.object(subprocess, "Popen") as popen,
+            patch.object(select, "select", return_value=([], [], [])) as wait,
             patch("builtins.print") as output,
         ):
             self.assertFalse(client.write("globex"))
-        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+        self.assertTrue(0 < wait.call_args.args[-1] <= 5)
+        popen.return_value.kill.assert_called_once()
+        self.assertEqual(client.sessions, {})
         output.assert_called_once_with("tenant=globex heartbeat=timeout", flush=True)
 
     def test_maximum_identifiers_keep_their_case(self):
@@ -341,11 +407,12 @@ class Heartbeat(unittest.TestCase):
             ('schema = "public"', r'schema = "redacted\u0000"'),
             ('connection_name = "walshadow_heartbeat"', ""),
             ('role = "WALSHADOW_HEARTBEAT_READER"', 'role = "  "'),
-            ('warehouse = "WALSHADOW_TEST_WH"', "warehouse = 1"),
-            ("WALSHADOW_TEST_WH", r"redacted\u0000"),
+            ('warehouse = "WALSHADOW_MONITOR_XS"', "warehouse = 1"),
+            ("WALSHADOW_MONITOR_XS", r"redacted\u0000"),
             ("[source]", "[account]\ntenants = ['acme']\n[source]"),
         ):
             with self.subTest(original=original, replacement=replacement):
+                self.assertIn(original, config)
                 invalid.write_text(config.replace(original, replacement))
                 self.assert_rejected(invalid, "tables")
                 self.assert_rejected(

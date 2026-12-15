@@ -5,6 +5,7 @@ on:
     paths: &paths
       - .github/workflows/monitoring.yml
       - monitoring/**
+      - examples/monitoring-fixture.rs
       - tools/heartbeat/**
       - tools/reconcile/**
       - src/**/*.rs

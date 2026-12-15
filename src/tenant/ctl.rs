@@ -115,7 +115,10 @@ async fn list(ctx: &SharedCtx) -> Result<String> {
                         row.insert("detach_reason".into(), reason.label().into());
                     }
                     if let Some(detail) = &t.detach_detail {
-                        row.insert("detach_detail".into(), detail.clone().into());
+                        row.insert(
+                            "detach_detail".into(),
+                            super::reason::sanitized_detail(detail).into(),
+                        );
                     }
                     if let Some(at) = t.detached_at {
                         row.insert("detached_at".into(), format_utc_secs(at).into());
@@ -552,6 +555,14 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             .unwrap();
         assert!(healthy.get("detach_reason").is_none());
         assert!(healthy.get("detached_at").is_none());
+        ctx.metrics
+            .update(|s| {
+                s.tenants[0].detach_detail = Some("password=ctl-canary".into());
+            })
+            .await;
+        let scrubbed = ctx.tenants().await.unwrap();
+        assert!(!scrubbed.contains("ctl-canary"));
+        assert!(scrubbed.contains("sensitive diagnostic withheld"));
 
         let rendered = crate::ops::ctl::render("tenants", payload);
         for reason in DetachReason::ALL {

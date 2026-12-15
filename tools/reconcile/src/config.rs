@@ -46,8 +46,6 @@ pub struct Args {
         help = "Compare every row once at a quiet WAL head. Requires tenant and Snowflake delivery metrics"
     )]
     pub oracle: bool,
-    #[arg(long, help = "Emit Prometheus text instead of a JSON report")]
-    pub prometheus: bool,
     #[arg(long, requires = "oracle", value_parser = lsn, value_name = "HEX/HEX", help = "Wait until both tenant acknowledgment and standby replay cover this LSN")]
     pub target_lsn: Option<u64>,
     #[arg(long, requires = "oracle", value_parser = https, help = "Confirm the Walshadow metrics URL pinned in the config")]

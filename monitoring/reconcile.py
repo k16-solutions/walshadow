@@ -26,6 +26,7 @@ METRICS = {
     "walshadow_reconcile_duration_seconds": "Duration of the last settled comparison.",
 }
 LABELS = ("tenant", "schema", "table")
+DEFAULTS = {"timeout_secs": 300, "settle_secs": 30}
 LIMITS = {
     "interval_seconds": 86_400,
     "max_rows": 1_000_000,
@@ -53,6 +54,19 @@ class Job:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
+            if result.returncode == 2:
+                error = json.loads(result.stdout)
+                if (
+                    not isinstance(error, dict)
+                    or error.keys() != {"status", "error"}
+                    or error["status"] != "error"
+                    or not re.fullmatch(r"[A-Za-z0-9 ,._()-]{1,160}", error["error"])
+                ):
+                    raise ValueError
+                logger.warning(
+                    "Reconciliation %s exited 2 (%s)", self.labels, error["error"]
+                )
+                return
             if result.returncode not in (0, 1):
                 logger.warning(
                     "Reconciliation %s exited %d", self.labels, result.returncode
@@ -104,25 +118,26 @@ class Schedule:
         self.jobs = []
         if not isinstance(self.cluster, str) or not self.cluster.strip():
             raise ValueError
-        sizes = config["sizes"]
-        if not isinstance(sizes, dict):
+        sizes = {}
+        if not isinstance(config["sizes"], dict):
             raise TypeError
-        for settings in sizes.values():
+        for size, overrides in config["sizes"].items():
+            settings = DEFAULTS | overrides
             if (
-                not isinstance(settings, dict)
-                or "interval_seconds" not in settings
+                "interval_seconds" not in settings
                 or any(
                     type(v) is not int or not 1 <= v <= LIMITS.get(k, 0)
                     for k, v in settings.items()
                 )
-                or settings.get("settle_secs", 30) >= settings.get("timeout_secs", 300)
+                or settings["settle_secs"] >= settings["timeout_secs"]
             ):
                 raise ValueError
+            sizes[size] = settings
         seen = set()
         for reader in config["reader"]:
             tenant, schema = reader["tenant"], reader["schema"]
             if (
-                not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", tenant)
+                not re.fullmatch(r"[a-z0-9_-]{1,63}", tenant)
                 or not re.fullmatch(r"[a-zA-Z0-9_]{1,63}", schema)
                 or not re.fullmatch(
                     r"[a-zA-Z0-9_]{1,255}", reader["snowflake_database"]
@@ -162,7 +177,7 @@ class Schedule:
                         dict(zip(LABELS, key)),
                         interval,
                         command,
-                        options.get("timeout_secs", 300) + 5,
+                        options["timeout_secs"] + 5,
                     )
                 )
         if not self.jobs:

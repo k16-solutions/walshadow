@@ -191,7 +191,7 @@ groups:
         labels: *page
         annotations:
           summary: For 5m the rolling 5m acknowledgement is unchanged while received WAL advances. Check delivery and backpressure.
-          runbook_url: &progress https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#monitor-with-prometheus-and-grafana
+          runbook_url: &progress https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#monitor-with-prometheus-and-grafana
       - alert: TenantAckStalled
         expr: |
           (changes(walshadow_tenant_ack_lsn[5m]) == 0)
@@ -213,20 +213,20 @@ groups:
           runbook_url: *progress
       - record: walshadow:tenant_lag:ratio
         expr: |
-          (walshadow_tenant_lag_bytes / 21474836480)
+          (walshadow_tenant_lag_bytes / (walshadow_tenant_max_lag_bytes > 0))
           and on (cluster, namespace, walshadow_release, instance, tenant) walshadow_tenant_info{phase=~"active|priming"}
       - alert: TenantLagNearEviction
         expr: (walshadow:tenant_lag:ratio >= 0.70) < 0.90
         for: 2m
         labels: *tenant_ticket
         annotations:
-          summary: Tenant lag reached 70% of the 20 GiB example budget for 2m. Match the recording rule to max_lag_bytes.
+          summary: Tenant lag reached 70% of its configured max_lag_bytes for 2m. Check destination throughput.
           runbook_url: &isolation https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#isolation-and-wal-retention
       - alert: TenantLagNearEviction
         expr: walshadow:tenant_lag:ratio >= 0.90
         labels: *tenant_page
         annotations:
-          summary: Tenant lag reached 90% of the 20 GiB example budget. Check max_lag_bytes and restore throughput now.
+          summary: Tenant lag reached 90% of its configured max_lag_bytes. Restore throughput now.
           runbook_url: *isolation
 
   - name: walshadow.D.snowflake
@@ -492,7 +492,7 @@ groups:
         labels: *tenant_page
         annotations:
           summary: Reconciliation confirmed a difference after settlement. Check replay and delivery before comparing again.
-          runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#investigate-a-reconciliation-mismatch
+          runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#investigate-a-reconciliation-mismatch
       - alert: ReconciliationNotRunning
         expr: |
           time() - (walshadow:reconcile:last_success_timestamp or walshadow:reconcile:enabled_timestamp)
@@ -500,4 +500,4 @@ groups:
         labels: *tenant_ticket
         annotations:
           summary: No settled comparison in two configured intervals. Check the reconciliation runner and reader access.
-          runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#restore-scheduled-reconciliation
+          runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#restore-scheduled-reconciliation
