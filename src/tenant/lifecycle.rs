@@ -61,12 +61,10 @@ impl DetachedInfo {
         if !self.quarantined {
             return None;
         }
-        EvictionBackoff::for_reason(backoff, self.reason_class).and_then(|b| {
-            self.next_retry_at.or_else(|| {
-                self.detached_at
-                    .map(|at| at.saturating_add(b.delay(self.eviction_count).as_secs()))
-            })
-        })
+        let backoff = EvictionBackoff::for_reason(backoff, self.reason_class)?;
+        self.detached_at
+            .map(|at| at.saturating_add(backoff.delay(self.eviction_count).as_secs()))
+            .or(self.next_retry_at)
     }
 }
 
@@ -306,30 +304,22 @@ impl TenantTracker {
             self.detached.insert(decl.id.clone(), info);
             return BootAction::Quarantined { update_next_retry };
         }
-        if s.phase == Phase::Active && s.dbname == decl.dbname && !ignore_cursor {
-            if s.eviction_count > 0 {
-                self.retry_attempts.insert(
-                    decl.id.clone(),
-                    RetryState {
-                        eviction_count: s.eviction_count,
-                        active_since: Some(now),
-                        settle_after: 0,
-                    },
-                );
-            }
-            return BootAction::Resume;
-        }
-        if s.phase == Phase::Priming && s.eviction_count > 0 {
+        let resume = s.phase == Phase::Active && s.dbname == decl.dbname && !ignore_cursor;
+        if matches!(s.phase, Phase::Active | Phase::Priming) && s.eviction_count > 0 {
             self.retry_attempts.insert(
                 decl.id.clone(),
                 RetryState {
                     eviction_count: s.eviction_count,
-                    active_since: None,
+                    active_since: resume.then_some(now),
                     settle_after: 0,
                 },
             );
         }
-        BootAction::Attach
+        if resume {
+            BootAction::Resume
+        } else {
+            BootAction::Attach
+        }
     }
 
     pub async fn boot_persisted(
@@ -643,7 +633,8 @@ impl TenantTracker {
                         update_next_retry.insert(d.id.clone(), next_retry);
                     }
                     self.detached.insert(d.id.clone(), info);
-                } else if s.phase == Phase::Priming && s.eviction_count > 0 {
+                } else if matches!(s.phase, Phase::Active | Phase::Priming) && s.eviction_count > 0
+                {
                     self.retry_attempts.insert(
                         d.id.clone(),
                         RetryState {
@@ -1522,6 +1513,76 @@ mod tests {
         assert_eq!(after_healthy.next_retry_at, Some(2010));
     }
 
+    #[tokio::test]
+    async fn a_policy_change_retimes_persisted_retries_from_the_original_eviction() {
+        let spill = tempfile::tempdir().unwrap();
+        let dir = tenant_dir(spill.path(), "a");
+        let (root, cfg) =
+            parse("[tenants]\nretry_initial_backoff_secs = 60\n[tenant.a]\ndbname = 'a_db'");
+        let (short_root, short) = parse(
+            "[tenants]\nretry_initial_backoff_secs = 10\nretry_max_backoff_secs = 20\n[tenant.a]\ndbname = 'a_db'",
+        );
+        let mut state = TenantState::new("a", "a_db", 10);
+        state.mark_detached(
+            DetachReason::Lag,
+            "lagged".into(),
+            1000,
+            2,
+            cfg.retry_backoff,
+        );
+        state.store(&dir).await.unwrap();
+        let mut tracker = TenantTracker::default();
+        let decl = cfg.get("a").unwrap();
+        tracker
+            .boot_persisted(spill.path(), decl, false, cfg.retry_backoff, 1005)
+            .await;
+        let mut plan = tracker.reconcile(
+            rc(&cfg, &root),
+            rc(&short, &short_root),
+            std::iter::empty(),
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(plan.update_next_retry, [("a".into(), Some(1020))]);
+        assert_eq!(tracker.detached("a").unwrap().next_retry_at, Some(1240));
+        tracker
+            .persist_reconcile_plan(spill.path(), &mut plan)
+            .await;
+        assert_eq!(
+            TenantState::load(&dir)
+                .await
+                .unwrap()
+                .unwrap()
+                .next_retry_at,
+            Some(1020)
+        );
+        assert_eq!(
+            tracker.next_due_retry(&short, std::iter::empty(), 1020),
+            Some("a".into())
+        );
+
+        let mut restarted = TenantTracker::default();
+        restarted
+            .boot_persisted(spill.path(), decl, false, cfg.retry_backoff, 1021)
+            .await;
+        assert_eq!(
+            TenantState::load(&dir)
+                .await
+                .unwrap()
+                .unwrap()
+                .next_retry_at,
+            Some(1240)
+        );
+        assert_eq!(
+            restarted.next_due_retry(&cfg, std::iter::empty(), 1021),
+            None
+        );
+        assert_eq!(
+            restarted.next_due_retry(&cfg, std::iter::empty(), 1240),
+            Some("a".into())
+        );
+    }
+
     #[test]
     fn boot_action_covers_resume_attach_detached_and_mid_retry_states() {
         let (_, cfg) = parse(
@@ -1547,10 +1608,13 @@ mod tests {
             BootAction::Resume
         );
         assert_eq!(tracker.pending_eviction_count("a"), 2);
+        let mut tracker = TenantTracker::default();
         assert_eq!(
             tracker.boot_action(a, Some(&active_p), true, None, 1000),
             BootAction::Attach
         );
+        assert_eq!(tracker.pending_eviction_count("a"), 2);
+        assert!(tracker.healthy_retries(10_000, None).is_empty());
 
         let mut priming = TenantState::new("a", "a_db", 10);
         priming.phase = Phase::Priming;
