@@ -53,8 +53,8 @@ use crate::metrics_publish::{
 };
 use crate::runtime_cfg::{or_signal, sighup_reload};
 use crate::shadow_proc::{
-    OwnedShadow, ShadowLifecycle, bridge_pool_size, build_owned_shadow, open_shadow_sql_client,
-    probe_blocking, start_owned_shadow, walsender_primary_conninfo,
+    OwnedShadow, ShadowLifecycle, bridge_pool_size, build_owned_shadow, probe_blocking,
+    start_owned_shadow, walsender_primary_conninfo,
 };
 use crate::sinks::DaemonSinks;
 use crate::source_db::{ATTACH_MARKER, list_databases};
@@ -1064,42 +1064,21 @@ async fn session_body(
                     io,
                 ));
             }
-            tenant::publish_tenant_bridges(&shadow_lifecycle, tenant::wanted_databases(tcfg))
-                .await?;
-            for decl in &tcfg.decls {
-                match supervisor
-                    .boot_decl(
-                        &shared, args, &merged, tcfg, decl, raw_start, aligned, reloader,
-                    )
-                    .await
-                {
-                    Ok(Some((t, sink, from_lsn))) => {
-                        for db in &t.db_oids {
-                            stream.filter_mut().add_target_db(*db);
-                        }
-                        router.attach(walshadow::tenant::router::RoutedTenant::new(
-                            t.id.clone(),
-                            t.db_oids.clone(),
-                            from_lsn,
-                            sink,
-                        ));
-                        tenants.push(t);
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!(
-                            target: "walshadow::tenant",
-                            tenant = %decl.id,
-                            error = %format!("{e:#}"),
-                            "tenant failed to open; detaching it, other tenants continue",
-                        );
-                        let ev = Eviction::new(DetachReason::Open, format!("open failed: {e:#}"));
-                        supervisor
-                            .record_detached(&args.spill_dir, tcfg, decl, ev)
-                            .await;
-                    }
-                }
-            }
+            let mut ctx = tenant::SessionRefs {
+                tenants: &mut tenants,
+                router: &mut router,
+                stream: &mut stream,
+                supervisor: &mut supervisor,
+                reloader,
+                shadow_lifecycle: &shadow_lifecycle,
+                args,
+                shared: &shared,
+            };
+            or_signal(
+                shutdown,
+                ctx.boot_tenants(tcfg, &merged, raw_start, aligned),
+            )
+            .await?;
         }
     }
     // Manifest and every tenant's descriptor logs now preserve the resume
@@ -1476,8 +1455,9 @@ async fn session_body(
                 stream: &mut stream,
                 supervisor: &mut supervisor,
                 reloader,
-                spill_dir: &args.spill_dir,
                 shadow_lifecycle: &shadow_lifecycle,
+                args,
+                shared: &shared,
             };
             // A reload (control socket, SIGHUP) may add, remove, detach or
             // re-bind tenants; tenant resolvers already took their own knobs
@@ -1521,88 +1501,14 @@ async fn session_body(
             let Some(()) = tenant::evict_tenants(tcfg, &mut ctx, &mut lifecycle).await? else {
                 break 'pump "signal";
             };
-            // Attach at most one queued tenant per iteration, at a position
-            // every earlier record has been routed up to and shadow replayed
             if !paused
                 && !crossing.pending()
-                && let Some(id) = supervisor.next_attach(tcfg, &tenants)
-                && let Some(decl) = tcfg
-                    .get(&id)
-                    .filter(|d| d.desired == walshadow::tenant::Desired::Active)
-                && !tenants.iter().any(|t| t.id == id)
+                && ctx
+                    .attach_next(tcfg, &merged, &primary_dbname, &cfg, &mut lifecycle)
+                    .await?
+                    .is_none()
             {
-                let attach = async |cached: Option<&mut SourceFeed>| {
-                    record_sink.decoder_xact.flush().await?;
-                    let p0 = match record_sink.decoder_xact.last_record_end() {
-                        0 => stream.next_lsn().get(),
-                        end => end,
-                    };
-                    tenant::wait_shadow_replay(
-                        &shadow_state,
-                        record_sink.decoder_xact.last_record_start(),
-                        Duration::from_secs(args.catalog_hold_timeout),
-                    )
-                    .await?;
-                    let shadow_sql = open_shadow_sql_client(
-                        &args.shadow_socket_dir,
-                        args.shadow_port,
-                        &args.shadow_user,
-                        &primary_dbname,
-                    )
-                    .await?;
-                    let source;
-                    let source_sql = if let Some(feed) = cached {
-                        feed.sql_client().await?
-                    } else {
-                        source = walshadow::source_feed::open_sql_client(&cfg).await?;
-                        &source
-                    };
-                    if !tenant::attachment_ready(source_sql, &shadow_sql, &decl.dbname).await? {
-                        return Ok(None);
-                    }
-                    tenant::publish_tenant_bridges(
-                        &shadow_lifecycle,
-                        tenant::wanted_databases(tcfg),
-                    )
-                    .await?;
-                    let (t, sink) = supervisor
-                        .attach(&shared, args, &merged, tcfg, decl, p0, reloader)
-                        .await?;
-                    anyhow::Ok(Some((t, sink, p0)))
-                };
-                let Some(attached) = lifecycle.run(tcfg.stall_timeout, attach).await? else {
-                    break 'pump "signal";
-                };
-                match attached {
-                    Ok(None) => supervisor.retry_attach(&id, Duration::from_secs(1)),
-                    Ok(Some((t, sink, p0))) => {
-                        for db in &t.db_oids {
-                            stream.filter_mut().add_target_db(*db);
-                        }
-                        record_sink.decoder_xact.attach(
-                            walshadow::tenant::router::RoutedTenant::new(
-                                t.id.clone(),
-                                t.db_oids.clone(),
-                                p0,
-                                sink,
-                            ),
-                        );
-                        tenants.push(t);
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            target: "walshadow::tenant",
-                            tenant = %id,
-                            error = %format!("{e:#}"),
-                            "tenant attach failed; it stays detached",
-                        );
-                        let ev =
-                            Eviction::new(DetachReason::Attach, format!("attach failed: {e:#}"));
-                        supervisor
-                            .record_detached(&args.spill_dir, tcfg, decl, ev)
-                            .await;
-                    }
-                }
+                break 'pump "signal";
             }
             let Some(()) = tenant::activate_primed(
                 &mut supervisor,
@@ -2244,13 +2150,6 @@ async fn session_body(
         let oracle = primary.and_then(|t| t.oracle.as_ref());
         let oracle_line = oracle.map(|o| o.stats.summary()).unwrap_or_default();
         let oracle_stats = oracle.map(|o| o.stats.as_ref());
-        // Per database, since each dials its own sockets and one can be down
-        // while the rest answer
-        let bridge_line = tenants
-            .iter()
-            .map(|t| t.bridge_line())
-            .collect::<Vec<_>>()
-            .join(" ");
         let decoder_stats_default = walshadow::decoder_sink::DecoderStats::default();
         let decoder_stats: &walshadow::decoder_sink::DecoderStats =
             primary.map_or(&decoder_stats_default, |t| &*t.decoder_stats);
@@ -2281,77 +2180,83 @@ async fn session_body(
                 );
             }
         }
-        let staged_metrics = tenant::stage_metrics(tenants_cfg.as_ref(), &metrics).await;
-        populate_metrics(
-            staged_metrics.as_ref().unwrap_or(&metrics),
-            received,
-            source_wal_end,
-            Pos::new(now_dispatched),
-            shadow_replay,
-            drain_for_metric,
-            emitter_ack_for_metric,
-            ack_commit_ts,
-            stream.filter().stats().last_commit_ts,
-            &record_sink.metrics,
-            record_sink.decoder_xact.in_flight(),
-            record_sink.decoder_xact.processed(),
-            &xact_stats,
-            drain_resident,
-            primary.and_then(|t| t.pipeline.as_ref()).map(|p| &p.budget),
-            decoder_stats,
-            &swap,
-            TimelineView {
-                source_system_id: live_identity.system_id,
-                source_timeline: stream.timeline(),
-                floor_timeline: published_branch,
-                shadow_served_timeline: shadow_served_tli,
-                shadow_replay_timeline: shadow_agg.replay_timeline.unwrap_or(0),
-                floor_lsn: published_floor,
-                stats: timeline_stats,
-                pause_frontier: pause.frontier(),
-                pause_refrozen: pause.refrozen(),
-                wedge: crossing.wedge().cloned(),
-                promotion,
-            },
-            ShadowMetricsView {
-                apply_lag,
-                active_connections: shadow_agg.active_connections as u64,
-                socket_events: shadow_agg.socket_events,
-                backfill_bytes_total: shadow_agg.backfill_bytes_total,
-                send_queue_bytes: shadow_agg.send_queue_bytes,
-            },
-            boundary_hold_stats,
-            tenants
-                .iter()
-                .flat_map(|t| &t.metrics_dbs)
-                .map(DbMetricSources::series)
-                .collect(),
-            StageCounters {
-                emitter: emitter_stats,
-                db_name: &|oid| {
-                    tenants
-                        .iter()
-                        .find(|t| t.db_oids.contains(&oid))
-                        .map(|t| t.dbname.clone())
-                        .unwrap_or_default()
+        if tenants_cfg.is_none() || supervisor.metrics_due(Instant::now()) {
+            let staged_metrics = if tenants_cfg.is_some() {
+                Some(supervisor.stage_metrics(&metrics).await)
+            } else {
+                None
+            };
+            populate_metrics(
+                staged_metrics.as_ref().unwrap_or(&metrics),
+                received,
+                source_wal_end,
+                Pos::new(now_dispatched),
+                shadow_replay,
+                drain_for_metric,
+                emitter_ack_for_metric,
+                ack_commit_ts,
+                stream.filter().stats().last_commit_ts,
+                &record_sink.metrics,
+                record_sink.decoder_xact.in_flight(),
+                record_sink.decoder_xact.processed(),
+                &xact_stats,
+                drain_resident,
+                primary.and_then(|t| t.pipeline.as_ref()).map(|p| &p.budget),
+                decoder_stats,
+                &swap,
+                TimelineView {
+                    source_system_id: live_identity.system_id,
+                    source_timeline: stream.timeline(),
+                    floor_timeline: published_branch,
+                    shadow_served_timeline: shadow_served_tli,
+                    shadow_replay_timeline: shadow_agg.replay_timeline.unwrap_or(0),
+                    floor_lsn: published_floor,
+                    stats: timeline_stats,
+                    pause_frontier: pause.frontier(),
+                    pause_refrozen: pause.refrozen(),
+                    wedge: crossing.wedge().cloned(),
+                    promotion,
                 },
-                oracle: [oracle_stats, bootstrap_metrics.as_ref().map(|b| &*b.oracle)],
-                bootstrap: bootstrap_metrics.as_ref().map(|b| &b.progress),
-                bootstrap_attempt: 0,
-                uptime_secs: start_instant.elapsed().as_secs(),
-            },
-        )
-        .await;
-        tenant::publish_metrics(
-            &metrics,
-            staged_metrics,
-            tenants_cfg.as_ref(),
-            &tenants,
-            &mut supervisor,
-            &record_sink.decoder_xact,
-            bootstrap_metrics.as_ref().map(|b| &*b.oracle),
-        )
-        .await;
+                ShadowMetricsView {
+                    apply_lag,
+                    active_connections: shadow_agg.active_connections as u64,
+                    socket_events: shadow_agg.socket_events,
+                    backfill_bytes_total: shadow_agg.backfill_bytes_total,
+                    send_queue_bytes: shadow_agg.send_queue_bytes,
+                },
+                boundary_hold_stats,
+                tenants
+                    .iter()
+                    .flat_map(|t| &t.metrics_dbs)
+                    .map(DbMetricSources::series)
+                    .collect(),
+                StageCounters {
+                    emitter: emitter_stats,
+                    db_name: &|oid| {
+                        tenants
+                            .iter()
+                            .find(|t| t.db_oids.contains(&oid))
+                            .map(|t| t.dbname.clone())
+                            .unwrap_or_default()
+                    },
+                    oracle: [oracle_stats, bootstrap_metrics.as_ref().map(|b| &*b.oracle)],
+                    bootstrap: bootstrap_metrics.as_ref().map(|b| &b.progress),
+                    bootstrap_attempt: 0,
+                    uptime_secs: start_instant.elapsed().as_secs(),
+                },
+            )
+            .await;
+            tenant::publish_metrics(
+                &metrics,
+                staged_metrics,
+                tenants_cfg.as_ref(),
+                &tenants,
+                &mut supervisor,
+                &record_sink.decoder_xact,
+                bootstrap_metrics.as_ref().map(|b| &*b.oracle),
+            )
+            .await;
+        }
         if advanced {
             let new_segs = (now_dispatched - prev_dispatched) / WAL_SEG_SIZE;
             segments_shipped += new_segs;
@@ -2360,14 +2265,16 @@ async fn session_body(
             let filter = stream.filter();
             let filter_stats = filter.stats();
             let tracker_stats = filter.tracker().stats();
-            let (decoder_line, xact_line, oracle_line) = tenant::status_lines(
-                tenants_cfg.as_ref(),
-                &tenants,
-                decoder_stats,
-                xact_line,
-                oracle_line,
-            )
-            .await;
+            let lines = if let Some(t) = primary {
+                tenant::StatusLines {
+                    decoder: decoder_stats.summary(),
+                    xact: xact_line,
+                    oracle: oracle_line,
+                    bridge: t.bridge_line(),
+                }
+            } else {
+                supervisor.status.clone()
+            };
             tracing::info!(
                 target: "walshadow",
                 segments_shipped,
@@ -2380,10 +2287,10 @@ async fn session_body(
                 relmap_updates = tracker_stats.relmap_updates,
                 pg_class_undecoded = tracker_stats.pg_class_writes_undecoded,
                 pg_class_oid_in_prefix = tracker_stats.pg_class_writes_oid_in_prefix,
-                decoder = %decoder_line,
-                xact_buffer = %xact_line,
-                oracle = %oracle_line,
-                bridge = %bridge_line,
+                decoder = %lines.decoder,
+                xact_buffer = %lines.xact,
+                oracle = %lines.oracle,
+                bridge = %lines.bridge,
                 "status",
             );
             if args.max_segments != 0 && segments_shipped >= args.max_segments {

@@ -61,7 +61,7 @@ impl DetachedInfo {
         if !self.quarantined {
             return None;
         }
-        let backoff = EvictionBackoff::for_reason(backoff, self.reason_class)?;
+        let backoff = backoff?;
         self.detached_at
             .map(|at| at.saturating_add(backoff.delay(self.eviction_count).as_secs()))
             .or(self.next_retry_at)
@@ -717,6 +717,12 @@ impl TenantTracker {
         true
     }
 
+    pub fn can_attach(&self, id: &str) -> bool {
+        !self.has_unreadable_state(id)
+            && !self.pending_clears.contains(id)
+            && !self.detached.get(id).is_some_and(|d| d.quarantined)
+    }
+
     pub fn has_unreadable_state(&self, id: &str) -> bool {
         self.unreadable.contains(id)
     }
@@ -733,7 +739,7 @@ impl TenantTracker {
             .iter()
             .filter(|(id, info)| {
                 info.quarantined
-                    && EvictionBackoff::for_reason(next.retry_backoff, info.reason_class).is_some()
+                    && next.retry_backoff.is_some()
                     && !self.pending_clears.contains(id.as_str())
                     && !self.has_unreadable_state(id)
                     && info.next_retry_at.is_some_and(|at| now >= at)
@@ -779,10 +785,10 @@ impl TenantTracker {
             let info = self.detached.get(&decl.id);
             return TenantMetrics {
                 phase: "detached",
-                detach_reason: info
-                    .and_then(|d| d.reason_class)
-                    .or(Some(DetachReason::Operator)),
-                detach_detail: info.and_then(|d| d.detail.clone()),
+                detach_reason: Some(DetachReason::Operator),
+                detach_detail: info
+                    .filter(|d| d.reason_class == Some(DetachReason::Operator))
+                    .and_then(|d| d.detail.clone()),
                 detached_at: info.and_then(|d| d.detached_at),
                 ..base
             };
@@ -1503,6 +1509,10 @@ mod tests {
 
         assert_eq!(
             restarted.next_due_retry(&cfg_off, ["b"].into_iter(), 1060),
+            None
+        );
+        assert_eq!(
+            restarted.next_due_retry(&cfg, ["b"].into_iter(), 1060),
             Some("a".into())
         );
         restarted.on_active("a", 1065);
@@ -2059,7 +2069,7 @@ mod tests {
     }
 
     #[test]
-    fn open_and_attach_failures_retry_by_default_across_restart() {
+    fn open_and_attach_evictions_remain_quarantined_unless_retries_are_enabled() {
         let (_, cfg) = parse(TWO_TENANTS);
         let decl = cfg.get("a").unwrap();
         for reason in [DetachReason::Open, DetachReason::Attach] {
@@ -2068,26 +2078,34 @@ mod tests {
             tracker.record_detached(
                 "a",
                 &mut state,
-                Eviction::new(reason, "destination unavailable"),
+                Eviction::new(reason, "invalid database"),
                 1000,
                 None,
             );
-            assert_eq!(state.next_retry_at, Some(1060));
-            let mut restarted = TenantTracker::default();
+            assert_eq!(state.next_retry_at, None);
             assert_eq!(
-                restarted.boot_action(decl, Some(&PersistedState::Loaded(state)), false, None),
-                BootAction::Quarantined {
-                    update_next_retry: None
-                }
-            );
-            assert_eq!(
-                restarted.next_due_retry(&cfg, ["b"].into_iter(), 1059),
+                tracker.next_due_retry(&cfg, ["b"].into_iter(), u64::MAX),
                 None
             );
-            assert_eq!(
-                restarted.next_due_retry(&cfg, ["b"].into_iter(), 1060),
-                Some("a".into())
-            );
+            for prior in [None, Some(1060)] {
+                state.next_retry_at = prior;
+                let mut restarted = TenantTracker::default();
+                assert_eq!(
+                    restarted.boot_action(
+                        decl,
+                        Some(&PersistedState::Loaded(state.clone())),
+                        false,
+                        None
+                    ),
+                    BootAction::Quarantined {
+                        update_next_retry: prior.map(|_| None)
+                    }
+                );
+                assert_eq!(
+                    restarted.next_due_retry(&cfg, ["b"].into_iter(), u64::MAX),
+                    None
+                );
+            }
         }
     }
 
@@ -2164,6 +2182,12 @@ mod tests {
             }
         );
         assert_eq!(tracker.detached("a"), booted.detached("a"));
+        for session in [&tracker, &booted] {
+            let visible = session.unattached_metrics(cfg_det.get("a").unwrap());
+            assert_eq!(visible.detach_reason, Some(DetachReason::Operator));
+            assert_eq!(visible.detach_detail, None);
+            assert_eq!(visible.next_retry_at, None);
+        }
         assert_eq!(
             tracker.detached("a").unwrap().reason_class,
             Some(DetachReason::Lag)
@@ -2536,7 +2560,8 @@ mod tests {
     async fn force_attach_clears_active_retry_in_place() {
         let spill = tempfile::tempdir().unwrap();
         let dir = tenant_dir(spill.path(), "a");
-        let (root, cfg) = parse(TWO_TENANTS);
+        let (root, cfg) =
+            parse(&TWO_TENANTS.replace("[tenants]", "[tenants]\nretry_initial_backoff_secs = 60"));
         let (mut tracker, mut state) = active_retry(&dir, &cfg).await;
         let config = rc(&cfg, &root);
         let reconcile = |tracker: &mut TenantTracker, force: &BTreeSet<String>| {
@@ -2567,7 +2592,8 @@ mod tests {
 
     #[tokio::test]
     async fn failed_active_retry_clear_retries_unless_evicted_again() {
-        let (root, cfg) = parse(TWO_TENANTS);
+        let (root, cfg) =
+            parse(&TWO_TENANTS.replace("[tenants]", "[tenants]\nretry_initial_backoff_secs = 60"));
         let config = rc(&cfg, &root);
         for evict in [false, true] {
             let spill = tempfile::tempdir().unwrap();

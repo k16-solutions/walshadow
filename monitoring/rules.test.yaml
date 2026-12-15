@@ -376,11 +376,23 @@ tests:
       - series: 'walshadow_tenant_info{cluster="test",tenant="acme",instance="two",phase="active"}'
         values: '1x17'
       - series: 'walshadow_tenant_lag_bytes{cluster="test",tenant="acme",instance="one"}'
-        values: '0x5 15032385536x11'
+        values: '0x5 700x11'
+      - series: 'walshadow_tenant_max_lag_bytes{cluster="test",tenant="acme",instance="one"}'
+        values: '1000x17'
       - series: 'walshadow_tenant_lag_bytes{cluster="test",tenant="globex",instance="one"}'
-        values: '0x5 19327352832x11'
+        values: '0x5 450x11'
+      - series: 'walshadow_tenant_max_lag_bytes{cluster="test",tenant="globex",instance="one"}'
+        values: '500x17'
       - series: 'walshadow_tenant_lag_bytes{cluster="test",tenant="paused",instance="one"}'
         values: '22000000000x17'
+      - series: 'walshadow_tenant_max_lag_bytes{cluster="test",tenant="paused",instance="one"}'
+        values: '1000x17'
+      - series: 'walshadow_tenant_lag_bytes{cluster="test",tenant="acme",instance="two"}'
+        values: '22000000000x17'
+      - series: 'walshadow_tenant_lag_bytes{cluster="test",tenant="priming",instance="one"}'
+        values: '22000000000x17'
+      - series: 'walshadow_tenant_max_lag_bytes{cluster="test",tenant="priming",instance="one"}'
+        values: '0x17'
     alert_rule_test:
       - alertname: AckStalled
         eval_time: 17m
@@ -388,7 +400,7 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", at: "ack", instance: "one"}
             exp_annotations:
               summary: For 5m the rolling 5m acknowledgement is unchanged while received WAL advances. Check delivery and backpressure.
-              runbook_url: &monitor_with_prometheus_and_grafana https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#monitor-with-prometheus-and-grafana
+              runbook_url: &monitor_with_prometheus_and_grafana https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#monitor-with-prometheus-and-grafana
       - alertname: TenantAckStalled
         eval_time: 17m
         exp_alerts:
@@ -408,11 +420,11 @@ tests:
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "acme", severity: "ticket", instance: "one"}
             exp_annotations:
-              summary: Tenant lag reached 70% of the 20 GiB example budget for 2m. Match the recording rule to max_lag_bytes.
+              summary: Tenant lag reached 70% of its configured max_lag_bytes for 2m. Check destination throughput.
               runbook_url: &isolation_and_wal_retention https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#isolation-and-wal-retention
           - exp_labels: {cluster: "test", tenant: "globex", severity: "page", instance: "one"}
             exp_annotations:
-              summary: Tenant lag reached 90% of the 20 GiB example budget. Check max_lag_bytes and restore throughput now.
+              summary: Tenant lag reached 90% of its configured max_lag_bytes. Restore throughput now.
               runbook_url: *isolation_and_wal_retention
       - {alertname: AckStalled, eval_time: 5m, exp_alerts: []}
       - {alertname: TenantAckStalled, eval_time: 5m, exp_alerts: []}

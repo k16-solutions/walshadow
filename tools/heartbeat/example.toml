@@ -1,6 +1,8 @@
 connection_name = "walshadow_heartbeat"
 role = "WALSHADOW_HEARTBEAT_READER"
-warehouse = "WALSHADOW_TEST_WH"
+warehouse = "WALSHADOW_MONITOR_XS"
+
+interval_seconds = 15
 
 [source]
 environment = "staging"

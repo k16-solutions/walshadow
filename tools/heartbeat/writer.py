@@ -3,6 +3,7 @@ import itertools
 import math
 import os
 import re
+import select
 import signal
 import stat
 import subprocess
@@ -10,15 +11,16 @@ import sys
 import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
-from threading import Event
+from threading import TIMEOUT_MAX, Event
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from monitoring.exporter import validate_config
 
-INTERVAL = 15
+DEFAULT_INTERVAL = 15
 WRITE_TIMEOUT = 5
 LOGIN = "walshadow_heartbeat_writer"
 UPDATE = rf"""
@@ -42,6 +44,7 @@ UPDATE ONLY public.walshadow_heartbeat
 SET ts = pg_catalog.clock_timestamp()
 WHERE id = 1 RETURNING id;
 COMMIT;
+SELECT 'committed';
 """
 
 
@@ -90,6 +93,15 @@ def targets(config):
 class Writer:
     def __init__(self, path, config):
         self.databases = targets(config)
+        self.interval = config.get("interval_seconds", DEFAULT_INTERVAL)
+        if (
+            type(self.interval) is not int
+            or not DEFAULT_INTERVAL <= self.interval <= TIMEOUT_MAX
+        ):
+            raise ValueError(
+                "Set interval_seconds to an integer of at least 15 seconds"
+            )
+        self.sessions = {}
         if path is None or not path.is_absolute():
             raise ValueError(
                 "Supply --authorization with an absolute operator file path"
@@ -130,30 +142,58 @@ class Writer:
             "PGOPTIONS": "-c statement_timeout=2000 -c lock_timeout=500 -c search_path=pg_catalog",
         }
 
+    def close(self):
+        while self.sessions:
+            _, client = self.sessions.popitem()
+            with client:
+                client.kill()
+
     def write(self, tenant):
         database = self.databases[tenant]
+        client = self.sessions.pop(tenant, None)
+        deadline = time.monotonic() + WRITE_TIMEOUT
         try:
-            result = subprocess.run(
-                [
-                    "psql",
-                    "-XwqAt",
-                    "-v",
-                    "ON_ERROR_STOP=1",
-                    "-v",
-                    f"expected_db={database}",
-                ],
-                env=self.env | {"PGDATABASE": database},
-                input=UPDATE.encode(),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=WRITE_TIMEOUT,
-                check=True,
-            )
-            status = "ok" if result.stdout == b"1\n" else "missing_row"
-        except subprocess.TimeoutExpired:
+            if client is None:
+                client = subprocess.Popen(
+                    [
+                        "psql",
+                        "-XwqAt",
+                        "-v",
+                        "ON_ERROR_STOP=1",
+                        "-v",
+                        f"expected_db={database}",
+                    ],
+                    env=self.env | {"PGDATABASE": database},
+                    bufsize=0,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            client.stdin.write(UPDATE.encode())
+            reply = bytearray()
+            while not reply.endswith(b"committed\n"):
+                remaining = deadline - time.monotonic()
+                if (
+                    remaining <= 0
+                    or not select.select([client.stdout], [], [], remaining)[0]
+                ):
+                    raise TimeoutError
+                chunk = os.read(client.stdout.fileno(), 64)
+                if not chunk or len(reply) + len(chunk) > len(b"1\ncommitted\n"):
+                    raise OSError
+                reply.extend(chunk)
+            if reply not in (b"1\ncommitted\n", b"committed\n"):
+                raise OSError
+            status = "ok" if reply.startswith(b"1\n") else "missing_row"
+            self.sessions[tenant] = client
+        except TimeoutError:
             status = "timeout"
-        except (OSError, subprocess.CalledProcessError):
+        except OSError:
             status = "write_failed"
+        finally:
+            if client is not None and tenant not in self.sessions:
+                with client:
+                    client.kill()
         print(f"tenant={tenant} heartbeat={status}", flush=True)
         return status == "ok"
 
@@ -177,7 +217,7 @@ def main():
     parser.add_argument(
         "action",
         choices=("tables", "once", "run"),
-        help="Print replication rules, write once, or update each row every 15 seconds",
+        help="Print replication rules, write once, or update each row every interval_seconds (default 15)",
     )
     args = parser.parse_args()
     try:
@@ -203,15 +243,21 @@ def main():
     stop = Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    delay = INTERVAL / len(writer.databases)
-    with ThreadPoolExecutor(max_workers=math.ceil(WRITE_TIMEOUT / delay) + 1) as pool:
+    delay = writer.interval / len(writer.databases)
+    with (
+        closing(writer),
+        ThreadPoolExecutor(max_workers=math.ceil(WRITE_TIMEOUT / delay) + 1) as pool,
+    ):
         if args.action == "once":
             jobs = [pool.submit(writer.write, tenant) for tenant in writer.databases]
             return int(not all(job.result() for job in jobs))
         deadline = time.monotonic()
         tenants = itertools.cycle(writer.databases)
+        pending = {}
         while not stop.is_set():
-            pool.submit(writer.write, next(tenants))
+            tenant = next(tenants)
+            if tenant not in pending or pending[tenant].done():
+                pending[tenant] = pool.submit(writer.write, tenant)
             deadline = max(deadline + delay, time.monotonic())
             stop.wait(deadline - time.monotonic())
     return 0

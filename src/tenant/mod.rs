@@ -630,15 +630,14 @@ impl TenantState {
         backoff: Option<EvictionBackoff>,
     ) {
         self.phase = Phase::Detached;
-        self.reason = Some(detail);
+        self.reason = Some(reason::sanitized_detail(&detail));
         self.reason_class = Some(class);
         self.detached_at = Some(now);
         if class.is_eviction() {
             let count = prior_evictions.saturating_add(1);
             self.quarantined = true;
             self.eviction_count = count;
-            self.next_retry_at = EvictionBackoff::for_reason(backoff, Some(class))
-                .map(|b| now.saturating_add(b.delay(count).as_secs()));
+            self.next_retry_at = backoff.map(|b| now.saturating_add(b.delay(count).as_secs()));
         } else {
             self.quarantined = false;
             self.eviction_count = 0;
@@ -661,8 +660,9 @@ impl TenantState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
-        let state: Self =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let mut state: Self =
+            toml::from_str(&text).map_err(|_| anyhow::anyhow!("parse {}", path.display()))?;
+        state.reason = state.reason.as_deref().map(reason::sanitized_detail);
         ensure!(
             state.version == STATE_VERSION,
             "{} has unsupported version {}",
@@ -857,6 +857,35 @@ mod tests {
         });
         s.store(dir.path()).await.unwrap();
         assert_eq!(TenantState::load(dir.path()).await.unwrap(), Some(s));
+    }
+
+    #[tokio::test]
+    async fn detach_diagnostics_are_bounded_and_scrubbed_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tenant.toml");
+        let mut state = TenantState::new("a", "db", 1);
+        for raw in [
+            "refused postgres://role:canary@host/db",
+            "db error PASSWORD = 'two words canary'",
+            "connect password=canary",
+            "Authorization: Bearer canary",
+        ] {
+            state.mark_detached(DetachReason::Open, raw.into(), 11, 0, None);
+            state.store(dir.path()).await.unwrap();
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("canary"));
+            state.reason = Some(raw.into());
+            std::fs::write(&path, toml::to_string(&state).unwrap()).unwrap();
+            let loaded = TenantState::load(dir.path()).await.unwrap().unwrap();
+            assert_eq!(
+                loaded.reason.as_deref(),
+                Some("sensitive diagnostic withheld")
+            );
+        }
+        let text = format!("{}\u{001b}\n{}", "x".repeat(509), "é".repeat(200));
+        state.mark_detached(DetachReason::Error, text, 22, 0, None);
+        let detail = state.reason.unwrap();
+        assert_eq!(detail.len(), 511);
+        assert!(!detail.contains(char::is_control));
     }
 
     #[tokio::test]

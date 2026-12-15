@@ -29,35 +29,10 @@ struct Report<'a> {
     walshadow_reconcile_duration_seconds: f64,
 }
 
-impl Report<'_> {
-    fn metrics(&self) {
-        let labels = format!(
-            r#"tenant="{}",schema="{}",table="{}""#,
-            self.tenant, self.schema, self.table
-        );
-        println!(
-            "walshadow_reconcile_mismatched_rows{{{labels}}} {}",
-            self.walshadow_reconcile_mismatched_rows
-        );
-        println!(
-            "walshadow_reconcile_unsettled_rows{{{labels}}} {}",
-            self.comparison.unsettled_rows
-        );
-        println!(
-            "walshadow_reconcile_last_success_timestamp{{{labels}}} {}",
-            self.walshadow_reconcile_last_success_timestamp
-        );
-        println!(
-            "walshadow_reconcile_duration_seconds{{{labels}}} {}",
-            self.walshadow_reconcile_duration_seconds
-        );
-    }
-}
-
 async fn scan(
     args: &Args,
     client: &mut tokio_postgres::Client,
-    session: &Session<'_>,
+    session: &mut Session<'_>,
     table: &Table,
 ) -> Result<(schema::Schema, Scan)> {
     let (schema, source) = postgres::scan(client, args, table).await?;
@@ -67,19 +42,19 @@ async fn scan(
 
 async fn run(args: &Args) -> Result<Vec<Report<'_>>> {
     let config = args.load()?;
-    let session = Session::new(args, &config)?;
+    let mut session = Session::new(args, &config)?;
     let before = session.check(None).await?;
     let mut client = postgres::connect(&config.postgres, args).await?;
     postgres::standby(&client, &config.postgres, args, before).await?;
     let mut reports = Vec::new();
     for table in &args.table {
         let started = Instant::now();
-        let (schema, first) = scan(args, &mut client, &session, table).await?;
+        let (schema, first) = scan(args, &mut client, &mut session, table).await?;
         let comparison = if args.oracle || first.equal() {
             first.report(None)
         } else {
             sleep(Duration::from_secs(args.settle_secs)).await;
-            let (current, second) = scan(args, &mut client, &session, table).await?;
+            let (current, second) = scan(args, &mut client, &mut session, table).await?;
             if current != schema {
                 return Err("PostgreSQL schema changed during settle window");
             }
@@ -120,11 +95,7 @@ async fn main() -> ExitCode {
         Ok(reports) => reports,
         Err(error) => {
             let message = json!({"status": "error", "error": error});
-            if args.prometheus {
-                eprintln!("{message}");
-            } else {
-                println!("{message}");
-            }
+            println!("{message}");
             return ExitCode::from(2);
         }
     };
@@ -138,15 +109,9 @@ async fn main() -> ExitCode {
     } else {
         ("equal", 0)
     };
-    if args.prometheus {
-        for report in reports {
-            report.metrics();
-        }
-    } else {
-        println!(
-            "{}",
-            json!({"status": status, "oracle": args.oracle, "tables": reports})
-        );
-    }
+    println!(
+        "{}",
+        json!({"status": status, "oracle": args.oracle, "tables": reports})
+    );
     ExitCode::from(code)
 }

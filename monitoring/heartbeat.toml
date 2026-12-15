@@ -3,7 +3,7 @@
 # role with USAGE on warehouse, database and schema, SELECT on the views only.
 connection_name = "walshadow_heartbeat"
 role = "WALSHADOW_HEARTBEAT_READER"
-warehouse = "WALSHADOW_WH"
+warehouse = "WALSHADOW_MONITOR_XS"
 
 # Use the exact case of each quoted view and its replicated timestamptz "ts".
 [views.acme]

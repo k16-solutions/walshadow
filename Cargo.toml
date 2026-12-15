@@ -23,10 +23,6 @@ path = "src/bin/filter.rs"
 name = "walshadow-stream"
 path = "src/bin/stream/main.rs"
 
-[[example]]
-name = "monitoring-fixture"
-path = "monitoring/fixture.rs"
-
 [lib]
 name = "walshadow"
 path = "src/lib.rs"

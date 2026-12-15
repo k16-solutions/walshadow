@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::snowflake::Keyed;
 
 pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3600;
-pub const DEFAULT_OPEN_ATTACH_BACKOFF_SECS: u64 = 60;
 
 crate::label_class! {
     #[derive(Serialize, Deserialize)]
@@ -19,6 +18,26 @@ crate::label_class! {
         Attach => "attach",
         Operator => "operator",
     }
+}
+
+pub fn sanitized_detail(detail: &str) -> String {
+    let detail = &detail[..detail.floor_char_boundary(512)];
+    let lower = detail.to_ascii_lowercase();
+    if [
+        "://",
+        "password",
+        "passwd",
+        "authorization:",
+        "token=",
+        "secret=",
+        "-----begin ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return "sensitive diagnostic withheld".to_owned();
+    }
+    detail.replace(char::is_control, " ")
 }
 
 impl DetachReason {
@@ -38,15 +57,6 @@ pub struct EvictionBackoff {
 }
 
 impl EvictionBackoff {
-    pub fn for_reason(configured: Option<Self>, reason: Option<DetachReason>) -> Option<Self> {
-        configured.or_else(|| {
-            matches!(reason, Some(DetachReason::Open | DetachReason::Attach)).then_some(Self {
-                initial: Duration::from_secs(DEFAULT_OPEN_ATTACH_BACKOFF_SECS),
-                max: Duration::from_secs(DEFAULT_MAX_BACKOFF_SECS),
-            })
-        })
-    }
-
     pub fn from_secs(initial_secs: Option<u64>, max_secs: Option<u64>) -> Result<Option<Self>> {
         match (initial_secs, max_secs) {
             (None, None) => Ok(None),

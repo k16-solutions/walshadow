@@ -1,5 +1,6 @@
 import re
 import subprocess
+import sys
 import tomllib
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -29,7 +30,7 @@ if __name__ == "__main__":
     with Path("deny.toml").open("rb") as config:
         entries = tomllib.load(config)["advisories"].get("ignore", [])
     exceptions = audit_exceptions(entries, datetime.now(UTC).date())
-    lockfile = Path("Cargo.lock").resolve(strict=True)
+    lockfile = Path(sys.argv[1] if len(sys.argv) > 1 else "Cargo.lock").resolve(strict=True)
     with TemporaryDirectory() as directory:
         result = subprocess.run(
             ["cargo", "audit", "--file", lockfile, "--deny", "warnings", *exceptions],
