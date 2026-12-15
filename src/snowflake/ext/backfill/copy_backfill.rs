@@ -398,20 +398,32 @@ async fn drain_snowflake_copy(
                 .map(|tuple| backfill_change(tuple, &[], &desc, 0))
                 .collect::<Result<Vec<_>, String>>()
                 .map_err(anyhow::Error::msg)?;
-            let rows = deliveries
-                .wait(change_rows(
-                    &schema,
-                    &desc,
-                    &changes,
-                    lineage,
-                    oracle.as_deref(),
-                ))
-                .await?
-                .map_err(anyhow::Error::msg)?;
-            drop(changes);
-            let mut rows = rows.into_iter().peekable();
-            while let Some(full) = deliveries.wait(batch.fill(&mut rows)).await? {
-                send(&mut deliveries, full);
+            'render: loop {
+                if let Some(full) = deliveries.wait(batch.reserve()).await? {
+                    send(&mut deliveries, full);
+                    continue;
+                }
+                let rows = deliveries
+                    .wait(change_rows(
+                        &schema,
+                        &desc,
+                        &changes,
+                        lineage,
+                        oracle.as_deref(),
+                    ))
+                    .await?
+                    .map_err(anyhow::Error::msg)?;
+                let mut rows = rows.into_iter().peekable();
+                while let Some(full) = batch.fill(&mut rows) {
+                    send(&mut deliveries, full);
+                    if rows.peek().is_some() {
+                        if batch.output.is_some() {
+                            continue 'render;
+                        }
+                        deliveries.wait(std::future::ready(())).await?;
+                    }
+                }
+                break;
             }
         }
     }
@@ -475,36 +487,46 @@ impl SnapshotBatch {
         }
     }
 
-    async fn fill(
+    async fn reserve(&mut self) -> Option<(Vec<SnowflakeRow>, Option<MemoryPermit>)> {
+        let pool = self.output.as_ref()?;
+        if let Some(permit) = &mut self.permit {
+            if !permit.try_grow((self.byte_limit - self.bytes) as u64) {
+                return Some(self.take());
+            }
+        } else {
+            self.permit = Some(pool.admit(self.byte_limit).await);
+        }
+        None
+    }
+
+    fn fill(
         &mut self,
         rows: &mut std::iter::Peekable<impl Iterator<Item = SnowflakeRow>>,
     ) -> Option<(Vec<SnowflakeRow>, Option<MemoryPermit>)> {
         while let Some(row) = rows.peek() {
-            let bytes = row.staged_bytes();
-            if self.rows.is_empty() {
-                if let Some(pool) = &self.output {
-                    let mut permit = pool.admit(bytes.min(pool.admission_max())).await;
-                    permit.settle(bytes as u64);
-                    self.permit = Some(permit);
-                }
-            } else if self.bytes.saturating_add(bytes) > self.byte_limit
-                || self
-                    .permit
-                    .as_mut()
-                    .is_some_and(|p| !p.try_grow(bytes as u64))
-            {
+            let bytes = self.bytes.saturating_add(row.staged_bytes());
+            if !self.rows.is_empty() && bytes > self.byte_limit {
                 return Some(self.take());
             }
-            self.bytes += bytes;
-            self.rows.push(rows.next().expect("peeked row"));
+            self.bytes = bytes;
+            self.rows.push(rows.next()?);
             if self.rows.len() >= self.row_limit || self.bytes >= self.byte_limit {
                 return Some(self.take());
             }
+        }
+        if let Some(permit) = &mut self.permit {
+            permit.shrink(self.bytes as u64);
         }
         None
     }
 
     fn take(&mut self) -> (Vec<SnowflakeRow>, Option<MemoryPermit>) {
+        if let (Some(permit), Some(pool)) = (&mut self.permit, &self.output) {
+            if self.bytes > pool.admission_max() {
+                permit.try_grow((pool.admission_max() as u64).saturating_sub(permit.bytes()));
+            }
+            permit.settle(self.bytes as u64);
+        }
         self.bytes = 0;
         (std::mem::take(&mut self.rows), self.permit.take())
     }
@@ -609,43 +631,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capped_copy_waits_for_output_before_rendering_the_next_tuple() {
+    async fn capped_copy_waits_before_rendering_the_first_and_following_tuples() {
         let (desc, schema, first) = copy_input();
         let invalid = BackfillTuple {
             data: TupleData::Copy(CopyRow::new(&[None, None])),
             ..first.clone()
         };
-        let dir = tempfile::tempdir().unwrap();
-        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
-        let generation = runtime
-            .state
-            .prepare_generation("copy", desc.oid, 42, "v1")
-            .unwrap();
-        let cluster = MemoryBudget::cluster(2 << 20);
-        let output = cluster.tenant_output(Arc::default());
-        let held = output.admit(output.admission_max()).await;
-        let (tx, rx) = mpsc::channel(1);
-        tx.try_send(vec![first, invalid]).unwrap();
-        drop(tx);
-        let mut drain = Box::pin(drain_snowflake_copy(
-            rx,
-            Arc::new(runtime),
-            schema,
-            desc,
-            None,
-            &generation,
-            1,
-            Some(output),
-        ));
-        assert!(futures::poll!(&mut drain).is_pending());
-        drop(held);
-        let error = drain.await.unwrap_err();
-        assert!(
-            error.to_string().contains("key column id is NULL"),
-            "{error}"
-        );
-        assert_eq!(cluster.resident_bytes(), 0);
-        assert!(requests.await.unwrap().is_empty());
+        for slab in [vec![invalid.clone()], vec![first, invalid]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+            let generation = runtime
+                .state
+                .prepare_generation("copy", desc.oid, 42, "v1")
+                .unwrap();
+            let cluster = MemoryBudget::cluster(2 << 20);
+            let output = cluster.tenant_output(Arc::default());
+            let held = output.admit(output.admission_max()).await;
+            let (tx, rx) = mpsc::channel(1);
+            tx.try_send(slab).unwrap();
+            drop(tx);
+            let mut drain = Box::pin(drain_snowflake_copy(
+                rx,
+                Arc::new(runtime),
+                schema.clone(),
+                desc.clone(),
+                None,
+                &generation,
+                1,
+                Some(output),
+            ));
+            assert!(futures::poll!(&mut drain).is_pending());
+            drop(held);
+            let error = drain.await.unwrap_err();
+            assert!(
+                error.to_string().contains("key column id is NULL"),
+                "{error}"
+            );
+            assert_eq!(cluster.resident_bytes(), 0);
+            assert!(requests.await.unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -837,6 +861,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copy_keeps_both_sides_of_a_staged_byte_boundary_charged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (desc, schema, tuple) = copy_input();
+        let (mut runtime, _) = test_outbox_runtime(dir.path(), &schema).await;
+        Arc::get_mut(&mut runtime)
+            .unwrap()
+            .config
+            .channels_per_table = 4;
+        block_outbox(&runtime);
+        let generation = runtime
+            .state
+            .prepare_generation("copy", desc.oid, 42, "v1")
+            .unwrap();
+        let first = sample_rows(&schema, &desc, &tuple, &runtime, generation.generation_id).await;
+        let bytes = first[0].staged_bytes();
+        let cluster = MemoryBudget::cluster(8192).with_batch_max(bytes + 1);
+        let output = cluster.tenant_output(Arc::default());
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(vec![tuple.clone(), tuple]).unwrap();
+        drop(tx);
+        let mut drain = Box::pin(drain_snowflake_copy(
+            rx,
+            runtime,
+            schema,
+            desc,
+            None,
+            &generation,
+            1,
+            Some(output),
+        ));
+        assert!(futures::poll!(&mut drain).is_pending());
+        assert_eq!(cluster.resident_bytes(), 2 * bytes as u64);
+        assert_eq!(cluster.overshoots_total(), 0);
+        drop(drain);
+        assert_released(&cluster).await;
+    }
+
+    #[tokio::test]
     async fn blocked_snapshot_tables_share_one_tenant_allowance() {
         blocked_snapshots(4).await;
     }
@@ -951,6 +1013,7 @@ mod tests {
         let mut slab = vec![with_body(&tuple, 600_000)];
         if wait_for_admission {
             slab.push(with_body(&tuple, 600_000));
+            slab.push(with_body(&tuple, 600_000));
             slab.push(with_body(&tuple, output.admission_max()));
         }
         tx.try_send(slab).unwrap();
@@ -1057,10 +1120,11 @@ mod tests {
         );
         let mut rows = [row(4096)].into_iter().peekable();
         let part = output.admit(1).await;
-        let mut oversized = std::pin::pin!(batch.fill(&mut rows));
+        let mut oversized = Box::pin(batch.reserve());
         assert!(futures::poll!(&mut oversized).is_pending());
         drop(part);
-        let (full, permit) = oversized.await.unwrap();
+        assert!(oversized.await.is_none());
+        let (full, permit) = batch.fill(&mut rows).unwrap();
         assert_eq!(pool.overshoots_total(), 1);
         assert_eq!(pool.resident_bytes(), full[0].staged_bytes() as u64);
         let mut next = std::pin::pin!(output.admit(1));
@@ -1080,17 +1144,20 @@ mod tests {
         let output = cluster.tenant_output(Arc::default());
         let mut batch = SnapshotBatch::new(3, SNAPSHOT_BATCH_BYTES, Some(output.clone()));
         let mut input = [row(512 << 10)].into_iter().peekable();
-        let (rows, permit) = batch.fill(&mut input).await.unwrap();
+        assert!(batch.reserve().await.is_none());
+        let (rows, permit) = batch.fill(&mut input).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(cluster.resident_bytes(), rows[0].staged_bytes() as u64);
         assert_eq!(cluster.overshoots_total(), 0);
         drop(permit);
         let mut input = [row(10), row(1 << 20)].into_iter().peekable();
-        let (rows, permit) = batch.fill(&mut input).await.unwrap();
+        assert!(batch.reserve().await.is_none());
+        let (rows, permit) = batch.fill(&mut input).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(cluster.resident_bytes(), rows[0].staged_bytes() as u64);
         drop(permit);
-        let (rows, permit) = batch.fill(&mut input).await.unwrap();
+        assert!(batch.reserve().await.is_none());
+        let (rows, permit) = batch.fill(&mut input).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(
             cluster.resident_bytes(),
@@ -1102,22 +1169,27 @@ mod tests {
         assert_eq!(cluster.resident_bytes(), 0);
         assert_eq!(batch.bytes, 0);
 
-        let mut input = [row(1), row(1)].into_iter().peekable();
+        let mut input = [row(1)].into_iter().peekable();
+        assert!(batch.reserve().await.is_none());
+        assert!(batch.fill(&mut input).is_none());
+        assert_eq!(batch.rows.len(), 1);
         let other = output.admit(output.admission_max() - 256).await;
-        let (rows, permit) = batch.fill(&mut input).await.unwrap();
+        let (rows, permit) = batch.reserve().await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(input.len(), 1);
         assert_eq!(cluster.overshoots_total(), 1);
         assert_eq!(cluster.waits_total(), 0);
         drop((permit, other));
-        assert!(batch.fill(&mut input).await.is_none());
+        let mut input = [row(1)].into_iter().peekable();
+        assert!(batch.reserve().await.is_none());
+        assert!(batch.fill(&mut input).is_none());
         assert_eq!(batch.rows.len(), 1);
         drop(batch.take());
         assert_eq!(cluster.resident_bytes(), 0);
 
         let mut batch = SnapshotBatch::new(3, SNAPSHOT_BATCH_BYTES, None);
         let mut input = [row(1), row(1), row(1)].into_iter().peekable();
-        let (rows, permit) = batch.fill(&mut input).await.unwrap();
+        assert!(batch.reserve().await.is_none());
+        let (rows, permit) = batch.fill(&mut input).unwrap();
         assert_eq!(rows.len(), 3);
         assert!(permit.is_none());
         assert!(batch.rows.is_empty());
