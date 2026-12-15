@@ -151,7 +151,8 @@ impl SnowflakeRuntime {
         next.validate()?;
         ensure!(
             next.fingerprint() == self.config.fingerprint(),
-            "Snowflake account, database, internal schema, stage and schema mapping are              bound to durable state; detach and re-attach the tenant to change them"
+            "Snowflake account, database, internal schema, stage, schema mapping and \
+             primary_role_only are bound to durable state. Detach and re-attach the tenant to change them"
         );
         let current = &self.config;
         ensure!(
