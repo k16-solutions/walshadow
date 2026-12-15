@@ -214,7 +214,10 @@ impl SessionShared {
             &effective,
             self.sysid_num,
             &decl.dbname,
-            Some((tenants.decoder_pool_size, tenants.inserter_pool_size)),
+            Some((
+                decl.id.as_str(),
+                (tenants.decoder_pool_size, tenants.inserter_pool_size),
+            )),
         )
         .await
         .with_context(|| format!("tenant {}: config", decl.id))?;

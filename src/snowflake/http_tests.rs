@@ -78,6 +78,87 @@ pub(crate) async fn client(url: Url) -> SnowflakeHttp {
     .unwrap()
 }
 
+pub(crate) fn request_json(request: &str) -> Value {
+    let (_, body) = request.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap()
+}
+
+pub(crate) fn request_query_tag(request: &str) -> Value {
+    let body = request_json(request);
+    let raw = body["parameters"]["query_tag"].as_str().unwrap();
+    serde_json::from_str(raw).unwrap()
+}
+
+const TEST_TAG: QueryTag<'static> = QueryTag {
+    tenant: "acme",
+    schema: Some("public"),
+    table: Some("orders"),
+    kind: StatementKind::Verify,
+};
+
+#[test]
+fn query_tag_serializes_all_kinds_escapes_identifiers_and_omits_absent_table() {
+    for (kind, expected) in [
+        (StatementKind::Merge, "merge"),
+        (StatementKind::Copy, "copy"),
+        (StatementKind::Ddl, "ddl"),
+        (StatementKind::Receipt, "receipt"),
+        (StatementKind::Verify, "verify"),
+        (StatementKind::Cleanup, "cleanup"),
+    ] {
+        let encoded = QueryTag {
+            tenant: "acme",
+            schema: None,
+            table: None,
+            kind,
+        }
+        .encode();
+        let parsed: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed, json!({"tenant": "acme", "kind": expected}));
+        assert!(parsed.get("schema").is_none());
+        assert!(parsed.get("table").is_none());
+    }
+    let escaped = QueryTag {
+        tenant: "acme",
+        schema: Some("my\"ns"),
+        table: Some("t\\1\n"),
+        kind: StatementKind::Ddl,
+    }
+    .encode();
+    let parsed: Value = serde_json::from_str(&escaped).unwrap();
+    assert_eq!(
+        parsed,
+        json!({"tenant": "acme", "schema": "my\"ns", "table": "t\\1\n", "kind": "ddl"})
+    );
+}
+
+#[test]
+fn query_tag_distinguishes_dotted_schema_and_table_identifiers() {
+    let a = QueryTag {
+        tenant: "acme",
+        schema: Some("sales.eu"),
+        table: Some("orders"),
+        kind: StatementKind::Merge,
+    }
+    .encode();
+    let b = QueryTag {
+        tenant: "acme",
+        schema: Some("sales"),
+        table: Some("eu.orders"),
+        kind: StatementKind::Merge,
+    }
+    .encode();
+    assert_ne!(a, b);
+    assert_eq!(
+        serde_json::from_str::<Value>(&a).unwrap(),
+        json!({"tenant": "acme", "schema": "sales.eu", "table": "orders", "kind": "merge"})
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap(),
+        json!({"tenant": "acme", "schema": "sales", "table": "eu.orders", "kind": "merge"})
+    );
+}
+
 #[test]
 fn rejects_non_https_and_credential_urls() {
     let config = |url: &str| HttpConfig {
@@ -124,12 +205,18 @@ async fn sql_polls_and_reads_all_partitions_with_context() {
     ]).await;
     let client = client(url).await;
     let id = Uuid::new_v4();
-    let result = client.execute_sql("SELECT 1", id).await.unwrap();
+    let result = client.execute_sql("SELECT 1", id, TEST_TAG).await.unwrap();
     assert_eq!(result.statement_handle, handle);
     assert_eq!(result.rows.len(), 2);
     let requests = task.await.unwrap();
     assert!(requests[0].contains(&format!("requestId={}", client.sql_request_id(id))));
     assert!(requests[0].contains("\"warehouse\":\"WH\""));
+    let body = request_json(&requests[0]);
+    assert!(body["parameters"].get("MULTI_STATEMENT_COUNT").is_none());
+    assert_eq!(
+        request_query_tag(&requests[0]),
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
+    );
     assert!(requests[2].contains("partition=1"));
 }
 
@@ -141,7 +228,7 @@ async fn retry_keeps_request_id_and_restart_safe_retry_flag() {
     ]).await;
     let client = client(url).await;
     let id = Uuid::new_v4();
-    client.execute_sql("SELECT 1", id).await.unwrap();
+    client.execute_sql("SELECT 1", id, TEST_TAG).await.unwrap();
     let requests = task.await.unwrap();
     assert!(
         requests
@@ -150,6 +237,12 @@ async fn retry_keeps_request_id_and_restart_safe_retry_flag() {
     );
     assert!(requests[0].contains("retry=true"));
     assert!(requests[1].contains("retry=true"));
+    for request in &requests {
+        assert_eq!(
+            request_query_tag(request),
+            json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
+        );
+    }
 }
 
 #[tokio::test]
@@ -161,13 +254,28 @@ async fn multi_statement_requires_and_checks_each_individual_result() {
         (200, r#"{"statementHandle":"33333333-3333-4333-8333-333333333333","resultSetMetaData":{"rowType":[],"partitionInfo":[{}]},"data":[]}"#),
     ]).await;
     let client = client(url).await;
+    let merge_tag = QueryTag {
+        tenant: "acme",
+        schema: Some("public"),
+        table: Some("orders"),
+        kind: StatementKind::Merge,
+    };
     let results = client
-        .execute_sql_multi(&["BEGIN".into(), "COMMIT".into()], Uuid::new_v4())
+        .execute_sql_multi(
+            &["BEGIN".into(), "COMMIT".into()],
+            Uuid::new_v4(),
+            merge_tag,
+        )
         .await
         .unwrap();
     assert_eq!(results.len(), 2);
     let requests = task.await.unwrap();
-    assert!(requests[0].contains("MULTI_STATEMENT_COUNT"));
+    let body = request_json(&requests[0]);
+    assert_eq!(body["parameters"]["MULTI_STATEMENT_COUNT"], "2");
+    assert_eq!(
+        request_query_tag(&requests[0]),
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "merge"})
+    );
     assert!(requests[0].contains("BEGIN;\\nCOMMIT"));
     assert!(requests[2].contains("/api/v2/statements/22222222-2222-4222-8222-222222222222"));
     assert!(requests[3].contains("/api/v2/statements/33333333-3333-4333-8333-333333333333"));
@@ -183,7 +291,7 @@ async fn multi_statement_fails_if_any_individual_statement_fails() {
     let client = client(url).await;
     assert!(
         client
-            .execute_sql_multi(&["BEGIN".into(), "COMMIT".into()], Uuid::new_v4())
+            .execute_sql_multi(&["BEGIN".into(), "COMMIT".into()], Uuid::new_v4(), TEST_TAG)
             .await
             .is_err()
     );
@@ -196,7 +304,7 @@ async fn multi_statement_rejects_duplicate_child_handles() {
     let client = client(url).await;
     assert!(
         client
-            .execute_sql_multi(&["BEGIN".into(), "COMMIT".into()], Uuid::new_v4())
+            .execute_sql_multi(&["BEGIN".into(), "COMMIT".into()], Uuid::new_v4(), TEST_TAG)
             .await
             .is_err()
     );
@@ -209,7 +317,7 @@ async fn redirect_is_not_followed_with_bearer_token() {
     let client = client(url).await;
     assert!(
         client
-            .execute_sql("SELECT 1", Uuid::new_v4())
+            .execute_sql("SELECT 1", Uuid::new_v4(), TEST_TAG)
             .await
             .is_err()
     );
@@ -370,10 +478,22 @@ const DONE: &str = r#"{"statementHandle":"11111111-1111-4111-8111-111111111111",
 async fn one_shot_statement_marks_only_its_own_retries_as_resubmissions() {
     let (url, task) = server(vec![(503, "upstream unavailable"), (200, DONE)]).await;
     let client = client(url).await;
-    client.execute_sql_once("SHOW VIEWS").await.unwrap();
+    let tag = QueryTag {
+        tenant: "acme",
+        schema: None,
+        table: None,
+        kind: StatementKind::Ddl,
+    };
+    client.execute_sql_once("SHOW VIEWS", tag).await.unwrap();
     let requests = task.await.unwrap();
     assert!(!requests[0].contains("retry=true"));
     assert!(requests[1].contains("retry=true"));
+    for request in &requests {
+        assert_eq!(
+            request_query_tag(request),
+            json!({"tenant": "acme", "kind": "ddl"})
+        );
+    }
     let id = |request: &str| {
         let at = request.find("requestId=").unwrap();
         request[at..at + 46].to_owned()
@@ -390,7 +510,7 @@ async fn failure_keeps_code_state_and_query_id_but_not_the_message() {
     .await;
     let error = client(url)
         .await
-        .execute_sql_once("SELECT 1")
+        .execute_sql_once("SELECT 1", TEST_TAG)
         .await
         .unwrap_err()
         .to_string();
@@ -479,7 +599,7 @@ async fn later_result_partitions_are_decompressed() {
     });
     let result = client(url)
         .await
-        .execute_sql_once("SELECT 1")
+        .execute_sql_once("SELECT 1", TEST_TAG)
         .await
         .unwrap();
     assert_eq!(result.rows, vec![vec![json!("1")], vec![json!("2")]]);
@@ -497,13 +617,17 @@ async fn fast_statement_is_answered_by_its_own_submission() {
     let (url, task) = server(vec![(200, DONE)]).await;
     client(url)
         .await
-        .execute_sql_once("SELECT 1")
+        .execute_sql_once("SELECT 1", TEST_TAG)
         .await
         .unwrap();
     let requests = task.await.unwrap();
     assert_eq!(requests.len(), 1, "no status poll for a finished statement");
     assert!(requests[0].starts_with("POST /api/v2/statements?"));
     assert!(!requests[0].contains("async="));
+    assert_eq!(
+        request_query_tag(&requests[0]),
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
+    );
 }
 
 #[tokio::test]
@@ -522,7 +646,7 @@ async fn slow_statement_still_polls_after_a_synchronous_submission() {
     .await;
     client(url)
         .await
-        .execute_sql_once("SELECT 1")
+        .execute_sql_once("SELECT 1", TEST_TAG)
         .await
         .unwrap();
     let requests = task.await.unwrap();
@@ -545,7 +669,7 @@ async fn sql_async_setting_restores_asynchronous_submission() {
     .await;
     let client = client(url).await;
     client.edit_config(|c| c.sql_async = true);
-    client.execute_sql_once("SELECT 1").await.unwrap();
+    client.execute_sql_once("SELECT 1", TEST_TAG).await.unwrap();
     let requests = task.await.unwrap();
     assert!(requests[0].contains("async=true"));
     assert!(!requests[0].contains("retry=true"));
@@ -562,7 +686,16 @@ async fn durable_statements_and_transactions_stay_asynchronous() {
     ]).await;
     let results = client(url)
         .await
-        .execute_sql_multi(&["BEGIN".into(), "COMMIT".into()], Uuid::new_v4())
+        .execute_sql_multi(
+            &["BEGIN".into(), "COMMIT".into()],
+            Uuid::new_v4(),
+            QueryTag {
+                tenant: "acme",
+                schema: Some("public"),
+                table: Some("orders"),
+                kind: StatementKind::Merge,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(results.len(), 2);
@@ -570,16 +703,33 @@ async fn durable_statements_and_transactions_stay_asynchronous() {
     assert_eq!(requests.len(), 3);
     assert!(requests[0].contains("async=true"));
     assert!(requests[0].contains("retry=true"));
+    assert_eq!(
+        request_query_tag(&requests[0]),
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "merge"})
+    );
 
     let (url, task) = server(vec![(200, DONE)]).await;
     client(url)
         .await
-        .execute_sql("COPY INTO T", Uuid::new_v4())
+        .execute_sql(
+            "COPY INTO T",
+            Uuid::new_v4(),
+            QueryTag {
+                tenant: "acme",
+                schema: Some("public"),
+                table: Some("orders"),
+                kind: StatementKind::Copy,
+            },
+        )
         .await
         .unwrap();
     let requests = task.await.unwrap();
     assert!(requests[0].contains("async=true"));
     assert!(requests[0].contains("retry=true"));
+    assert_eq!(
+        request_query_tag(&requests[0]),
+        json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "copy"})
+    );
 }
 
 #[test]
@@ -793,13 +943,13 @@ async fn jwt_accepts_matching_fingerprint_and_rejects_mismatch_with_identity_and
 
     let (url, task) = server(vec![(200, DONE), (200, DONE)]).await;
     let client = jwt_client(url, key_path.clone(), Some(KEY_1_FP));
-    client.execute_sql_once("SELECT 1").await.unwrap();
+    client.execute_sql_once("SELECT 1", TEST_TAG).await.unwrap();
     let mut next = (*client.cfg()).clone();
     if let AuthConfig::JwtKeyFile { user, .. } = &mut next.auth {
         *user = "rotator".into();
     }
     client.update_config(next).unwrap();
-    client.execute_sql_once("SELECT 2").await.unwrap();
+    client.execute_sql_once("SELECT 2", TEST_TAG).await.unwrap();
     let requests = task.await.unwrap();
     let first = bearer_token(&requests[0]);
     let second = bearer_token(&requests[1]);
@@ -813,7 +963,10 @@ async fn jwt_accepts_matching_fingerprint_and_rejects_mismatch_with_identity_and
 
     let url = Url::parse("http://127.0.0.1:1/").unwrap();
     let client = jwt_client(url.clone(), key_path.clone(), Some(KEY_2_FP));
-    let err = client.execute_sql_once("SELECT 1").await.unwrap_err();
+    let err = client
+        .execute_sql_once("SELECT 1", TEST_TAG)
+        .await
+        .unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("ORG-ACCT.REPLICATOR"), "{msg}");
     assert!(msg.contains(KEY_2_FP), "{msg}");
@@ -827,10 +980,20 @@ async fn jwt_accepts_matching_fingerprint_and_rejects_mismatch_with_identity_and
             account.clear();
         }
     });
-    assert!(bad_identity.execute_sql_once("SELECT 1").await.is_err());
+    assert!(
+        bad_identity
+            .execute_sql_once("SELECT 1", TEST_TAG)
+            .await
+            .is_err()
+    );
 
     let missing = jwt_client(url, dir.path().join("missing.p8"), None);
-    assert!(missing.execute_sql_once("SELECT 1").await.is_err());
+    assert!(
+        missing
+            .execute_sql_once("SELECT 1", TEST_TAG)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -854,7 +1017,7 @@ async fn key_file_rename_rotates_jwt_and_drops_cached_ingest_token() {
     let client = jwt_client(url, key_path.clone(), None);
     let channel = test_channel();
 
-    client.execute_sql_once("SELECT 1").await.unwrap();
+    client.execute_sql_once("SELECT 1", TEST_TAG).await.unwrap();
     client.channel_status(&channel).await.unwrap();
     client.channel_status(&channel).await.unwrap();
 
@@ -862,7 +1025,7 @@ async fn key_file_rename_rotates_jwt_and_drops_cached_ingest_token() {
     std::fs::write(&staged, KEY_2_PKCS8).unwrap();
     std::fs::rename(&staged, &key_path).unwrap();
 
-    client.execute_sql_once("SELECT 2").await.unwrap();
+    client.execute_sql_once("SELECT 2", TEST_TAG).await.unwrap();
     client.channel_status(&channel).await.unwrap();
 
     let requests = task.await.unwrap();
@@ -1045,13 +1208,19 @@ async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() {
     let expected_request_id = format!("requestId={}", client.sql_request_id(op_id));
 
     seed_stale_credentials(&client, &key_path).await;
-    client.execute_sql("SELECT 1", op_id).await.unwrap();
+    client
+        .execute_sql("SELECT 1", op_id, TEST_TAG)
+        .await
+        .unwrap();
     assert!(client.cache.ingest.lock().await.is_none());
 
     seed_stale_credentials(&client, &key_path).await;
-    client.execute_sql_once("SELECT 2").await.unwrap();
+    client.execute_sql_once("SELECT 2", TEST_TAG).await.unwrap();
 
-    let err = client.execute_sql_once("SELECT 3").await.unwrap_err();
+    let err = client
+        .execute_sql_once("SELECT 3", TEST_TAG)
+        .await
+        .unwrap_err();
     let status_err = err.downcast_ref::<HttpStatusError>().unwrap();
     assert_eq!(status_err.status, StatusCode::BAD_REQUEST);
     assert_eq!(status_err.code.as_deref(), Some("3901440"));
@@ -1091,7 +1260,7 @@ async fn sql_poll_401_drops_stale_jwt_and_retries_once() {
     .await;
     let client = jwt_client(url, key_path.clone(), None);
     seed_stale_jwt(&client, &key_path).await;
-    client.execute_sql_once("SELECT 1").await.unwrap();
+    client.execute_sql_once("SELECT 1", TEST_TAG).await.unwrap();
 
     let requests = task.await.unwrap();
     assert_eq!(requests.len(), 3);
@@ -1122,12 +1291,12 @@ async fn sql_persistent_401_retries_once_and_fails() {
     .await;
     let client = jwt_client(url, key_path, None);
     let err = client
-        .execute_sql_once("SELECT 1")
+        .execute_sql_once("SELECT 1", TEST_TAG)
         .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("HTTP 401 Unauthorized: 390144"), "{err}");
-    assert!(client.execute_sql_once("SELECT 2").await.is_err());
+    assert!(client.execute_sql_once("SELECT 2", TEST_TAG).await.is_err());
     assert_eq!(task.await.unwrap().len(), 5);
 }
 
@@ -1163,7 +1332,7 @@ async fn truncated_401_body_still_invalidates_and_retries() {
 
     let client = jwt_client(url, key_path.clone(), None);
     seed_stale_credentials(&client, &key_path).await;
-    client.execute_sql_once("SELECT 1").await.unwrap();
+    client.execute_sql_once("SELECT 1", TEST_TAG).await.unwrap();
     assert!(client.cache.ingest.lock().await.is_none());
 
     let requests = task.await.unwrap();
