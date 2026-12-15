@@ -38,7 +38,7 @@ const NUMERIC_SHORT_DSCALE_SHIFT: u16 = 7;
 const NUMERIC_SHORT_WEIGHT_SIGN_MASK: u16 = 0x0040;
 const NUMERIC_SHORT_WEIGHT_MASK: u16 = 0x003F;
 
-const NUMERIC_DSCALE_MASK: u16 = 0x3FFF;
+pub(crate) const NUMERIC_DSCALE_MASK: u16 = 0x3FFF;
 
 /// Non-finite `numeric`, a header with no digits
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,7 +250,7 @@ fn render_numeric(neg: bool, weight: i32, dscale: i32, digits: &[[u8; 2]], out: 
     }
 }
 
-const NUMERIC_SHORT_DSCALE_MAX: i32 = 0x3F;
+const NUMERIC_SHORT_DSCALE_MAX: u16 = 0x3F;
 const NUMERIC_SHORT_WEIGHT_MAX: i32 = 63;
 const NUMERIC_SHORT_WEIGHT_MIN: i32 = -64;
 const NBASE: u32 = 10_000;
@@ -262,7 +262,10 @@ pub fn numeric_special_body(special: Special) -> Vec<u8> {
 
 /// Body `make_result` stores: zero groups trimmed from both ends, short
 /// header when weight and dscale fit
-pub fn numeric_body(neg: bool, weight: i32, dscale: u16, digits: &[i16]) -> Vec<u8> {
+pub fn numeric_body(neg: bool, weight: i32, dscale: u16, digits: &[i16]) -> Option<Vec<u8>> {
+    if dscale > NUMERIC_DSCALE_MASK {
+        return None;
+    }
     let lead = digits.iter().take_while(|&&d| d == 0).count();
     let digits = &digits[lead..];
     let digits = &digits[..digits.len() - digits.iter().rev().take_while(|&&d| d == 0).count()];
@@ -271,7 +274,6 @@ pub fn numeric_body(neg: bool, weight: i32, dscale: u16, digits: &[i16]) -> Vec<
     } else {
         (neg, weight - lead as i32)
     };
-    let dscale = i32::from(dscale & NUMERIC_DSCALE_MASK);
     let mut out = Vec::with_capacity(4 + 2 * digits.len());
     if dscale <= NUMERIC_SHORT_DSCALE_MAX
         && (NUMERIC_SHORT_WEIGHT_MIN..=NUMERIC_SHORT_WEIGHT_MAX).contains(&weight)
@@ -284,19 +286,19 @@ pub fn numeric_body(neg: bool, weight: i32, dscale: u16, digits: &[i16]) -> Vec<
         };
         let header = NUMERIC_SHORT
             | sign
-            | ((dscale as u16) << NUMERIC_SHORT_DSCALE_SHIFT)
+            | (dscale << NUMERIC_SHORT_DSCALE_SHIFT)
             | weight_sign
             | (weight as u16 & NUMERIC_SHORT_WEIGHT_MASK);
         out.extend_from_slice(&header.to_le_bytes());
     } else {
         let sign = if neg { NUMERIC_NEG } else { NUMERIC_POS };
-        out.extend_from_slice(&(sign | dscale as u16).to_le_bytes());
+        out.extend_from_slice(&(sign | dscale).to_le_bytes());
         out.extend_from_slice(&(weight as i16).to_le_bytes());
     }
     for d in digits {
         out.extend_from_slice(&d.to_le_bytes());
     }
-    out
+    Some(out)
 }
 
 /// `numeric_in` for plain decimal text and the special spellings
@@ -334,7 +336,7 @@ pub fn numeric_from_text(text: &str) -> Option<Vec<u8>> {
         .collect();
     let weight = i32::try_from((int_pad + int.len()) / 4).ok()? - 1;
     let (weight, digits) = crate::hardening::numeric_parts(weight, &digits)?;
-    Some(numeric_body(neg, i32::from(weight), dscale, digits))
+    numeric_body(neg, i32::from(weight), dscale, digits)
 }
 
 /// Finite value times `10^scale`, fractional digits past `scale` dropped.

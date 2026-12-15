@@ -382,7 +382,7 @@ const NAMEDATALEN: usize = 64;
 /// `numeric_send` (`ndigits`, `weight`, `sign`, `dscale`, digits, all
 /// big-endian 16-bit) to the stored body
 fn numeric_from_send(raw: &[u8]) -> Result<Vec<u8>, String> {
-    use crate::decode::codecs::{Special, numeric_body, numeric_special_body};
+    use crate::decode::codecs::{NUMERIC_DSCALE_MASK, Special, numeric_body, numeric_special_body};
     let word = |i: usize| {
         raw.get(2 * i..2 * i + 2)
             .map(|b| u16::from_be_bytes([b[0], b[1]]))
@@ -399,7 +399,7 @@ fn numeric_from_send(raw: &[u8]) -> Result<Vec<u8>, String> {
             raw.len()
         ));
     }
-    let special = |s| Ok(numeric_special_body(s));
+    let special = |s| (dscale <= NUMERIC_DSCALE_MASK).then(|| numeric_special_body(s));
     match sign {
         0xC000 => special(Special::NaN),
         0xD000 => special(Special::PInf),
@@ -413,15 +413,11 @@ fn numeric_from_send(raw: &[u8]) -> Result<Vec<u8>, String> {
                 .collect();
             let (weight, digits) = crate::hardening::numeric_parts(weight, &digits)
                 .ok_or("numeric: weight out of range after trimming leading zeros")?;
-            Ok(numeric_body(
-                sign == 0x4000,
-                i32::from(weight),
-                dscale,
-                digits,
-            ))
+            numeric_body(sign == 0x4000, i32::from(weight), dscale, digits)
         }
-        other => Err(format!("numeric: sign word {other:#06x}")),
+        other => return Err(format!("numeric: sign word {other:#06x}")),
     }
+    .ok_or_else(|| format!("numeric: scale {dscale} out of range"))
 }
 
 /// On-disk `attmissingval` from its `anyarray_send` form, `None` for types

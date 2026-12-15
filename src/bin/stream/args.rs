@@ -42,9 +42,9 @@ pub(crate) struct InitArgs {
         default_value = "/etc/walshadow/ch-config.toml"
     )]
     pub(crate) config: PathBuf,
-    #[arg(long, env = walshadow::init::PG_URL_ENV)]
+    #[arg(long, env = walshadow::init::PG_URL_ENV, hide_env_values = true)]
     pub(crate) source_url: Option<String>,
-    #[arg(long, env = walshadow::init::CH_URL_ENV)]
+    #[arg(long, env = walshadow::init::CH_URL_ENV, hide_env_values = true)]
     pub(crate) ch_url: Option<String>,
     /// Replicate this table. Two words, schema then table; repeat per table
     #[arg(long, num_args = 2, value_names = ["SCHEMA", "TABLE"])]
@@ -95,12 +95,12 @@ pub(crate) struct Args {
     /// `postgres://user:password@host:5432/dbname?sslmode=require`. Wins
     /// over the discrete `--host` / `--port` / … flags, loses to
     /// `[source]` in `--ch-config`, same as they do
-    #[arg(long, env = walshadow::init::PG_URL_ENV)]
+    #[arg(long, env = walshadow::init::PG_URL_ENV, hide_env_values = true)]
     pub(crate) source_url: Option<String>,
     /// Destination as one URL, eg
     /// `clickhouse://user:password@host:9000/database`. Supplies `[ch]`
     /// when no config file does, which is what turns the emitter on
-    #[arg(long, env = walshadow::init::CH_URL_ENV)]
+    #[arg(long, env = walshadow::init::CH_URL_ENV, hide_env_values = true)]
     pub(crate) ch_url: Option<String>,
     /// `[source]` / `[ch]` decoded from the two URL flags once at startup,
     /// then merged over the discrete flags by [`cli_base`]

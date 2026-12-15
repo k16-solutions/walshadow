@@ -23,6 +23,7 @@ use crate::introspect;
 use crate::metrics::MetricsRegistry;
 use crate::schema::RelName;
 use crate::source_feed::open_sql_client;
+pub use crate::toml_de::parse_table as parse_body;
 
 /// Holds the running session's resolvers so the control socket + SIGHUP can
 /// trigger a live `reload()`. The daemon streams one session; there is no
@@ -177,11 +178,7 @@ impl<'a> Request<'a> {
         let text = std::str::from_utf8(buf).context("request not utf-8")?;
         let (head, body) = text.split_once('\n').unwrap_or((text, ""));
         let verb = head.split_whitespace().next().context("empty request")?;
-        let config = if body.trim().is_empty() {
-            Table::new()
-        } else {
-            body.parse().context("parse request config toml")?
-        };
+        let config = parse_body(body).context("parse request config")?;
         Ok(Request { verb, config })
     }
 }
@@ -1054,6 +1051,24 @@ mod tests {
             (1..=3).contains(&warned),
             "{warned} accept warnings in 50ms"
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_tenant_request_omits_config_from_socket_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let _server = serve(sock.clone(), ctx_at(dir.path())).unwrap();
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        stream
+            .write_all(b"tenant-put\n[tenant.acme.ch]\npassword = 'db-canary")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("ERR "));
+        assert!(!response.contains("canary"));
+        assert!(response.contains("TOML at byte"));
     }
 
     /// Fragment I/O and source connect failures answer ERR naming the cause
