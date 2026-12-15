@@ -973,7 +973,14 @@ async fn secret_lost_response_and_unrelated_objects_are_safe() {
     f.remote.lock().unwrap().delete_error = false;
     assert!(!api.stage_empty(&p, true).await.unwrap());
     assert!(api.stage_empty(&p, true).await.unwrap());
-    assert_eq!(f.remote.lock().unwrap().deletes.len(), 2);
+    let deletes = f.remote.lock().unwrap().deletes.clone();
+    assert_eq!(deletes.len(), 2);
+    f.remote.lock().unwrap().prefix_keys = vec!["walshadow/ws-east/acme/late.parquet".into()];
+    assert_eq!(
+        api.stage_empty(&p, false).await,
+        Err(Failure::Stop("stage_not_empty"))
+    );
+    assert_eq!(f.remote.lock().unwrap().deletes, deletes);
 }
 
 #[tokio::test]
@@ -1553,7 +1560,8 @@ async fn interrupted_onboarding_to_offboarding() {
     remote.lock().unwrap().prefix_keys = vec!["walshadow/ws-east/acme/batch.parquet".into()];
     remote.lock().unwrap().next_keys = vec!["walshadow/ws-east/acme/second.parquet".into()];
     assert_eq!(h.step(EmptyStage, 1380).await["step"], "delete_key");
-    assert_eq!(remote.lock().unwrap().deletes.len(), 2);
+    let deletes = remote.lock().unwrap().deletes.clone();
+    assert_eq!(deletes.len(), 2);
     h.interrupt(DeleteKey, 1382).await;
     assert!(remote.lock().unwrap().scheduled);
     assert_eq!(h.step(AwaitDeletion, 4982).await["state"], "offboarding");
@@ -1565,7 +1573,7 @@ async fn interrupted_onboarding_to_offboarding() {
     assert!(h.db.take(8711).unwrap().is_none());
     remote.lock().unwrap().prefix_keys = vec!["walshadow/ws-east/acme/late.parquet".into()];
     assert_eq!(h.step(Retire, 8712).await["error"], "stage_not_empty");
-    assert_eq!(remote.lock().unwrap().deletes.len(), 1);
+    assert_eq!(remote.lock().unwrap().deletes, deletes);
     remote.lock().unwrap().prefix_keys.clear();
     let recreated = remote.lock().unwrap().dropped.remove(0);
     h.request(8713, Command::Retry).unwrap();

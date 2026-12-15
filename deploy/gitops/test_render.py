@@ -6,11 +6,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import tomllib
 import yaml
 from inventory import Invalid, load, validate
 from render import API, daemon_values, helm
