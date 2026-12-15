@@ -50,7 +50,9 @@ fn isolated_binary_uses_tls_and_persists_denials() -> Result<()> {
         "-v",
         "/usr:/usr:ro",
     ]);
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let fixtures = std::env::var_os("WALSHADOW_TEST_API_CONFIG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures"));
     cmd.arg("-v")
         .arg(format!("{}:/fixtures:ro", fixtures.display()));
     for file in [

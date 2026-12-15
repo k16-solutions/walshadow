@@ -265,6 +265,22 @@ class Contract(unittest.TestCase):
                 trust = statement["Condition"]["StringEquals"]
                 self.assertEqual([v for k, v in trust.items() if k.endswith(":sub")], [service_accounts[arn]])
 
+    def test_rendered_config_boots_the_tenant_api(self):
+        for deployment in (self.two, self.three):
+            with self.subTest(deployment=deployment.name):
+                docs = resources((deployment / "manifests.yaml").read_text())
+                data = docs["ConfigMap", API_NS, "tenant-api"]["data"]
+                config = self.root / deployment.name
+                config.mkdir()
+                for name in ("inventory.json", "tenant-api.json"):
+                    (config / name).write_text(data[name])
+                subprocess.run(
+                    ["cargo", "test", "--locked", "--test", "boot"],
+                    cwd=HERE.parent / "tenant-api",
+                    env={**os.environ, "WALSHADOW_TEST_API_CONFIG": str(config)},
+                    check=True,
+                )
+
     def test_api_and_daemons_share_the_terraform_bindings(self):
         source = load(self.three / "inventory/staging.json")
         generated = self.three / "generated/staging"

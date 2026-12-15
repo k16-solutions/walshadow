@@ -21,11 +21,16 @@ jobs:
   contract:
     name: Inventory, Terraform overlays and Helm releases
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+      WALSHADOW_REQUIRE_TOOLS: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          submodules: recursive
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3
@@ -35,6 +40,9 @@ jobs:
           terraform_wrapper: false
       - name: Install validation tools
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake curl libclang-dev liblz4-dev libzstd-dev openssl python3-venv
           python3 -m venv "$RUNNER_TEMP/gitops"
           "$RUNNER_TEMP/gitops/bin/pip" install PyYAML==6.0.3 ruff==0.16.8
           echo "$RUNNER_TEMP/gitops/bin" >> "$GITHUB_PATH"
