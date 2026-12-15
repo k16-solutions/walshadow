@@ -1518,7 +1518,13 @@ pub(crate) async fn apply_reconcile(
             continue;
         }
         let dir = tenant_dir(ctx.spill_dir, &d.id);
-        match TenantState::load(&dir).await {
+        let Some(saved) = lifecycle
+            .run(next.stall_timeout, async |_| TenantState::load(&dir).await)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match saved {
             Ok(Some(state)) => {
                 persisted.insert(d.id.clone(), PersistedState::Loaded(state));
             }
@@ -1560,10 +1566,22 @@ pub(crate) async fn apply_reconcile(
             ctx.supervisor.tracker.forget_detached(&id);
         }
     }
-    ctx.supervisor
-        .tracker
-        .persist_reconcile_plan(ctx.spill_dir, &mut plan)
-        .await;
+    loop {
+        let Some(wrote) = lifecycle
+            .run(next.stall_timeout, async |_| {
+                ctx.supervisor
+                    .tracker
+                    .persist_next_change(ctx.spill_dir, &mut plan)
+                    .await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !wrote {
+            break;
+        }
+    }
     for id in &plan.clear_quarantine {
         if !plan.attach.contains(id) {
             ctx.supervisor.forget(id);
@@ -1593,10 +1611,18 @@ pub(crate) async fn evict_tenants(
 ) -> Result<Option<()>> {
     use walshadow::tenant::router::Eviction;
     use walshadow::tenant::{DetachReason, now_unix_secs};
-    ctx.supervisor
-        .tracker
-        .settle_healthy(ctx.spill_dir, now_unix_secs(), tcfg.retry_backoff)
-        .await;
+    let now = now_unix_secs();
+    let tracker = &mut ctx.supervisor.tracker;
+    for id in tracker.healthy_retries(now, tcfg.retry_backoff) {
+        let Some(_) = lifecycle
+            .run(tcfg.stall_timeout, async |_| {
+                tracker.settle_retry(ctx.spill_dir, &id, now).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+    }
     let mut evict = ctx.router.evictions();
     let head = ctx.router.last_record_end();
     for t in ctx.tenants.iter() {

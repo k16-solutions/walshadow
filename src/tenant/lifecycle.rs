@@ -427,31 +427,25 @@ impl TenantTracker {
         }
     }
 
-    pub async fn settle_healthy(
-        &mut self,
-        spill_dir: &Path,
-        now: u64,
-        backoff: Option<EvictionBackoff>,
-    ) -> Vec<String> {
-        let healthy: Vec<String> = self
-            .retry_attempts
+    pub fn healthy_retries(&self, now: u64, backoff: Option<EvictionBackoff>) -> Vec<String> {
+        self.retry_attempts
             .iter()
             .filter(|(_, r)| now >= r.settle_after && r.is_healthy(now, backoff))
             .map(|(id, _)| id.clone())
-            .collect();
-        let mut settled = Vec::new();
-        for id in healthy {
-            if clear_persisted_quarantine(spill_dir, &id).await.is_ok() {
-                self.retry_attempts.remove(&id);
-                settled.push(id);
-            } else {
-                self.retry_attempts
-                    .get_mut(&id)
-                    .expect("healthy retry present")
-                    .settle_after = now.saturating_add(60);
-            }
+            .collect()
+    }
+
+    pub async fn settle_retry(&mut self, spill_dir: &Path, id: &str, now: u64) -> bool {
+        if clear_persisted_quarantine(spill_dir, id).await.is_ok() {
+            self.retry_attempts.remove(id);
+            true
+        } else {
+            self.retry_attempts
+                .get_mut(id)
+                .expect("healthy retry present")
+                .settle_after = now.saturating_add(60);
+            false
         }
-        settled
     }
 
     fn is_tracked(&self, id: &str) -> bool {
@@ -696,26 +690,32 @@ impl TenantTracker {
         }
     }
 
-    pub async fn persist_reconcile_plan(&mut self, spill_dir: &Path, plan: &mut ReconcilePlan) {
-        for (id, outcome) in &plan.clear_outcomes {
-            if clear_persisted_quarantine(spill_dir, id).await.is_err() {
-                self.pending_clears.insert(id.clone());
-                continue;
+    pub async fn persist_next_change(
+        &mut self,
+        spill_dir: &Path,
+        plan: &mut ReconcilePlan,
+    ) -> bool {
+        if let Some((id, outcome)) = plan.clear_outcomes.pop_first() {
+            if clear_persisted_quarantine(spill_dir, &id).await.is_err() {
+                self.pending_clears.insert(id);
+            } else {
+                self.pending_clears.remove(&id);
+                if self.apply_clear_outcome(&id, &outcome) && !plan.attach.contains(&id) {
+                    plan.attach.push(id);
+                }
             }
-            self.pending_clears.remove(id);
-            if self.apply_clear_outcome(id, outcome) && !plan.attach.contains(id) {
-                plan.attach.push(id.clone());
-            }
-        }
-        for (id, next_retry_at) in &plan.update_next_retry {
-            if persist_next_retry(spill_dir, id, *next_retry_at)
+        } else if let Some((id, next_retry_at)) = plan.update_next_retry.pop() {
+            if persist_next_retry(spill_dir, &id, next_retry_at)
                 .await
                 .is_ok()
-                && let Some(info) = self.detached.get_mut(id)
+                && let Some(info) = self.detached.get_mut(&id)
             {
-                info.next_retry_at = *next_retry_at;
+                info.next_retry_at = next_retry_at;
             }
+        } else {
+            return false;
         }
+        true
     }
 
     pub fn has_unreadable_state(&self, id: &str) -> bool {
@@ -810,6 +810,27 @@ impl TenantTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl TenantTracker {
+        async fn persist_reconcile_plan(&mut self, dir: &Path, plan: &mut ReconcilePlan) {
+            while self.persist_next_change(dir, plan).await {}
+        }
+
+        async fn settle_healthy(
+            &mut self,
+            dir: &Path,
+            now: u64,
+            backoff: Option<EvictionBackoff>,
+        ) -> Vec<String> {
+            let mut settled = Vec::new();
+            for id in self.healthy_retries(now, backoff) {
+                if self.settle_retry(dir, &id, now).await {
+                    settled.push(id);
+                }
+            }
+            settled
+        }
+    }
 
     fn parse(text: &str) -> (toml::Table, TenantsConfig) {
         let root: toml::Table = toml::from_str(text).unwrap();

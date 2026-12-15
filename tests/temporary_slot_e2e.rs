@@ -529,6 +529,89 @@ async fn standby_backup_and_live_attach_keep_the_primary_slot_until_rotation() -
 }
 
 #[tokio::test]
+async fn delayed_quarantine_reads_each_keep_the_original_sender() -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use walshadow::tenant::{DetachReason, TenantState};
+
+    if !ready() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source.psql_one("ALTER SYSTEM SET wal_sender_timeout = '3s'")?;
+    source.psql_one("SELECT pg_reload_conf()")?;
+    wait_for(&source, "SHOW wal_sender_timeout", "3s")?;
+    let ports = fx::Ports::alloc();
+    let run = fx::DaemonRun::prepare(tmp.path(), ports.metrics)?;
+    let config = tmp.path().join("ws.toml");
+    let base = format!("{SLOT}{TENANTS}stall_timeout_secs=5\n");
+    fs::write(&config, &base)?;
+    let mut guard =
+        fx::ChildGuard::new(run.spawn(&source, &config, ports.walsender, &["--temporary-slot"])?);
+    let result = async {
+        wait_for(&source, STREAMING, "1")?;
+        let owner =
+            "SELECT active_pid FROM pg_replication_slots WHERE temporary AND slot_name='ws_trial'";
+        let before = source.psql_one(owner)?;
+        ensure!(!before.is_empty());
+        let dir = run.spill_dir.join("tenants/a");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("tenant.toml");
+        let mut state = TenantState::new("a", "app_a", 10);
+        state.mark_detached(DetachReason::Lag, "lag".into(), 1000, 0, None);
+        let quarantined = toml::to_string(&state)?;
+        ensure!(Command::new("mkfifo").arg(&path).status()?.success());
+        fs::write(
+            &config,
+            format!("{base}[tenant.a]\ndbname='app_a'\nstate='detached'\n"),
+        )?;
+        signal(&guard, "-HUP")?;
+        for read in ["reconcile", "clear"] {
+            let deadline = Instant::now() + TIMEOUT;
+            let mut writer = loop {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)
+                {
+                    Ok(writer) => break writer,
+                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                ensure!(Instant::now() < deadline, "missing {read} read");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            if read == "reconcile" {
+                fs::remove_file(&path)?;
+                ensure!(Command::new("mkfifo").arg(&path).status()?.success());
+            }
+            tokio::time::sleep(Duration::from_millis(3300)).await;
+            writer.write_all(quarantined.as_bytes())?;
+            drop(writer);
+            ensure!(
+                source.psql_one(owner)? == before,
+                "sender lost during {read}"
+            );
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        while !path.is_file() {
+            ensure!(Instant::now() < deadline, "quarantine never cleared");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let cleared = TenantState::load(&dir).await?.context("missing state")?;
+        ensure!(!cleared.quarantined && cleared.eviction_count == 0);
+        signal(&guard, "-TERM")?;
+        exit(&mut guard, true)?;
+        no_slots(&source)
+    }
+    .await;
+    fx::finish_daemon(guard, &run, result);
+    Ok(())
+}
+
+#[tokio::test]
 async fn delayed_activation_retains_the_same_sender_until_publication() -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
