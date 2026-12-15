@@ -10,6 +10,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+MAX_CLOCK_SKEW_SECONDS = 1
+
 HEARTBEAT = """
 SELECT ? AS tenant, DATE_PART(epoch_millisecond, MAX("ts")) / 1000.0
 FROM IDENTIFIER(?)
@@ -175,7 +177,7 @@ class Exporter:
         if self.views:
             success = GaugeMetricFamily(
                 "heartbeat_probe_success",
-                "Read a nonempty heartbeat view.",
+                "Read a heartbeat timestamp within the allowed clock skew.",
                 labels=["tenant"],
             )
             age = GaugeMetricFamily(
@@ -186,9 +188,12 @@ class Exporter:
             now = time.time()
             for tenant in self.tenants:
                 timestamp = data.get(tenant) if data else None
-                success.add_metric([tenant], int(timestamp is not None))
-                if timestamp is not None:
-                    age.add_metric([tenant], now - float(timestamp))
+                seconds = now - float(timestamp) if timestamp is not None else None
+                if seconds is None or seconds < -MAX_CLOCK_SKEW_SECONDS:
+                    success.add_metric([tenant], 0)
+                    continue
+                success.add_metric([tenant], 1)
+                age.add_metric([tenant], max(0, seconds))
             yield success
             yield age
             return

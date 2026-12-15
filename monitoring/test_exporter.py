@@ -74,6 +74,23 @@ class ExporterTest(unittest.TestCase):
             self.assertIn('heartbeat_probe_success{tenant="acme"} 0.0', stale)
         self.connect.assert_called_once()
 
+    def test_future_heartbeat_fails_only_the_skewed_tenant(self):
+        self.config["views"]["ahead"] = dict(
+            self.config["views"]["acme"], database="AHEAD"
+        )
+        probe = exporter.Exporter(self.config)
+        self.cursor.execute.return_value.fetchall.return_value = [
+            ("acme", 1001),
+            ("ahead", 1001.001),
+        ]
+        with patch.object(exporter.time, "time", return_value=1000):
+            probe.refresh()
+            data = self.scrape(probe)
+        self.assertIn('heartbeat_probe_success{tenant="ahead"} 0.0', data)
+        self.assertNotIn('heartbeat_freshness_seconds{tenant="ahead"}', data)
+        self.assertIn('heartbeat_probe_success{tenant="acme"} 1.0', data)
+        self.assertIn('heartbeat_freshness_seconds{tenant="acme"} 0.0', data)
+
     def test_error_drops_old_value_without_logging_exception_text(self):
         probe = exporter.Exporter(self.config)
         self.cursor.execute.return_value.fetchall.return_value = [("acme", 123)]

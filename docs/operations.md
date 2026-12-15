@@ -41,6 +41,43 @@ toward `source_received`. Short differences are expected while batches flush
 
 ## Monitor with Prometheus and Grafana
 
+Use [the scrape example](../monitoring/prometheus.yml) for one source.
+Replace the target addresses and labels. Give every job the same `cluster`,
+the source cluster ID. Repeat the target groups for other sources. For
+Kubernetes discovery, set `job`, `cluster` and `walshadow_release` with
+endpoint relabelings and keep `namespace` and `pod` on the daemon and
+reloader. Scrape each endpoint once. Remove the reloader target if disabled.
+Pod availability and restart rules also need kube-state-metrics.
+
+1. Run postgres_exporter 0.18.1 against the primary with
+   `--extend.query-path=monitoring/postgres-exporter.yaml`. Use the read-only
+   login settings at the top of [the query file](../monitoring/postgres-exporter.yaml).
+   Set `walshadow.monitor_slot` on that login to the expected physical slot.
+2. Install `monitoring/requirements.txt` in a Python 3.12 virtual environment.
+   Set up separate read-only Snowflake connector profiles as described in
+   [heartbeat.toml](../monitoring/heartbeat.toml) and
+   [account.toml](../monitoring/account.toml). Match tenant IDs and quoted view
+   names to the replication configuration. Run each example command on the
+   Prometheus host, the exporters bind to loopback by default.
+3. For an authorized staging source, apply [role.sql](../tools/heartbeat/role.sql)
+   once and provision its restricted login separately. Run
+   `psql -v replication_role=NAME -f tools/heartbeat/install.sql` in each approved
+   tenant database. Use [the writer config](../tools/heartbeat/example.toml)
+   for both the writer and heartbeat exporter. Review and apply the replication
+   rules from `python3 -m tools.heartbeat.writer CONFIG tables`. Once the view
+   exists, run `python3 -m tools.heartbeat.writer CONFIG --authorization /run/heartbeat/authorization.toml run`
+   with a [separately provisioned authorization file](../tools/heartbeat/authorization.example.toml).
+   The writer updates each row every 15 seconds. A timestamp over one second
+   ahead of the exporter fails the probe. Check both clocks before investigating delivery.
+4. Put [rules.yaml](../monitoring/rules.yaml) next to the Prometheus config.
+   Run `promtool check config monitoring/prometheus.yml` against the edited
+   example, reload Prometheus and verify `up{cluster="staging-pg-a"}` with
+   your cluster ID. Check every configured tenant reports
+   `heartbeat_probe_success == 1` and a nonnegative age.
+5. In Grafana, import all five [dashboard JSON files](../monitoring/dashboards)
+   with their original UIDs. Open the fleet dashboard, select the Prometheus
+   data source and source cluster, then follow its links to the other views.
+
 WAL positions are one family, `walshadow_position_lsn{at}`, all from
 walshadow's own view and all written in one status tick:
 

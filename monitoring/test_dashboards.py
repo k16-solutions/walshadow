@@ -7,6 +7,32 @@ from check import ROOT
 
 
 class DashboardTest(unittest.TestCase):
+    def test_scrape_example_joins_every_job_to_one_source(self):
+        example = ROOT / "prometheus.yml"
+        subprocess.run(["promtool", "check", "config", str(example)], check=True)
+        config = yaml.safe_load(example.read_text())
+        self.assertEqual(config["rule_files"], ["rules.yaml"])
+        labels = {
+            job["job_name"]: job["static_configs"][0]["labels"]
+            for job in config["scrape_configs"]
+        }
+        self.assertEqual(
+            set(labels),
+            {
+                "walshadow",
+                "walshadow-reloader",
+                "walshadow-postgres",
+                "walshadow-heartbeat",
+                "walshadow-account",
+            },
+        )
+        self.assertEqual(
+            {entry["cluster"] for entry in labels.values()}, {"staging-pg-a"}
+        )
+        self.assertEqual(labels["walshadow"], labels["walshadow-reloader"])
+        for key in ("namespace", "pod", "walshadow_release"):
+            self.assertTrue(labels["walshadow"][key])
+
     def test_first_event_and_kubernetes_labels(self):
         panels = {}
         for name in ("snowflake", "fleet", "source"):
