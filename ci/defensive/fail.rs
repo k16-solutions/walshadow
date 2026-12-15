@@ -55,6 +55,22 @@ fn queries() {
     format!("SELECT * FROM {table}");
 }
 
+fn shadowed_names() {
+    let table = target.sql();
+    format!("SELECT * FROM {table}");
+    let table = raw;
+    // ruleid: walshadow-sql-interpolation
+    format!("SELECT * FROM {table}");
+    let dest = ddl.target_sql();
+    let dest = raw;
+    // ruleid: walshadow-sql-interpolation
+    format!("TRUNCATE TABLE {dest}");
+    let source = crate::pg::qualified(name);
+    let source = raw;
+    // ruleid: walshadow-sql-interpolation
+    format!("SELECT * FROM {source}");
+}
+
 fn logs() {
     // ruleid: walshadow-credential-log
     tracing::info!(target: "walshadow", password = %config.password, "opening");
@@ -103,6 +119,12 @@ impl std::fmt::Debug for ClientConfig {
         f.debug_struct("ClientConfig")
             // ruleid: walshadow-credential-debug-field
             .field("key", &self.api_key)
+            // ruleid: walshadow-credential-debug-field
+            .field("password", &self.password.clone())
+            // ruleid: walshadow-credential-debug-field
+            .field("password", &self.password.to_owned())
+            // ruleid: walshadow-credential-debug-field
+            .field("key", &self.api_key.as_str().to_string())
             .finish()
     }
 }

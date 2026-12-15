@@ -61,6 +61,14 @@ fn queries() {
     format!("unable to select {name} from {table}");
 }
 
+fn shadowed_names() {
+    let table = target.sql();
+    format!("SELECT * FROM {table}");
+    let table = raw;
+    let table = quote_ident(table)?;
+    format!("SELECT * FROM {table}");
+}
+
 fn logs() {
     tracing::info!(
         configured = config.password.is_some(),

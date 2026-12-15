@@ -62,10 +62,16 @@ rules:
                         ...
               - not:
                   inside:
-                    regex: |
-                      (?msx) \blet\s+(?P<RAW>\w+)\s*=\s*(?:\w+::)*(?:quote_ident|quote_qualified_ident|quote_literal|sql_str)\(
-                      (?:(?!^[ \t]*\}).)*? \K \blet\s+\k<RAW>\s*=
-                      (?:(?!^[ \t]*\}).)*
+                    all:
+                      - inside: |
+                          let $BOUND = $FIRST;
+                          ...
+                      - pattern: |
+                          let $LATER = $NEXT;
+                          ...
+                    where:
+                      - comparison: str($BOUND) == str($LATER)
+                      - comparison: str($FIRST) != str($NEXT)
               - regex: '(?:\{|,\s*&?\s*)(?P<RAW>\w+)(?:\}|(?:\.(?:as_str|as_ref|clone|to_string|trim|to_owned)\(\))*\s*(?=[,)]))'
             where:
               - comparison: str($RAW) == str($BOUND)
@@ -161,5 +167,5 @@ rules:
           regex: |
             (?ix) ^ &* \s* (?: \w+ \s* \. \s* )*
             (?:(?:\w+_)?(?:password|passwd|passphrase|token|secret|secret_key|access_key|private_key|api_key|dsn|bearer|jwt|credentials?)|source_url|ch_url|database_url|connection_string)
-            (?:\(\))? (?: \. (?:as_ref|as_deref|as_str|unwrap|expose_secret) \(\) )* $
+            (?:\(\))? (?: \. (?:as_ref|as_deref|as_str|unwrap|expose_secret|clone|to_owned|to_string) \(\) )* $
       - focus-metavariable: $VALUE
