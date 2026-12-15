@@ -109,6 +109,8 @@ pub struct SnowflakeConfig {
     /// drops a request held that long
     #[serde(default)]
     pub sql_async: bool,
+    #[serde(default)]
+    pub primary_role_only: bool,
     /// Table type of landing tables created from now on
     #[serde(default)]
     pub landing_tables: LandingTables,
@@ -583,6 +585,9 @@ impl SnowflakeConfig {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field);
         }
+        if self.primary_role_only {
+            hash.update(b"primary_role_only");
+        }
         hex::encode(hash.finalize())
     }
 
@@ -624,6 +629,7 @@ impl SnowflakeConfig {
             role: Some(self.role.clone()),
             statement_timeout: std::time::Duration::from_secs(self.statement_timeout_secs),
             sql_async: self.sql_async,
+            primary_role_only: self.primary_role_only,
             credential_dir: self.policy.credential_dir.clone(),
             allowed_host_suffixes: self.policy.allowed_host_suffixes.clone(),
         })
@@ -763,6 +769,58 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
                 "refused {to}"
             );
         }
+    }
+
+    #[test]
+    fn primary_role_only_is_opt_in_and_bound_to_durable_state() {
+        let parse = |extra: &str| {
+            DestinationConfig::parse(
+                &SNOWFLAKE.replace("[snowflake]", &format!("[snowflake]\n{extra}")),
+            )
+            .unwrap()
+            .snowflake
+            .unwrap()
+        };
+        let default = parse("");
+        assert!(!default.http_config().unwrap().primary_role_only);
+        assert_eq!(default, parse("primary_role_only = false"));
+        let restricted = parse("primary_role_only = true");
+        assert!(restricted.http_config().unwrap().primary_role_only);
+        assert_ne!(default.fingerprint(), restricted.fingerprint());
+    }
+
+    #[test]
+    fn primary_role_only_rejects_a_pending_batch_from_the_other_mode() {
+        use crate::snowflake::state::{DurableBatch, StateIdentity, StateStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DestinationConfig::parse(SNOWFLAKE)
+            .unwrap()
+            .snowflake
+            .unwrap();
+        let open = |config: &SnowflakeConfig| {
+            StateStore::open(
+                dir.path(),
+                StateIdentity {
+                    source_system_id: 42,
+                    destination_fingerprint: config.fingerprint(),
+                },
+                config.state.max_bytes,
+            )
+        };
+        let batch = DurableBatch {
+            id: "batch1".into(),
+            channel: "wal".into(),
+            sequence: 1,
+            expected_rows: 1,
+            payload: vec![42],
+        };
+        open(&config).unwrap().enqueue(&batch).unwrap();
+        config.primary_role_only = true;
+        let error = open(&config).err().unwrap();
+        assert!(error.to_string().contains("ownership identity mismatch"));
+        config.primary_role_only = false;
+        assert_eq!(open(&config).unwrap().pending().unwrap(), vec![batch]);
     }
 
     #[test]

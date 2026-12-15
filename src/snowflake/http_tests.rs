@@ -74,6 +74,7 @@ pub(crate) async fn client(url: Url) -> SnowflakeHttp {
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
+        primary_role_only: false,
         credential_dir: None,
         allowed_host_suffixes: Vec::new(),
     })
@@ -175,6 +176,7 @@ fn rejects_non_https_and_credential_urls() {
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
+        primary_role_only: false,
         credential_dir: None,
         allowed_host_suffixes: Vec::new(),
     };
@@ -197,6 +199,251 @@ async fn sql_retry_receipts_are_stable_within_a_destination_and_isolated_between
     first.edit_config(|c| c.schema = Some("OTHER_SCHEMA".into()));
     assert_ne!(receipt, first.sql_request_id(operation));
     assert_ne!(receipt, restarted.sql_request_id(Uuid::new_v4()));
+}
+
+#[tokio::test]
+async fn primary_role_only_separates_request_ids_and_refuses_live_toggles() {
+    let url = Url::parse("http://127.0.0.1:1/").unwrap();
+    let default = client(url.clone()).await;
+    let operation = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+    let original = default.sql_request_id(operation);
+    assert_eq!(original.to_string(), "c17317fd-ed50-0827-9fdf-98739f13fce4");
+    let mut next = (*default.cfg()).clone();
+    next.primary_role_only = true;
+    assert!(default.update_config(next).is_err());
+    assert_eq!(default.sql_request_id(operation), original);
+    let restricted = client(url.clone()).await;
+    restricted.edit_config(|c| c.primary_role_only = true);
+    let restarted = client(url).await;
+    restarted.edit_config(|c| c.primary_role_only = true);
+    let scoped = restricted.sql_request_id(operation);
+    assert_ne!(scoped, original);
+    assert_eq!(restarted.sql_request_id(operation), scoped);
+    assert!(restricted.update_config((*default.cfg()).clone()).is_err());
+    assert_eq!(restricted.sql_request_id(operation), scoped);
+}
+
+const ROLE_PARENT: &str = r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","statementHandles":["22222222-2222-4222-8222-222222222222","33333333-3333-4333-8333-333333333333"]}"#;
+const ROLE_PREFIX: &str = r#"{"statementHandle":"22222222-2222-4222-8222-222222222222","resultSetMetaData":{"rowType":[{"name":"status"}],"partitionInfo":[{}]},"data":[["Statement executed successfully."]]}"#;
+const ROLE_QUERY: &str = r#"{"statementHandle":"33333333-3333-4333-8333-333333333333","resultSetMetaData":{"rowType":[{"name":"VALUE"}],"partitionInfo":[{}]},"data":[["result"]]}"#;
+
+#[tokio::test]
+async fn primary_role_only_returns_the_query_for_one_shot_and_durable_sql() {
+    for one_shot in [true, false] {
+        let (url, task) = server(vec![
+            (503, "unavailable"),
+            (200, ROLE_PARENT),
+            (200, ROLE_PREFIX),
+            (200, ROLE_QUERY),
+        ])
+        .await;
+        let client = client(url).await;
+        client.edit_config(|c| {
+            c.primary_role_only = true;
+            c.role = Some("REPLICATION".into());
+        });
+        let operation = Uuid::new_v4();
+        let sql = "SELECT ';' AS VALUE";
+        let query = if one_shot {
+            client.execute_sql_once(sql, TEST_TAG).await
+        } else {
+            client.execute_sql(sql, operation, TEST_TAG).await
+        }
+        .unwrap();
+        assert_eq!(
+            query.statement_handle,
+            "33333333-3333-4333-8333-333333333333"
+        );
+        assert_eq!(query.rows, vec![vec![json!("result")]]);
+        assert_eq!(query.row_type, json!([{"name":"VALUE"}]));
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in &requests {
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("x-snowflake-role: replication\r\n")
+            );
+        }
+        let first_id = requests[0]
+            .split("requestId=")
+            .nth(1)
+            .unwrap()
+            .split(['&', ' '])
+            .next()
+            .unwrap();
+        if !one_shot {
+            assert_eq!(first_id, client.sql_request_id(operation).to_string());
+        }
+        for (attempt, request) in requests[..2].iter().enumerate() {
+            assert!(request.starts_with("POST /api/v2/statements?"));
+            assert!(request.contains(&format!("requestId={first_id}")));
+            assert_eq!(request.contains("async=true"), !one_shot);
+            assert_eq!(request.contains("retry=true"), !one_shot || attempt > 0);
+            let body = request_json(request);
+            assert_eq!(
+                body["statement"],
+                format!("USE SECONDARY ROLES NONE;\n{sql}")
+            );
+            assert_eq!(body["parameters"]["MULTI_STATEMENT_COUNT"], "2");
+            assert_eq!(body["parameters"]["query_tag"], TEST_TAG.encode());
+            assert_eq!(body["role"], "REPLICATION");
+            assert_eq!(body["warehouse"], "WH");
+        }
+        assert!(
+            requests[2].starts_with("GET /api/v2/statements/22222222-2222-4222-8222-222222222222")
+        );
+        assert!(
+            requests[3].starts_with("GET /api/v2/statements/33333333-3333-4333-8333-333333333333")
+        );
+    }
+}
+
+#[tokio::test]
+async fn primary_role_only_polls_one_transaction_and_keeps_its_result_order() {
+    let (url, task) = server(vec![
+        (202, r#"{"statementHandle":"11111111-1111-4111-8111-111111111111"}"#),
+        (200, r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","statementHandles":["22222222-2222-4222-8222-222222222222","33333333-3333-4333-8333-333333333333","44444444-4444-4444-8444-444444444444"]}"#),
+        (202, r#"{"statementHandle":"22222222-2222-4222-8222-222222222222"}"#),
+        (200, ROLE_PREFIX),
+        (200, ROLE_QUERY),
+        (200, r#"{"statementHandle":"44444444-4444-4444-8444-444444444444","resultSetMetaData":{"rowType":[],"partitionInfo":[{},{}]},"data":[["commit"]]}"#),
+        (200, r#"{"data":[["second partition"]]}"#),
+    ]).await;
+    let client = client(url).await;
+    client.edit_config(|c| c.primary_role_only = true);
+    let id = Uuid::new_v4();
+    let tag = QueryTag {
+        kind: StatementKind::Merge,
+        ..TEST_TAG
+    };
+    let results = client
+        .execute_sql_multi(&["BEGIN".into(), "COMMIT".into()], id, tag)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].rows, vec![vec![json!("result")]]);
+    assert_eq!(
+        results[1].rows,
+        vec![vec![json!("commit")], vec![json!("second partition")]]
+    );
+    let requests = task.await.unwrap();
+    assert_eq!(
+        requests.iter().filter(|r| r.starts_with("POST ")).count(),
+        1
+    );
+    let body = request_json(&requests[0]);
+    assert_eq!(
+        body["statement"],
+        "USE SECONDARY ROLES NONE;\nBEGIN;\nCOMMIT"
+    );
+    assert_eq!(body["parameters"]["MULTI_STATEMENT_COUNT"], "3");
+    assert_eq!(body["parameters"]["query_tag"], tag.encode());
+    assert!(requests[0].contains(&format!("requestId={}", client.sql_request_id(id))));
+    assert!(requests[0].contains("async=true"));
+    assert!(requests[0].contains("retry=true"));
+    assert!(requests[6].contains("partition=1"));
+}
+
+#[tokio::test]
+async fn primary_role_only_rejects_incomplete_mismatched_and_failed_statements() {
+    let failure = (422, r#"{"code":"003001","message":"redacted field"}"#);
+    for (responses, reason) in [
+        (
+            vec![(200, DONE)],
+            "missing individual SQL statement handles",
+        ),
+        (
+            vec![(
+                200,
+                r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","statementHandles":["33333333-3333-4333-8333-333333333333"]}"#,
+            )],
+            "handle count mismatch",
+        ),
+        (
+            vec![(
+                200,
+                r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","statementHandles":["11111111-1111-4111-8111-111111111111","33333333-3333-4333-8333-333333333333"]}"#,
+            )],
+            "duplicate parent",
+        ),
+        (
+            vec![(
+                200,
+                r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","statementHandles":["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"]}"#,
+            )],
+            "duplicate individual",
+        ),
+        (
+            vec![(
+                200,
+                r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","statementHandles":["bad","33333333-3333-4333-8333-333333333333"]}"#,
+            )],
+            "invalid individual statement UUID",
+        ),
+        (
+            vec![
+                (
+                    202,
+                    r#"{"statementHandle":"55555555-5555-4555-8555-555555555555"}"#,
+                ),
+                (200, ROLE_PARENT),
+            ],
+            "parent statement handle mismatch",
+        ),
+        (
+            vec![(200, ROLE_PARENT), (200, ROLE_QUERY)],
+            "result handle mismatch",
+        ),
+        (
+            vec![(200, ROLE_PARENT), (202, ROLE_QUERY)],
+            "result handle mismatch",
+        ),
+        (
+            vec![
+                (200, ROLE_PARENT),
+                (
+                    200,
+                    r#"{"statementHandle":"22222222-2222-4222-8222-222222222222","statementHandles":[]}"#,
+                ),
+            ],
+            "unexpected nested SQL statement handles",
+        ),
+        (
+            vec![
+                (200, ROLE_PARENT),
+                (200, ROLE_PREFIX),
+                (
+                    200,
+                    r#"{"statementHandle":"33333333-3333-4333-8333-333333333333","resultSetMetaData":{"rowType":[],"partitionInfo":[{},{}]},"data":[]}"#,
+                ),
+                (200, ROLE_PREFIX),
+            ],
+            "partition handle mismatch",
+        ),
+        (
+            vec![(200, ROLE_PARENT), (200, ROLE_PREFIX), (200, ROLE_PREFIX)],
+            "result handle mismatch",
+        ),
+        (vec![(200, ROLE_PARENT), failure], "HTTP 422"),
+        (
+            vec![(200, ROLE_PARENT), (200, ROLE_PREFIX), failure],
+            "HTTP 422",
+        ),
+    ] {
+        let expected = responses.len();
+        let (url, task) = server(responses).await;
+        let client = client(url).await;
+        client.edit_config(|c| c.primary_role_only = true);
+        let error = client
+            .execute_sql_once("SELECT 1", TEST_TAG)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("redacted field"));
+        assert_eq!(task.await.unwrap().len(), expected);
+    }
 }
 
 #[tokio::test]
@@ -846,6 +1093,7 @@ async fn discover_ingest_host_accepts_configured_suffix_through_transport() {
             role: None,
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
+            primary_role_only: false,
             credential_dir: None,
             allowed_host_suffixes: vec!["snowflake-proxy.example.internal".into()],
         }))),
@@ -893,6 +1141,7 @@ async fn token_rechecks_credential_dir_before_reading() {
             role: None,
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
+            primary_role_only: false,
             credential_dir: Some(cred_dir),
             allowed_host_suffixes: Vec::new(),
         })
@@ -1022,6 +1271,7 @@ async fn credential_dir_with_symlinked_parent_and_dotdot_matches_load_and_read()
             role: None,
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
+            primary_role_only: false,
             credential_dir: Some(configured_dir.clone()),
             allowed_host_suffixes: Vec::new(),
         })
@@ -1063,6 +1313,7 @@ async fn token_read_and_parse_errors_name_configured_path_without_leaking_conten
             role: None,
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
+            primary_role_only: false,
             credential_dir,
             allowed_host_suffixes: Vec::new(),
         })
@@ -1301,6 +1552,7 @@ fn jwt_client(url: Url, key_path: PathBuf, fingerprint: Option<&str>) -> Snowfla
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
+        primary_role_only: false,
         credential_dir: None,
         allowed_host_suffixes: Vec::new(),
     })
@@ -2091,6 +2343,7 @@ async fn oauth_token_file_rewrite_re_exchanges_ingest_credentials() {
         role: None,
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
+        primary_role_only: false,
         credential_dir: None,
         allowed_host_suffixes: Vec::new(),
     })
