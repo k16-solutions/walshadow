@@ -23,11 +23,65 @@ pub struct WalLeg {
     pub source: PgConfig,
 }
 
+#[derive(Clone)]
+pub(super) struct Branch {
+    primary: SystemIdentity,
+    history: Option<Vec<u8>>,
+}
+
 impl DirectSource {
+    pub fn require_standby(mut self, primary: SystemIdentity, history: Option<Vec<u8>>) -> Self {
+        self.standby = Some(Branch { primary, history });
+        self
+    }
+
     pub fn with_wal_leg(mut self, leg: WalLeg) -> Self {
         self.wal_leg = Some(leg);
         self
     }
+}
+
+fn verify_branch(primary: SystemIdentity, actual: SystemIdentity) -> Result<()> {
+    ensure!(
+        actual.system_id == primary.system_id && actual.timeline == primary.timeline,
+        "backup source system ID or timeline differs from the primary"
+    );
+    Ok(())
+}
+
+impl Branch {
+    fn check_history(&self, history: Option<&[u8]>) -> Result<()> {
+        ensure!(
+            self.primary.timeline == 1
+                || history.is_some_and(
+                    |bytes| !bytes.is_empty() && Some(bytes) == self.history.as_deref()
+                ),
+            "backup source timeline history differs from the primary"
+        );
+        Ok(())
+    }
+}
+
+pub(super) async fn verify_standby(conn: &mut ReplicationConn, branch: &Branch) -> Result<()> {
+    verify_branch(branch.primary, conn.identify_system().await?)?;
+    let rows = conn.query_rows("SHOW in_hot_standby").await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if row.first().and_then(Option::as_deref) == Some("on")),
+        "configured BASE_BACKUP replica is not a hot standby"
+    );
+    if branch.primary.timeline > 1 {
+        let history = conn.timeline_history(branch.primary.timeline).await?;
+        branch.check_history(history.as_ref().map(|(_, bytes)| bytes.as_slice()))?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_timeline(primary: Option<&Branch>, timeline: u32) -> Result<()> {
+    ensure!(
+        primary.is_none_or(|branch| branch.primary.timeline == timeline),
+        "standby BASE_BACKUP changed timeline"
+    );
+    Ok(())
 }
 
 /// Stream `[start_lsn, end)` from `source` into segment files under `pg_wal`,
@@ -36,6 +90,7 @@ impl DirectSource {
 /// Returns the position written through
 pub(super) async fn stream_window(
     source: PgConfig,
+    primary: Option<Branch>,
     timeline: u32,
     start_lsn: u64,
     pg_wal: PathBuf,
@@ -47,14 +102,21 @@ pub(super) async fn stream_window(
     let mut feed = SourceFeed::connect(&source)
         .await
         .context("connect WAL source")?;
+    if let Some(branch) = &primary {
+        verify_branch(branch.primary, feed.identify_system().await?)?;
+    }
     // The tar would have carried it; recovery on a promoted branch needs it
-    if timeline > 1
-        && let Some(history) = feed.timeline_history(timeline).await?
-    {
-        let path = pg_wal.join(history_filename(timeline));
-        tokio::fs::write(&path, history)
-            .await
-            .with_context(|| format!("write {}", path.display()))?;
+    if timeline > 1 {
+        let history = feed.timeline_history(timeline).await?;
+        if let Some(branch) = primary {
+            branch.check_history(history.as_deref())?;
+        }
+        if let Some(history) = history {
+            let path = pg_wal.join(history_filename(timeline));
+            tokio::fs::write(&path, history)
+                .await
+                .with_context(|| format!("write {}", path.display()))?;
+        }
     }
     let begin = start_lsn - start_lsn % WAL_SEG_SIZE;
     feed.start_physical_replication(None, begin, timeline)
