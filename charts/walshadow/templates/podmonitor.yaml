@@ -13,8 +13,21 @@ spec:
     matchLabels:
       {{- include "walshadow.selectorLabels" . | nindent 6 }}
   podMetricsEndpoints:
-    - port: metrics
+    {{- $ports := dict "metrics" "walshadow" }}
+    {{- if .Values.reloader.enabled }}
+    {{- $_ := set $ports "reload-metrics" "walshadow-reloader" }}
+    {{- end }}
+    {{- range $port, $job := $ports }}
+    - port: {{ $port }}
       path: /metrics
-      interval: {{ .Values.metrics.podMonitor.interval }}
-      scrapeTimeout: {{ .Values.metrics.podMonitor.scrapeTimeout }}
+      interval: {{ $.Values.metrics.podMonitor.interval }}
+      scrapeTimeout: {{ $.Values.metrics.podMonitor.scrapeTimeout }}
+      relabelings:
+        - targetLabel: job
+          replacement: {{ $job }}
+        - targetLabel: cluster
+          replacement: {{ default $.Release.Name $.Values.metrics.cluster | quote }}
+        - targetLabel: walshadow_release
+          replacement: {{ $.Release.Name | quote }}
+    {{- end }}
 {{- end }}

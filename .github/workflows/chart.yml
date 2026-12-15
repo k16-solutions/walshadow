@@ -11,6 +11,8 @@ on:
   pull_request:
     paths:
       - charts/**
+      - monitoring/rules.yaml
+      - monitoring/dashboards/**
       - .github/workflows/chart.yml
   push:
     branches: [main]
@@ -32,13 +34,16 @@ env:
   CHART_DIR: charts/walshadow
   HELM_VERSION: v3.17.3
   KUBECONFORM_VERSION: v0.6.7
+  PROMETHEUS_VERSION: 3.12.0
 
 jobs:
   lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: recursive
 
       # main publishes once per version, so a chart change that keeps the
       # version would merge green and never ship.
@@ -73,11 +78,39 @@ jobs:
           curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
             | tar xz -C /usr/local/bin kubeconform
 
+      - name: Install promtool
+        run: |
+          release="prometheus-${PROMETHEUS_VERSION}.linux-amd64"
+          curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/$release.tar.gz" -o "$RUNNER_TEMP/prometheus.tar.gz"
+          echo "20da47f8e5303f74aecb78edd7f7e39041dac08ac4939dba75efd7a900ae8867  $RUNNER_TEMP/prometheus.tar.gz" | sha256sum --check -
+          tar xzf "$RUNNER_TEMP/prometheus.tar.gz" -C /usr/local/bin --strip-components=1 "$release/promtool"
+
       - name: Lint
         run: |
           for values in "$CHART_DIR"/ci/*-values.yaml; do
             helm lint --strict "$CHART_DIR" -f "$values"
           done
+
+      - name: Build the daemon that reads the rendered configuration
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libclang-dev liblz4-dev libzstd-dev
+          cargo build --locked --bin walshadow-stream
+          echo "WALSHADOW_STREAM=$PWD/target/debug/walshadow-stream" >> "$GITHUB_ENV"
+
+      - name: Check trial isolation, configuration and upgrade compatibility
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE" ] && git cat-file -e "$BASE:$CHART_DIR/Chart.yaml"; then
+            git archive "$BASE" "$CHART_DIR" | tar -x -C "$RUNNER_TEMP"
+            export PREVIOUS_CHART="$RUNNER_TEMP/$CHART_DIR"
+          fi
+          python3 -m pip install --target "$RUNNER_TEMP/chart-python" PyYAML==6.0.3
+          PYTHONPATH="$RUNNER_TEMP/chart-python" python3 "$CHART_DIR/ci/check.py"
 
       - name: Validate rendered manifests
         run: |
@@ -124,9 +157,11 @@ jobs:
           name=$(awk '/^name:/ {print $2}' <<<"$chart")
           region=${REGISTRY#*.dkr.ecr.}
           region=${region%%.*}
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          echo "region=$region" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$version"
+            echo "name=$name"
+            echo "region=$region"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:

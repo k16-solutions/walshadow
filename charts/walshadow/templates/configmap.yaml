@@ -5,11 +5,18 @@ metadata:
   name: {{ include "walshadow.fullname" . }}
   labels:
     {{- include "walshadow.labels" . | nindent 4 }}
+{{- if .Values.trial.enabled }}
+immutable: true
+{{- end }}
 data:
   # The init container copies these into the writable /etc/walshadow at every
   # pod start: walshadow.toml as the root config, the rest into walshadow.d/.
   walshadow.toml: |
-    {{- .Values.config | nindent 4 }}
+    {{- include "walshadow.config" . | nindent 4 }}
+  {{- range $id, $tenant := .Values.trial.tenants }}
+  60-tenant-{{ $id }}.toml: |
+    {{- include "walshadow.trialTenant" (list $.Values.trial $id $tenant) | nindent 4 }}
+  {{- end }}
   {{- range $id, $spec := .Values.tenants }}
   60-tenant-{{ $id }}.toml: |
     {{- $spec | nindent 4 }}

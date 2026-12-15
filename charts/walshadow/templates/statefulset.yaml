@@ -1,12 +1,28 @@
 {{- $data := include "walshadow.dataDir" . -}}
 {{- $external := (.Values.secrets.external | default dict).enabled -}}
+{{- $source := .Values.secrets.sourceSecretName -}}
+{{- if $external }}
+{{- $source = printf "%s-source" (include "walshadow.fullname" .) }}
+{{- end }}
+{{- if .Values.trial.enabled }}
+apiVersion: batch/v1
+kind: Job
+{{- else }}
 apiVersion: apps/v1
 kind: StatefulSet
+{{- end }}
 metadata:
   name: {{ include "walshadow.fullname" . }}
   labels:
     {{- include "walshadow.labels" . | nindent 4 }}
 spec:
+  {{- if .Values.trial.enabled }}
+  backoffLimit: 0
+  podReplacementPolicy: Failed
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: {{ .Values.trial.deadlineSeconds }}
+  {{- else }}
   # Never more than one: two daemons on one slot, destination or state
   # directory corrupt each other.
   replicas: 1
@@ -23,6 +39,7 @@ spec:
   selector:
     matchLabels:
       {{- include "walshadow.selectorLabels" . | nindent 6 }}
+  {{- end }}
   template:
     metadata:
       labels:
@@ -34,6 +51,9 @@ spec:
         # Config fragments are copied at pod start, so a config change rolls
         # the pod. It drains first, within terminationGracePeriodSeconds.
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.serviceAccount.create }}
+        checksum/service-account: {{ .Values.serviceAccount.annotations | toJson | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -41,7 +61,13 @@ spec:
       serviceAccountName: {{ include "walshadow.serviceAccountName" . }}
       automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
       enableServiceLinks: false
+      {{- if .Values.trial.enabled }}
+      restartPolicy: Never
+      activeDeadlineSeconds: {{ .Values.trial.deadlineSeconds }}
+      terminationGracePeriodSeconds: {{ min 30 .Values.terminationGracePeriodSeconds }}
+      {{- else }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- end }}
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -63,14 +89,40 @@ spec:
             - /bin/sh
             - -ec
             - |
+              umask 077
+              {{- if .Values.trial.enabled }}
+              mkdir {{ $data }}/shadow-data {{ $data }}/out {{ $data }}/spill {{ $data }}/snowflake
+              {{- else }}
               mkdir -p {{ $data }}/shadow-data {{ $data }}/out {{ $data }}/spill
+              {{- end }}
               chmod 700 {{ $data }}/shadow-data
               cp -L /etc/walshadow-chart/walshadow.toml {{ include "walshadow.configPath" . }}
               mkdir -p {{ include "walshadow.fragmentDir" . }}
+              {{- if not .Values.trial.enabled }}
+              ln -sfn /etc/walshadow-live/40-live.toml {{ include "walshadow.fragmentDir" . }}/40-live.toml
+              {{- end }}
               for f in /etc/walshadow-chart/*.toml; do
                 [ "${f##*/}" = walshadow.toml ] && continue
                 cp -L "$f" {{ include "walshadow.fragmentDir" . }}/
               done
+              {{- if .Values.trial.enabled }}
+              for file in {{ include "walshadow.fragmentDir" . }}/60-tenant-*.toml; do
+                id=${file##*/60-tenant-}
+                id=${id%.toml}
+                test -s "/run/secrets/walshadow/$id.p8"
+                user=$(cat "/run/secrets/walshadow/$id.user")
+                case "$user" in
+                  ''|*[!A-Za-z0-9_@.-]*) echo "Invalid Snowflake service login" >&2; exit 1 ;;
+                esac
+                printf 'tenant.%s.snowflake.user = "%s"\n' "$id" "$user" >> {{ include "walshadow.fragmentDir" . }}/65-users.toml
+              done
+              {{- end }}
+              {{- if .Values.source }}
+              walshadow-stream validate --config {{ include "walshadow.configPath" . }}
+              {{- end }}
+              {{- if .Values.trial.enabled }}
+              walshadow-preflight --require-standby --config {{ include "walshadow.configPath" . }}
+              {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
@@ -83,12 +135,22 @@ spec:
             - name: config-source
               mountPath: /etc/walshadow-chart
               readOnly: true
+            {{- if .Values.trial.enabled }}
+            - name: source-login
+              mountPath: /run/secrets/walshadow-source
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets/walshadow
+              readOnly: true
+            {{- else }}
+            - name: config-live
+              mountPath: /etc/walshadow-live
+              readOnly: true
+            {{- end }}
       containers:
         - name: walshadow
           image: {{ include "walshadow.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # Runs the daemon directly rather than through docker/entrypoint.sh,
-          # which forces --bootstrap-mode direct and ClickHouse-era paths.
           command:
             - walshadow-stream
           args:
@@ -103,8 +165,13 @@ spec:
             - --control-socket={{ include "walshadow.controlSocket" . }}
             - --status-interval={{ include "walshadow.uint" (list .Values.daemon.statusInterval "daemon.statusInterval") }}
             - --xact-buffer-max={{ include "walshadow.uint" (list .Values.daemon.xactBufferMax "daemon.xactBufferMax") }}
-            {{- with .Values.daemon.bootstrapMode }}
-            - --bootstrap-mode={{ . }}
+            {{- if .Values.trial.enabled }}
+            - --temporary-slot
+            - --slot={{ .Values.source.slot }}
+            - --bootstrap-mode=direct
+            - --bootstrap-max-rate-kib={{ .Values.trial.bootstrapMaxRateKiB | int }}
+            {{- else if .Values.daemon.bootstrapMode }}
+            - --bootstrap-mode={{ .Values.daemon.bootstrapMode }}
             {{- end }}
             {{- /* 0 is meaningful here (it turns trimming off), so only "" means unset. */}}
             {{- if ne (toString .Values.daemon.retentionBytes) "" }}
@@ -131,17 +198,32 @@ spec:
             - name: metrics
               containerPort: {{ .Values.metrics.port }}
               protocol: TCP
-          {{- with .Values.probes.startup }}
-          startupProbe:
-            {{- toYaml . | nindent 12 }}
+          {{- range $name := list "startup" "liveness" "readiness" }}
+          {{- with index $.Values.probes $name }}
+          {{ $name }}Probe:
+            {{- $probe := deepCopy . }}
+            {{- range $key, $handler := pick $probe "exec" "httpGet" "tcpSocket" "grpc" }}
+            {{- if eq $handler nil }}
+            {{- $_ := unset $probe $key }}
+            {{- end }}
+            {{- end }}
+            {{- $handlers := pick $probe "exec" "httpGet" "tcpSocket" "grpc" }}
+            {{- if gt (len $handlers) 1 }}
+            {{- fail (printf "probes.%s accepts only one handler" $name) }}
+            {{- else if hasKey $handlers "tcpSocket" }}
+            {{- $_ := merge $probe.tcpSocket (dict "port" "metrics") }}
+            {{- else if not $handlers }}
+            {{- if eq $name "startup" }}
+            tcpSocket:
+              port: metrics
+            {{- else }}
+            httpGet:
+              path: {{ ternary "/healthz" "/readyz" (eq $name "liveness") }}
+              port: metrics
+            {{- end }}
+            {{- end }}
+            {{- toYaml $probe | nindent 12 }}
           {{- end }}
-          {{- with .Values.probes.liveness }}
-          livenessProbe:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
-          {{- with .Values.probes.readiness }}
-          readinessProbe:
-            {{- toYaml . | nindent 12 }}
           {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
@@ -152,6 +234,11 @@ spec:
               mountPath: {{ $data }}
             - name: config
               mountPath: /etc/walshadow
+            {{- if not .Values.trial.enabled }}
+            - name: config-live
+              mountPath: /etc/walshadow-live
+              readOnly: true
+            {{- end }}
             - name: pg-socket
               mountPath: /run/postgresql
             - name: control
@@ -160,7 +247,7 @@ spec:
               mountPath: /tmp
             - name: shm
               mountPath: /dev/shm
-            {{- if $external }}
+            {{- if $source }}
             - name: source-login
               mountPath: /run/secrets/walshadow-source
               readOnly: true
@@ -170,6 +257,30 @@ spec:
               mountPath: /run/secrets/walshadow
               readOnly: true
             {{- end }}
+        {{- if .Values.reloader.enabled }}
+        - name: reloader
+          image: {{ include "walshadow.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [walshadow-reload]
+          args:
+            - --socket={{ include "walshadow.controlSocket" . }}
+            - --metrics-bind=0.0.0.0:{{ .Values.reloader.port }}
+          ports:
+            - name: reload-metrics
+              containerPort: {{ .Values.reloader.port }}
+              protocol: TCP
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.reloader.resources | nindent 12 }}
+          volumeMounts:
+            - name: config-live
+              mountPath: /etc/walshadow-live
+              readOnly: true
+            - name: control
+              mountPath: /run/walshadow
+              readOnly: true
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -187,11 +298,22 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:
+        {{- if .Values.trial.enabled }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: data-{{ include "walshadow.fullname" . }}-trial
+        {{- end }}
         - name: config-source
           configMap:
             name: {{ include "walshadow.fullname" . }}
+        {{- if not .Values.trial.enabled }}
+        - name: config-live
+          configMap:
+            name: {{ include "walshadow.fullname" . }}-live
+        {{- end }}
         - name: config
           emptyDir:
+            medium: Memory
             sizeLimit: 16Mi
         - name: pg-socket
           emptyDir:
@@ -206,10 +328,10 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: {{ .Values.shm.sizeLimit }}
-        {{- if $external }}
+        {{- if $source }}
         - name: source-login
           secret:
-            secretName: {{ include "walshadow.fullname" . }}-source
+            secretName: {{ $source | quote }}
             defaultMode: {{ .Values.secrets.defaultMode }}
             items:
               - key: source.json
@@ -227,6 +349,25 @@ spec:
               {{- toYaml .Values.secrets.sources | nindent 14 }}
               {{- end }}
         {{- end }}
+{{- if .Values.trial.enabled }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: data-{{ include "walshadow.fullname" . }}-trial
+  annotations:
+    {{- with .Values.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "walshadow.selectorLabels" . | nindent 4 }}
+    {{- with .Values.persistence.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- include "walshadow.dataClaimSpec" . | nindent 2 }}
+{{- else }}
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -240,11 +381,5 @@ spec:
           {{- toYaml . | nindent 10 }}
         {{- end }}
       spec:
-        accessModes:
-          {{- toYaml .Values.persistence.accessModes | nindent 10 }}
-        {{- with .Values.persistence.storageClassName }}
-        storageClassName: {{ . }}
-        {{- end }}
-        resources:
-          requests:
-            storage: {{ .Values.persistence.size }}
+        {{- include "walshadow.dataClaimSpec" . | nindent 8 }}
+{{- end }}

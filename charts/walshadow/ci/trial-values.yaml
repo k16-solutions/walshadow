@@ -1,0 +1,79 @@
+image:
+  repository: 123456789012.dkr.ecr.us-east-2.amazonaws.com/walshadow
+  tag: sha-0000000-pg18
+
+source:
+  host: source.example.internal
+  replicaUser: "|replica"
+  pgMajor: 18
+  slot: walshadow_trial_a1
+
+tenantRegistry:
+  maxLagBytes: 268435456
+  residentPayloadMax: 536870912
+  capacity: 2
+  decoderPoolSize: 1
+  inserterPoolSize: 1
+  bridgeWorkers: 1
+
+trial:
+  enabled: true
+  runId: a1
+  deadlineSeconds: 900
+  bootstrapMaxRateKiB: 8192
+  accountUrl: https://org-acct.snowflakecomputing.com
+  account: ORG-ACCT
+  warehouse: WALSHADOW_C2_TEST_WH
+  stage:
+    bucket: walshadow-test-stage
+    region: us-east-2
+    prefix: experiment/c2-test
+  tenants:
+    c2_test_1:
+      dbname: client1
+      tables: [{schema: public, name: orders}]
+    c2-test-2:
+      dbname: client-2
+      tables: [{schema: public, name: orders}]
+  verifiedDestinations:
+    c2_test_1:
+      dbname: client1
+      database: WALSHADOW_CLIENT1_DB
+      role: WALSHADOW_CLIENT1_ACCESS
+      stageName: WALSHADOW_CLIENT1_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE
+      stageUrl: s3://walshadow-test-stage/experiment/c2-test/client1/
+    c2-test-2:
+      dbname: client-2
+      database: WALSHADOW_CLIENT_2_DB
+      role: WALSHADOW_CLIENT_2_ACCESS
+      stageName: WALSHADOW_CLIENT_2_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE
+      stageUrl: s3://walshadow-test-stage/experiment/c2-test/client-2/
+
+secrets:
+  sourceSecretName: walshadow-source
+  sources:
+    - secret:
+        name: walshadow-trial-keys
+
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/walshadow
+
+persistence:
+  storageClassName: walshadow-gp3
+
+nodeSelector:
+  karpenter.sh/nodepool: walshadow
+  karpenter.sh/capacity-type: on-demand
+  topology.kubernetes.io/zone: us-east-2a
+tolerations:
+  - key: walshadow.k16.io/dedicated
+    operator: Exists
+    effect: NoSchedule
+podAnnotations:
+  karpenter.sh/do-not-disrupt: "true"
+
+networkPolicy:
+  enabled: true
+  sourceCIDRs: ["192.0.2.10/32", "192.0.2.11/32"]
+  httpsCIDRs: ["192.0.2.12/32", "192.0.2.13/32", "192.0.2.14/32"]

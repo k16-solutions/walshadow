@@ -1,0 +1,21 @@
+image:
+  repository: walshadow
+  tag: pg18
+
+config: |
+  [source]
+  host = "pg.test"
+  dbname = "postgres"
+  sslmode = "verify-full"
+  slot = "walshadow_test"
+
+  [ch]
+  host = "ch.test"
+
+extraFragments:
+  20-scope.toml: |
+    [table.public.orders]
+    replicate = true
+
+daemon:
+  retentionBytes: 0

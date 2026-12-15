@@ -16,7 +16,7 @@ image:
 
 imagePullSecrets: []
 
-# Required. The root config as TOML text, written to
+# Supply either config or source. The root config as TOML text, written to
 # /etc/walshadow/walshadow.toml and passed with --config. Same format as
 # config/snowflake.toml and docs/configuration.md. Keep credentials out of it:
 # reference files under /run/secrets/walshadow (see `secrets`), or pass the
@@ -25,6 +25,34 @@ imagePullSecrets: []
 # This is TOML text rather than YAML because Helm turns every YAML number into
 # a float, and walshadow rejects `port = 5432.0`.
 config: ""
+
+# Generate cluster TOML with verify-full and mounted source credentials.
+# source: {host: primary.example.internal, replicaHost: replica.example.internal,
+#          dbname: postgres, port: 5432, slot: walshadow_cluster, pgMajor: 17}
+source: {}
+
+# One bounded test run on a fresh volume. Never changes an existing release.
+trial:
+  enabled: false
+  deadlineSeconds: 900
+  stateMaxBytes: 1073741824
+  tenants: {}
+  verifiedDestinations: {}
+
+# Applies to generated config only. The SQL registry creates a schema and
+# table on the primary. Use config for sources without registry writes.
+tenantRegistry:
+  mode: config
+  schema: walshadow
+  pollSeconds: 10
+  capacity: 64
+  bridgeWorkers: 2
+  decoderPoolSize: 2
+  inserterPoolSize: 2
+  stallTimeoutSeconds: 300
+  maxLagBytes: ""
+  copyConcurrency: 1
+  residentPayloadMax: ""
 
 # Tenant fragments, keyed by tenant id. Each value is TOML text holding that
 # tenant's [tenant.<id>] tables, written to
@@ -44,6 +72,21 @@ tenants: {}
 # /etc/walshadow/walshadow.d/. Fragments merge over the root config in lexical
 # order. `ctl` writes 50-api.toml; avoid that name and the 60-tenant- prefix.
 extraFragments: {}
+
+# A live override fragment. The kubelet projects it without a rollout.
+# Run walshadow-stream ctl reload or enable the reloader.
+liveConfig: ""
+
+reloader:
+  enabled: false
+  port: 9485
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 25m
+      memory: 32Mi
 
 # Config fragments live on an emptyDir, so changes made at runtime with
 # `ctl apply` or `ctl tenant` last until the pod is recreated. Make lasting
@@ -77,6 +120,11 @@ env: []
 envFrom: []
 
 secrets:
+  # A separate Secret with a source.json key (username/password JSON).
+  # Mounted outside the Snowflake credential directory.
+  sourceSecretName: ""
+  # Use the External Secrets Operator instead of pre-created Secrets.
+  # Set environment, region and the role trusted by <fullname>-secrets.
   external:
     enabled: false
     environment: ""
@@ -158,6 +206,19 @@ affinity: {}
 topologySpreadConstraints: []
 priorityClassName: ""
 
+podDisruptionBudget:
+  enabled: true
+
+# Explicit endpoint CIDRs, including a standby and AWS regional STS for IRSA.
+# Enabling without both lists fails the render.
+networkPolicy:
+  enabled: false
+  monitoringNamespace: kube-prometheus-stack
+  sourceCIDRs: []
+  sourcePort: 5432
+  httpsCIDRs: []
+  podIdentity: false
+
 # uid/gid 70 is the postgres user in the postgres:*-alpine image.
 podSecurityContext:
   runAsUser: 70
@@ -185,32 +246,37 @@ initContainer:
       cpu: 100m
       memory: 64Mi
 
-# The metrics port binds before bootstrap starts and answers any path. There
-# is no health endpoint yet (DATA-452), so all probes are TCP. Liveness is
-# lenient so it never restarts a pod in the middle of a long bootstrap or
-# initial load.
+# Startup waits for the metrics listener. Liveness checks the runtime even
+# during bootstrap. Only readiness waits for streaming and the shadow.
 probes:
   startup:
-    tcpSocket:
-      port: metrics
     periodSeconds: 10
     failureThreshold: 30
   liveness:
-    tcpSocket:
-      port: metrics
     periodSeconds: 60
     timeoutSeconds: 10
     failureThreshold: 10
   # The pod serves no traffic; readiness is informational.
   readiness:
-    tcpSocket:
-      port: metrics
     periodSeconds: 30
+    timeoutSeconds: 5
 
 metrics:
   port: 9484
+  # Source identifier shared by the daemon and separate source exporters.
+  # Defaults to the Helm release name.
+  cluster: ""
   service:
     annotations: {}
+  rules:
+    enabled: false
+    labels: {}
+    file: ""
+  dashboards:
+    enabled: false
+    labels:
+      grafana_dashboard: "1"
+    files: {}
   podMonitor:
     # Needs the Prometheus Operator CRDs.
     enabled: false

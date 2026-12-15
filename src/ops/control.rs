@@ -273,6 +273,9 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx) -> String {
     let res: Result<String> = match req.verb {
         "apply" => apply(ctx, &req).await,
         "unset" => unset(ctx, &req).await,
+        "reload" if ctx.reloader.resolvers.lock().await.is_empty() => {
+            Ok("PENDING no configuration resolver yet, retry reload\n".into())
+        }
         "reload" => ctx.reloader.reload().await.map(|dbs| ok_note(&dbs)),
         "show" => config_show(ctx).await,
         "status" => stream_status(ctx).await,

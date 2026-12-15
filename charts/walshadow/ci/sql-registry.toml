@@ -1,0 +1,25 @@
+[source]
+host = "source.example.internal"
+port = 5432
+dbname = "walshadow_admin"
+sslmode = "verify-full"
+slot = "walshadow_test"
+credentials_file = "/run/secrets/walshadow-source/source.json"
+
+[snowflake_policy]
+credential_dir = "/run/secrets/walshadow"
+
+[bootstrap]
+mode = "direct"
+copy_concurrency = 1
+
+[tenants]
+registry = "sql"
+registry_schema = "walshadow_test"
+registry_poll_secs = 30
+capacity = 32
+bridge_workers = 1
+decoder_pool_size = 1
+inserter_pool_size = 1
+stall_timeout_secs = 300
+max_lag_bytes = 2147483648

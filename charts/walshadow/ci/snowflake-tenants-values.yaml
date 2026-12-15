@@ -4,22 +4,16 @@ image:
   repository: 123456789012.dkr.ecr.us-east-2.amazonaws.com/walshadow
   tag: sha-0000000-pg17
 
-config: |
-  [source]
-  host = "source.example.internal"
-  port = 5432
-  user = "walshadow_repl"
-  dbname = "postgres"
-  sslmode = "verify-full"
-  slot = "walshadow_cluster"
+source:
+  host: source.example.internal
+  replicaHost: standby.example.internal
+  pgMajor: 17
+  slot: walshadow_test
 
-  [bootstrap]
-  mode = "direct"
-
-  [tenants]
-  stall_timeout_secs = 300
-  bridge_workers = 2
-  capacity = 64
+tenantRegistry:
+  capacity: 2
+  maxLagBytes: 2147483648
+  residentPayloadMax: 536870912
 
 tenants:
   acme: |
@@ -30,41 +24,37 @@ tenants:
     [tenant.acme.destination]
     kind = "snowflake"
 
+    [tenant.acme.stream]
+    replicate_all = false
+
     [tenant.acme.snowflake]
     account_url = "https://org-acct.snowflakecomputing.com/"
     user = "WALSHADOW_ACME"
     role = "WALSHADOW_ACME"
-    warehouse = "WALSHADOW_WH"
-    database = "ACME"
+    warehouse = "WALSHADOW_TEST_WH"
+    database = "WALSHADOW_TEST_ACME"
     ack_after = "apply"
 
     [tenant.acme.snowflake.auth]
     method = "jwt"
     account = "ORG-ACCT"
     private_key_file = "/run/secrets/walshadow/acme.p8"
-    public_key_fingerprint = "SHA256:AAAA"
 
     [tenant.acme.snowflake.state]
     directory = "/var/lib/walshadow/snowflake/acme"
     max_bytes = 10737418240
 
     [tenant.acme.snowflake.stage]
-    bucket = "walshadow-stage"
-    prefix = "acme"
+    bucket = "walshadow-test-stage"
+    prefix = "test/walshadow/acme"
     region = "us-east-2"
-    name = "ACME.WALSHADOW_INTERNAL.WALSHADOW_STAGE"
+    name = "WALSHADOW_TEST_ACME.WALSHADOW_INTERNAL.WALSHADOW_STAGE"
 
-    [tenant.acme.stream]
-    replicate_all = true
-
-env:
-  - name: WALSHADOW_PG_URL
-    valueFrom:
-      secretKeyRef:
-        name: walshadow-source
-        key: url
+    [tenant.acme.table.public.orders]
+    replicate = true
 
 secrets:
+  sourceSecretName: walshadow-source
   sources:
     - secret:
         name: walshadow-acme-snowflake
@@ -81,6 +71,8 @@ persistence:
 
 nodeSelector:
   karpenter.sh/nodepool: walshadow
+  karpenter.sh/capacity-type: on-demand
+  topology.kubernetes.io/zone: us-east-2a
 tolerations:
   - key: walshadow.k16.io/dedicated
     operator: Exists
@@ -88,6 +80,11 @@ tolerations:
 
 podAnnotations:
   karpenter.sh/do-not-disrupt: "true"
+
+networkPolicy:
+  enabled: true
+  sourceCIDRs: ["192.0.2.10/32", "192.0.2.11/32"]
+  httpsCIDRs: ["192.0.2.12/32", "192.0.2.13/32", "192.0.2.14/32"]
 
 metrics:
   podMonitor:

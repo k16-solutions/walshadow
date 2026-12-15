@@ -1,3 +1,12 @@
+{{- if .Values.trial.enabled }}
+Trial Job {{ include "walshadow.fullname" . }} runs once in {{ .Release.Namespace }} with a {{ .Values.trial.deadlineSeconds }}-second deadline.
+
+  kubectl -n {{ .Release.Namespace }} logs -f job/{{ include "walshadow.fullname" . }} -c walshadow
+  kubectl -n {{ .Release.Namespace }} delete job {{ include "walshadow.fullname" . }} --cascade=foreground
+
+After shutdown, verify the temporary slot is gone and account for the retained
+test volume data-{{ include "walshadow.fullname" . }}-trial. Use a new release and fresh state for another run.
+{{- else }}
 walshadow is running as {{ include "walshadow.fullname" . }}-0 in namespace {{ .Release.Namespace }}.
 
 Check progress:
@@ -15,3 +24,4 @@ forces a full BASE_BACKUP of the source and a full reload into every destination
 
 Changes made with `ctl apply` or `ctl tenant` last only until the pod is
 recreated. Make lasting changes in the chart values.
+{{- end }}

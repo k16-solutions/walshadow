@@ -1,0 +1,47 @@
+image:
+  repository: 123456789012.dkr.ecr.us-east-2.amazonaws.com/walshadow
+  tag: sha-0000000-pg18
+
+source:
+  host: source.example.internal
+  pgMajor: 18
+  dbname: walshadow_admin
+  slot: walshadow_test
+
+tenantRegistry:
+  mode: sql
+  schema: walshadow_test
+  pollSeconds: 30
+  capacity: 32
+  bridgeWorkers: 1
+  decoderPoolSize: 1
+  inserterPoolSize: 1
+  maxLagBytes: "2147483648"
+  copyConcurrency: 1
+
+secrets:
+  external:
+    enabled: true
+    region: us-east-2
+    environment: staging
+    roleArn: arn:aws:iam::123456789012:role/walshadow-secrets
+
+serviceAccount:
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/walshadow
+
+persistence:
+  storageClassName: walshadow-gp3
+
+nodeSelector:
+  karpenter.sh/nodepool: walshadow
+  karpenter.sh/capacity-type: on-demand
+tolerations:
+  - key: walshadow.k16.io/dedicated
+    operator: Exists
+    effect: NoSchedule
+
+networkPolicy:
+  enabled: true
+  sourceCIDRs: ["192.0.2.10/32"]
+  httpsCIDRs: ["192.0.2.12/32", "192.0.2.13/32", "192.0.2.14/32"]

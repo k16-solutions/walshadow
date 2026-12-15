@@ -1,0 +1,13 @@
+{{- if and .Values.podDisruptionBudget.enabled (not .Values.trial.enabled) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "walshadow.fullname" . }}
+  labels:
+    {{- include "walshadow.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "walshadow.selectorLabels" . | nindent 6 }}
+{{- end }}

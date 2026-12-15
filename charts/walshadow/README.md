@@ -1,110 +1,143 @@
 # walshadow Helm chart
 
-Runs `walshadow-stream` for one source PostgreSQL cluster. The chart installs:
+Runs `walshadow-stream` for one source PostgreSQL cluster. A long-running release uses
 
 - a StatefulSet with exactly one replica. Its one container runs the daemon,
   and the daemon runs the shadow PostgreSQL as a child process
 - one volume claim, `data-<release>-0`, mounted at `/var/lib/walshadow`
-- a ConfigMap holding the TOML config and tenant fragments
+- a startup ConfigMap holding TOML and tenant fragments, and a live ConfigMap
 - a ServiceAccount for IRSA or EKS Pod Identity
 - a headless Service for the metrics port, and optionally a PodMonitor
 
 One release is one daemon, one replication slot and one shadow. Each database
 on the source cluster that you replicate is a [tenant](../../docs/tenants.md)
-of that release, not a release of its own.
+of that release. Use [trial mode](#bounded-trial) for a one-shot test.
 
 ## Install
 
-The chart is published as an OCI artifact:
+Install from the OCI registry.
 
 ```bash
 helm install walshadow oci://<registry>/charts/walshadow --version <version> \
   --namespace walshadow -f values.yaml
 ```
 
-Set at least `image.repository`, `image.tag` and `config`. The image's
-PostgreSQL major must equal the source's. A minimal `values.yaml`:
+Set `image.repository`, `image.tag` and either `source` or `config`. The image's
+PostgreSQL major must equal the source's. Start with
+[one Snowflake tenant](ci/snowflake-tenants-values.yaml) or
+[the SQL registry](ci/sql-registry-values.yaml). Replace example hosts, AZ,
+volume size, credentials references, stage paths, role and endpoint CIDRs.
 
-```yaml
-image:
-  repository: <account>.dkr.ecr.us-east-2.amazonaws.com/walshadow
-  tag: sha-<commit>-pg17
+## Bounded trial
 
-config: |
-  [source]
-  host = "source.internal"
-  user = "walshadow_repl"
-  dbname = "postgres"
-  sslmode = "verify-full"
-  slot = "walshadow_cluster"
+Use a new Helm release with [trial values](ci/trial-values.yaml). This
+requires an image with `walshadow-preflight`, `walshadow-stream validate`,
+`--temporary-slot` and the mounted source login. Set a unique physical slot
+name, an unused alphanumeric `trial.runId`, a deadline and a transfer cap.
+Use a standby address or PlanetScale's `source.replicaUser: "|replica"`.
+The init container verifies the merged config and runs read-only metadata
+preflight against a standby before opening the temporary slot.
 
-  [tenants]
+For each ID in `trial.tenants`, project a Snowflake SERVICE username file
+`<id>.user` and key `<id>.p8` via `secrets.sources`. Preparation adds the
+username to a private fragment on tmpfs. Restrict each user to its test
+database and test warehouse.
 
-tenants:
-  acme: |
-    [tenant.acme]
-    dbname = "acme"
-    ...
+Before installing, verify each destination in Snowflake. Confirm the account,
+database, role grants, warehouse and external stage are isolated from production.
+Check the exact stage URL and the writer's access to the corresponding S3
+prefix. Record the verified `dbname`, `database`, `role`, `stageName` and
+`stageUrl` for each ID in `trial.verifiedDestinations`. Supply this list
+independently of tenant selection. Include only selected tenants. Helm checks
+the bindings against the source database name, uppercased with hyphens changed
+to underscores. It cannot verify remote ownership or grants.
 
-env:
-  - name: WALSHADOW_PG_URL
-    valueFrom:
-      secretKeyRef: {name: walshadow-source, key: url}
+For ID `c2-test-2`, `dbname: client-2`, run `a1` and stage prefix
+`experiment/c2-test`, the release uses the following names.
 
-secrets:
-  sources:
-    - secret:
-        name: walshadow-acme-snowflake
-        items: [{key: private-key, path: acme.p8}]
+| Object | Name |
+| --- | --- |
+| Database | `WALSHADOW_CLIENT_2_DB` |
+| Role | `WALSHADOW_CLIENT_2_ACCESS` |
+| Internal schema | `WALSHADOW_RUN_A1_INTERNAL` |
+| Public views | `WALSHADOW_RUN_A1_PUBLIC` |
+| Existing stage | `WALSHADOW_CLIENT_2_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE` |
+| Existing stage URL | `s3://walshadow-test-stage/experiment/c2-test/client-2/` |
+| Objects relative to the stage | `trial_a1/` |
 
-serviceAccount:
-  annotations:
-    eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<role>
+Only listed `public` tables replicate. The Job requires a fresh volume, uses
+direct bootstrap and never retries. `trial.bootstrapMaxRateKiB` caps base
+backup transfer. WAL streaming and COPY traffic have separate costs. Check
+source health, standby latency, remaining disk space and WAL retention before
+starting and throughout the run. `maxLagBytes` controls tenant eviction and
+cannot cap slot retention while the shadow bootstraps.
 
-persistence:
-  storageClassName: <gp3 class with reclaimPolicy Retain>
+Stop at the first sign of source impact. For release `walshadow-test`, run
+
+```bash
+kubectl -n walshadow delete job walshadow-test --cascade=foreground
 ```
 
-[ci/snowflake-tenants-values.yaml](ci/snowflake-tenants-values.yaml) is a
-complete example with one Snowflake tenant.
-
-With `secrets.external.enabled`, use the release prefix
-`walshadow/<environment>/<release>` in Secrets Manager.
-Store the PostgreSQL username and password as JSON at `source/postgres`
-and each private key at `tenant/<tenant>/snowflake-key`.
-The chart mounts the login at `/run/secrets/walshadow-source/source.json`.
-Use this mount for authentication only with a daemon that supports
-`[source] credentials_file`. Set it to the mounted path. Earlier daemons
-ignore the setting and still need the source login configured as above.
-Keep the source login outside `snowflake_policy.credential_dir`,
-which holds `/run/secrets/walshadow/<tenant>.p8`.
+The Job deadline also ends the pod, with at most 30 seconds for shutdown.
+Check `pg_replication_slots` on the primary to confirm the temporary slot is
+gone. Uninstall the release and account for `data-walshadow-test-trial` and
+its retained PV, EBS volume, temporary Secrets and run-specific data. Verify
+ownership before removing anything. Preserve existing Snowflake stages,
+grants and older schemas.
 
 ## Config
 
-`config` is the root config, written to `/etc/walshadow/walshadow.toml`.
+`source` generates `/etc/walshadow/walshadow.toml` with `verify-full`, a
+mounted login and a Snowflake credential directory. Set `tenantRegistry.maxLagBytes`
+based on source headroom. The default registry uses static fragments.
+Choosing `tenantRegistry.mode: sql` creates a schema and registry table on
+the source. Enable it only on a source approved for registry writes.
+
+Use `config` for a raw root TOML file.
 Each entry in `tenants` is written to
 `/etc/walshadow/walshadow.d/60-tenant-<id>.toml`, the file `ctl tenant`
 manages. `extraFragments` adds other files to `walshadow.d/`. The formats are
 the ones in [docs/configuration.md](../../docs/configuration.md) and
 [docs/tenants.md](../../docs/tenants.md).
 
-The values are TOML text, not YAML maps, because Helm turns every YAML number
-into a float and walshadow rejects `port = 5432.0`.
-
 An init container copies the config into a writable `/etc/walshadow` at every
 pod start, so `ctl apply` and `ctl tenant` keep working. Their changes last
-until the pod is recreated, so make lasting changes in the values. Any config
-change rolls the pod, which drains first.
+until pod recreation in static mode. Changes to startup config roll the pod.
+Place reloadable root overrides in `liveConfig`. After the kubelet updates
+`walshadow.d/40-live.toml`, run `walshadow-stream ctl reload` or enable
+`reloader.enabled`. The optional `walshadow-reload` container uses the same
+image, UID and control socket as the daemon. It checks the projected
+`..data` link once per second. After two stable seconds it requests a reload
+on startup and each rotation. Socket failures and pending requests during
+bootstrap retry after 15 seconds. A pending request does not count as a
+successful or failed reload.
+A rejected configuration leaves the last valid snapshot in effect. Fix the
+ConfigMap before restarting the pod. Registry rows reload through the
+registry poll. Use fresh state for destination changes.
 
-Keep credentials out of the config:
+## Credentials
 
-- Snowflake keys and tokens: mount them with `secrets.sources`, which projects
-  them into `/run/secrets/walshadow/`, and point `private_key_file` or
-  `token_file` there. Projected volumes pick up rotated secrets without a
-  restart.
-- The source password: set `WALSHADOW_PG_URL` through `env`. The URL fills in
-  what `[source]` leaves unset.
-- S3: the ServiceAccount's IAM role. No AWS keys belong in the config.
+Keep secrets out of Helm values. `secrets.sourceSecretName` selects a Secret
+with a `source.json` key containing `username` and `password`. Its mount under
+`/run/secrets/walshadow-source/` is outside the Snowflake credential directory.
+Mount Snowflake keys via `secrets.sources` at `/run/secrets/walshadow/`.
+Use an image with `[source] credentials_file` support for generated source
+configuration. Earlier daemons ignore this setting and require an explicit
+source login, for example through `WALSHADOW_PG_URL` with raw configuration.
+
+For a long-running release, `secrets.external.enabled` uses External Secrets
+Operator v1. Bind the reader's IRSA role to the default Helm full name
+followed by `-secrets`, even when overriding the chart or resource name.
+Allow it to list secrets and read this release's prefix in AWS Secrets Manager,
+`walshadow/<environment>/<release>/`. Store the source JSON at
+`source/postgres` and each private key at `tenant/<id>/snowflake-key`.
+Two ExternalSecrets refresh every five minutes. The daemon reads the
+mounted `source.json` on reconnect and `<id>.p8` for Snowflake requests.
+Keep the combined key Secret under 1 MiB.
+
+Use IRSA on the daemon ServiceAccount for the stage, or bind EKS Pod Identity.
+Grant access to the release's S3 prefix and KMS key. Keep Kubernetes API token
+automount disabled.
 
 ## Storage
 
@@ -147,15 +180,82 @@ signal exits without draining. On a node that Karpenter manages, set the pod
 annotation `karpenter.sh/do-not-disrupt: "true"` so consolidation doesn't
 restart it.
 
-## Not done yet
+Use the on-demand pool and the same zone as the volume. Set matching
+resource requests and limits, leaving room for PostgreSQL, bridge workers,
+transaction buffers and shared memory. Size storage and memory from measurements.
+For planned node drains, ensure a replacement node fits in the same zone.
+The singleton budget allows one eviction. Verify the original claim reattaches
+and the shadow resumes.
 
-- Health endpoints. The probes are TCP checks on the metrics port until
-  `/healthz` exists.
-- A NetworkPolicy, a PodDisruptionBudget and `values.schema.json`.
-- Live config changes without a restart. Today any change in `config`,
-  `tenants` or `extraFragments` rolls the pod.
-- Sizing guidance. `resources` and `persistence.size` are placeholders until
-  the capacity work measures real numbers.
+Startup probes the listener. Liveness uses `/healthz`. Readiness waits for
+`/readyz`, which can take hours on the first bootstrap. Set deployment
+timeouts accordingly. Once ready, run `helm test walshadow -n walshadow`.
+It checks health, readiness, streaming mode and a nonzero durable floor.
+
+Enable `networkPolicy` on clusters with policy enforcement. Supply the source
+primary and standby CIDRs and `sourcePort`, plus explicit HTTPS CIDRs for
+Snowflake including ingest, S3 and regional STS. Set `networkPolicy.podIdentity`
+for the EKS Pod Identity endpoint. DNS uses CoreDNS in `kube-system`.
+Only `networkPolicy.monitoringNamespace` can scrape the metrics port. The
+test hook runs there too, so grant test operators permission to create a
+test pod and provision any image pull secrets in that namespace.
+
+## Monitoring
+
+Set `metrics.cluster` to the source identifier used by all exporters.
+Enable `metrics.podMonitor.enabled` for each daemon. This scrapes the
+daemon even during bootstrap, plus the reloader on port 9485 when enabled.
+The reloader reports attempts, failures, latest result and last successful
+reload time without logging replies. Match PodMonitor and PrometheusRule
+labels to the Prometheus selectors.
+
+Install the shared rules and Grafana dashboards once per monitoring stack.
+From the repository root, add these arguments to that release's install
+or upgrade. The chart preserves Prometheus and Grafana template expressions.
+
+```bash
+monitoring=(
+  --set metrics.rules.enabled=true
+  --set metrics.rules.labels.release=kube-prometheus-stack
+  --set-file metrics.rules.file=monitoring/rules.yaml
+  --set metrics.dashboards.enabled=true
+)
+for dashboard in monitoring/dashboards/*.json; do
+  name=$(basename "$dashboard" .json)
+  monitoring+=(--set-file "metrics.dashboards.files.$name=$dashboard")
+done
+helm upgrade --install walshadow charts/walshadow -n walshadow \
+  -f values.yaml "${monitoring[@]}"
+```
+
+Grafana's sidecar must watch this namespace and the `grafana_dashboard: "1"`
+label. Override it with `metrics.dashboards.labels` as needed.
+
+### PostgreSQL metrics
+
+Use a separate exporter release per primary. Grant its dedicated monitoring
+login `CONNECT` and `pg_read_all_stats`, with `default_transaction_read_only=on`,
+`statement_timeout=3s` and `walshadow.monitor_slot` set to the exact slot.
+Create the Secret `walshadow-postgres-monitor` with `username` and `password`
+files. Keep the replication login out of this release.
+
+Copy [the exporter values](examples/postgres-exporter.yaml) to
+`monitor-values.yaml`. Replace the example host and the cluster label.
+Use a unique query ConfigMap and Secret per source in shared namespaces.
+Restrict exporter ingress to Prometheus and egress to DNS and the primary.
+
+```bash
+kubectl -n walshadow create configmap walshadow-postgres-queries \
+  --from-file=queries.yaml=monitoring/postgres-exporter.yaml
+helm install walshadow-postgres prometheus-postgres-exporter \
+  --repo https://prometheus-community.github.io/helm-charts --version 8.4.0 \
+  -n walshadow -f monitor-values.yaml
+```
+
+The example pins exporter 0.18.1 for custom queries and disables built-in
+collectors. Restart the exporter after changing queries or credentials.
+Verify `up{job="walshadow-postgres"}`, slot bytes and oldest transaction
+age against the primary before relying on alerts.
 
 ## Publishing
 
