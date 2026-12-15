@@ -46,7 +46,8 @@ walshadow reads the file for every new source connection, so a rotated secret
 needs no reload or restart, and a rotation never swaps the replication feed.
 Open connections keep the login they started with. `credentials_file` replaces
 a user or password from flags or `WALSHADOW_PG_URL`, and is refused beside
-`user`, `password` or `replica_user` in config. See
+`user`, `password` or a fixed `replica_user` in config. For PlanetScale,
+set `replica_user = "|replica"` to route the file's current login. See
 [source credentials file](source-credentials.md)
 
 ## Config file

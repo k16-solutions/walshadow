@@ -4,6 +4,7 @@
 
 use super::*;
 
+use crate::source_credentials::DEFERRED_REPLICA;
 use walrus::pg::replication::conn::PgConfig;
 
 impl SourceConn {
@@ -17,7 +18,10 @@ impl SourceConn {
             cfg.host = host.clone();
         }
         if let Some(user) = &self.replica_user {
-            cfg.user = user.clone();
+            cfg.user = self.credentials_file.as_ref().map_or_else(
+                || user.clone(),
+                |path| format!("{DEFERRED_REPLICA}{}", path.display()),
+            );
         }
         Some(cfg)
     }

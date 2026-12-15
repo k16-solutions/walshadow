@@ -48,7 +48,7 @@ pub struct SourceConn {
     pub replica_user: Option<String>,
     /// k16 fork (source credentials file): JSON file holding `username` and
     /// `password`, read at each connect. Excludes `user`, `password` and
-    /// `replica_user`. Compares by path, so a rotation is not a `[source]`
+    /// fixed `replica_user`. Compares by path, so a rotation is not a `[source]`
     /// change
     #[serde(deserialize_with = "source_credentials::de_path")]
     pub credentials_file: Option<std::path::PathBuf>,

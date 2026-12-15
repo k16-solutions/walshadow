@@ -3,7 +3,7 @@
 
 use super::*;
 
-use crate::source_credentials::{DEFERRED_USER, defer};
+use crate::source_credentials::{DEFERRED_REPLICA, DEFERRED_USER, REPLICA_ROUTE, defer};
 
 /// Field parse plus the login rules, wherever `[source]` is read: alone, in
 /// `EmitterConfig`, and in `ctl apply`'s merged preview
@@ -31,8 +31,10 @@ impl SourceConn {
             ("user", Some(&self.user)),
             ("replica_user", self.replica_user.as_ref()),
         ] {
-            if user.is_some_and(|u| u.starts_with(DEFERRED_USER)) {
-                return Err(format!("`{key}` may not start with `{DEFERRED_USER}`"));
+            for prefix in [DEFERRED_USER, DEFERRED_REPLICA] {
+                if user.is_some_and(|u| u.starts_with(prefix)) {
+                    return Err(format!("`{key}` may not start with `{prefix}`"));
+                }
             }
         }
         if self.credentials_file.is_none() {
@@ -45,10 +47,12 @@ impl SourceConn {
                     .into(),
             );
         }
-        if self.replica_user.is_some() {
+        if let Some(user) = &self.replica_user
+            && user != REPLICA_ROUTE
+        {
             return Err(
-                "`replica_user` is fixed, but a `credentials_file` rotation may change the \
-                 username: remove it, and the standby authenticates with the file's username"
+                "remove the fixed `replica_user` when using `credentials_file`, or set it to \
+                 `|replica` for PlanetScale standby routing"
                     .into(),
             );
         }
@@ -161,6 +165,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn replica_route_tracks_rotation_without_changing_primary_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replica:source.json");
+        let root = with_file(&path, "host = \"primary\"\nreplica_user = \"|replica\"\n");
+        let conn = SourceConn::from_table(&root).unwrap();
+        let primary = conn.to_pg_config();
+        let replica = conn.replica_pg_config().unwrap();
+        assert_eq!(deferred(&replica), Some(path.as_path()));
+        for (role, password) in [("alpha", "pw-a"), ("bravo", "pw-b")] {
+            std::fs::write(&path, credentials_json(role, password)).unwrap();
+            assert_eq!(resolve(&primary).await.unwrap().user, role);
+            let login = resolve(&replica).await.unwrap();
+            assert_eq!(login.host, primary.host);
+            assert_eq!(login.user, format!("{role}|replica"));
+            assert_eq!(login.password.as_deref(), Some(password));
+            assert!(!format!("{replica:?}").contains(role));
+        }
+        std::fs::write(&path, credentials_json("bravo|primary", "pw-b")).unwrap();
+        let err = resolve(&replica).await.unwrap_err().to_string();
+        assert!(!err.contains("bravo") && !err.contains("pw-b"));
+    }
+
     /// Both parse paths refuse a second login beside the file, `ctl apply`
     /// included
     #[test]
@@ -190,12 +217,14 @@ mod tests {
     #[test]
     fn deferred_user_prefix_is_reserved() {
         for key in ["user", "replica_user"] {
-            let src = format!("[source]\n{key} = \"{DEFERRED_USER}/etc/passwd\"\n");
-            let err = SourceConn::from_table(&table(&src)).expect_err(&src);
-            assert!(
-                err.contains(&format!("`{key}` may not start")),
-                "{src}: {err}"
-            );
+            for prefix in [DEFERRED_USER, DEFERRED_REPLICA] {
+                let src = format!("[source]\n{key} = \"{prefix}/etc/passwd\"\n");
+                let err = SourceConn::from_table(&table(&src)).expect_err(&src);
+                assert!(
+                    err.contains(&format!("`{key}` may not start")),
+                    "{src}: {err}"
+                );
+            }
         }
     }
 

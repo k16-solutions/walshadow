@@ -26,6 +26,8 @@ use walrus::pg::replication::conn::{PgConfig, ReplicationConn};
 /// named after it. Reserved: `[source]` refuses a `user` or `replica_user`
 /// starting with it
 pub const DEFERRED_USER: &str = "credentials_file:";
+pub(crate) const DEFERRED_REPLICA: &str = "replica_credentials_file:";
+pub(crate) const REPLICA_ROUTE: &str = "|replica";
 
 /// Username and password read from a credentials file. `Debug` prints
 /// neither
@@ -85,7 +87,10 @@ pub fn defer(mut cfg: PgConfig, file: Option<&Path>) -> PgConfig {
 
 /// The credentials file a [`defer`]red `cfg` reads, `None` for a fixed login
 pub fn deferred(cfg: &PgConfig) -> Option<&Path> {
-    cfg.user.strip_prefix(DEFERRED_USER).map(Path::new)
+    cfg.user
+        .strip_prefix(DEFERRED_USER)
+        .or_else(|| cfg.user.strip_prefix(DEFERRED_REPLICA))
+        .map(Path::new)
 }
 
 /// Parameters for a connection opened now: a deferred `cfg` with its file's
@@ -94,7 +99,14 @@ pub async fn resolve(cfg: &PgConfig) -> Result<Cow<'_, PgConfig>> {
     let Some(path) = deferred(cfg) else {
         return Ok(Cow::Borrowed(cfg));
     };
-    let creds = read(path).await?;
+    let mut creds = read(path).await?;
+    if cfg.user.starts_with(DEFERRED_REPLICA) {
+        ensure!(
+            !creds.username.contains('|'),
+            "use an unrouted username in the source credentials file"
+        );
+        creds.username.push_str(REPLICA_ROUTE);
+    }
     Ok(Cow::Owned(PgConfig {
         user: creds.username,
         password: Some(creds.password),

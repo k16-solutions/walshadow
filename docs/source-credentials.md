@@ -60,15 +60,18 @@ the replication feed. Pointing `credentials_file` at another file is a
 ## Rules
 
 - A config that sets `credentials_file` together with `user`, `password` or
-  `replica_user` is refused, from any config file, fragment, `ctl apply` or
+  a fixed `replica_user` is refused, from any config file, fragment, `ctl apply` or
   `ctl source`.
 - `credentials_file` replaces a user or password from command-line flags or
   `WALSHADOW_PG_URL`.
 - The standby endpoint (`replica_host`) authenticates with the same file, since
-  a physical standby replays the primary's roles and passwords. A fixed
-  `replica_user` is refused because a rotation may change the username.
+  a physical standby replays the primary's roles and passwords. For PlanetScale
+  set `replica_user = "|replica"` and store the bare username in the file.
+  Each standby connection appends the suffix after reading the current login.
+  Primary connections use the bare username.
 - walshadow never logs the file's contents. A missing or malformed file fails
   the connection. Login errors name the file and include the PostgreSQL error
   code when available.
 - `ctl show` prints the path, never the contents.
-- Log lines that name the source user show `credentials_file:<path>`.
+- Log lines that name the source user show `credentials_file:<path>` or
+  `replica_credentials_file:<path>`.
