@@ -70,11 +70,7 @@ impl Harness {
         Self::up_with(ports, None, true).await
     }
 
-    async fn up_with(
-        ports: &fx::Ports,
-        ch_auth: Option<(&str, &str)>,
-        archive: bool,
-    ) -> Result<Self> {
+    fn prepare(ports: &fx::Ports, ch_auth: Option<(&str, &str)>, archive: bool) -> Result<Self> {
         let tmp = tempfile::tempdir().unwrap();
 
         // Source PG + schema. demo.users is pinned by the base config,
@@ -242,13 +238,11 @@ impl Harness {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let child = spawn_daemon(&bin, &args, &stderr_path).context("spawn walshadow-stream")?;
-
-        let mut h = Harness {
+        Ok(Harness {
             tmp,
             source,
             ch,
-            child: Some(child),
+            child: None,
             bin,
             args,
             control_socket,
@@ -260,8 +254,17 @@ impl Harness {
             shadow_sock,
             shadow_filter_dir,
             shadow_port: ports.shadow,
-        };
+        })
+    }
 
+    async fn up_with(
+        ports: &fx::Ports,
+        ch_auth: Option<(&str, &str)>,
+        archive: bool,
+    ) -> Result<Self> {
+        let mut h = Self::prepare(ports, ch_auth, archive)?;
+        h.child =
+            Some(spawn_daemon(&h.bin, &h.args, &h.stderr_path).context("spawn walshadow-stream")?);
         fx::wait_for_listen(h.metrics_addr, Duration::from_secs(60))
             .context("daemon metrics endpoint never came up")?;
         // Seed row must be on CH before any drill runs.
@@ -324,6 +327,57 @@ impl Harness {
             toml::Value::String(s) => s.clone(),
             other => other.to_string(),
         })
+    }
+
+    fn rotated_credentials(&self) -> Result<PathBuf> {
+        self.psql(&format!(
+            "CREATE ROLE rotated LOGIN REPLICATION PASSWORD '{ROTATED_PASSWORD}'"
+        ))?;
+        let hba = self.source.config().data_dir.join("pg_hba.conf");
+        let rest = fs::read_to_string(&hba)?;
+        let rules = format!(
+            "local all rotated scram-sha-256\nlocal replication rotated scram-sha-256\n{rest}"
+        );
+        fs::write(hba, rules)?;
+        self.psql("SELECT pg_reload_conf()")?;
+        let file = self.tmp.path().join("source.json");
+        let json = format!(r#"{{"username":"rotated","password":"{ROTATED_PASSWORD}"}}"#);
+        fs::write(&file, json)?;
+        Ok(file)
+    }
+
+    fn check_source_roles(&self, accepted: &[&str]) -> Result<()> {
+        let status = self.ctl(&["status"])?;
+        let metrics = fx::http_get(self.metrics_addr, "/metrics")?;
+        let log = self.daemon_log();
+        for text in [&status, &metrics, &log] {
+            ensure!(!text.contains(ROTATED_PASSWORD), "password leaked");
+        }
+        let parsed: toml::Table = status.parse()?;
+        let role = parsed.get("source_replication_role");
+        let samples: Vec<_> = metrics
+            .lines()
+            .filter(|line| line.starts_with("walshadow_source_replication_role_info{"))
+            .collect();
+        let events: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("source replication role active"))
+            .collect();
+        let expected = accepted.last().copied();
+        let sample =
+            expected.map(|r| format!(r#"walshadow_source_replication_role_info{{role="{r}"}} 1"#));
+        let logged = events.len() == accepted.len()
+            && events
+                .iter()
+                .zip(accepted)
+                .all(|(line, r)| line.contains("INFO") && line.contains(&format!("role={r:?}")));
+        ensure!(
+            role == expected.map(toml::Value::from).as_ref()
+                && samples.iter().copied().eq(sample.as_deref())
+                && logged,
+            "accepted {accepted:?}, status {role:?}, samples {samples:?}, events {events:?}"
+        );
+        Ok(())
     }
 
     /// One `ctl status` field carrying PostgreSQL LSN text, as a number.
@@ -681,6 +735,8 @@ const USER_EMAIL: &str =
 
 const SECOND_EMAIL: &str =
     "SELECT argMax(email, _lsn) FROM demo.demo_users WHERE _is_deleted = 0 AND id = 2";
+
+const ROTATED_PASSWORD: &str = "fixture-rotation-password";
 
 /// Socket-only, so one fixed number per role is enough (see `common/ports.rs`).
 /// Distinct from source and shadow because a drill can put all three sockets
@@ -1504,22 +1560,27 @@ async fn boot_redials_while_another_consumer_holds_the_slot() {
     let mut h = Harness::up(&fx::Ports::alloc())
         .await
         .expect("bring up harness");
+    h.stop_daemon();
+    h.stderr_path = h.tmp.path().join("restart.stderr.log");
+    check_held_slot(h).await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_window_replacement_waits_for_the_slot_before_reporting_its_role() {
+    if gated() {
+        let h = Harness::prepare(&fx::Ports::alloc(), None, false).expect("prepare harness");
+        check_held_slot(h).await;
+    }
+}
+
+async fn check_held_slot(mut h: Harness) {
     let result = async {
-        h.stop_daemon();
+        let credentials = h.rotated_credentials()?;
+        let config = format!("[source]\ncredentials_file = {credentials:?}\n");
+        fs::write(&h.frag_path, config)?;
         h.psql("SELECT pg_create_physical_replication_slot('held')")?;
         let head = parse_pg_lsn(&h.psql("SELECT pg_current_wal_lsn()")?)?;
-        let src = h.source.config();
-        let cfg = walrus::pg::replication::conn::PgConfig {
-            host: src.socket_dir.display().to_string(),
-            port: src.port,
-            user: "postgres".into(),
-            password: None,
-            database: "postgres".into(),
-            application_name: "slot-holder".into(),
-            sslmode: walrus::pg::replication::tls::SslMode::Disable,
-            tls: Default::default(),
-        };
+        let cfg = fx::pg_cfg(&h.source, "slot-holder");
         let mut holder = walshadow::source_feed::SourceFeed::connect(&cfg).await?;
         holder
             .start_physical_replication(Some("held"), head, 1)
@@ -1528,10 +1589,12 @@ async fn boot_redials_while_another_consumer_holds_the_slot() {
         h.start_daemon(Duration::from_secs(60)).await?;
         h.wait_log("is active for PID", Duration::from_secs(30))
             .await?;
+        h.check_source_roles(&[])?;
         drop(holder);
         h.psql("UPDATE demo.users SET email = 'slot-freed@x' WHERE id = 1")?;
         h.wait_ch(USER_EMAIL, "slot-freed@x", Duration::from_secs(30))
             .await?;
+        h.check_source_roles(&["rotated"])?;
         ensure!(h.alive(), "daemon exited");
         Ok::<(), anyhow::Error>(())
     }
@@ -2196,6 +2259,27 @@ enum SwitchoverMode {
     SameAddress,
 }
 
+async fn verify_role_during_slot_repair(h: &Harness) -> Result<()> {
+    h.wait_metric("walshadow_crossing_wedged", 1, Duration::from_secs(30))
+        .await?;
+    ensure!(h.status_field("crossing_blocked_on")? == "slot_missing");
+    ensure!(h.metric("walshadow_timeline_switches_total")? == 0);
+    ensure!(h.status_field("floor_timeline")? == "1");
+    h.check_source_roles(&["postgres"])?;
+    h.ctl_body(&["apply"], "[source]\nslot = ''")?;
+    h.ctl_body(&["apply"], "[stream]\npaused = true")?;
+    h.wait_log("pause clears the parked crossing", Duration::from_secs(30))
+        .await?;
+    h.ctl_body(&["apply"], "[stream]\npaused = false")?;
+    h.wait_metric(
+        "walshadow_timeline_switches_total",
+        1,
+        Duration::from_secs(60),
+    )
+    .await?;
+    h.check_source_roles(&["postgres", "rotated"])
+}
+
 async fn check_unpaused_switchover(mode: SwitchoverMode) {
     if !gated() {
         return;
@@ -2220,6 +2304,22 @@ async fn check_unpaused_switchover(mode: SwitchoverMode) {
             h.psql("ALTER SYSTEM SET archive_command = 'true'")?;
             h.source.stop().context("stop source to enable archiving")?;
             h.source.start().context("restart source with archiving")?;
+        }
+        let credentials = h.tmp.path().join("source.json");
+        if mode == SwitchoverMode::SameAddress {
+            h.psql("CREATE ROLE rotated LOGIN REPLICATION")?;
+            h.psql("SELECT pg_create_physical_replication_slot('before_promotion', true)")?;
+            fs::write(&credentials, r#"{"username":"postgres","password":""}"#)?;
+            h.ctl_body(
+                &["apply"],
+                &format!("[source]\ncredentials_file = {credentials:?}\nslot = 'before_promotion'"),
+            )?;
+            h.wait_metric(
+                "walshadow_source_endpoint_swaps_total",
+                1,
+                Duration::from_secs(30),
+            )
+            .await?;
         }
         let promoted = target.insert(h.promotion_target()?);
         h.psql("UPDATE demo.users SET email = 'pre-switchover@x' WHERE id = 1")?;
@@ -2250,7 +2350,12 @@ async fn check_unpaused_switchover(mode: SwitchoverMode) {
         // Promote before reusing address so reconnect sees a primary.
         promote(promoted)?;
         let primary = if mode == SwitchoverMode::SameAddress {
-            moved.insert(take_over_source_address(&h, promoted)?)
+            let next = credentials.with_extension("next");
+            fs::write(&next, r#"{"username":"rotated","password":""}"#)?;
+            fs::rename(next, credentials)?;
+            let primary = moved.insert(take_over_source_address(&h, promoted)?);
+            verify_role_during_slot_repair(&h).await?;
+            primary
         } else {
             apply_repoint(&h, promoted)?;
             promoted
@@ -3420,6 +3525,9 @@ async fn crossing_redials_when_ending_the_historic_stream_fails() {
     let h = Harness::up(&fx::Ports::alloc())
         .await
         .expect("bring up harness");
+    h.source
+        .apply_schema_dump("CREATE ROLE rotated LOGIN REPLICATION;")
+        .expect("create replacement replication role");
     let target = h.promotion_target().expect("build promotion target");
     let standby = h
         .promotion_target_named("sibling", SIBLING_PORT)
@@ -3432,7 +3540,15 @@ async fn crossing_redials_when_ending_the_historic_stream_fails() {
 
     let result = async {
         pause_and_stop_writes(&h, &target).await?;
-        point_source_at(&h, &proxy.dir, TARGET_PORT)?;
+        let credentials = h.tmp.path().join("source.json");
+        fs::write(&credentials, r#"{"username":"postgres","password":""}"#)?;
+        h.ctl_body(
+            &["apply"],
+            &format!(
+                "[source]\nhost = {:?}\nport = {TARGET_PORT}\ncredentials_file = {credentials:?}",
+                proxy.dir
+            ),
+        )?;
         h.wait_metric(
             "walshadow_source_endpoint_swaps_total",
             1,
@@ -3440,6 +3556,9 @@ async fn crossing_redials_when_ending_the_historic_stream_fails() {
         )
         .await
         .context("pump never swapped onto the proxied target")?;
+        let next = credentials.with_extension("next");
+        fs::write(&next, r#"{"username":"rotated","password":""}"#)?;
+        fs::rename(next, credentials)?;
         promote(&target)?;
         proxy.arm(|f| f.drop_client_copy_done = 1);
         proxy.reroute(&standby.config().socket_dir, SIBLING_PORT);
@@ -3462,6 +3581,7 @@ async fn crossing_redials_when_ending_the_historic_stream_fails() {
             blocked == "timeline_not_descendant",
             "parked crossing read as {blocked:?}"
         );
+        h.check_source_roles(&["postgres"])?;
         proxy.reroute(&target.config().socket_dir, TARGET_PORT);
         h.ctl_body(&["apply"], "[stream]\npaused = true")?;
         h.wait_log("pause clears the parked crossing", Duration::from_secs(30))
@@ -3474,6 +3594,7 @@ async fn crossing_redials_when_ending_the_historic_stream_fails() {
         )
         .await
         .context("re-proved crossing never ran")?;
+        h.check_source_roles(&["postgres", "rotated"])?;
         h.wait_ch(SECOND_EMAIL, "below-fork@x", Duration::from_secs(60))
             .await
             .context("row committed below the fork never reached CH")?;
@@ -3499,12 +3620,22 @@ async fn crossing_redials_when_ending_the_historic_stream_fails() {
 /// no redial in between
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repoint_at_the_switchpoint_crosses_from_the_swap() {
+    check_repoint_at_switchpoint(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archived_fork_keeps_the_previous_role_until_live_redial() {
+    check_repoint_at_switchpoint(true).await;
+}
+
+async fn check_repoint_at_switchpoint(archive: bool) {
     if !gated() {
         return;
     }
-    let mut h = Harness::up(&fx::Ports::alloc())
+    let mut h = Harness::up_with(&fx::Ports::alloc(), None, archive)
         .await
         .expect("bring up harness");
+    let credentials = h.rotated_credentials().expect("prepare rotated login");
     let target = h.promotion_target().expect("build promotion target");
     let source_port = h.source.config().port;
     let proxy = SourceProxy::spawn(
@@ -3538,7 +3669,37 @@ async fn repoint_at_the_switchpoint_crosses_from_the_swap() {
             .wait_for_replay(checkpoint + 1, Duration::from_secs(30))
             .context("target never replayed the shutdown checkpoint")?;
         promote(&target)?;
-        apply_repoint(&h, &target)?;
+        let withheld = if archive {
+            let wal = h.tmp.path().join("archive/wal_005");
+            let pg_wal = target.config().data_dir.join("pg_wal");
+            let fork = parse_pg_lsn(&fork_switch_lsn(&target, 2)?)?;
+            let segment = SegmentName::from_lsn(2, fork, WAL_SEG_SIZE);
+            let next = segment.start_lsn(WAL_SEG_SIZE) + WAL_SEG_SIZE;
+            target.psql_one("UPDATE demo.users SET email = 'from-archive@x' WHERE id = 1")?;
+            target.psql_one("SELECT pg_switch_wal()")?;
+            fs::copy(pg_wal.join(segment.format()), wal.join(segment.format()))?;
+            target.psql_one("CHECKPOINT")?;
+            let reserve = "SELECT lsn FROM pg_create_physical_replication_slot('before_promotion', true)";
+            let retained = parse_pg_lsn(&target.psql_one(reserve)?)?;
+            ensure!(retained > next, "slot must reject the first redial");
+            target.psql_one("SELECT pg_switch_wal()")?;
+            let name = SegmentName::from_lsn(2, next, WAL_SEG_SIZE).format();
+            let pending = h.tmp.path().join(&name);
+            fs::copy(pg_wal.join(&name), &pending)?;
+            Some((pending, wal.join(name)))
+        } else {
+            None
+        };
+        h.ctl_body(
+            &["apply"],
+            &format!(
+                "[source]\nhost = {:?}\nport = {TARGET_PORT}\ncredentials_file = {credentials:?}\nslot = 'before_promotion'",
+                target.config().socket_dir
+            ),
+        )?;
+        if withheld.is_none() {
+            verify_role_during_slot_repair(&h).await?;
+        }
         h.wait_metric(
             "walshadow_timeline_switches_total",
             1,
@@ -3557,10 +3718,21 @@ async fn repoint_at_the_switchpoint_crosses_from_the_swap() {
             !log.contains("source reconnected"),
             "pump noticed the primary go and redialed",
         );
+        if let Some((pending, ready)) = withheld {
+            ensure!(log.contains("crossing source timeline through archive"));
+            h.wait_log("source cannot serve the resume point", Duration::from_secs(30))
+                .await?;
+            h.wait_ch(USER_EMAIL, "from-archive@x", Duration::from_secs(30))
+                .await?;
+            h.check_source_roles(&["postgres"])?;
+            fs::rename(pending, ready)?;
+            h.wait_log("source reconnected", Duration::from_secs(30)).await?;
+        }
         target.psql_one("UPDATE demo.users SET email = 'after-promote@x' WHERE id = 1")?;
         h.wait_ch(USER_EMAIL, "after-promote@x", Duration::from_secs(60))
             .await
             .context("write on the descendant timeline never reached CH")?;
+        h.check_source_roles(&["postgres", "rotated"])?;
         ensure!(h.alive(), "daemon exited crossing from the swap");
         Ok::<(), anyhow::Error>(())
     }

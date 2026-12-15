@@ -296,6 +296,7 @@ async fn losing_the_reservation_during_base_backup_prevents_streaming() -> Resul
             run.stderr()
                 .contains("cannot start replication on the temporary slot")
         );
+        ensure!(!run.stderr().contains("source replication role active"));
         no_slots(&source)
     }
     .await;
@@ -320,6 +321,10 @@ async fn graceful_shutdown_releases_the_slot() -> Result<()> {
         wait_for(&source, STREAMING, "1")?;
         signal(&guard, "-TERM")?;
         exit(&mut guard, true)?;
+        ensure!(
+            run.stderr()
+                .contains(r#"source replication role active role="postgres""#)
+        );
         no_slots(&source)
     }
     .await;

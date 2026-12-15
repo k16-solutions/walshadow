@@ -115,11 +115,14 @@ pub async fn resolve(cfg: &PgConfig) -> Result<Cow<'_, PgConfig>> {
     }))
 }
 
-pub(crate) async fn connect_replication(cfg: &PgConfig) -> Result<ReplicationConn> {
+pub(crate) async fn connect_replication(
+    cfg: &PgConfig,
+) -> Result<(ReplicationConn, std::sync::Arc<str>)> {
     let login = resolve(cfg).await?;
-    ReplicationConn::connect(&login)
+    let conn = ReplicationConn::connect(&login)
         .await
-        .map_err(|err| connect_error(cfg, err))
+        .map_err(|err| connect_error(cfg, err))?;
+    Ok((conn, login.user.as_str().into()))
 }
 
 pub(crate) fn connect_error(cfg: &PgConfig, err: anyhow::Error) -> anyhow::Error {

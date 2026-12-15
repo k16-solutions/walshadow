@@ -121,6 +121,21 @@ async fn list(ctx: &SharedCtx) -> Result<String> {
     Ok(ok_toml(&out))
 }
 
+impl crate::metrics::MetricsSnapshot {
+    pub(crate) fn credential_status(&self, out: &mut Table) -> Result<()> {
+        if let Some(role) = &self.source_role {
+            out.insert("source_replication_role".into(), role.clone().into());
+        }
+        if !self.snowflake_jwts.is_empty() {
+            out.insert(
+                "snowflake_jwt".into(),
+                Value::try_from(&self.snowflake_jwts)?,
+            );
+        }
+        Ok(())
+    }
+}
+
 async fn show(ctx: &SharedCtx, body: &Table) -> Result<String> {
     let id = id_of(body)?;
     let root = merged(ctx).await?;
@@ -128,7 +143,11 @@ async fn show(ctx: &SharedCtx, body: &Table) -> Result<String> {
     let decl = tenants
         .get(&id)
         .with_context(|| format!("no tenant {id}"))?;
-    Ok(ok_toml(&crate::control::masked(decl.to_fragment())))
+    let mut out = crate::control::masked(decl.to_fragment());
+    if let Some(jwt) = ctx.metrics.snapshot().await.snowflake_jwts.get(&id) {
+        out.insert("snowflake_jwt".into(), Value::try_from(jwt)?);
+    }
+    Ok(ok_toml(&out))
 }
 
 async fn put(ctx: &SharedCtx, body: &Table) -> Result<()> {

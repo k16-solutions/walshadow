@@ -6,6 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -127,7 +128,46 @@ impl KeyFileStamp {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct JwtIdentity {
+    pub fingerprint: String,
+    pub signed_at_seconds: u64,
+}
+
+impl JwtIdentity {
+    fn log(&self, tenant: &str) {
+        tracing::info!(
+            target: "walshadow::snowflake",
+            tenant, fingerprint = %self.fingerprint, signed_at_seconds = self.signed_at_seconds,
+            "Snowflake JWT signed"
+        );
+    }
+}
+
+pub struct JwtSource {
+    tenant: String,
+    cache: Arc<Mutex<JwtCache>>,
+}
+
+#[derive(Default)]
+struct JwtCache {
+    current: Option<CachedJwt>,
+    observer: Weak<JwtSource>,
+}
+
+impl JwtSource {
+    pub(crate) fn current(&self) -> Option<JwtIdentity> {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .current
+            .as_ref()
+            .map(|jwt| jwt.identity.clone())
+    }
+}
+
 struct CachedJwt {
+    identity: JwtIdentity,
     token: String,
     minted: std::time::Instant,
     config: std::sync::Arc<HttpConfig>,
@@ -141,8 +181,15 @@ struct CachedJwt {
 /// and is ignored once either changes
 #[derive(Default)]
 struct CredentialCache {
-    jwt: std::sync::Mutex<Option<CachedJwt>>,
+    signing: tokio::sync::Mutex<()>,
+    jwt: Arc<Mutex<JwtCache>>,
     ingest: tokio::sync::Mutex<Option<IngestCredentials>>,
+}
+
+impl CredentialCache {
+    fn jwt(&self) -> MutexGuard<'_, JwtCache> {
+        self.jwt.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct IngestCredentials {
@@ -268,6 +315,19 @@ impl SnowflakeHttp {
         *self.config.write().unwrap() = std::sync::Arc::new(next);
     }
 
+    pub(crate) fn jwt_source(&self, tenant: &str) -> Arc<JwtSource> {
+        let source = Arc::new(JwtSource {
+            tenant: tenant.into(),
+            cache: self.cache.jwt.clone(),
+        });
+        let mut cache = self.cache.jwt();
+        cache.observer = Arc::downgrade(&source);
+        if let Some(jwt) = &cache.current {
+            jwt.identity.log(tenant);
+        }
+        source
+    }
+
     async fn token(&self) -> Result<(String, &'static str)> {
         let config = self.cfg();
         match &config.auth {
@@ -285,6 +345,10 @@ impl SnowflakeHttp {
                     "invalid Snowflake OAuth token file {}",
                     path.display()
                 );
+                let mut cached = self.cache.jwt();
+                if std::sync::Arc::ptr_eq(&self.cfg(), &config) {
+                    cached.current = None;
+                }
                 Ok((token.to_owned(), "OAUTH"))
             }
             AuthConfig::JwtKeyFile {
@@ -294,7 +358,7 @@ impl SnowflakeHttp {
                 public_key_fingerprint,
             } => {
                 let stamp = KeyFileStamp::read(private_key_path).await?;
-                if let Some(entry) = self.cache.jwt.lock().unwrap().as_ref()
+                if let Some(entry) = self.cache.jwt().current.as_ref()
                     && entry.minted.elapsed() < CREDENTIAL_LIFETIME
                     && std::sync::Arc::ptr_eq(&entry.config, &config)
                     && entry.stamp == stamp
@@ -305,6 +369,7 @@ impl SnowflakeHttp {
                     !account.is_empty() && !user.is_empty(),
                     "invalid Snowflake JWT identity"
                 );
+                let _signing = self.cache.signing.lock().await;
                 let read_path =
                     resolve_credential_path(private_key_path, config.credential_dir.as_deref())
                         .await?;
@@ -329,12 +394,28 @@ impl SnowflakeHttp {
                     exp: now + 59 * 60,
                 };
                 let token = encode(&Header::new(Algorithm::RS256), &claims, &key)?;
-                *self.cache.jwt.lock().unwrap() = Some(CachedJwt {
-                    token: token.clone(),
-                    minted: std::time::Instant::now(),
-                    config,
-                    stamp: read_stamp,
-                });
+                let identity = JwtIdentity {
+                    fingerprint,
+                    signed_at_seconds: claims.iat,
+                };
+                let mut cached = self.cache.jwt();
+                if std::sync::Arc::ptr_eq(&self.cfg(), &config) {
+                    if let Some(observer) = cached.observer.upgrade()
+                        && cached
+                            .current
+                            .as_ref()
+                            .is_none_or(|jwt| jwt.identity != identity)
+                    {
+                        identity.log(&observer.tenant);
+                    }
+                    cached.current = Some(CachedJwt {
+                        identity,
+                        token: token.clone(),
+                        minted: std::time::Instant::now(),
+                        config,
+                        stamp: read_stamp,
+                    });
+                }
                 Ok((token, "KEYPAIR_JWT"))
             }
         }
@@ -830,7 +911,7 @@ impl SnowflakeHttp {
     }
 
     fn invalidate_jwt(&self) {
-        *self.cache.jwt.lock().unwrap() = None;
+        self.cache.jwt().current = None;
     }
 
     async fn invalidate_credentials(&self) {

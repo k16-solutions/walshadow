@@ -1612,6 +1612,7 @@ fn bearer_token(request: &str) -> String {
 
 #[derive(serde::Deserialize)]
 struct DecodedClaims {
+    iat: u64,
     iss: String,
     sub: String,
 }
@@ -1699,6 +1700,158 @@ async fn jwt_accepts_matching_fingerprint_and_rejects_mismatch_with_identity_and
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn signing_under_superseded_settings_cannot_publish_a_stale_identity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("key.p8");
+    std::fs::write(&path, KEY_1_PKCS8)?;
+    let client = jwt_client(Url::parse("http://127.0.0.1:1/")?, path, None);
+    let source = client.jwt_source("acme");
+    let signing = client.cache.signing.lock().await;
+    let mut pending = std::pin::pin!(client.token());
+    assert!(futures::poll!(&mut pending).is_pending());
+    let next = dir.path().join("rotated.p8");
+    std::fs::write(&next, KEY_2_PKCS8)?;
+    client.edit_config(|cfg| {
+        if let AuthConfig::JwtKeyFile {
+            private_key_path, ..
+        } = &mut cfg.auth
+        {
+            *private_key_path = next;
+        }
+    });
+    drop(signing);
+    let (stale, _) = pending.await?;
+    assert!(verify_jwt(&stale, KEY_1_PUB).iss.ends_with(KEY_1_FP));
+    assert!(source.current().is_none());
+    client.token().await?;
+    assert_eq!(source.current().unwrap().fingerprint, KEY_2_FP);
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_jwt_follows_signed_requests_and_is_scoped_to_the_attachment() -> Result<()> {
+    use crate::control::{DEFAULT_FRAGMENT, SharedCtx, fragment_path};
+    use crate::metrics::{MetricsRegistry, render};
+    use std::fs;
+
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("events");
+    let _trace = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(fs::File::create(&log)?)
+            .finish(),
+    );
+    let key = dir.path().join("key.p8");
+    let staged = dir.path().join("next");
+    fs::write(&key, KEY_1_PKCS8)?;
+    let (url, requests) = server(vec![(200, DONE); 4]).await;
+    let first = jwt_client(url.clone(), key.clone(), None);
+    let other = jwt_client(url, key.clone(), None);
+    let metrics = MetricsRegistry::new();
+    let a = metrics.observe_jwt("acme", &first);
+    assert!(metrics.snapshot().await.snowflake_jwts.is_empty());
+    first.execute_sql_once("SELECT 1", TEST_TAG).await?;
+    other.execute_sql_once("SELECT 2", TEST_TAG).await?;
+    let b = metrics.observe_jwt("beta", &other);
+    let before = metrics.snapshot().await.snowflake_jwts;
+    assert_eq!(before["acme"].fingerprint, KEY_1_FP);
+
+    fs::write(&staged, "invalid-key-material")?;
+    fs::rename(&staged, &key)?;
+    assert!(first.execute_sql_once("SELECT 3", TEST_TAG).await.is_err());
+    assert_eq!(metrics.snapshot().await.snowflake_jwts, before);
+    fs::write(&staged, KEY_2_PKCS8)?;
+    fs::rename(&staged, &key)?;
+    assert_eq!(metrics.snapshot().await.snowflake_jwts, before);
+    first.execute_sql_once("SELECT 4", TEST_TAG).await?;
+    metrics.set(Default::default()).await;
+    let snap = metrics.snapshot().await;
+    let active = &snap.snowflake_jwts["acme"];
+    assert_eq!(active.fingerprint, KEY_2_FP);
+    assert_eq!(snap.snowflake_jwts["beta"], before["beta"]);
+    first.execute_sql_once("SELECT 5", TEST_TAG).await?;
+    let requests = requests.await?;
+    let issued = verify_jwt(&bearer_token(&requests[2]), KEY_2_PUB);
+    assert_eq!(issued.iat, active.signed_at_seconds);
+    assert_eq!(
+        issued.iss,
+        format!("ORG-ACCT.REPLICATOR.{}", active.fingerprint)
+    );
+    assert_eq!(
+        verify_jwt(&bearer_token(&requests[0]), KEY_1_PUB).iat,
+        before["acme"].signed_at_seconds
+    );
+    assert_eq!(metrics.snapshot().await.snowflake_jwts, snap.snowflake_jwts);
+
+    let mut status = toml::Table::new();
+    snap.credential_status(&mut status)?;
+    assert_eq!(
+        status["snowflake_jwt"]["beta"]["fingerprint"].as_str(),
+        Some(KEY_1_FP)
+    );
+    let ch_config = dir.path().join("stream.toml");
+    let tenants = "[tenant.acme]\ndbname='one'\n[tenant.beta]\ndbname='two'\n";
+    fs::write(&ch_config, tenants)?;
+    let ctx = SharedCtx {
+        fragment: fragment_path(&ch_config, DEFAULT_FRAGMENT)?,
+        ch_config,
+        cli_base: Default::default(),
+        metrics: metrics.clone(),
+        reloader: Default::default(),
+    };
+    let cmd = crate::ctl::parse(&["tenant", "show", "acme"])?;
+    let reply = ctx.tenant_show(&cmd.body).await?;
+    let shown: toml::Table =
+        crate::ctl::render(&cmd.verb, reply.strip_prefix("OK\n").unwrap()).parse()?;
+    assert_eq!(shown["snowflake_jwt"], status["snowflake_jwt"]["acme"]);
+    assert!(!reply.contains(KEY_1_FP));
+    let body = render(snap.clone());
+    assert!(body.contains(&format!(
+        r#"walshadow_snowflake_jwt_key_info{{tenant="acme",fingerprint="{KEY_2_FP}"}} 1"#
+    )));
+    assert!(!body.contains(&format!(r#"tenant="acme",fingerprint="{KEY_1_FP}""#)));
+    assert!(body.contains(&format!(
+        r#"walshadow_snowflake_jwt_signed_at_timestamp_seconds{{tenant="acme"}} {}"#,
+        active.signed_at_seconds
+    )));
+    let logs = fs::read_to_string(log)?;
+    assert_eq!(logs.matches("Snowflake JWT signed").count(), 3);
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("INFO") && l.contains("acme") && l.contains(KEY_2_FP))
+    );
+    for output in [&body, &logs, &reply, &toml::to_string(&status)?] {
+        assert!(!output.contains("PRIVATE KEY") && !output.contains("invalid-key-material"));
+        assert!(!requests.iter().any(|r| output.contains(&bearer_token(r))));
+    }
+    let replacement = jwt_client(other.cfg().account_url.clone(), key.clone(), None);
+    let next = metrics.observe_jwt("acme", &replacement);
+    drop(a);
+    assert!(!metrics.snapshot().await.snowflake_jwts.contains_key("acme"));
+    replacement.token().await?;
+    assert_eq!(
+        metrics.snapshot().await.snowflake_jwts["acme"].fingerprint,
+        KEY_2_FP
+    );
+    let oauth = dir.path().join("oauth");
+    fs::write(&oauth, "local-oauth-token")?;
+    replacement.edit_config(|cfg| cfg.auth = AuthConfig::OAuthTokenFile { path: oauth });
+    assert!(next.current().is_some());
+    replacement.token().await?;
+    assert!(next.current().is_none());
+    drop(next);
+    assert_eq!(
+        metrics.snapshot().await.snowflake_jwts["beta"],
+        before["beta"]
+    );
+    drop(b);
+    assert!(metrics.snapshot().await.snowflake_jwts.is_empty());
+    assert!(!ctx.tenant_show(&cmd.body).await?.contains("snowflake_jwt"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1874,7 +2027,11 @@ async fn key_rotation_during_scoped_token_exchange_re_exchanges_on_next_ingest()
 async fn seed_stale_jwt(client: &SnowflakeHttp, key_path: &std::path::Path) {
     let config = client.cfg();
     let stamp = KeyFileStamp::read(key_path).await.unwrap();
-    *client.cache.jwt.lock().unwrap() = Some(CachedJwt {
+    client.cache.jwt.lock().unwrap().current = Some(CachedJwt {
+        identity: JwtIdentity {
+            fingerprint: KEY_2_FP.into(),
+            signed_at_seconds: 1,
+        },
         token: "stale-jwt".into(),
         minted: std::time::Instant::now(),
         config,
@@ -1913,10 +2070,15 @@ async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() {
     let expected_request_id = format!("requestId={}", client.sql_request_id(op_id));
 
     seed_stale_credentials(&client, &key_path).await;
+    let source = client.jwt_source("acme");
+    assert_eq!(source.current().unwrap().signed_at_seconds, 1);
     client
         .execute_sql("SELECT 1", op_id, TEST_TAG)
         .await
         .unwrap();
+    let refreshed = source.current().unwrap();
+    assert_eq!(refreshed.fingerprint, KEY_1_FP);
+    assert!(refreshed.signed_at_seconds > 1);
     assert!(client.cache.ingest.lock().await.is_none());
 
     seed_stale_credentials(&client, &key_path).await;
@@ -2001,7 +2163,10 @@ async fn sql_persistent_401_retries_once_and_fails() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("HTTP 401 Unauthorized: 390144"), "{err}");
+    let source = client.jwt_source("rejected");
+    assert!(source.current().is_none());
     assert!(client.execute_sql_once("SELECT 2", TEST_TAG).await.is_err());
+    assert!(source.current().is_none());
     assert_eq!(task.await.unwrap().len(), 5);
 }
 

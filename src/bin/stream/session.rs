@@ -342,6 +342,10 @@ async fn session_body(
         None => build_emitter_config(args, &merged, sysid, &source_conn.dbname, None).await?,
         Some(_) => None,
     };
+    let _legacy_jwt = ch_config
+        .as_ref()
+        .and_then(|cfg| cfg.snowflake.get())
+        .map(|runtime| runtime.observe_jwt(&metrics, walshadow::tenant::LEGACY_TENANT));
     if let Some(cfg) = ch_config.as_ref()
         && cfg.databases.len() > 1
     {
@@ -1196,6 +1200,7 @@ async fn session_body(
     .await?;
 
     let mut source_recovery = SourceRecovery {
+        metrics: metrics.clone(),
         system_id: live_identity.system_id,
         status_interval: Duration::from_secs(args.status_interval),
         backup: archive.as_ref(),
@@ -1236,6 +1241,8 @@ async fn session_body(
                 &mut timeline_stats,
             )
             .await?;
+    } else {
+        metrics.observe_source(&feed.replication_role);
     }
 
     let mut segments_shipped = 0u64;
@@ -1440,6 +1447,7 @@ async fn session_body(
                     resume_restreams = false;
                     swap.settled();
                     if point == ResumePoint::OnBranch {
+                        metrics.observe_source(&feed.replication_role);
                         swap.swaps += 1;
                     }
                     tracing::info!(
@@ -2240,7 +2248,9 @@ async fn session_body(
                             slot = source_conn.slot.as_deref(),
                             "crossed source timeline",
                         );
-                        if crossed.prefix_origin == PrefixOrigin::Archive {
+                        if crossed.prefix_origin == PrefixOrigin::Live {
+                            metrics.observe_source(&feed.replication_role);
+                        } else {
                             source_recovery.backoff.reset();
                             path = SourcePath::Redial;
                         }

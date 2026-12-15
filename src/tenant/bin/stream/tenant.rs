@@ -323,6 +323,7 @@ pub(crate) struct Tenant {
     gc_tasks: Vec<tokio::task::JoinHandle<()>>,
     pub gc_fatal: Fatal,
     snowflake_maintenance: Option<tokio::task::JoinHandle<()>>,
+    _jwt: Option<Arc<walshadow::snowflake::http::JwtSource>>,
 }
 
 impl Tenant {
@@ -912,7 +913,7 @@ pub(crate) async fn open_tenant(
             ..BoundaryGateConfig::default()
         },
     )
-    .with_local_shadow(db_conns[primary].bridge.clone(), metrics);
+    .with_local_shadow(db_conns[primary].bridge.clone(), metrics.clone());
     let boundary_hold_stats = boundary_gate.stats.clone();
     // One capture per database: a boundary's catalog reads answer over the
     // connection to the database that wrote them
@@ -973,8 +974,13 @@ pub(crate) async fn open_tenant(
         });
     }
 
+    let jwt = snowflake
+        .as_ref()
+        .filter(|_| !legacy)
+        .map(|runtime| runtime.observe_jwt(&metrics, &id));
     Ok((
         Tenant {
+            _jwt: jwt,
             id,
             dbname,
             db_oid: primary_oid,
