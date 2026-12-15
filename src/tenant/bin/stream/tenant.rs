@@ -1716,7 +1716,7 @@ pub(crate) fn spawn_registry_poller(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            match walshadow::tenant::ctl::mirror_registry(&config, &cli_base, &schema).await {
+            match reloader.poll_registry(&config, &cli_base, &schema).await {
                 Ok(true) => {
                     if let Err(e) = reloader.reload().await {
                         tracing::warn!(target: "walshadow::tenant", error = %format!("{e:#}"), "reload after registry change failed");

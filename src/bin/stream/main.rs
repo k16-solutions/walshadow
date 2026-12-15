@@ -60,7 +60,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use tokio::sync::Mutex;
 use walshadow::boundary_hold::AttachSlot;
 use walshadow::metrics::MetricsRegistry;
 use walshadow::mimalloc;
@@ -198,7 +197,6 @@ async fn run(mut args: Args) -> Result<()> {
             cli_base: cli_base(&args),
             metrics: metrics.clone(),
             reloader: reloader.clone(),
-            frag_lock: Arc::new(Mutex::new(())),
         };
         Some(walshadow::control::serve(sock, ctx).context("bind control socket")?)
     } else {
