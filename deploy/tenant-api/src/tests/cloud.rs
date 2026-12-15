@@ -1034,8 +1034,16 @@ async fn denied_cleanup_and_sync_requests_cannot_confirm_progress() {
         assert_eq!(remote.prefix_keys, std::slice::from_ref(&key));
     }
     f.remote.lock().unwrap().deny_sync = true;
-    assert!(f.services.kube.refresh(&p).await.is_err());
-    assert!(f.services.kube.refreshed(&p, 999, 1001).await.is_err());
+    let mut job = new_job(&cfg);
+    for step in [Step::Refresh, Step::AwaitSync] {
+        job.step = step;
+        assert_eq!(
+            f.advance(&cfg, &mut job, step, 1001).await,
+            Err(Failure::Retry("external_secret_unavailable"))
+        );
+        assert_eq!(job.step, step);
+        assert_eq!(job.after, 1000);
+    }
     assert_eq!(f.remote.lock().unwrap().syncs, 0);
 }
 
@@ -1815,12 +1823,24 @@ async fn provisioner_rejects_wrong_user_key_stage_and_tier_owner() {
     let mut cfg = config(dir.path());
     let f = fixture(dir.path()).await;
     let (other, pem) = key::key_pair().unwrap();
-    fs::write(dir.path().join("provisioner.p8"), pem).unwrap();
     let mut job = new_job(&cfg);
     let p = cfg.place("finance").unwrap();
-    let public = f.services.aws.create_key(&p, job.owner).await.unwrap();
+    job.step = Step::WriteKey;
+    f.advance(&cfg, &mut job, Step::WriteKey, 1000)
+        .await
+        .unwrap();
+    let public = job.public_key.clone().unwrap();
     let user = dir.path().join("provisioner-user");
     fs::write(&user, p.object("USER")).unwrap();
+    assert_eq!(
+        f.services
+            .advance(&p, &mut job, &[], 1001, snowflake::connect)
+            .await,
+        Err(Failure::Stop("invalid_provisioner"))
+    );
+    assert_eq!(job.step, Step::Provision);
+    assert!(f.remote.lock().unwrap().sql.is_empty());
+    fs::write(dir.path().join("provisioner.p8"), pem).unwrap();
     assert!(snowflake::connect(&p, &job).is_err());
     fs::write(&user, "FIXTURE_USER").unwrap();
     let mut sql = snowflake::connect(&p, &job).unwrap();
