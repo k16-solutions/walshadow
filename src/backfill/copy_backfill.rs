@@ -1,5 +1,5 @@
 //! Per-table `initial_load` backfiller. Owns the resume ledger and dispatches
-//! per mode: `'copy'` (this module's COPY path, below) runs one detached task
+//! per mode: `'copy'` (this module's COPY path, below) runs one task
 //! per table; `'base_backup'` / `'object_store'` coalesce into one
 //! [`crate::backfill::backup_backfill`] pass per mode, loading per-rel staging tables
 //! that publish via `EXCHANGE TABLES` + live-window copy-back on success
@@ -74,6 +74,7 @@ use futures::StreamExt as _;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_postgres::binary_copy::BinaryCopyOutStream;
 use tokio_postgres::types::Type;
+use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 
@@ -98,7 +99,7 @@ use crate::ops::oracle::Oracle;
 use crate::pg::{await_replay, quote_ident, snapshot_wal_lsn};
 use crate::pos::{Pos, Snapshot};
 use crate::schema::{RelAttr, RelDescriptor, RelName};
-use crate::source::source_feed::open_sql_client;
+use crate::source::source_feed::open_sql_session;
 use crate::toast::{ToastResolver, ToastRow};
 
 /// Rows per COPY-backfill channel hop. Byte trigger below bounds the wide-row
@@ -807,7 +808,7 @@ struct Inner {
 }
 
 /// Owns the resume ledger and dispatches per-mode backfills: `'copy'` spawns
-/// one detached COPY task per table, backup modes coalesce into one
+/// one COPY task per table, backup modes coalesce into one
 /// [`crate::backfill::backup_backfill`] pass per mode. Shared by the reorder
 /// coordinator (live opt-ins) and the boot seed (restart resume /
 /// pre-installed config rows / TOML-pinned loads).
@@ -849,6 +850,7 @@ pub struct CopyBackfiller {
     coalesce_window: Duration,
     /// COPY initial loads in flight, bounded by `[bootstrap] copy_concurrency`
     copy_slots: crate::tenant::limits::CopySlots,
+    workers: tenant::Workers,
     /// Pending visibility ledger live apply folds commits into; backup passes
     /// add their tables to this same instance
     pending_rows: SharedPendingLedger,
@@ -920,6 +922,7 @@ impl CopyBackfiller {
             pending_by_mode,
             coalesce_window: BACKUP_COALESCE_WINDOW,
             copy_slots,
+            workers: tenant::Workers::default(),
             pending_rows,
         })
     }
@@ -1088,15 +1091,12 @@ impl CopyBackfiller {
         };
         if let Some((s_lsn, staging_uuid, staging_target)) = resume {
             let this = self.clone();
-            tokio::spawn(async move {
-                this.resume_swap(rel, s_lsn, staging_uuid, staging_target)
-                    .await
-            });
+            self.workers
+                .spawn(this.resume_swap(rel, s_lsn, staging_uuid, staging_target));
             return;
         }
         if spawn_pass {
-            let this = self.clone();
-            tokio::spawn(async move { this.run_backup_pass(mode).await });
+            self.workers.spawn(self.clone().run_backup_pass(mode));
         } else if mode == InitialLoadMode::Copy {
             // Caller releases live apply past `S` once this returns
             if let Err(e) = self.seed_toast(desc, s_lsn).await {
@@ -1111,9 +1111,7 @@ impl CopyBackfiller {
                 self.refresh_gauges(&inner.ledger);
                 return;
             }
-            let this = self.clone();
-            let desc = desc.clone();
-            tokio::spawn(async move { this.run(desc, s_lsn).await });
+            self.workers.spawn(self.clone().run(desc.clone(), s_lsn));
         }
     }
 
@@ -1220,7 +1218,7 @@ impl CopyBackfiller {
                     }
                 }
                 let this = self.clone();
-                tokio::spawn(async move {
+                self.workers.spawn(async move {
                     tokio::time::sleep(delay).await;
                     this.run_backup_pass(mode).await
                 });
@@ -1513,7 +1511,7 @@ impl CopyBackfiller {
         let ended = if xids.is_empty() {
             Vec::new()
         } else {
-            let client = open_sql_client(&self.source_pg())
+            let (client, _driver) = open_sql_session(&self.source_pg())
                 .await
                 .context("pending visibility: source sql connect")?;
             xid_outcomes(&client, &xids).await?
@@ -1868,7 +1866,7 @@ impl CopyBackfiller {
     async fn source_dropped(&self, oid: u32) -> bool {
         // The primary, so a standby's replay lag can't hide the drop
         let _slot = self.copy_slots.acquire().await;
-        let Ok(client) = open_sql_client(&self.pg).await else {
+        let Ok((client, _driver)) = open_sql_session(&self.pg).await else {
             return false;
         };
         client
@@ -2013,7 +2011,7 @@ impl CopyBackfiller {
         let mut catalog = CatalogMap::new();
         catalog.insert(desc.clone());
         let (tup_tx, tup_rx) = mpsc::channel::<Vec<BackfillTuple>>(self.copy_queue_depth());
-        let drain = tokio::spawn(bootstrap::drain(
+        let drain = AbortOnDropHandle::new(tokio::spawn(bootstrap::drain(
             tup_rx,
             catalog,
             freeze_routes(
@@ -2031,7 +2029,7 @@ impl CopyBackfiller {
             bootstrap::Deferral::Rejected,
             HashSet::new(),
             None,
-        ));
+        )));
 
         let copied = crate::ops::stages::COPY
             .measure(async {
@@ -2077,6 +2075,7 @@ impl CopyBackfiller {
         if seeded {
             return Ok(());
         }
+        let _seed = self.workers.seeding();
         let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
             .map_err(anyhow::Error::msg)?;
         let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
@@ -2745,3 +2744,4 @@ pub(super) use snowflake::snowflake_snapshot_logical_id;
 mod standby;
 #[path = "../tenant/ext/backfill/copy_backfill.rs"]
 mod tenant;
+pub use tenant::BackfillTasks;

@@ -52,6 +52,7 @@ pub(crate) struct SourceDbInputs<'a> {
     /// Scope a tenant attached mid-stream holds over what the config says
     pub(crate) activation: walshadow::config::Activation,
     pub(crate) copy_slots: walshadow::tenant::limits::CopySlots,
+    pub(crate) backfills: &'a walshadow::copy_backfill::BackfillTasks,
 }
 
 pub(crate) struct BuiltSourceDb {
@@ -224,6 +225,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         .await
         .context("load backfill ledger")?
         .with_copy_slots(input.copy_slots)
+        .with_backfill_tasks(input.backfills)
         .with_replica(replica)
         .with_backup_loads(input.primary),
     );

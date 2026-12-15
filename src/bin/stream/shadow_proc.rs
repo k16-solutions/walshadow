@@ -565,6 +565,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_session_waits_for_shadow_restart_before_stopping() {
+        let fake = FakePg::new();
+        fake.set("status", "3");
+        let gate = fake.state.join("start");
+        std::fs::remove_file(&gate).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let shutdown = CancellationToken::new();
+        let mut run = std::pin::pin!(crate::session::Session::run(async |session| {
+            session.shadow = Some(ShadowLifecycle::spawn(
+                OwnedShadow {
+                    shadow: fake.shadow.clone(),
+                    keep_running: false,
+                },
+                "host=x".into(),
+            ));
+            shutdown.cancelled().await;
+            Ok(())
+        }));
+        assert!(futures::poll!(&mut run).is_pending());
+        fake.called(" start", 1).await;
+        shutdown.cancel();
+        let waiting = futures::poll!(&mut run).is_pending();
+        let probes = fake.calls(" status");
+        fake.set("status", "0");
+        fake.set("start", "0");
+        assert!(waiting, "session returned during pg_ctl start");
+        assert_eq!(probes, 1, "shadow probed while restart was in flight");
+        run.await.unwrap();
+        assert!(fake.calls(" stop") > 0);
+    }
+
+    #[tokio::test]
     async fn lifecycle_shutdown_survives_failed_stop() {
         let fake = FakePg::new();
         fake.set("stop", "1");

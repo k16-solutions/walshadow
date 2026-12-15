@@ -257,11 +257,31 @@ pub(crate) async fn run_session(
     shutdown: &CancellationToken,
     attach: &AttachSlot,
 ) -> Result<()> {
-    let io = TaskTracker::new();
-    let res = session_body(args, metrics, reloader, sighup, shutdown, attach, &io).await;
-    io.close();
-    io.wait().await;
-    res
+    Session::run(async |session| {
+        session_body(args, metrics, reloader, sighup, shutdown, attach, session).await
+    })
+    .await
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    pub(crate) shadow: Option<ShadowLifecycle>,
+    tasks: SessionTasks,
+    io: TaskTracker,
+}
+
+impl Session {
+    pub(crate) async fn run(body: impl AsyncFnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let mut session = Self::default();
+        let result = body(&mut session).await;
+        if let Some(shadow) = session.shadow {
+            shadow.shutdown().await;
+        }
+        let stopped = session.tasks.shutdown().await;
+        session.io.close();
+        session.io.wait().await;
+        result.and(stopped)
+    }
 }
 
 async fn session_body(
@@ -271,11 +291,11 @@ async fn session_body(
     mut sighup: tokio::signal::unix::Signal,
     shutdown: &CancellationToken,
     attach: &AttachSlot,
-    io: &TaskTracker,
+    session: &mut Session,
 ) -> Result<()> {
+    let Session { shadow, tasks, io } = session;
     // Clone the Arc-backed registry so the body's `&metrics` uses are unchanged.
     let metrics = metrics.clone();
-    let mut tasks = SessionTasks::default();
     let sighup = futures::stream::poll_fn(move |cx| sighup.poll_recv(cx));
     tasks.spawn("sighup reload", sighup_reload(sighup, reloader.clone()));
 
@@ -551,8 +571,10 @@ async fn session_body(
     } else {
         (owned, source_databases)
     };
-    let shadow_lifecycle =
-        ShadowLifecycle::spawn(owned, walsender_primary_conninfo(args.walsender_bind));
+    let shadow_lifecycle = shadow.insert(ShadowLifecycle::spawn(
+        owned,
+        walsender_primary_conninfo(args.walsender_bind),
+    ));
     let archive = ch_config
         .as_ref()
         .or(cluster_cfg.as_ref())
@@ -1018,7 +1040,13 @@ async fn session_body(
                 toastdb: toastdb.clone().map(|db| (db, resume_source.clone())),
                 limits: shared.limits.clone(),
             };
-            let (mut t, sink) = tenant::open_tenant(boot, Some(&mut tasks)).await?;
+            let Some(opened) = shutdown
+                .run_until_cancelled(tenant::open_tenant(boot, Some(tasks)))
+                .await
+            else {
+                return Ok(());
+            };
+            let (mut t, sink) = opened?;
             // SIGHUP and `ctl reload` republish every database's scope
             reloader.set_resolvers(t.config_resolvers.clone()).await;
             // Bootstrap's throwaway oracle bridge counts under the database it
@@ -1078,7 +1106,7 @@ async fn session_body(
                 stream: &mut stream,
                 supervisor: &mut supervisor,
                 reloader,
-                shadow_lifecycle: &shadow_lifecycle,
+                shadow_lifecycle,
                 args,
                 shared: &shared,
             };
@@ -1463,7 +1491,7 @@ async fn session_body(
                 stream: &mut stream,
                 supervisor: &mut supervisor,
                 reloader,
-                shadow_lifecycle: &shadow_lifecycle,
+                shadow_lifecycle,
                 args,
                 shared: &shared,
             };
@@ -1814,25 +1842,8 @@ async fn session_body(
                         result?;
                         break;
                     }
-                    () = async {
-                        shutdown.cancelled().await;
-                        // k16 fork: any tenant's catalog-boundary hold can park the pump
-                        let mut parked: futures::stream::FuturesUnordered<_> = tenants
-                            .iter()
-                            .map(|t| {
-                                let mut rx = t.boundary_hold_stats.parked.subscribe();
-                                async move {
-                                    let _ = rx.wait_for(|&parked| parked).await;
-                                }
-                            })
-                            .collect();
-                        if futures::StreamExt::next(&mut parked).await.is_none() {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        // Shadow may never replay the boundary, and a partial push
-                        // cannot publish a new resume cursor
-                        tracing::info!(target: "walshadow", "stopping during catalog boundary hold");
+                    reason = tenant::stop_while_parked(&tenants, shutdown) => {
+                        tracing::info!(target: "walshadow", "stopping during {reason}");
                         return Ok(());
                     }
                     Some(err) = tasks.exited() => return Err(err),
@@ -2110,11 +2121,14 @@ async fn session_body(
         // Flush pump-side accumulator so partial batches don't strand
         // commits in `decoder_xact.buf` when source goes idle (kill-restart
         // post-catchup quiescence).
-        record_sink
-            .decoder_xact
-            .flush()
-            .await
-            .context("flush queueing decoder sink")?;
+        tokio::select! {
+            biased;
+            result = record_sink.decoder_xact.flush() => result.context("flush queueing decoder sink")?,
+            reason = tenant::stop_while_parked(&tenants, shutdown) => {
+                tracing::info!(target: "walshadow", "stopping during {reason} at queue flush");
+                return Ok(());
+            }
+        }
         // Surface a pipeline-stage failure as a clean daemon exit with the
         // root cause rather than a silently pinned watermark. With tenants a
         // failure evicts only its tenant
@@ -2397,6 +2411,9 @@ async fn session_body(
     let mut drain = Pos::<walshadow::pos::Drain>::new(final_durable.get());
     let mut resume_safe = Pos::<walshadow::pos::ResumeSafe>::new(final_durable.get());
     let mut first_err = None;
+    for t in &tenants {
+        t.backfills.shutdown().await;
+    }
     for t in tenants {
         let sink = router.detach(&t.id).map(|r| r.sink);
         let tenant_drain = t.xact_buffer.lock().await.stats().drain_lsn;
@@ -2442,8 +2459,7 @@ async fn session_body(
     )
     .await
     .context("write shutdown resume manifest")?;
-    shadow_lifecycle.shutdown().await;
-    tasks.shutdown().await
+    Ok(())
 }
 
 /// Source PG major, refusing any whose commit-record sinval layout is unaudited

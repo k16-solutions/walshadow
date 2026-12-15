@@ -116,4 +116,33 @@ mod tests {
         assert!(failing.close_reporting(&fail_counters).await.is_err());
         assert_eq!(fail_counters.processed(), 0);
     }
+
+    #[tokio::test]
+    async fn cancelled_drain_stops_the_blocked_worker() {
+        let gate = Arc::new(Semaphore::new(0));
+        let mut sink = QueueingRecordSink::spawn(
+            GatedSink {
+                gate: gate.clone(),
+                fail: false,
+            },
+            1,
+            4,
+            None,
+        );
+        sink.on_record(&rec(0x10)).await.unwrap();
+        let worker = sink.worker.abort_handle();
+        let counters = sink.counters();
+        let mut drain = Box::pin(sink.close_reporting(&counters));
+        assert!(futures::poll!(&mut drain).is_pending());
+        drop(drain);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !worker.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(counters.processed(), 0);
+        assert_eq!(Arc::strong_count(&gate), 1);
+    }
 }

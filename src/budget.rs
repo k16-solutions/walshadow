@@ -633,9 +633,11 @@ impl MemoryPermit {
             self.shrink(bytes);
             return;
         }
-        self.reserve_growth(bytes);
-        self.inner.meter(bytes - self.bytes);
-        self.bytes = bytes;
+        if !self.try_grow(bytes - self.bytes) {
+            self.inner.note_overshoot();
+            self.inner.meter(bytes - self.bytes);
+            self.bytes = bytes;
+        }
     }
 }
 

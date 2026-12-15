@@ -46,6 +46,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::backup::BACKUP_NAME_PREFIX;
 use walrus::pg::replication::base_backup::BaseBackupOpts;
 use walrus::pg::wal::segment::SegmentName;
@@ -639,7 +640,7 @@ async fn run_walk(
     // data_dir is never written: PageWalkSink only Taps/Skips
     let data_dir = ctx.scratch_dir.join("void");
     tokio::fs::create_dir_all(&data_dir).await.ok();
-    let gate = tokio::spawn(gate_task(
+    let gate = AbortOnDropHandle::new(tokio::spawn(gate_task(
         walk_rx,
         gated_tx,
         filter.clone(),
@@ -649,8 +650,8 @@ async fn run_walk(
         PendingSpool::new(pending_spool_path, filter.clone()),
         ctx.stats.clone(),
         barrier.clone(),
-    ));
-    let drain = tokio::spawn(bootstrap::drain(
+    )));
+    let drain = AbortOnDropHandle::new(tokio::spawn(bootstrap::drain(
         gated_rx,
         filter.clone(),
         freeze_routes(
@@ -668,7 +669,7 @@ async fn run_walk(
         bootstrap::Deferral::Handback(toast_spool),
         HashSet::new(),
         barrier.clone(),
-    ));
+    )));
 
     // Success signal before the joins: gate resolves deferred tuples only
     // against a complete pg_xact accum; a failed source drops the sender

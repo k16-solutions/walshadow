@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use tracing::Instrument;
 
@@ -147,7 +148,7 @@ pub struct QueueingRecordSink {
     processed: Arc<AtomicU64>,
     send_wait_nanos: u64,
     clock: Arc<WorkerClock>,
-    worker: Option<JoinHandle<()>>,
+    worker: AbortOnDropHandle<()>,
     /// Per-txn span map; `Some` only with OTLP on. `flush_buf` stamps each
     /// shipped record's ship instant (`note_shipped`).
     span_registry: Option<TxnSpanRegistry>,
@@ -332,7 +333,7 @@ impl QueueingRecordSink {
             processed,
             send_wait_nanos: 0,
             clock,
-            worker: Some(worker),
+            worker: AbortOnDropHandle::new(worker),
             span_registry,
         }
     }
@@ -445,8 +446,7 @@ impl QueueingRecordSink {
         self.flush_buf().await?;
         self.tx.take();
         // Treat a worker panic as a sink error so daemon shutdown surfaces it
-        let worker = self.worker.take().expect("only close and drop take worker");
-        worker
+        (&mut self.worker)
             .await
             .map_err(SinkError::ctx("queueing sink worker"))?;
         self.take_pending_error().map_or(Ok(()), Err)
@@ -463,16 +463,6 @@ impl QueueingRecordSink {
     fn worker_stopped(&self) -> SinkError {
         self.take_pending_error()
             .unwrap_or_else(|| SinkError::Other("queueing record sink worker stopped".into()))
-    }
-}
-
-impl Drop for QueueingRecordSink {
-    fn drop(&mut self) {
-        if let Some(handle) = self.worker.take() {
-            // No `close()`: best-effort abort so the task doesn't leak.
-            // Graceful shutdown should `close().await` first.
-            handle.abort();
-        }
     }
 }
 

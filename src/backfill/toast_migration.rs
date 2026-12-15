@@ -29,7 +29,7 @@ use crate::emit::stats::EmitterStats;
 use crate::filter::shadow_relations::ShadowHeld;
 use crate::manifest::SourceIdentity;
 use crate::pos::{Floor, Gate, Pos};
-use crate::source::source_feed::open_sql_client;
+use crate::source::source_feed::open_sql_session;
 use crate::toast::{ChunkStore, ClickHouseChunkStore, ToastResolver};
 use crate::toastdb::ToastDb;
 use crate::toastdb::migration::LocalState;
@@ -172,7 +172,7 @@ impl Migration {
         let mut through = self.from.get();
         for db in databases {
             let _slot = db.copy_slots.acquire().await;
-            let client = open_sql_client(&db.source)
+            let (client, _driver) = open_sql_session(&db.source)
                 .await
                 .context("toast migration: source sql connect")?;
             for row in client

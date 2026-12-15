@@ -15,6 +15,7 @@ use tokio::time::Instant;
 use tokio_postgres::config::SslMode as TpSslMode;
 use tokio_postgres::types::PgLsn;
 use tokio_postgres::{Client, NoTls};
+use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::{
     PgConfig, ReplicationConn, SystemIdentity, error_code, error_message, message_kind,
@@ -800,11 +801,17 @@ pub async fn seed_all_databases(
 /// with `/`, TLS-or-plain TCP otherwise. Shared with the COPY backfiller
 /// ([`crate::backfill::copy_backfill`]), which opens its own session per backfill.
 pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
+    let (client, driver) = open_sql_session(cfg).await?;
+    drop(driver.detach());
+    Ok(client)
+}
+
+pub(crate) async fn open_sql_session(cfg: &PgConfig) -> Result<(Client, AbortOnDropHandle<()>)> {
     let (client, conn) = sql_connection(cfg).await?;
-    tokio::spawn(async move {
+    let driver = tokio::spawn(async move {
         let _ = conn.await;
     });
-    Ok(client)
+    Ok((client, AbortOnDropHandle::new(driver)))
 }
 
 pub(crate) async fn sql_connection(

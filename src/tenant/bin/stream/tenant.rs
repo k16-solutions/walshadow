@@ -25,6 +25,7 @@ use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
 use walshadow::config::ConfigResolver;
+use walshadow::copy_backfill::BackfillTasks;
 use walshadow::desc_log::DescriptorLog;
 use walshadow::emit::pipeline::fatal::Fatal;
 use walshadow::emit::stats::EmitterStats;
@@ -315,6 +316,7 @@ pub(crate) struct Tenant {
     /// `database=`-labelled metric sources, one per followed database
     pub metrics_dbs: Vec<DbMetricSources>,
     pub pipeline: Option<PipelineHandle>,
+    pub backfills: BackfillTasks,
     pub ack_probe: watch::Receiver<AckSnapshot>,
     /// Primary database's resolver: pause, source endpoint, tenant reloads
     pub config_resolver: Option<Arc<ConfigResolver>>,
@@ -330,6 +332,28 @@ pub(crate) struct Tenant {
     gc_tasks: Vec<tokio::task::JoinHandle<()>>,
     pub gc_fatal: Fatal,
     snowflake_maintenance: Option<tokio::task::JoinHandle<()>>,
+}
+
+pub(crate) async fn stop_while_parked(
+    tenants: &[Tenant],
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> &'static str {
+    use futures::StreamExt;
+    shutdown.cancelled().await;
+    let mut parked: futures::stream::FuturesUnordered<_> = tenants
+        .iter()
+        .map(|t| async move {
+            let mut hold = t.boundary_hold_stats.parked.subscribe();
+            tokio::select! {
+                _ = hold.wait_for(|&active| active) => "catalog boundary hold",
+                () = t.backfills.stalled_seed() => "TOAST seed",
+            }
+        })
+        .collect();
+    let Some(reason) = parked.next().await else {
+        return std::future::pending().await;
+    };
+    reason
 }
 
 impl Tenant {
@@ -375,7 +399,8 @@ impl Tenant {
         sink: Option<BoundaryHoldSink>,
     ) -> Result<Pos<walshadow::pos::ResumeSafe>> {
         if let Some(sink) = sink {
-            sink.close()
+            self.backfills
+                .drain_queue(sink.close())
                 .await
                 .with_context(|| format!("tenant {}: drain queueing decoder sink", self.id))?;
         }
@@ -675,6 +700,7 @@ pub(crate) async fn open_tenant(
     let mut resolvers_by_db: HashMap<Oid, Arc<ConfigResolver>> = HashMap::new();
     let mut copy_backfillers: HashMap<Oid, Arc<walshadow::copy_backfill::CopyBackfiller>> =
         HashMap::new();
+    let backfills = BackfillTasks::new(&io);
 
     let snowflake = db_conns[primary]
         .emitter
@@ -769,6 +795,7 @@ pub(crate) async fn open_tenant(
                 tenant: (!legacy).then_some(id.as_str()),
                 activation: activation.clone(),
                 copy_slots: limits.copy_slots.clone(),
+                backfills: &backfills,
             })
             .await
             .with_context(|| format!("tenant {id}: wire source database {}", conn.name))?;
@@ -1002,6 +1029,7 @@ pub(crate) async fn open_tenant(
             boundary_hold_stats,
             metrics_dbs,
             pipeline: Some(pipeline_handle),
+            backfills,
             ack_probe,
             config_resolver: config_resolvers.first().cloned(),
             config_resolvers,
@@ -1970,6 +1998,7 @@ async fn detach(
     };
     let db_names = database_names(ctx.tenants);
     let t = ctx.tenants.remove(at);
+    t.backfills.shutdown().await;
     for db in &t.db_oids {
         ctx.stream.filter_mut().remove_target_db(*db);
     }
@@ -1986,8 +2015,8 @@ async fn detach(
     if graceful {
         let drain = async {
             if let (Some(sink), Some(counters)) = (sink, queue_counters.as_ref()) {
-                sink.inner
-                    .close_reporting(counters)
+                t.backfills
+                    .drain_queue(sink.inner.close_reporting(counters))
                     .await
                     .with_context(|| format!("tenant {}: drain queueing decoder sink", t.id))?;
             }
@@ -2497,6 +2526,13 @@ mod tests {
                 .phase,
             "detached"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_without_tenants_has_no_parked_worker() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        assert!(futures::poll!(std::pin::pin!(stop_while_parked(&[], &shutdown))).is_pending());
     }
 
     #[test]

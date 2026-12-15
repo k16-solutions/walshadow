@@ -21,6 +21,7 @@ use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::backfill::backfill_staging::{StagingSession, sql_str};
 use crate::backfill::backup_page_walk::{BOOTSTRAP_TUPLE_CHANNEL_CAP, CatalogMap};
@@ -375,7 +376,7 @@ async fn ship_rows(
     let deferred = scratch_dir.join("pending_deferred.bin");
     tokio::fs::remove_file(&deferred).await.ok();
     let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(BOOTSTRAP_TUPLE_CHANNEL_CAP);
-    let drain = tokio::spawn(bootstrap::drain(
+    let drain = AbortOnDropHandle::new(tokio::spawn(bootstrap::drain(
         rx,
         catalog,
         FrozenRoutes::pinned(routes),
@@ -386,7 +387,7 @@ async fn ship_rows(
         bootstrap::Deferral::Local(DeferredSpool::new(deferred, DEFERRED_SPOOL_MEM_MAX)),
         HashSet::new(),
         None,
-    ));
+    )));
 
     let replayed = replay(spool, &tx).await;
     drop(tx);
