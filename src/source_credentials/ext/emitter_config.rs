@@ -185,6 +185,7 @@ mod tests {
         }
         std::fs::write(&path, credentials_json("bravo|primary", "pw-b")).unwrap();
         let err = resolve(&replica).await.unwrap_err().to_string();
+        assert!(err.contains(path.to_str().unwrap()));
         assert!(!err.contains("bravo") && !err.contains("pw-b"));
     }
 

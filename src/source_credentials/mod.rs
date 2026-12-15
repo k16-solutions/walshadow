@@ -103,7 +103,8 @@ pub async fn resolve(cfg: &PgConfig) -> Result<Cow<'_, PgConfig>> {
     if cfg.user.starts_with(DEFERRED_REPLICA) {
         ensure!(
             !creds.username.contains('|'),
-            "use an unrouted username in the source credentials file"
+            "use an unrouted username in the source credentials file {}",
+            path.display()
         );
         creds.username.push_str(REPLICA_ROUTE);
     }
@@ -125,20 +126,25 @@ pub(crate) fn connect_error(cfg: &PgConfig, err: anyhow::Error) -> anyhow::Error
     let Some(path) = deferred(cfg) else {
         return err;
     };
-    let code = err
+    let code = if let Some(db) = err
         .downcast_ref::<tokio_postgres::Error>()
-        .and_then(tokio_postgres::Error::code)
-        .map(|state| state.code())
-        .or_else(|| {
-            // wal-rus src/pg/replication/conn.rs flattens ErrorResponse to
-            // "stage: severity SQLSTATE: message".
-            let (stage, response) = err.downcast_ref::<String>()?.split_once(": ")?;
-            if !matches!(stage, "auth" | "scram" | "startup") {
-                return None;
-            }
-            let (status, _) = response.split_once(':')?;
-            status.rsplit_once(' ').map(|(_, code)| code)
-        });
+        .and_then(tokio_postgres::Error::as_db_error)
+    {
+        Some(db.code().code())
+    } else {
+        // wal-rus src/pg/replication/conn.rs flattens ErrorResponse to
+        // "stage: severity SQLSTATE: message".
+        let Some(("auth" | "scram" | "startup", response)) = err
+            .downcast_ref::<String>()
+            .and_then(|message| message.split_once(": "))
+        else {
+            return err;
+        };
+        response
+            .split_once(':')
+            .and_then(|(status, _)| status.rsplit_once(' '))
+            .map(|(_, code)| code)
+    };
     let path = path.display();
     if let Some(code) = code
         && code.len() == 5
@@ -312,8 +318,7 @@ mod tests {
             ("startup: FATAL secret: login", None),
             ("auth: FATAL 28p01: login", None),
             ("auth: FATAL : secret 28P01: login", None),
-            ("other: FATAL 28P01: login", None),
-            ("connection closed", None),
+            ("startup: invalid message", None),
         ] {
             let err = connect_error(&cfg, anyhow!(message.to_owned()));
             let suffix = code.map(|c| format!(" (SQLSTATE {c})")).unwrap_or_default();
@@ -322,6 +327,21 @@ mod tests {
                 format!("source connection with credentials file source.json failed{suffix}")
             );
         }
+    }
+
+    #[test]
+    fn transport_errors_keep_their_cause_for_file_logins() {
+        let cfg = defer(pg("", None), Some(Path::new("source.json")));
+        for context in [
+            "connect to 127.0.0.1:1",
+            "connect to unix:/socket",
+            "tls negotiation against db:5432",
+        ] {
+            let err = connect_error(&cfg, anyhow!("refused").context(context.to_owned()));
+            assert_eq!(format!("{err:#}"), format!("{context}: refused"));
+        }
+        let err = connect_error(&cfg, anyhow!("connection closed".to_owned()));
+        assert_eq!(err.to_string(), "connection closed");
     }
 
     #[tokio::test]
