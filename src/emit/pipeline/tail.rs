@@ -93,15 +93,15 @@ impl TailParts {
             }
             done += 1;
         }
-        if done == stages.len() {
+        let mut rest = stages.split_off(done);
+        if rest.is_empty() {
             return (true, true);
         }
-        let rest = &mut stages[done..];
-        for stage in rest.iter() {
+        for stage in &rest {
             stage.abort();
         }
         let joined = tokio::time::timeout(abort_wait, async {
-            for stage in rest.iter_mut() {
+            for stage in &mut rest {
                 let _ = (&mut *stage).await;
             }
         })
@@ -212,23 +212,27 @@ pub struct OwnedTail {
 /// mid-await. One dropped with stages still running aborts them and keeps
 /// the hold until each has ended
 struct Stages {
-    parts: Option<TailParts>,
+    parts: std::mem::ManuallyDrop<TailParts>,
     writer: Option<crate::ops::writers::WriterToken>,
 }
 
 impl Stages {
+    fn new(parts: TailParts) -> Self {
+        Self {
+            parts: std::mem::ManuallyDrop::new(parts),
+            writer: None,
+        }
+    }
+
     fn parts(&mut self) -> &mut TailParts {
-        self.parts
-            .as_mut()
-            .expect("a tail's stages stay until it drops")
+        &mut self.parts
     }
 }
 
 impl Drop for Stages {
     fn drop(&mut self) {
-        let Some(parts) = self.parts.take() else {
-            return;
-        };
+        // SAFETY: `parts` is taken once, here, and never read after
+        let parts = unsafe { std::mem::ManuallyDrop::take(&mut self.parts) };
         let writer = self.writer.take();
         if parts.all_ended() {
             return;
@@ -250,10 +254,7 @@ impl OwnedTail {
         Self {
             msg_tx,
             ack,
-            stages: Stages {
-                parts: Some(parts),
-                writer: None,
-            },
+            stages: Stages::new(parts),
             fatal,
             context: "test",
         }
@@ -282,10 +283,7 @@ impl OwnedTail {
         Ok(Self {
             msg_tx,
             ack,
-            stages: Stages {
-                parts: Some(parts),
-                writer: None,
-            },
+            stages: Stages::new(parts),
             fatal,
             context,
         })
@@ -570,10 +568,7 @@ mod tests {
         OwnedTail {
             msg_tx,
             ack,
-            stages: Stages {
-                parts: Some(parts),
-                writer: None,
-            },
+            stages: Stages::new(parts),
             fatal,
             context: "test",
         }

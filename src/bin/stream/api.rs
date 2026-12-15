@@ -91,7 +91,9 @@ pub(crate) fn mint(cmd: ApiKeyCommand) -> Result<()> {
             eprintln!(
                 "# Add to the --api-keys-file (chmod 600). The token below shows once.\n{stanza}"
             );
-            println!("{token}");
+            let mut out = std::io::stdout().lock();
+            std::io::Write::write_all(&mut out, token.as_bytes())?;
+            std::io::Write::write_all(&mut out, b"\n")?;
             Ok(())
         }
     }
