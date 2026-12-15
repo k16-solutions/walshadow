@@ -24,6 +24,15 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod types_tests;
 
+fn scoped_digest(mut hash: sha2::Sha256, run_prefix: Option<&str>) -> [u8; 32] {
+    use sha2::Digest;
+    if let Some(prefix) = run_prefix {
+        hash.update(b"\0run_prefix\0");
+        hash.update(prefix);
+    }
+    hash.finalize().into()
+}
+
 #[derive(Debug)]
 pub struct Keyed {
     pub key: String,
