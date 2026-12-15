@@ -147,13 +147,17 @@ async fn load_config(args: &Args) -> Check<toml::Table> {
     if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()) {
         return Err("Provide an existing config file");
     }
-    let mut root = emitter_config::load_merged(path)
+    let mirror_path = tenant::ctl::registry_mirror_path(path);
+    let mut mirror = toml::Table::new();
+    let mut settings = emitter_config::load_merged_with(path, Some((&mirror_path, &mirror)))
         .await
         .map_err(|_| INVALID_CONFIG)?;
-    if let Some(tenants) = TenantsConfig::from_table(&root).map_err(|_| INVALID_CONFIG)?
+    settings.remove("tenant");
+    let tenants = TenantsConfig::from_table(&settings).map_err(|_| INVALID_CONFIG)?;
+    let registry_override = if let Some(tenants) = tenants
         && let Registry::Sql { schema, .. } = tenants.registry
     {
-        let source = SourceConn::from_table(&root).map_err(|_| INVALID_CONFIG)?;
+        let source = SourceConn::from_table(&settings).map_err(|_| INVALID_CONFIG)?;
         let (db, _) = connect(&source, args.require_standby).await?;
         let registry = quote_ident(&schema);
         let rows = db
@@ -173,15 +177,16 @@ async fn load_config(args: &Args) -> Check<toml::Table> {
             .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?)))
             .collect::<Result<Vec<_>, tokio_postgres::Error>>()
             .map_err(|_| "Check SQL registry column types and nulls")?;
-        let mut mirror = toml::Table::new();
         for decl in tenant::decls_from_rows(&rows).map_err(|_| INVALID_CONFIG)? {
             emitter_config::merge_tables(&mut mirror, decl.to_fragment());
         }
-        let file = tenant::ctl::registry_mirror_path(path);
-        root = emitter_config::load_merged_with(path, Some((&file, &mirror)))
-            .await
-            .map_err(|_| INVALID_CONFIG)?;
-    }
+        Some((mirror_path.as_path(), &mirror))
+    } else {
+        None
+    };
+    let root = emitter_config::load_merged_with(path, registry_override)
+        .await
+        .map_err(|_| INVALID_CONFIG)?;
     tenant::check::validate(&root).map_err(|_| INVALID_CONFIG)?;
     Ok(root)
 }

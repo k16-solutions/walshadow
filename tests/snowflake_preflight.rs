@@ -687,17 +687,27 @@ fn registry_read_uses_live_rows_and_never_creates_or_writes_the_mirror() {
     assert_eq!(issues.len(), 2, "{report}");
     assert!(issues.iter().all(|i| i["code"] == "copy_access"));
     fs::create_dir(path.with_extension("d")).unwrap();
-    let stale = "[tenant.stale]\ndbname = 'missing'\n";
+    let stale = "[tenant.candidate]\ndbname = 'postgres'\n[tenant.removed]\ndbname = 'missing'\n";
     fs::write(&mirror, stale).unwrap();
     source.psql_one("GRANT SELECT ON app.events TO inspector; ALTER TABLE app.private DISABLE ROW LEVEL SECURITY").unwrap();
     let report = check(&path, &[], 0);
+    assert_eq!(report["tenants"].as_array().unwrap().len(), 1);
     assert_eq!(report["tenants"][0]["tenant"], "candidate");
     assert_eq!(report["tenants"][0]["selected_tables"], 2);
+    assert_eq!(report["tenants"][0]["copy_tables"], 2);
+    assert_eq!(fs::read_to_string(&mirror).unwrap(), stale);
+    let overrides = path.with_extension("d").join("80-override.toml");
+    fs::write(&overrides, "[tenants]\nregistry = 'config'").unwrap();
+    let configured = check(&path, &[], 2);
+    assert!(configured["error"].as_str().unwrap().contains("capacity"));
+    fs::write(&mirror, "[tenant.broken").unwrap();
+    fs::write(&overrides, "[tenant.candidate]\ninitial_load = 'none'").unwrap();
+    assert_eq!(check(&path, &[], 0)["tenants"][0]["copy_tables"], 0);
     source
         .psql_one("INSERT INTO admin.tenant(id, dbname) VALUES ('second', 'test_db')")
         .unwrap();
     let full = check(&path, &[], 2);
-    assert!(full["error"].as_str().unwrap().contains("capacity"));
+    assert_eq!(full["error"], "Registry exceeds tenants.capacity");
     source
         .psql_one(
             "DELETE FROM admin.tenant WHERE id = 'second';
@@ -707,7 +717,7 @@ fn registry_read_uses_live_rows_and_never_creates_or_writes_the_mirror() {
         .unwrap();
     let malformed = check(&path, &[], 2);
     assert!(malformed["error"].as_str().unwrap().contains("nulls"));
-    assert_eq!(fs::read_to_string(mirror).unwrap(), stale);
+    assert_eq!(fs::read_to_string(mirror).unwrap(), "[tenant.broken");
 }
 
 #[test]
