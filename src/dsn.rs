@@ -22,9 +22,10 @@ pub enum DsnError {
     NoHost(&'static str),
     #[error("{0} URL: port must be a number in 1..=65535")]
     BadPort(&'static str),
-    #[error("{kind} URL: unknown parameter (supported: {supported})")]
+    #[error("{kind} URL: unknown parameter #{position} (supported: {supported})")]
     UnknownParam {
         kind: &'static str,
+        position: usize,
         supported: &'static str,
     },
     #[error("ClickHouse URL: parameter \"secure\" takes true or false")]
@@ -46,7 +47,7 @@ pub fn source_table(url: &str) -> Result<Table, DsnError> {
     // refuses, so scheme and query come apart by hand here
     let (base, query) = url.split_once('?').unwrap_or((url, ""));
     let scheme = base.split_once("://").map_or("", |(s, _)| s);
-    if !["postgres", "postgresql"].contains(&scheme.to_ascii_lowercase().as_str()) {
+    if !matches!(scheme, "postgres" | "postgresql") {
         return Err(DsnError::Scheme {
             expected: "postgres://",
         });
@@ -59,7 +60,7 @@ pub fn source_table(url: &str) -> Result<Table, DsnError> {
     let mut port_set = false;
     let mut sslmode = None;
     let mut retained = Vec::new();
-    for pair in query.split('&').filter(|s| !s.is_empty()) {
+    for (index, pair) in query.split('&').filter(|s| !s.is_empty()).enumerate() {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
         let key = decode(PG, raw_key)?.to_ascii_lowercase();
         if key == "slot" {
@@ -77,6 +78,7 @@ pub fn source_table(url: &str) -> Result<Table, DsnError> {
         } else {
             return Err(DsnError::UnknownParam {
                 kind: PG,
+                position: index + 1,
                 supported: PG_PARAMS,
             });
         }
@@ -86,12 +88,9 @@ pub fn source_table(url: &str) -> Result<Table, DsnError> {
     } else {
         format!("{base}?{}", retained.join("&"))
     };
-    let config = dsn.parse::<tokio_postgres::Config>().map_err(|_| {
-        invalid(
-            PG,
-            "check host, port, percent encoding and sslmode (disable, prefer or require)",
-        )
-    })?;
+    let config = dsn
+        .parse::<tokio_postgres::Config>()
+        .map_err(|e| invalid(PG, pg_reason(&e)))?;
     let mut out = Table::new();
     if let Some(v) = config.get_user() {
         out.insert("user".into(), v.into());
@@ -173,11 +172,12 @@ pub fn ch_table(url: &str) -> Result<Table, DsnError> {
         let v = decode(CH, v)?;
         out.insert("database".into(), v.into());
     }
-    for pair in parsed
+    for (index, pair) in parsed
         .query()
         .unwrap_or_default()
         .split('&')
         .filter(|s| !s.is_empty())
+        .enumerate()
     {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
         let k = decode(CH, raw_key)?.to_ascii_lowercase();
@@ -193,6 +193,7 @@ pub fn ch_table(url: &str) -> Result<Table, DsnError> {
             _ => {
                 return Err(DsnError::UnknownParam {
                     kind: CH,
+                    position: index + 1,
                     supported: CH_PARAMS,
                 });
             }
@@ -221,6 +222,11 @@ fn authority_port(base: &str) -> Option<&str> {
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let tail = hostport.rsplit_once(']').map_or(hostport, |(_, t)| t);
     tail.rsplit_once(':').map(|(_, port)| port)
+}
+
+/// tokio-postgres keeps the readable half of a parse failure in `source`
+fn pg_reason(e: &tokio_postgres::Error) -> String {
+    std::error::Error::source(e).map_or_else(|| e.to_string(), |src| format!("{e}: {src}"))
 }
 
 fn parse_port(kind: &'static str, raw: &str) -> Result<u16, DsnError> {
@@ -483,6 +489,7 @@ mod tests {
                 e,
                 DsnError::UnknownParam {
                     kind: CH,
+                    position: 1,
                     supported: CH_PARAMS
                 }
             ),

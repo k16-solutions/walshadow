@@ -23,7 +23,6 @@ use crate::introspect;
 use crate::metrics::MetricsRegistry;
 use crate::schema::RelName;
 use crate::source_feed::open_sql_client;
-pub use crate::toml_de::parse_table as parse_body;
 
 /// Holds the running session's resolvers so the control socket + SIGHUP can
 /// trigger a live `reload()`. The daemon streams one session; there is no
@@ -821,9 +820,7 @@ pub(crate) fn masked(mut root: Table) -> Table {
 
 async fn load(path: &Path) -> Result<Table> {
     match tokio::fs::read_to_string(path).await {
-        Ok(s) => s
-            .parse::<Table>()
-            .with_context(|| format!("parse {}", path.display())),
+        Ok(s) => parse_body(&s).with_context(|| format!("parse {}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Table::new()),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
@@ -867,8 +864,12 @@ fn set_mode_600(path: &Path) -> Result<()> {
         .context(format!("chmod 600 {}", path.display()))
 }
 
+pub use crate::hardening::parse_table as parse_body;
+
 #[cfg(test)]
 mod tests {
+    include!("../hardening/ext/ops/control_tests.rs");
+
     use super::*;
 
     fn cfg(toml: &str) -> Table {
@@ -1051,24 +1052,6 @@ mod tests {
             (1..=3).contains(&warned),
             "{warned} accept warnings in 50ms"
         );
-    }
-
-    #[tokio::test]
-    async fn malformed_tenant_request_omits_config_from_socket_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("control.sock");
-        let _server = serve(sock.clone(), ctx_at(dir.path())).unwrap();
-        let mut stream = UnixStream::connect(sock).await.unwrap();
-        stream
-            .write_all(b"tenant-put\n[tenant.acme.ch]\npassword = 'db-canary")
-            .await
-            .unwrap();
-        stream.shutdown().await.unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.unwrap();
-        assert!(response.starts_with("ERR "));
-        assert!(!response.contains("canary"));
-        assert!(response.contains("TOML at byte"));
     }
 
     /// Fragment I/O and source connect failures answer ERR naming the cause
