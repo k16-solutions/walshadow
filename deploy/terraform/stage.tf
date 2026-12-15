@@ -176,7 +176,10 @@ resource "aws_s3_bucket_policy" "stage" {
         Principal = "*"
         Action    = "s3:PutObject"
         Resource  = "${local.stage_arn}/*"
-        Condition = { Null = { "s3:if-none-match" = "true" } }
+        Condition = {
+          Null = { "s3:if-none-match" = "true" }
+          Bool = { "s3:ObjectCreationOperation" = "true" }
+        }
       }
     ]
   })

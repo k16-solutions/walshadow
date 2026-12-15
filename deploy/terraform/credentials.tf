@@ -1,6 +1,6 @@
 locals {
   secrets_root = "arn:aws:secretsmanager:${var.region}:${local.account.aws_account_id}:secret:walshadow/${var.environment}"
-  tenant_keys  = { for name in keys(local.releases) : name => "${local.secrets_root}/${name}/tenant/*-??????" }
+  tenant_keys  = { for name in keys(local.releases) : name => "${local.secrets_root}/${name}/tenant/*/snowflake-key-??????" }
   via_secrets  = { "kms:ViaService" = "secretsmanager.${var.region}.amazonaws.com" }
 }
 
@@ -81,7 +81,7 @@ resource "aws_iam_role_policy" "secrets" {
       {
         Effect   = "Allow"
         Action   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
-        Resource = ["${local.secrets_root}/${each.key}/source-??????", local.tenant_keys[each.key]]
+        Resource = ["${local.secrets_root}/${each.key}/source/postgres-??????", local.tenant_keys[each.key]]
       },
       {
         Effect   = "Allow"

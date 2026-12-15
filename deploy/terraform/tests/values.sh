@@ -55,12 +55,15 @@ WALSHADOW_SHARED_PRODUCTION='' ./check-values.sh "$committed"
 expect_failure ./check-values.sh "$committed"
 
 chart=../../charts/walshadow
+helm template legacy "$chart" -f "$chart/ci/snowflake-tenants-values.yaml" --set-json 'secrets.external=null' >/dev/null
 for release in alpha beta; do
   render=(helm template "$release" "$chart" --namespace walshadow
     -f "$chart/ci/snowflake-tenants-values.yaml" -f "$stage/helm/$release.json")
   expect_failure "${render[@]}"
   render+=(--set-json 'secrets.sources=[]' --set-json 'env=[]')
   "${render[@]}" | python3 tests/secrets.py "$release"
+  "${render[@]}" --set fullnameOverride=custom | python3 tests/secrets.py "$release" custom
+  "${render[@]}" --set nameOverride=custom | python3 tests/secrets.py "$release" "$release-custom"
   for invalid in environment=dev region=invalid roleArn=invalid; do
     expect_failure "${render[@]}" --set-string "secrets.external.$invalid"
   done

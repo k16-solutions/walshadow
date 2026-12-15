@@ -85,8 +85,8 @@ Fail early on values walshadow would refuse at startup, so a bad value fails
 the helm upgrade instead of crash-looping the pod.
 */}}
 {{- define "walshadow.validate" -}}
-{{- $ext := .Values.secrets.external }}
-{{- if not (kindIs "bool" $ext.enabled) }}
+{{- $ext := .Values.secrets.external | default dict }}
+{{- if and (hasKey .Values.secrets "external") (not (kindIs "bool" $ext.enabled)) }}
 {{- fail "secrets.external.enabled must be a boolean" }}
 {{- end }}
 {{- if $ext.enabled }}

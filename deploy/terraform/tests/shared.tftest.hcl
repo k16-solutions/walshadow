@@ -160,8 +160,8 @@ run "staging" {
       alltrue([for rule in jsondecode(aws_kms_key.tenant.policy).Statement :
         rule.Condition.StringEquals["kms:ViaService"] == "secretsmanager.us-east-2.amazonaws.com" &&
         rule.Condition.StringLike["kms:EncryptionContext:SecretARN"] == [
-          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/alpha/tenant/*-??????",
-          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/beta/tenant/*-??????"
+          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/alpha/tenant/*/snowflake-key-??????",
+          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/beta/tenant/*/snowflake-key-??????"
         ] if can(rule.Condition)
       ])
     )
@@ -195,8 +195,8 @@ run "staging" {
           Effect = "Allow"
           Action = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
           Resource = [
-            "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/source-??????",
-            "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/tenant/*-??????"
+            "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/source/postgres-??????",
+            "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/tenant/*/snowflake-key-??????"
           ]
         },
         {
@@ -205,7 +205,7 @@ run "staging" {
           Resource = aws_kms_key.tenant.arn
           Condition = {
             StringEquals = { "kms:ViaService" = "secretsmanager.us-east-2.amazonaws.com" }
-            StringLike   = { "kms:EncryptionContext:SecretARN" = "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/tenant/*-??????" }
+            StringLike   = { "kms:EncryptionContext:SecretARN" = "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/tenant/*/snowflake-key-??????" }
           }
         }
       ]
@@ -221,8 +221,8 @@ run "staging" {
       ] &&
       alltrue([for rule in slice(jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement, 0, 4) :
         rule.Effect == "Allow" && rule.Resource == [
-          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/alpha/tenant/*-??????",
-          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/beta/tenant/*-??????"
+          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/alpha/tenant/*/snowflake-key-??????",
+          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/beta/tenant/*/snowflake-key-??????"
         ]
       ]) &&
       jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement[1].Condition == {
@@ -357,7 +357,8 @@ run "staging" {
         RequireBucketEncryptionDefaults = { "s3:x-amz-server-side-encryption" = "false" }
         DenyKeyOverride                 = { "s3:x-amz-server-side-encryption-aws-kms-key-id" = "false" }
         RequireConditionalCreate        = { "s3:if-none-match" = "true" }
-      }
+      } &&
+      one([for rule in jsondecode(aws_s3_bucket_policy.stage.policy).Statement : rule.Condition.Bool if rule.Sid == "RequireConditionalCreate"]) == { "s3:ObjectCreationOperation" = "true" }
     )
     error_message = "The bucket must refuse writes outside the endpoint, default encryption, conditional create or stage root."
   }

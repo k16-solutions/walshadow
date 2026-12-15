@@ -1,5 +1,5 @@
 {{- $data := include "walshadow.dataDir" . -}}
-{{- $external := .Values.secrets.external.enabled -}}
+{{- $external := (.Values.secrets.external | default dict).enabled -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
