@@ -602,6 +602,19 @@ run "reject_shared_release" {
   expect_failures = [var.clusters]
 }
 
+run "reject_oversized_api_policies" {
+  command = plan
+  variables {
+    clusters = {
+      for n in range(24) : "db-${n}" => merge(var.clusters.east, {
+        release         = "db-${n}"
+        service_account = "daemon-${n}"
+      })
+    }
+  }
+  expect_failures = [aws_iam_role_policy.tenant_keys]
+}
+
 run "reject_shared_helm_fullname" {
   command = plan
   variables {

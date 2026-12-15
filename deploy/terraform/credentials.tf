@@ -96,10 +96,8 @@ resource "aws_iam_role_policy" "secrets" {
   })
 }
 
-resource "aws_iam_role_policy" "tenant_keys" {
-  name = "${local.name}-tenant-keys"
-  role = basename(var.tenant_api.role_arn)
-  policy = jsonencode({
+locals {
+  tenant_key_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
@@ -150,4 +148,17 @@ resource "aws_iam_role_policy" "tenant_keys" {
       }
     ]
   })
+}
+
+resource "aws_iam_role_policy" "tenant_keys" {
+  name   = "${local.name}-tenant-keys"
+  role   = basename(var.tenant_api.role_arn)
+  policy = local.tenant_key_policy
+
+  lifecycle {
+    precondition {
+      condition     = length(local.tenant_key_policy) + length(aws_iam_role_policy.offboard.policy) <= 10240
+      error_message = "Generated inline policies for the tenant API exceed the IAM role limit of 10240 characters. Split the release inventory or use managed policies."
+    }
+  }
 }
