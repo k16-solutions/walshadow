@@ -1368,8 +1368,14 @@ async fn session_body(
         }
         // Slot changes require reconnect because START_REPLICATION binds slot
         if let Some(rx) = pump_config_rx.as_ref() {
-            let desired = rx.borrow().source.clone();
-            if desired != source_conn {
+            let desired = &rx.borrow().source;
+            if desired.replica_host != source_conn.replica_host {
+                source_conn.replica_host.clone_from(&desired.replica_host);
+            }
+            if desired.replica_user != source_conn.replica_user {
+                source_conn.replica_user.clone_from(&desired.replica_user);
+            }
+            if desired != &source_conn {
                 anyhow::ensure!(
                     !args.temporary_slot,
                     "cannot switch sources or slots with --temporary-slot"
@@ -1382,7 +1388,7 @@ async fn session_body(
                     to_slot = desired.slot.as_deref(),
                     "source changed — swapping feed",
                 );
-                source_conn = desired;
+                source_conn.clone_from(desired);
                 cfg = source_conn.to_pg_config();
                 swap.requested();
             }

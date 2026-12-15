@@ -33,7 +33,7 @@ pub struct DirectSource {
     pub source: PgConfig,
     pub opts: BaseBackupOpts,
     pub wal_leg: Option<WalLeg>,
-    standby: Option<SystemIdentity>,
+    standby: Option<standby::Branch>,
 }
 
 impl DirectSource {
@@ -69,7 +69,7 @@ impl BackupSource for DirectSource {
         let mut conn = ReplicationConn::connect(&source)
             .await
             .context("DirectSource: connect to source PG for BASE_BACKUP")?;
-        if let Some(primary) = standby {
+        if let Some(primary) = &standby {
             standby::verify_standby(&mut conn, primary).await?;
         }
 
@@ -91,7 +91,7 @@ impl BackupSource for DirectSource {
             let ev = ev.context("DirectSource: BASE_BACKUP event channel")?;
             match ev {
                 BackupEvent::Start(s) => {
-                    standby::verify_timeline(standby, s.timeline)?;
+                    standby::verify_timeline(standby.as_ref(), s.timeline)?;
                     let s = StartInfo {
                         start_lsn: s.start_lsn,
                         timeline: s.timeline,
@@ -102,7 +102,7 @@ impl BackupSource for DirectSource {
                         leg = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
                             standby::stream_window(
                                 wal_leg.source.clone(),
-                                standby,
+                                standby.clone(),
                                 s.timeline,
                                 s.start_lsn,
                                 pg_wal.clone(),
@@ -144,7 +144,7 @@ impl BackupSource for DirectSource {
                     }
                 }
                 BackupEvent::Finish(e) => {
-                    standby::verify_timeline(standby, e.timeline)?;
+                    standby::verify_timeline(standby.as_ref(), e.timeline)?;
                     let e = EndInfo {
                         end_lsn: e.end_lsn,
                         timeline: e.timeline,

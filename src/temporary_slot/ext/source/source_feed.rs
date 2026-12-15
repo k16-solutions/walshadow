@@ -48,6 +48,32 @@ impl SourceFeed {
                     .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_')),
             "temporary slot names must contain 1 to 63 lowercase ASCII letters, digits or underscores"
         );
+        let timeout = self.conn.query_rows("SHOW wal_sender_timeout").await?;
+        let [row] = timeout.as_slice() else {
+            anyhow::bail!("missing wal_sender_timeout on temporary replication connection")
+        };
+        let setting = row
+            .first()
+            .and_then(Option::as_deref)
+            .context("missing wal_sender_timeout")?;
+        let millis: i64 = self
+            .sql_client()
+            .await?
+            .query_one(
+                "SELECT (1000 * EXTRACT(EPOCH FROM $1::text::interval))::bigint",
+                &[&setting],
+            )
+            .await?
+            .get(0);
+        if millis > 0 {
+            anyhow::ensure!(
+                millis > 50,
+                "wal_sender_timeout is below the feedback interval"
+            );
+            self.status_interval = self
+                .status_interval
+                .min(Duration::from_millis(millis as u64) / 3);
+        }
         let rows = self
             .conn
             .query_rows(&format!(

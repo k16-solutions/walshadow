@@ -276,8 +276,6 @@ impl DaemonRun {
                 "postgres",
                 "--spill-dir",
                 self.spill_dir.to_str().unwrap(),
-                "--status-interval",
-                "1",
                 "--metrics-bind",
                 &self.metrics_addr.to_string(),
                 "--walsender-bind",
@@ -291,6 +289,12 @@ impl DaemonRun {
                 "--bootstrap-shadow-data-dir",
                 self.shadow_data_dir.to_str().unwrap(),
             ])
+            .args(
+                (!extra.contains(&"--temporary-slot"))
+                    .then_some(["--status-interval", "1"])
+                    .into_iter()
+                    .flatten(),
+            )
             .args(extra)
             .envs(env.iter().map(|(k, v)| (*k, v)))
             .env("RUST_LOG", "warn,walshadow=info")

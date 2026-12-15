@@ -175,6 +175,11 @@ pub(crate) async fn run_bootstrap(
     // seed COMMIT and BASE_BACKUP's checkpoint window is operator-quiesced
     // per the bootstrap out-of-scope contract.
     let source_cfg = feed.pg_config().clone();
+    let standby_history = if replica_cfg.is_some() && source_identity.timeline > 1 {
+        feed.timeline_history(source_identity.timeline).await?
+    } else {
+        None
+    };
     let (sql_client, identify) = feed
         .bootstrap_clients()
         .await
@@ -256,7 +261,8 @@ pub(crate) async fn run_bootstrap(
                     wal_leg,
                     "BASE_BACKUP reads a standby",
                 );
-                DirectSource::new(replica.clone(), opts).require_standby(source_identity)
+                DirectSource::new(replica.clone(), opts)
+                    .require_standby(source_identity, standby_history)
             } else {
                 DirectSource::new(src_cfg.clone(), opts)
             };
