@@ -919,13 +919,18 @@ impl ConfigResolver {
         let mut merged = crate::emitter_config::load_effective(path, self.cli_base.clone()).await?;
         crate::tenant::reject_database_sections(&merged)
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
-        if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            crate::tenant::check::validate(&merged)
-                .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
-        }
-        if let Some(id) = self.tenant.get() {
-            let tenants = crate::tenant::TenantsConfig::from_table(&merged)
+        let tenants = if merged.contains_key("tenants") || merged.contains_key("tenant") {
+            let mut destinations = crate::tenant::check::Destinations::default();
+            self.collect_reservations(&mut destinations);
+            destinations
+                .validate_async(&merged)
+                .await
                 .map_err(|e| EmitterError::Config(format!("{e:#}")))?
+        } else {
+            None
+        };
+        if let Some(id) = self.tenant.get() {
+            let tenants = tenants
                 .ok_or_else(|| EmitterError::Config("tenants are no longer configured".into()))?;
             // Removal and detach are the tenant supervisor's; this tenant's
             // snapshot stays until it tears the tenant down
@@ -934,8 +939,9 @@ impl ConfigResolver {
             };
             merged = decl.effective_table(&merged);
         }
-        let selection = crate::snowflake::config::DestinationConfig::from_table(&merged)
-            .map_err(|e| EmitterError::Config(e.to_string()))?;
+        let selection = crate::snowflake::config::DestinationConfig::from_table_async(&merged)
+            .await
+            .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         // This resolver's own database, not whichever one `[source]` names
         let mut base = EmitterConfig::for_database(&merged, &self.dbname)?;
         match (inner.base.snowflake.get(), selection.snowflake) {
@@ -948,7 +954,7 @@ impl ConfigResolver {
                 crate::snowflake::config::check_snowflake_routing(&base)
                     .map_err(|e| EmitterError::Config(e.to_string()))?;
                 runtime
-                    .update_settings(&config)
+                    .apply_validated_settings(&config)
                     .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
                 if !base.column_entries.is_empty() || !base.tables.is_empty() {
                     return Err(EmitterError::Config(

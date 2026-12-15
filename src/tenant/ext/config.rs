@@ -67,6 +67,17 @@ impl ConfigResolver {
         self.check_destinations(&self.tx.borrow())
     }
 
+    pub(crate) fn collect_reservations(
+        &self,
+        destinations: &mut crate::tenant::check::Destinations,
+    ) {
+        if let (Some(id), Some(scopes)) = (self.tenant.get(), self.reserved.get()) {
+            destinations
+                .attached_clickhouse
+                .extend(scopes.iter().cloned().map(|key| (key, id.clone())));
+        }
+    }
+
     pub(super) fn check_destinations(&self, resolved: &ResolvedConfig) -> Result<(), EmitterError> {
         let Some(scopes) = self.reserved.get() else {
             return Ok(());

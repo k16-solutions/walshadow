@@ -1,19 +1,31 @@
 //! Config checks for declared tenants, run at boot, on reload and before a
 //! control verb lands a change
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
 use anyhow::{Context, Result, anyhow};
 use toml::Table;
 
+use crate::snowflake::config::DestinationValidator;
 use crate::snowflake::{Keyed, serde_key};
 use crate::tenant::{Registry, TenantDecl, TenantsConfig};
 
 /// Every tenant parses and every tenant's effective config parses: what
 /// the daemon checks at boot, so an accepted change stays restart-safe
 pub fn validate(root: &Table) -> Result<()> {
-    if let Some(err) = validate_all(root).1.into_iter().next() {
-        return Err(err);
-    }
-    Ok(())
+    Destinations::default().validate(root).map(drop)
+}
+
+pub async fn validate_async(root: &Table) -> Result<()> {
+    Destinations::default().validate_async(root).await.map(drop)
+}
+
+pub async fn load_validated(
+    path: &Path,
+    cli_base: Table,
+) -> Result<(Table, Option<TenantsConfig>)> {
+    Destinations::default().load_validated(path, cli_base).await
 }
 
 pub(crate) fn extract_error_key(err: &anyhow::Error) -> Option<String> {
@@ -41,6 +53,14 @@ fn prefix_tenant_error(id: &str, err: anyhow::Error) -> anyhow::Error {
 }
 
 pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error>) {
+    let (tenants, errors) = check_all(root, Destinations::default());
+    (tenants.map(|t| t.registry), errors)
+}
+
+fn check_all(
+    root: &Table,
+    mut destinations: Destinations,
+) -> (Option<TenantsConfig>, Vec<anyhow::Error>) {
     let mut errors = Vec::new();
     let clean_owned;
     let clean = if let Err(e) = crate::tenant::reject_database_sections(root) {
@@ -52,20 +72,19 @@ pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error
     } else {
         root
     };
-    // Every destination check parses the policy again; report it once
-    let policy_ok = match crate::snowflake::config::SnowflakePolicy::from_table(clean) {
-        Ok(_) => true,
+    let validator = match DestinationValidator::new(clean) {
+        Ok(validator) => Some(validator),
         Err(e) => {
             errors.push(e);
-            false
+            None
         }
     };
 
     let (tenants, mut tenant_errors) = TenantsConfig::parse_all(clean);
     errors.append(&mut tenant_errors);
     let Some(tenants) = tenants else {
-        if policy_ok {
-            check_destination_all(clean, false, &mut errors);
+        if let Some(validator) = validator {
+            check_destination_all(&validator, clean, false, &mut errors);
         }
         return (None, errors);
     };
@@ -80,29 +99,28 @@ pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error
         // Tenants inherit the cluster sections, so checking them against a
         // partial base reports errors that are not there and misses real ones
         errors.push(anyhow!("{e}"));
-        return (Some(tenants.registry), errors);
+        return (Some(tenants), errors);
     }
-    if !policy_ok {
-        return (Some(tenants.registry), errors);
-    }
-
-    for decl in &tenants.decls {
-        let mut per_tenant = Vec::new();
-        check_destination_all(&decl.effective_table(&cluster), true, &mut per_tenant);
-        for err in per_tenant {
-            errors.push(prefix_tenant_error(&decl.id, err));
+    if let Some(validator) = validator {
+        for decl in &tenants.decls {
+            destinations.check(&validator, &cluster, decl, false, &mut errors);
         }
     }
-    check_distinct_destinations(&cluster, &tenants.decls, &mut errors);
-    (Some(tenants.registry), errors)
+    (Some(tenants), errors)
 }
 
 /// The destination section and table rules parse, and a Snowflake
 /// destination uses no ClickHouse-only routing
-fn check_destination_all(root: &Table, tenant: bool, errors: &mut Vec<anyhow::Error>) {
-    let dest = match crate::snowflake::config::DestinationConfig::from_table(root)
-        .context("destination")
-    {
+fn check_destination_all(
+    validator: &DestinationValidator,
+    root: &Table,
+    tenant: bool,
+    errors: &mut Vec<anyhow::Error>,
+) -> Option<(
+    crate::snowflake::config::DestinationConfig,
+    crate::emitter_config::EmitterConfig,
+)> {
+    let dest = match validator.destination(root).context("destination") {
         Ok(dest) => Some(dest),
         Err(e) => {
             errors.push(e);
@@ -134,71 +152,129 @@ fn check_destination_all(root: &Table, tenant: bool, errors: &mut Vec<anyhow::Er
             )));
         }
     }
+    dest.zip(cfg)
 }
 
-/// Tenants own disjoint destinations: two tenants writing one Snowflake
-/// database (whatever their internal schemas), one ClickHouse database or
-/// one state directory would collide on tables, channels, receipts and
-/// state locks
-fn check_distinct_destinations(
-    root: &Table,
-    decls: &[TenantDecl],
-    errors: &mut Vec<anyhow::Error>,
-) {
-    let mut seen_snowflake = std::collections::BTreeMap::new();
-    let mut seen_state = std::collections::BTreeMap::new();
-    let mut seen_ch = std::collections::BTreeMap::new();
-    for decl in decls {
-        let eff = decl.effective_table(root);
-        let Ok(dest) = crate::snowflake::config::DestinationConfig::from_table(&eff) else {
-            continue;
-        };
+#[derive(Default)]
+pub(crate) struct Destinations {
+    snowflake: BTreeMap<(String, String), String>,
+    state: BTreeMap<PathBuf, String>,
+    clickhouse: BTreeMap<(String, String), String>,
+    pub(crate) attached_clickhouse: BTreeMap<(String, String), String>,
+}
+
+impl Destinations {
+    fn validate(self, root: &Table) -> Result<Option<TenantsConfig>> {
+        let (tenants, errors) = check_all(root, self);
+        if let Some(err) = errors.into_iter().next() {
+            return Err(err);
+        }
+        Ok(tenants)
+    }
+
+    pub(crate) async fn validate_async(self, root: &Table) -> Result<Option<TenantsConfig>> {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || self.validate(&root)).await?
+    }
+
+    pub(crate) async fn load_validated(
+        self,
+        path: &Path,
+        cli_base: Table,
+    ) -> Result<(Table, Option<TenantsConfig>)> {
+        let merged = crate::emitter_config::load_effective(path, cli_base).await?;
+        tokio::task::spawn_blocking(move || {
+            let tenants = self.validate(&merged)?;
+            Ok((merged, tenants))
+        })
+        .await?
+    }
+
+    pub(super) fn release(&mut self, id: &str) {
+        self.snowflake.retain(|_, owner| owner != id);
+        self.state.retain(|_, owner| owner != id);
+        self.clickhouse.retain(|_, owner| owner != id);
+    }
+
+    pub(super) fn check(
+        &mut self,
+        validator: &DestinationValidator,
+        cluster: &Table,
+        decl: &TenantDecl,
+        replacing: bool,
+        errors: &mut Vec<anyhow::Error>,
+    ) {
+        let eff = decl.effective_table(cluster);
+        let mut per_tenant = Vec::new();
+        let checked = check_destination_all(validator, &eff, true, &mut per_tenant);
+        let before = errors.len();
+        errors.extend(
+            per_tenant
+                .into_iter()
+                .map(|err| prefix_tenant_error(&decl.id, err)),
+        );
+        let Some((dest, cfg)) = checked else { return };
+        let id = &decl.id;
         if let Some(sf) = dest.snowflake {
-            let key = (
-                sf.account_url.to_ascii_lowercase(),
-                sf.database.to_ascii_uppercase(),
-            );
-            if let Some(other) = seen_snowflake.insert(key, decl.id.clone()) {
+            let key = (sf.account_origin(), sf.database.to_ascii_uppercase());
+            if let Some(other) = self.snowflake.get(&key).filter(|other| *other != id) {
                 errors.push(anyhow::Error::new(Keyed::new(
-                    format!("tenant.{}.snowflake.database", decl.id),
+                    format!("tenant.{id}.snowflake.database"),
                     format!(
-                        "tenants {other} and {} share Snowflake database {}; give each tenant \
+                        "tenants {other} and {id} share Snowflake database {}; give each tenant \
                          its own database",
-                        decl.id, sf.database,
+                        sf.database,
                     ),
                 )));
             }
-            if let Some(other) = seen_state.insert(sf.state.directory.clone(), decl.id.clone()) {
+            if let Some(other) = self
+                .state
+                .get(&sf.state.directory)
+                .filter(|other| *other != id)
+            {
                 errors.push(anyhow::Error::new(Keyed::new(
-                    format!("tenant.{}.snowflake.state.directory", decl.id),
+                    format!("tenant.{id}.snowflake.state.directory"),
                     format!(
-                        "tenants {other} and {} share Snowflake state directory {}",
-                        decl.id,
+                        "tenants {other} and {id} share Snowflake state directory {}",
                         sf.state.directory.display()
                     ),
                 )));
             }
-        } else if eff.contains_key("ch")
-            && let Ok(cfg) = crate::emitter_config::EmitterConfig::from_table(&eff)
-        {
-            for (endpoint, database) in crate::tenant::clickhouse_scopes(&cfg) {
-                let key = (endpoint.clone(), database.clone());
-                if let Some(other) = seen_ch.insert(key, decl.id.clone()) {
+            if before == errors.len() {
+                if replacing {
+                    self.release(id);
+                }
+                self.snowflake.insert(key, id.clone());
+                self.state.insert(sf.state.directory, id.clone());
+            }
+        } else if eff.contains_key("ch") {
+            let scopes = crate::tenant::clickhouse_scopes(&cfg);
+            for key @ (endpoint, database) in &scopes {
+                if let Some(other) = self
+                    .attached_clickhouse
+                    .get(key)
+                    .or_else(|| self.clickhouse.get(key))
+                    .filter(|other| *other != id)
+                {
                     errors.push(anyhow::Error::new(Keyed::new(
+                        format!("tenant.{id}.{}", ch_database_key(&cfg, endpoint, database)),
                         format!(
-                            "tenant.{}.{}",
-                            decl.id,
-                            ch_database_key(&cfg, &endpoint, &database)
-                        ),
-                        format!(
-                            "tenants {other} and {} both reach ClickHouse database {database} on \
+                            "tenants {other} and {id} both reach ClickHouse database {database} on \
                              {endpoint}; give each tenant its own databases, including \
                              `[ch] database`, namespace and table overrides, instances and tees",
-                            decl.id,
                         ),
                     )));
                 }
             }
+            if before == errors.len() {
+                if replacing {
+                    self.release(id);
+                }
+                self.clickhouse
+                    .extend(scopes.into_iter().map(|key| (key, id.clone())));
+            }
+        } else if replacing && before == errors.len() {
+            self.release(id);
         }
     }
 }
@@ -318,6 +394,14 @@ name = "{database}.INTERNAL.LOAD_STAGE"
         );
         let err = validate(&root(&shared)).unwrap_err().to_string();
         assert!(err.contains("share Snowflake database SHARED"), "{err}");
+        let normalized = shared.replacen(
+            "https://acme-test.snowflakecomputing.com",
+            "https://ACME-test.snowflakecomputing.com:443/",
+            1,
+        );
+        let err = validate(&root(&normalized)).unwrap_err().to_string();
+        assert!(err.contains("share Snowflake database SHARED"), "{err}");
+        validate(&root(&normalized.replace(":443/", ":8443/"))).unwrap();
     }
 
     #[test]

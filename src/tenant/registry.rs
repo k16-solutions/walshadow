@@ -1,0 +1,410 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use tokio_postgres::Transaction;
+use tokio_postgres::error::SqlState;
+use toml::{Table, Value};
+
+use super::check::{Destinations, extract_error_key};
+use super::{RegistryRow, TenantDecl, TenantsConfig, decl_from_row, registry_ddl};
+use crate::emitter_config::{load_merged_with, merge_tables};
+use crate::metrics::MetricsRegistry;
+use crate::snowflake::Keyed;
+use crate::snowflake::config::DestinationValidator;
+
+pub(super) const MIRROR: &str = "70-registry.toml";
+
+pub(super) enum Change<'a> {
+    Put(&'a TenantDecl),
+    Remove(&'a str),
+    State(&'a str, &'a str),
+}
+
+impl<'a> Change<'a> {
+    pub(super) fn id(&self) -> &'a str {
+        match *self {
+            Self::Put(decl) => &decl.id,
+            Self::Remove(id) | Self::State(id, _) => id,
+        }
+    }
+
+    async fn apply(&self, tx: &Transaction<'_>, schema: &str) -> Result<&'a str> {
+        let s = crate::pg::quote_ident(schema);
+        let id = self.id();
+        let count = match *self {
+            Self::Put(decl) => {
+                let state = match decl.desired {
+                    super::Desired::Active => "active",
+                    super::Desired::Detached => "detached",
+                };
+                tx.execute(
+                    &format!(
+                        "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
+                         VALUES ($1, $2, $3, $4, now()) \
+                         ON CONFLICT (id) DO UPDATE SET dbname = EXCLUDED.dbname, \
+                         spec = EXCLUDED.spec, state = EXCLUDED.state, updated_at = now()"
+                    ),
+                    &[
+                        &decl.id,
+                        &decl.dbname,
+                        &toml::to_string(&decl.spec())?,
+                        &state,
+                    ],
+                )
+                .await
+                .context("upsert registry row")?
+            }
+            Self::Remove(id) => {
+                tx.execute(&format!("DELETE FROM {s}.tenant WHERE id = $1"), &[&id])
+                    .await?
+            }
+            Self::State(id, state) => {
+                tx.execute(
+                    &format!("UPDATE {s}.tenant SET state = $2, updated_at = now() WHERE id = $1"),
+                    &[&id, &state],
+                )
+                .await?
+            }
+        };
+        ensure!(count == 1, "no tenant {id} in SQL registry");
+        Ok(id)
+    }
+}
+
+pub(super) async fn sync(
+    config: &Path,
+    cli_base: &Table,
+    schema: &str,
+    metrics: &MetricsRegistry,
+    root: Table,
+    destinations: Destinations,
+    change: Option<Change<'_>>,
+) -> Result<bool> {
+    let source = crate::control::pg_source(&root)?;
+    let sql = async {
+        let (mut client, connection) = crate::source_feed::sql_connection(&source.to_pg_config())
+            .await
+            .map_err(|_| anyhow!("connect to tenant registry failed"))?;
+        let transaction = async move {
+            let tx = client.transaction().await?;
+            tx.batch_execute(&format!(
+                "SET LOCAL statement_timeout = '2s'; \
+                 SET LOCAL idle_in_transaction_session_timeout = '2s';\n{}",
+                registry_ddl(schema)
+            ))
+            .await?;
+            let changed = if let Some(change) = change {
+                let id = change.apply(&tx, schema).await?;
+                tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
+                Some(id)
+            } else {
+                None
+            };
+            let s = crate::pg::quote_ident(schema);
+            let rows = tx
+                .query(
+                    &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
+                    &[],
+                )
+                .await?;
+            let rows = rows
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+                .collect();
+            let mirror =
+                Mirror::prepare(config, cli_base, schema, root, rows, destinations).await?;
+            if let Some(id) = changed
+                && let Some(reason) = mirror.rejected.get(id)
+            {
+                anyhow::bail!("rejected registry tenant {id}: {reason}");
+            }
+            tx.commit().await?;
+            Ok((mirror, changed))
+        };
+        tokio::try_join!(transaction, async {
+            connection.await.map_err(anyhow::Error::from)
+        })
+        .map(|(committed, ())| committed)
+        .map_err(|error| {
+            let Some(pg) = error.downcast_ref::<tokio_postgres::Error>() else {
+                return error;
+            };
+            match pg.code() {
+                Some(&SqlState::QUERY_CANCELED) => anyhow!("tenant registry SQL timed out"),
+                Some(code) => anyhow!("tenant registry SQL failed (SQLSTATE {})", code.code()),
+                None => anyhow!("tenant registry connection failed"),
+            }
+        })
+    };
+    let (mirror, changed) = tokio::time::timeout(Duration::from_secs(5), sql)
+        .await
+        .context("tenant registry SQL timed out")??;
+    let published = mirror.publish(config, metrics).await;
+    if let Some(id) = changed {
+        return published
+            .with_context(|| format!("tenant {id} saved in SQL, mirror update failed"));
+    }
+    published
+}
+
+type Rejections = BTreeMap<String, &'static str>;
+
+pub(super) struct Mirror {
+    text: Option<String>,
+    pub(super) rejected: Rejections,
+}
+
+impl Mirror {
+    pub(super) async fn prepare(
+        config: &Path,
+        cli_base: &Table,
+        schema: &str,
+        root: Table,
+        rows: Vec<RegistryRow>,
+        destinations: Destinations,
+    ) -> Result<Self> {
+        let path = config.with_extension("d").join(MIRROR);
+        let previous = match tokio::fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let prior: Table = toml::from_str(&previous).context("parse registry mirror")?;
+        let mut proposed = Table::new();
+        let mut declarations = BTreeMap::new();
+        for row in rows {
+            let decl = decl_from_row(&row);
+            if let Ok(decl) = &decl {
+                merge_tables(&mut proposed, decl.to_fragment());
+            }
+            declarations.insert(row.0, decl);
+        }
+        let mut merged = cli_base.clone();
+        merge_tables(
+            &mut merged,
+            load_merged_with(config, Some((&path, &proposed))).await?,
+        );
+        let mut operators = cli_base.clone();
+        merge_tables(
+            &mut operators,
+            load_merged_with(config, Some((&path, &Table::new()))).await?,
+        );
+        let (mirror, rejected) = tokio::task::spawn_blocking(move || {
+            select_rows(merged, root, prior, operators, declarations, destinations)
+        })
+        .await??;
+        if !rejected.is_empty() {
+            let mut preview = cli_base.clone();
+            merge_tables(
+                &mut preview,
+                load_merged_with(config, Some((&path, &mirror))).await?,
+            );
+            super::check::validate_async(&preview).await?;
+        }
+        let text = format!(
+            "# Mirror of {schema}.tenant, rewritten by walshadow; edit the table, not this file\n{}",
+            toml::to_string(&mirror)?
+        );
+        Ok(Self {
+            text: (text != previous).then_some(text),
+            rejected,
+        })
+    }
+
+    pub(super) async fn publish(self, config: &Path, metrics: &MetricsRegistry) -> Result<bool> {
+        if let Some(text) = &self.text {
+            let dir = config.with_extension("d");
+            tokio::fs::create_dir_all(&dir).await?;
+            crate::fs::write_atomic(&dir, MIRROR, text.as_bytes()).await?;
+        }
+        let mut last = metrics.registry_rejections.write().await;
+        for (id, reason) in &self.rejected {
+            if last.get(id) != Some(reason) {
+                tracing::warn!(target: "walshadow::tenant", tenant = ?id, reason, "rejected tenant registry row");
+            }
+        }
+        *last = self.rejected;
+        Ok(self.text.is_some())
+    }
+}
+
+fn reason(error: &anyhow::Error) -> &'static str {
+    match extract_error_key(error)
+        .as_deref()
+        .and_then(|k| k.rsplit('.').next())
+    {
+        Some("spec") => "invalid TOML",
+        Some("account_url") => "invalid account_url",
+        Some("token_file") => "invalid token_file",
+        Some("private_key_file") => "invalid private_key_file",
+        Some("capacity") => "tenant capacity exceeded",
+        Some("dbname") => "invalid or shared source database",
+        Some("directory") => "invalid or shared state directory",
+        Some("database") => "invalid or shared destination database",
+        _ => "invalid tenant configuration",
+    }
+}
+
+fn declaration(root: &Table, id: &str) -> Result<TenantDecl> {
+    let body = root
+        .get("tenant")
+        .and_then(|t| t.get(id))
+        .and_then(Value::as_table)
+        .context("missing tenant declaration")?;
+    TenantDecl::parse(id, body)
+}
+
+struct Selection {
+    cluster: Table,
+    validator: DestinationValidator,
+    capacity: usize,
+    databases: BTreeMap<String, String>,
+    destinations: Destinations,
+}
+
+impl Selection {
+    fn retain_previous(&mut self, prior: &Table, root: &Table, id: &str) -> Option<TenantDecl> {
+        let old = declaration(prior, id).ok()?;
+        let effective = declaration(root, id).ok()?;
+        self.admit(&old, &effective, false).ok()?;
+        Some(old)
+    }
+
+    fn admit(&mut self, raw: &TenantDecl, decl: &TenantDecl, replacing: bool) -> Result<()> {
+        ensure!(
+            replacing || self.databases.len() < self.capacity,
+            Keyed::new("tenants.capacity", "tenant capacity exceeded")
+        );
+        ensure!(
+            self.databases
+                .get(&decl.dbname)
+                .is_none_or(|id| id == &decl.id),
+            Keyed::new("dbname", "duplicate source database")
+        );
+        let mut errors = Vec::new();
+        if raw != decl {
+            Destinations::default().check(&self.validator, &self.cluster, raw, false, &mut errors);
+            if let Some(error) = errors.pop() {
+                return Err(error);
+            }
+        }
+        self.destinations
+            .check(&self.validator, &self.cluster, decl, replacing, &mut errors);
+        if let Some(error) = errors.into_iter().next() {
+            return Err(error);
+        }
+        if replacing {
+            self.databases.retain(|_, owner| owner != &decl.id);
+        }
+        self.databases.insert(decl.dbname.clone(), decl.id.clone());
+        Ok(())
+    }
+}
+
+fn select_rows(
+    merged: Table,
+    root: Table,
+    prior: Table,
+    operators: Table,
+    declarations: BTreeMap<String, Result<TenantDecl>>,
+    destinations: Destinations,
+) -> Result<(Table, Rejections)> {
+    let mut cluster = merged.clone();
+    cluster.remove("tenant");
+    super::check::validate(&cluster)?;
+    let mut selection = Selection {
+        validator: DestinationValidator::new(&cluster)?,
+        capacity: TenantsConfig::from_table(&cluster)?
+            .context("missing [tenants]")?
+            .capacity,
+        cluster,
+        databases: BTreeMap::new(),
+        destinations,
+    };
+    let mut fallbacks = BTreeMap::new();
+    if let Some(tenants) = operators.get("tenant") {
+        for id in tenants.as_table().context("invalid [tenant]")?.keys() {
+            if !declarations.contains_key(id) {
+                let decl = declaration(&operators, id)?;
+                selection.admit(&decl, &decl, false)?;
+            } else if let Ok(decl) = declaration(&operators, id) {
+                fallbacks.insert(id.clone(), decl);
+            }
+        }
+    }
+    let (overlays, rows): (Vec<_>, Vec<_>) = declarations
+        .into_iter()
+        .partition(|(id, _)| fallbacks.contains_key(id));
+    let mut proposed: BTreeMap<_, _> = overlays
+        .iter()
+        .filter_map(|(id, result)| {
+            let raw = result.as_ref().ok()?;
+            let effective = declaration(&merged, id).ok()?;
+            Some((id, (raw, effective)))
+        })
+        .collect();
+    let mut reserved = BTreeMap::new();
+    loop {
+        let mut displaced = Vec::new();
+        for id in fallbacks.keys().filter(|id| !proposed.contains_key(id)) {
+            if let Some(old) = selection.retain_previous(&prior, &root, id) {
+                reserved.insert(id.clone(), Some(old));
+            } else {
+                displaced.push(id.clone());
+            }
+        }
+        if displaced.is_empty() {
+            for (id, _) in &rows {
+                if let Some(old) = selection.retain_previous(&prior, &root, id) {
+                    reserved.insert(id.clone(), Some(old));
+                }
+            }
+            let before = proposed.len();
+            proposed.retain(|id, (raw, effective)| {
+                if selection.admit(raw, effective, false).is_err() {
+                    return false;
+                }
+                reserved.insert((*id).clone(), Some((*raw).clone()));
+                true
+            });
+            if proposed.len() == before {
+                break;
+            }
+        }
+        reserved.retain(|id, decl| {
+            if decl.is_some() {
+                selection.databases.retain(|_, owner| owner != id);
+                selection.destinations.release(id);
+            }
+            decl.is_none()
+        });
+        for id in displaced {
+            let decl = fallbacks.remove(&id).unwrap();
+            if selection.admit(&decl, &decl, false).is_ok() {
+                reserved.insert(id, None);
+            }
+        }
+    }
+    let mut rejected = BTreeMap::new();
+    for (id, proposed) in overlays.into_iter().chain(rows) {
+        let result = proposed.and_then(|decl| {
+            if reserved.get(&id).and_then(Option::as_ref) == Some(&decl) {
+                return Ok(());
+            }
+            let effective = declaration(&merged, &id)?;
+            selection.admit(&decl, &effective, reserved.contains_key(&id))?;
+            reserved.insert(id.clone(), Some(decl));
+            Ok(())
+        });
+        if let Err(e) = result {
+            rejected.insert(id, reason(&e));
+        }
+    }
+    let mut mirror = Table::new();
+    for decl in reserved.into_values().flatten() {
+        merge_tables(&mut mirror, decl.to_fragment());
+    }
+    Ok((mirror, rejected))
+}

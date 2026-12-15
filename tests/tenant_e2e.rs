@@ -97,7 +97,8 @@ impl Harness {
                 }
                 Registry::Sql => {
                     "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 8\n\
-                     registry = \"sql\"\nregistry_schema = \"walshadow\"\nregistry_poll_secs = 1\n"
+                     registry = \"sql\"\nregistry_schema = \"walshadow\"\nregistry_poll_secs = 1\n\
+                     [snowflake_policy]\ncredential_dir = '/run/secrets/walshadow'\n"
                 }
             },
         )?;
@@ -863,4 +864,312 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
     assert!(current["tenant"].get("c").is_none());
     assert_eq!(current["tenant"]["a"]["dbname"].as_str(), Some("app_a"));
     h.stop().unwrap();
+}
+
+async fn wait_rejections(h: &Harness, count: usize) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let expected = format!("walshadow_tenant_registry_rejected_rows {count}");
+    loop {
+        let metrics = fx::http_get(h.metrics_addr, "/metrics")?;
+        if metrics.lines().any(|line| line == expected) {
+            return Ok(());
+        }
+        anyhow::ensure!(Instant::now() < deadline, "missing {expected}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn config_cannot_reassign_a_running_tenants_clickhouse_database() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ports = fx::Ports::alloc();
+    let mut h = Harness::up(&ports).await.expect("harness");
+    let t = Duration::from_secs(120);
+    let result: Result<()> = async {
+        h.wait_phase("a", "active", t).await?;
+        let a_path = h.frag_dir.join("60-tenant-a.toml");
+        let original = fs::read_to_string(&a_path)?;
+        fs::write(&a_path, original.replace("tenant_a", "tenant_next"))?;
+        let err = h.ctl(&["reload"], "").err().context("accepted a's move")?;
+        anyhow::ensure!(
+            err.to_string()
+                .contains("outside this tenant's reserved destinations"),
+            "{err}"
+        );
+        let c = h.frag_dir.join("60-tenant-c.toml");
+        let claim = spec_of("c", "app_c", h.ch_tcp).replace("tenant_c", "tenant_a");
+        let conflict = h
+            .ctl(
+                &["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"],
+                &claim,
+            )
+            .err()
+            .context("accepted c's claim to a's live destination")?;
+        anyhow::ensure!(
+            conflict
+                .to_string()
+                .contains("both reach ClickHouse database tenant_a"),
+            "{conflict}"
+        );
+        anyhow::ensure!(!c.exists(), "persisted c's claim to a's live destination");
+        let fragment = tenant_fragment("c", "app_c", h.ch_tcp, "active");
+        fs::write(&c, fragment.replace("tenant_c", "tenant_a"))?;
+        h.sighup()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !h
+            .stderr()
+            .lines()
+            .any(|l| l.contains("tenant reconcile skipped") && l.contains("tenant_a"))
+        {
+            anyhow::ensure!(
+                h.state("c").is_err() && Instant::now() < deadline,
+                "did not reject c's claim on SIGHUP"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        fs::write(&a_path, original)?;
+        fs::write(&c, fragment)?;
+        h.ctl(&["reload"], "")?;
+        h.wait_phase("c", "active", t).await?;
+        for (id, db) in [("a", "app_a"), ("c", "app_c")] {
+            connect(&h.source, db)
+                .await?
+                .batch_execute(&format!(
+                    "INSERT INTO app.orders VALUES (51, '{db}-after-reload')"
+                ))
+                .await?;
+            h.wait_rows(id, db, 51, t).await?;
+        }
+        h.ctl(&["tenant", "remove", "c"], "")?;
+        h.wait_phase("c", "detached", t).await?;
+        anyhow::ensure!(!c.exists());
+        h.stop()?;
+        Ok(())
+    }
+    .await;
+    result.unwrap_or_else(|e| panic!("{e:#}\n{}", tail(&h.stderr())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn registry_keeps_live_clickhouse_reservations_after_a_rejected_move() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ports = fx::Ports::alloc();
+    let mut h = Harness::up_with(&ports, Registry::Sql)
+        .await
+        .expect("harness");
+    let t = Duration::from_secs(120);
+    let result: Result<()> = async {
+        let admin = connect(&h.source, "postgres").await?;
+        let original = spec_of("a", "app_a", h.ch_tcp);
+        h.ctl(
+            &["tenant", "add", "a", "--dbname", "app_a", "--spec", "-"],
+            &original,
+        )?;
+        h.wait_rows("a", "app_a", 50, t).await?;
+        let before = h.state("a")?;
+        let moved = original.replace("tenant_a", "tenant_next");
+        let independent = spec_of("c", "app_c", h.ch_tcp);
+        admin
+            .execute(
+                "WITH moved AS (UPDATE walshadow.tenant SET spec = $1 WHERE id = 'a') \
+                 INSERT INTO walshadow.tenant (id, dbname, spec, state) VALUES \
+                 ('b', 'app_b', $2, 'active'), ('c', 'app_c', $3, 'active')",
+                &[&moved, &original, &independent],
+            )
+            .await?;
+        h.wait_rows("c", "app_c", 50, t).await?;
+        let mirror = h.frag_dir.join("70-registry.toml");
+        anyhow::ensure!(
+            !fs::read_to_string(&mirror)?.contains("[tenant.b]"),
+            "b took a's live destination"
+        );
+        wait_rejections(&h, 1).await?;
+        let conflict = h.ctl(
+            &["tenant", "add", "b", "--dbname", "app_b", "--spec", "-"],
+            &original,
+        );
+        let err = conflict
+            .err()
+            .context("b took a's reservation on the next poll")?;
+        anyhow::ensure!(
+            err.to_string().contains("rejected registry tenant b"),
+            "{err}"
+        );
+        let a = connect(&h.source, "app_a").await?;
+        a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-still-owned')")
+            .await?;
+        h.wait_rows("a", "app_a", 51, t).await?;
+        anyhow::ensure!(h.state("a")?["start_lsn"] == before["start_lsn"]);
+        admin
+            .execute(
+                "UPDATE walshadow.tenant SET spec = CASE id WHEN 'a' THEN $1 ELSE $2 END \
+                 WHERE id IN ('a', 'b')",
+                &[&original, &spec_of("b", "app_b", h.ch_tcp)],
+            )
+            .await?;
+        wait_rejections(&h, 0).await?;
+        h.wait_rows("b", "app_b", 50, t).await?;
+        h.stop()?;
+        Ok(())
+    }
+    .await;
+    result.unwrap_or_else(|e| panic!("{e:#}\n{}", tail(&h.stderr())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_registry_rows_do_not_block_changes_or_restart() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ports = fx::Ports::alloc();
+    let mut h = Harness::up_with(&ports, Registry::Sql)
+        .await
+        .expect("harness");
+    let t = Duration::from_secs(120);
+    let result: Result<()> = async {
+        let admin = connect(&h.source, "postgres").await?;
+        let a = connect(&h.source, "app_a").await?;
+        let spec = spec_of("a", "app_a", h.ch_tcp);
+        h.ctl(
+            &["tenant", "add", "a", "--dbname", "app_a", "--spec", "-"],
+            &spec,
+        )?;
+        h.wait_rows("a", "app_a", 50, t).await?;
+        let before = h.state("a")?;
+        let mut snowflake: toml::Table = toml::from_str(include_str!("../config/snowflake.toml"))?;
+        snowflake.remove("source");
+        snowflake.remove("bootstrap");
+        let valid = toml::to_string(&snowflake)?;
+        let host = valid.replace(
+            "org-account.snowflakecomputing.com",
+            "acct.proxy.example.internal",
+        );
+        let path = valid.replace("/run/secrets/walshadow/", "/outside/");
+        admin
+            .execute(
+                "INSERT INTO walshadow.tenant (id, dbname, spec, state) VALUES \
+                ('bad_host', 'host_db', $1, 'detached'), ('bad_path', 'path_db', $2, 'detached')",
+                &[&host, &path],
+            )
+            .await?;
+        admin
+            .batch_execute(
+                "UPDATE walshadow.tenant SET spec = 'invalid = [DO_NOT_LOG' WHERE id = 'a'; \
+                 CREATE ROLE tenant_provisioner; \
+                 GRANT USAGE ON SCHEMA walshadow TO tenant_provisioner; \
+                 GRANT INSERT ON walshadow.tenant TO tenant_provisioner; \
+                 GRANT INSERT ON walshadow.tenant TO PUBLIC",
+            )
+            .await?;
+        h.ctl(
+            &["tenant", "add", "b", "--dbname", "app_b", "--spec", "-"],
+            &spec_of("b", "app_b", h.ch_tcp),
+        )?;
+        h.wait_rows("b", "app_b", 50, t).await?;
+        wait_rejections(&h, 3).await?;
+        let privileges = admin
+            .query_one(
+                "SELECT has_table_privilege('public', 'walshadow.tenant', 'INSERT'), \
+                        has_table_privilege('tenant_provisioner', 'walshadow.tenant', 'INSERT')",
+                &[],
+            )
+            .await?;
+        anyhow::ensure!(!privileges.get::<_, bool>(0) && privileges.get::<_, bool>(1));
+        let listed = h.ctl(&["tenant", "list"], "")?;
+        for diagnostic in ["invalid TOML", "invalid account_url", "invalid token_file"] {
+            anyhow::ensure!(listed.contains(diagnostic), "{listed}");
+        }
+        let log = h.stderr();
+        anyhow::ensure!(log.contains("rejected tenant registry row"));
+        anyhow::ensure!(!log.contains("DO_NOT_LOG") && !listed.contains("DO_NOT_LOG"));
+        let mirror = fs::read_to_string(h.frag_dir.join("70-registry.toml"))?;
+        anyhow::ensure!(mirror.contains("tenant.a") && mirror.contains("tenant.b"));
+        anyhow::ensure!(!mirror.contains("bad_") && !mirror.contains("DO_NOT_LOG"));
+
+        let conflict = h.ctl(
+            &["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"],
+            &spec,
+        );
+        let conflict = conflict.err().context("accepted conflicting tenant c")?;
+        anyhow::ensure!(
+            conflict.to_string().contains("rejected registry tenant c"),
+            "{conflict}"
+        );
+        anyhow::ensure!(
+            admin
+                .query_opt("SELECT 1 FROM walshadow.tenant WHERE id = 'c'", &[])
+                .await?
+                .is_none()
+        );
+        anyhow::ensure!(h.ctl(&["tenant", "detach", "a"], "").is_err());
+        let state: String = admin
+            .query_one("SELECT state FROM walshadow.tenant WHERE id = 'a'", &[])
+            .await?
+            .get(0);
+        anyhow::ensure!(state == "active");
+        h.ctl(&["tenant", "detach", "b"], "")?;
+        h.wait_phase("b", "detached", t).await?;
+        let blocked = h.frag_dir.join("70-registry.toml.tmp");
+        fs::create_dir(&blocked)?;
+        let failed = h
+            .ctl(&["tenant", "remove", "b"], "")
+            .err()
+            .context("mirror write succeeded with a directory at its temporary path")?;
+        anyhow::ensure!(failed.to_string().contains("saved in SQL"), "{failed}");
+        anyhow::ensure!(
+            admin
+                .query_opt("SELECT 1 FROM walshadow.tenant WHERE id = 'b'", &[])
+                .await?
+                .is_none()
+        );
+        fs::remove_dir(blocked)?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while fs::read_to_string(h.frag_dir.join("70-registry.toml"))?.contains("[tenant.b]") {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "mirror did not recover after failed write"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-rejected-update')")
+            .await?;
+        h.wait_rows("a", "app_a", 51, t).await?;
+        let policy = h.frag_dir.join("90-policy.toml");
+        fs::write(
+            &policy,
+            "[snowflake_policy]\nallowed_host_suffixes=['proxy.example.internal']\n",
+        )?;
+        wait_rejections(&h, 2).await?;
+        let mirror_path = h.frag_dir.join("70-registry.toml");
+        anyhow::ensure!(fs::read_to_string(&mirror_path)?.contains("tenant.bad_host"));
+        h.stop()?;
+        fs::remove_file(policy)?;
+        a.batch_execute("INSERT INTO app.orders VALUES (52, 'app_a-during-restart')")
+            .await?;
+        h.start()?;
+        h.wait_rows("a", "app_a", 52, t).await?;
+        wait_rejections(&h, 3).await?;
+        anyhow::ensure!(!fs::read_to_string(&mirror_path)?.contains("tenant.bad_host"));
+        anyhow::ensure!(h.state("a")?["start_lsn"] == before["start_lsn"]);
+        h.ctl(&["tenant", "remove", "bad_host"], "")?;
+        admin
+            .execute(
+                "UPDATE walshadow.tenant SET spec = $1 WHERE id = 'a'",
+                &[&spec],
+            )
+            .await?;
+        admin
+            .batch_execute("DELETE FROM walshadow.tenant WHERE id = 'bad_path'")
+            .await?;
+        wait_rejections(&h, 0).await?;
+        anyhow::ensure!(!h.ctl(&["tenant", "list"], "")?.contains("REGISTRY_ERROR"));
+        h.stop()?;
+        Ok(())
+    }
+    .await;
+    result.unwrap_or_else(|e| panic!("{e:#}\n{}", tail(&h.stderr())));
 }
