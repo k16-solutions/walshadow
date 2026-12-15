@@ -179,14 +179,21 @@ impl Harness {
             shadow_port: ports.shadow,
         };
 
-        fx::wait_for_listen(h.metrics_addr, Duration::from_secs(60))
-            .context("daemon metrics endpoint never came up")?;
-        h.wait_ch(USER_EMAIL, "alice@seed", Duration::from_secs(30))
-            .await
-            .context("seed row never reached CH")?;
-        h.wait_ready(Duration::from_secs(60))
-            .await
-            .context("bootstrap never handed off to the pump")?;
+        let started = async {
+            fx::wait_for_listen(h.metrics_addr, Duration::from_secs(60))
+                .context("daemon metrics endpoint never came up")?;
+            h.wait_ch(USER_EMAIL, "alice@seed", Duration::from_secs(30))
+                .await
+                .context("seed row never reached CH")?;
+            h.wait_ready(Duration::from_secs(60))
+                .await
+                .context("bootstrap never handed off to the pump")
+        }
+        .await;
+        // Nothing stops the daemon or the postmasters on drop
+        if let Err(e) = started {
+            bail!("{e:#}\n--- daemon stderr ---\n{}", h.teardown());
+        }
         Ok(h)
     }
 

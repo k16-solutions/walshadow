@@ -53,11 +53,12 @@ impl Drop for PumpReady {
     }
 }
 
-/// Bootstrap is behind and the walreceiver attached: ready while the shadow
-/// postmaster stays up
+/// Bootstrap is behind and the walreceiver attached: ready once the watch's
+/// first probe, which runs at once, finds the shadow postmaster, and while it
+/// stays up
 pub(crate) fn pump_ready(metrics: &MetricsRegistry, lifecycle: &ShadowLifecycle) -> PumpReady {
     let health = metrics.health().clone();
-    health.set_shadow_up(true);
+    health.set_shadow_up(false);
     let watch = tokio::spawn(watch_shadow(
         lifecycle.guard.shadow.clone(),
         health.clone(),
@@ -182,7 +183,8 @@ mod tests {
         watch.abort();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// Current-thread, so the watch cannot probe before the first assert
+    #[tokio::test]
     async fn pump_ready_holds_readiness_until_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let (shadow, rc) = fake_shadow(dir.path());
@@ -196,8 +198,11 @@ mod tests {
         };
         let metrics = MetricsRegistry::new();
         let health = metrics.health().clone();
+        // An earlier session's watch can leave the shadow reading up
+        health.set_shadow_up(true);
         let ready = pump_ready(&metrics, &lifecycle);
-        assert_eq!(health.readiness(), Ok(()), "ready from the first request");
+        assert_eq!(health.readiness(), Err("shadow postmaster is down"));
+        until(&health, Ok(())).await;
         std::fs::write(&rc, "3").unwrap();
         until(&health, Err("shadow postmaster is down")).await;
         drop(ready);
