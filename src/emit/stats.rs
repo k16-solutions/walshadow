@@ -170,6 +170,8 @@ crate::atomic_stats! {
         /// seal workspace), open batch slabs
         pub output_resident_bytes: Arc<std::sync::atomic::AtomicU64>,
         pub batcher_open_bytes,
+        pub destination: std::sync::atomic::AtomicU8,
+        pub snowflake_delivery_nanos,
     }
 }
 

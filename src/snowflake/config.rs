@@ -44,13 +44,44 @@ impl SnowflakePolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DestinationKind {
     #[default]
     #[serde(rename = "clickhouse")]
     ClickHouse,
     Snowflake,
+}
+
+impl DestinationKind {
+    pub fn from_table(root: &toml::Table) -> Result<Self> {
+        #[derive(Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Selection {
+            #[serde(default)]
+            kind: DestinationKind,
+        }
+        let selection: Selection = root
+            .get("destination")
+            .cloned()
+            .map(|v| v.try_into())
+            .transpose()
+            .map_err(|e: toml::de::Error| {
+                let msg = crate::toml_de::message(e);
+                let key = serde_key(&msg)
+                    .map_or_else(|| "destination".into(), |k| format!("destination.{k}"));
+                Keyed::wrap(key, "[destination]", anyhow::Error::msg(msg))
+            })?
+            .unwrap_or_default();
+        Ok(selection.kind)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ClickHouse => "clickhouse",
+            Self::Snowflake => "snowflake",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -296,25 +327,8 @@ impl DestinationConfig {
     }
 
     fn parse_table(root: &toml::Table) -> Result<Self> {
-        #[derive(Default, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Selection {
-            #[serde(default)]
-            kind: DestinationKind,
-        }
-        let selection: Selection = root
-            .get("destination")
-            .cloned()
-            .map(|v| v.try_into())
-            .transpose()
-            .map_err(|e: toml::de::Error| {
-                let msg = crate::toml_de::message(e);
-                let key = serde_key(&msg)
-                    .map_or_else(|| "destination".into(), |k| format!("destination.{k}"));
-                Keyed::wrap(key, "[destination]", anyhow::Error::msg(msg))
-            })?
-            .unwrap_or_default();
-        match selection.kind {
+        let kind = DestinationKind::from_table(root)?;
+        match kind {
             DestinationKind::ClickHouse => {
                 ensure!(
                     !root.contains_key("snowflake"),
@@ -324,7 +338,7 @@ impl DestinationConfig {
                     )
                 );
                 Ok(Self {
-                    kind: selection.kind,
+                    kind,
                     snowflake: None,
                 })
             }
@@ -353,7 +367,7 @@ impl DestinationConfig {
                         Keyed::new(key, msg)
                     })?;
                 Ok(Self {
-                    kind: selection.kind,
+                    kind,
                     snowflake: Some(config),
                 })
             }
