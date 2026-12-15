@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use anyhow::{Context, Result, bail};
+use read_fonts::model::Font;
 use serde_json::Value;
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+
+mod text;
 
 type Rgb = (u8, u8, u8);
 const BG: Rgb = (0x29, 0x25, 0x22);
@@ -32,7 +34,7 @@ const RIGHT: f32 = 1130.0;
 
 struct Canvas {
     pixmap: Pixmap,
-    font: FontRef<'static>,
+    font: Font,
 }
 
 impl Canvas {
@@ -41,42 +43,8 @@ impl Canvas {
         pixmap.fill(Color::from_rgba8(BG.0, BG.1, BG.2, 255));
         Ok(Self {
             pixmap,
-            font: FontRef::try_from_slice(dejavu::sans::regular()).context("embedded font")?,
+            font: Font::new(dejavu::sans::regular(), 0).context("embedded font")?,
         })
-    }
-
-    fn text(&mut self, x: f32, y: f32, size: f32, text: &str, color: Rgb) {
-        let font = self.font.as_scaled(PxScale::from(size));
-        let mut caret = x;
-        let mut previous = None;
-        let width = self.pixmap.width();
-        let height = self.pixmap.height();
-        for ch in text.chars() {
-            let id = self.font.glyph_id(ch);
-            if let Some(previous) = previous {
-                caret += font.kern(previous, id);
-            }
-            let glyph = id.with_scale_and_position(size, point(caret, y + font.ascent()));
-            caret += font.h_advance(id);
-            previous = Some(id);
-            if let Some(glyph) = self.font.outline_glyph(glyph) {
-                let bounds = glyph.px_bounds();
-                let data = self.pixmap.data_mut();
-                glyph.draw(|gx, gy, coverage| {
-                    let px = bounds.min.x as i32 + gx as i32;
-                    let py = bounds.min.y as i32 + gy as i32;
-                    if px < 0 || py < 0 || px as u32 >= width || py as u32 >= height {
-                        return;
-                    }
-                    let index = ((py as u32 * width + px as u32) * 4) as usize;
-                    for (channel, value) in [color.0, color.1, color.2].into_iter().enumerate() {
-                        data[index + channel] = (value as f32 * coverage
-                            + data[index + channel] as f32 * (1.0 - coverage))
-                            .round() as u8;
-                    }
-                });
-            }
-        }
     }
 
     fn line(&mut self, points: &[(f32, f32)], color: Rgb, width: f32) {
