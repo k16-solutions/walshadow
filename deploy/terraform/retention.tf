@@ -45,9 +45,5 @@ output "retention_review" {
   description = "Install and verify the oldest-unapplied alert, review measured recovery and document the outage budget before considering expiration."
   value = var.retention_review == null ? null : {
     expiration_days = local.expiration_days
-    alert = {
-      alert = "WalshadowUnappliedBatchNearExpiration"
-      expr  = "walshadow_snowflake_oldest_unapplied_seconds >= ${(local.expiration_days - var.retention_review.safety_margin_days) * 86400}"
-    }
   }
 }

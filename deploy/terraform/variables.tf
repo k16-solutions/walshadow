@@ -117,9 +117,13 @@ variable "clusters" {
   validation {
     condition = (
       length(distinct([for cluster in var.clusters : cluster.release])) == length(var.clusters) &&
+      length(distinct([
+        for cluster in var.clusters :
+        "${cluster.namespace}:${trimsuffix(substr(strcontains(cluster.release, "walshadow") ? cluster.release : "${cluster.release}-walshadow", 0, 52), "-")}"
+      ])) == length(var.clusters) &&
       length(distinct([for cluster in var.clusters : "${cluster.namespace}:${cluster.service_account}"])) == length(var.clusters)
     )
-    error_message = "Give each cluster a unique release and a unique namespace/service account pair."
+    error_message = "Give each cluster a unique release, with distinct rendered Helm names and service accounts in each namespace."
   }
 }
 

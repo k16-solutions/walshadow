@@ -45,8 +45,20 @@ done
 
 if ! "$check"; then
   mkdir -p "$target/helm"
-  mv -f -- "$tmp/values/tenant-api.json" "$target/"
+  if [[ -f $target/tenant-api.json ]]; then
+    jq -rs --arg env "$1" '
+      if length == 1 and .[0].environment == $env and (.[0].clusters | type == "object")
+      then .[0].clusters[].release | select(test("^[a-z0-9][a-z0-9-]{0,49}\\z") or error("invalid prior release"))
+      else error("invalid prior environment inventory") end
+    ' "$target/tenant-api.json" > "$tmp/previous"
+    while read -r release; do
+      if [[ ! -f $tmp/values/helm/$release.json ]]; then
+        rm -f -- "$target/helm/$release.json"
+      fi
+    done < "$tmp/previous"
+  fi
   mv -f -- "$tmp/values/helm/"*.json "$target/helm/"
+  mv -f -- "$tmp/values/tenant-api.json" "$target/"
 else
   diff -qr -- "$target" "$tmp/values"
 fi

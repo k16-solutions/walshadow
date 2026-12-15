@@ -320,9 +320,10 @@ run "retention_candidate_never_expires_data" {
       aws_s3_bucket_lifecycle_configuration.candidate[0].rule[0].status == "Disabled" &&
       aws_s3_bucket_lifecycle_configuration.candidate[0].rule[0].filter[0].prefix == "staged/parquet/" &&
       aws_s3_bucket_lifecycle_configuration.candidate[0].rule[0].expiration[0].days == 7 &&
-      output.retention_review.alert.expr == "walshadow_snowflake_oldest_unapplied_seconds >= 432000"
+      output.retention_review.expiration_days == 7 &&
+      !can(output.retention_review.alert)
     )
-    error_message = "Round up the recovery window, alert before the margin and leave expiration disabled."
+    error_message = "Round up the recovery window and leave expiration disabled without an unverified alert."
   }
 }
 
@@ -472,6 +473,21 @@ run "reject_shared_release" {
     clusters = merge(var.clusters, { west = merge(var.clusters.west, { release = "alpha" }) })
   }
   expect_failures = [var.clusters]
+}
+
+run "reject_shared_helm_fullname" {
+  command = plan
+  variables {
+    clusters = merge(var.clusters, { west = merge(var.clusters.west, { release = "alpha-walshadow" }) })
+  }
+  expect_failures = [var.clusters]
+}
+
+run "allow_distinct_namespaces" {
+  command = plan
+  variables {
+    clusters = merge(var.clusters, { west = merge(var.clusters.west, { release = "alpha-walshadow", namespace = "west" }) })
+  }
 }
 
 run "reject_wrong_offboarder" {
