@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+
+reject() {
+  if "$@" >"$temp/out" 2>"$temp/err"; then
+    echo "Expected failure from $*" >&2
+    exit 1
+  fi
+}
+
+export IMAGE_REGISTRY=123456789012.dkr.ecr.us-east-2.amazonaws.com
+export IMAGE_REPOSITORY=images/walshadow
+export IMAGE_PUBLISH_ROLE_ARN=arn:aws:iam::123456789012:role/ci/walshadow
+export IMAGE="$IMAGE_REGISTRY/$IMAGE_REPOSITORY"
+diff -u - <(ci/docker/target.sh) <<EOF
+image=$IMAGE
+account=123456789012
+region=us-east-2
+EOF
+for name in IMAGE_REGISTRY IMAGE_REPOSITORY IMAGE_PUBLISH_ROLE_ARN; do
+  reject env "$name=" ci/docker/target.sh
+done
+reject env IMAGE_REGISTRY="$IMAGE_REGISTRY.example.org" ci/docker/target.sh
+reject env IMAGE_REPOSITORY=walshadow:latest ci/docker/target.sh
+reject env IMAGE_PUBLISH_ROLE_ARN=arn:aws:iam::999999999999:role/ci ci/docker/target.sh
+
+for arch in amd64 arm64; do
+  layout=$temp/pg17-$arch
+  blobs=$layout/blobs/sha256
+  mkdir -p "$blobs"
+  echo '{"manifests":[{"digest":"sha256:index"}]}' > "$layout/index.json"
+  cat > "$blobs/index" <<EOF
+{"manifests":[
+  {"digest":"sha256:$arch","platform":{"os":"linux","architecture":"$arch"}},
+  {"digest":"sha256:att-$arch","annotations":{
+    "vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"sha256:$arch"}}
+]}
+EOF
+  echo '{"layers":[]}' > "$blobs/att-$arch"
+  for type in https://spdx.dev/Document https://slsa.dev/provenance/v1; do
+    reject ci/docker/check-image.sh "$layout" "$arch"
+    layer=${type##*/}-$arch
+    jq --arg type "$type" --arg layer "$layer" '
+      .layers += [{"annotations":{"in-toto.io/predicate-type":$type},"digest":("sha256:" + $layer)}]
+    ' "$blobs/att-$arch" > "$temp/att"
+    mv "$temp/att" "$blobs/att-$arch"
+    jq -n --arg type "$type" --arg arch "$arch" '
+      {predicateType:$type,subject:[{digest:{sha256:$arch}}],predicate:{test:true}}
+    ' > "$blobs/$layer"
+  done
+  reject ci/docker/check-image.sh "$layout" wrong-arch
+  sed -i 's/"sha256": "[^"]*"/"sha256": "wrong"/' "$blobs/$layer"
+  reject ci/docker/check-image.sh "$layout" "$arch"
+  sed -i "s/wrong/$arch/" "$blobs/$layer"
+  ci/docker/check-image.sh "$layout" "$arch"
+done
+
+export GITHUB_SERVER_URL=https://github.com
+export GITHUB_WORKFLOW_REF=example/walshadow/.github/workflows/docker.yml@refs/heads/main
+export GITHUB_SHA=0123456789abcdef0123456789abcdef01234567
+export GITHUB_STEP_SUMMARY=$temp/summary
+export TAGS=$'pg17\nsha-0123456-pg17'
+export trace=$temp/trace
+aws() { [[ $* == "ecr get-login-password" ]]; }
+docker() { [[ $* == "login --username AWS --password-stdin $IMAGE_REGISTRY" ]]; }
+oras() {
+  if [[ $1 == manifest ]]; then
+    jq -e '
+      select([.manifests[].digest] == ["sha256:amd64","sha256:arm64","sha256:att-amd64","sha256:att-arm64"])
+      | {digest:"sha256:combined"}
+    ' index.json
+  else
+    echo "oras $*" >> "$trace"
+  fi
+}
+cosign() {
+  echo "cosign $*" >> "$trace"
+  [[ $1 != "${fail:-}" ]]
+}
+export -f aws docker oras cosign
+
+reject env TAGS=sha-0123456-pg17 ci/docker/publish.sh "$temp" 17
+test ! -e "$trace"
+for fail in sign verify; do
+  reject env fail="$fail" ci/docker/publish.sh "$temp" 17
+  grep -q "^cosign $fail " "$trace"
+  if grep -q '^oras tag ' "$trace"; then
+    echo "Published after failed $fail" >&2
+    exit 1
+  fi
+done
+rm "$trace"
+ci/docker/publish.sh "$temp" 17
+ref=$IMAGE@sha256:combined
+diff -u - "$trace" <<EOF
+oras cp --from-oci-layout pg17-amd64@sha256:combined $IMAGE
+cosign sign --yes --oidc-provider github-actions $ref
+cosign verify --certificate-identity $GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha $GITHUB_SHA $ref
+oras tag $ref pg17 sha-0123456-pg17
+EOF
