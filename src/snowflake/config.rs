@@ -109,6 +109,8 @@ pub struct SnowflakeConfig {
     /// drops a request held that long
     #[serde(default)]
     pub sql_async: bool,
+    #[serde(default)]
+    pub primary_role_only: bool,
     /// Table type of landing tables created from now on
     #[serde(default)]
     pub landing_tables: LandingTables,
@@ -175,6 +177,7 @@ pub struct StateConfig {
 pub struct StageConfig {
     pub bucket: String,
     pub prefix: String,
+    pub run_prefix: Option<String>,
     pub region: String,
     pub name: String,
 }
@@ -578,9 +581,12 @@ impl SnowflakeConfig {
             &self.stage.name,
         ];
         let mut hash = Sha256::new();
-        for field in fields {
+        for field in fields.into_iter().chain(&self.stage.run_prefix) {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field);
+        }
+        if self.primary_role_only {
+            hash.update(b"primary_role_only");
         }
         hex::encode(hash.finalize())
     }
@@ -590,6 +596,7 @@ impl SnowflakeConfig {
         super::stage::StageConfig {
             bucket: self.stage.bucket.clone(),
             prefix: self.stage.prefix.trim_end_matches('/').to_owned(),
+            run_prefix: self.stage.run_prefix.clone(),
             region: self.stage.region.clone(),
             stage_name: self.stage.name.clone(),
             max_file_bytes: 128 << 20,
@@ -622,6 +629,8 @@ impl SnowflakeConfig {
             role: Some(self.role.clone()),
             statement_timeout: std::time::Duration::from_secs(self.statement_timeout_secs),
             sql_async: self.sql_async,
+            primary_role_only: self.primary_role_only,
+            run_prefix: self.stage.run_prefix.clone(),
             credential_dir: self.policy.credential_dir.clone(),
             allowed_host_suffixes: self.policy.allowed_host_suffixes.clone(),
         })
@@ -692,6 +701,31 @@ region = "us-east-1"
 name = "REPLICA.INTERNAL.LOAD_STAGE"
 "#;
 
+    #[test]
+    fn stage_run_prefix_binds_state_without_moving_the_external_stage() {
+        let parsed = |input: &str| DestinationConfig::parse(input).unwrap().snowflake.unwrap();
+        let default = parsed(SNOWFLAKE);
+        assert_eq!(
+            default.fingerprint(),
+            "8974f7fd7d81e263263cb1dd5fa0fbf13b219a46c77fa19014fc1a24cabdb094"
+        );
+        let run = parsed(&format!(r#"{SNOWFLAKE}run_prefix = "trial_a""#));
+        let next = parsed(&format!(r#"{SNOWFLAKE}run_prefix = "trial_b""#));
+        assert_ne!(default.fingerprint(), run.fingerprint());
+        assert_ne!(run.fingerprint(), next.fingerprint());
+        assert_eq!(
+            run.http_config().unwrap().run_prefix.as_deref(),
+            Some("trial_a")
+        );
+        let writer = run.stage_writer_config();
+        assert_eq!(writer.prefix, "walshadow");
+        assert_eq!(writer.run_prefix.as_deref(), Some("trial_a"));
+        for prefix in ["", ".", "..", "run/path", "/absolute", "a%2fb", "a b", "a'"] {
+            let input = format!(r#"{SNOWFLAKE}run_prefix = "{prefix}""#);
+            assert!(DestinationConfig::parse(&input).is_err(), "{prefix:?}");
+        }
+    }
+
     /// Each of these used to load, pass preflight, and stop delivery at the
     /// first staged batch or the first streaming append
     #[test]
@@ -740,6 +774,58 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
                 "refused {to}"
             );
         }
+    }
+
+    #[test]
+    fn primary_role_only_is_opt_in_and_bound_to_durable_state() {
+        let parse = |extra: &str| {
+            DestinationConfig::parse(
+                &SNOWFLAKE.replace("[snowflake]", &format!("[snowflake]\n{extra}")),
+            )
+            .unwrap()
+            .snowflake
+            .unwrap()
+        };
+        let default = parse("");
+        assert!(!default.http_config().unwrap().primary_role_only);
+        assert_eq!(default, parse("primary_role_only = false"));
+        let restricted = parse("primary_role_only = true");
+        assert!(restricted.http_config().unwrap().primary_role_only);
+        assert_ne!(default.fingerprint(), restricted.fingerprint());
+    }
+
+    #[test]
+    fn primary_role_only_rejects_a_pending_batch_from_the_other_mode() {
+        use crate::snowflake::state::{DurableBatch, StateIdentity, StateStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DestinationConfig::parse(SNOWFLAKE)
+            .unwrap()
+            .snowflake
+            .unwrap();
+        let open = |config: &SnowflakeConfig| {
+            StateStore::open(
+                dir.path(),
+                StateIdentity {
+                    source_system_id: 42,
+                    destination_fingerprint: config.fingerprint(),
+                },
+                config.state.max_bytes,
+            )
+        };
+        let batch = DurableBatch {
+            id: "batch1".into(),
+            channel: "wal".into(),
+            sequence: 1,
+            expected_rows: 1,
+            payload: vec![42],
+        };
+        open(&config).unwrap().enqueue(&batch).unwrap();
+        config.primary_role_only = true;
+        let error = open(&config).err().unwrap();
+        assert!(error.to_string().contains("ownership identity mismatch"));
+        config.primary_role_only = false;
+        assert_eq!(open(&config).unwrap().pending().unwrap(), vec![batch]);
     }
 
     #[test]
