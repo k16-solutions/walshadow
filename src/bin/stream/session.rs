@@ -1295,6 +1295,10 @@ async fn session_body(
         waited_secs: 0.0,
     };
     let mut barrier_logged: Option<Instant> = None;
+    let resumed_at = walshadow::tenant::now_unix_secs();
+    for t in &tenants {
+        supervisor.tracker.on_active(&t.id, resumed_at);
+    }
     let shutdown_reason = 'pump: loop {
         pump_clock.lap(record_sink.decoder_xact.send_wait_seconds());
         // Switch timelines at a switchpoint. Reconnecting may find a switchpoint
