@@ -223,8 +223,8 @@ impl TenantsConfig {
             inserter_pool_size: Option<usize>,
             bridge_workers: Option<usize>,
             capacity: Option<usize>,
-            retry_initial_backoff_secs: Option<u64>,
-            retry_max_backoff_secs: Option<u64>,
+            retry_initial_backoff_secs: Option<toml::Value>,
+            retry_max_backoff_secs: Option<toml::Value>,
         }
         let d: Defaults = match root
             .get("tenants")
@@ -284,12 +284,35 @@ impl TenantsConfig {
                 )));
             }
         }
-        let retry_backoff =
-            EvictionBackoff::from_secs(d.retry_initial_backoff_secs, d.retry_max_backoff_secs)
-                .unwrap_or_else(|e| {
+        fn seconds(key: &str, value: Option<toml::Value>) -> Result<Option<u64>> {
+            value
+                .map(|v| {
+                    v.as_integer()
+                        .and_then(|secs| u64::try_from(secs).ok())
+                        .ok_or_else(|| {
+                            anyhow::Error::new(Keyed::new(key, "expected a nonnegative integer"))
+                        })
+                })
+                .transpose()
+        }
+        let retry_backoff = match (
+            seconds(
+                "tenants.retry_initial_backoff_secs",
+                d.retry_initial_backoff_secs,
+            ),
+            seconds("tenants.retry_max_backoff_secs", d.retry_max_backoff_secs),
+        ) {
+            (Ok(initial), Ok(max)) => {
+                EvictionBackoff::from_secs(initial, max).unwrap_or_else(|e| {
                     errors.push(e);
                     None
-                });
+                })
+            }
+            (initial, max) => {
+                errors.extend([initial, max].into_iter().filter_map(Result::err));
+                None
+            }
+        };
         let cfg = Self {
             decls,
             registry,
