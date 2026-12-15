@@ -8,12 +8,11 @@ use tokio_postgres::{Row, Transaction};
 use toml::{Table, Value};
 
 use super::audit;
-use super::check::{Destinations, extract_error_key};
+use super::check::{DestinationValidator, Destinations, extract_error_key};
 use super::{RegistryRow, TenantDecl, TenantsConfig, decl_from_row, registry_ddl};
 use crate::emitter_config::{load_merged_with, merge_tables};
 use crate::metrics::MetricsRegistry;
 use crate::snowflake::Keyed;
-use crate::snowflake::config::DestinationValidator;
 
 const SQL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const MIRROR: &str = "70-registry.toml";
@@ -102,6 +101,11 @@ impl<'a> Change<'a> {
     }
 }
 
+enum Committed<P> {
+    Poll(P),
+    Edit(Box<Mirror>),
+}
+
 pub(super) async fn snapshot(
     config: &Path,
     cli_base: &Table,
@@ -119,11 +123,22 @@ pub(super) async fn snapshot(
             let tx = client.transaction().await?;
             tx.batch_execute(&format!(
                 "SET LOCAL statement_timeout = '2s'; \
-                 SET LOCAL idle_in_transaction_session_timeout = '{}s';\n{}",
+                 SET LOCAL idle_in_transaction_session_timeout = '{}s';",
                 SQL_TIMEOUT.as_secs(),
-                registry_ddl(schema)
             ))
             .await?;
+            let s = crate::pg::quote_ident(schema);
+            let privileges = tx.query_opt(
+                "SELECT EXISTS (SELECT FROM pg_catalog.aclexplode(c.relacl) a WHERE a.grantee = 0) \
+                     OR EXISTS (SELECT FROM pg_catalog.pg_attribute col, \
+                                pg_catalog.aclexplode(col.attacl) a \
+                                WHERE col.attrelid = c.oid AND a.grantee = 0) \
+                 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1)",
+                &[&format!("{s}.tenant")],
+            ).await?;
+            if privileges.is_none_or(|row| row.get::<_, bool>(0)) {
+                tx.batch_execute(&registry_ddl(schema)).await?;
+            }
             let edit = if let Some(change) = change {
                 let edit = change.apply(&tx, schema).await?;
                 tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
@@ -131,7 +146,6 @@ pub(super) async fn snapshot(
             } else {
                 None
             };
-            let s = crate::pg::quote_ident(schema);
             let rows = tx
                 .query(
                     &format!(
@@ -146,15 +160,20 @@ pub(super) async fn snapshot(
                 .iter()
                 .map(|row| (registry_row(row), row.get(4)))
                 .collect();
-            let mirror =
-                Mirror::prepare(config, cli_base, schema, root, rows, destinations, edit).await?;
+            let poll = edit.is_none();
+            let prepare = Mirror::prepare(config, cli_base, schema, root, rows, destinations, edit);
+            if poll {
+                tx.commit().await?;
+                return Ok(Committed::Poll(prepare));
+            }
+            let mirror = prepare.await?;
             if let Some(edit) = &mirror.edit
                 && let Some(reason) = mirror.rejected.get(&edit.id)
             {
                 anyhow::bail!("rejected registry tenant {}: {reason}", edit.id);
             }
             tx.commit().await?;
-            Ok(mirror)
+            Ok(Committed::Edit(Box::new(mirror)))
         };
         tokio::try_join!(transaction, async {
             connection.await.map_err(anyhow::Error::from)
@@ -171,9 +190,13 @@ pub(super) async fn snapshot(
             }
         })
     };
-    tokio::time::timeout(SQL_TIMEOUT, sql)
+    let committed = tokio::time::timeout(SQL_TIMEOUT, sql)
         .await
-        .context("tenant registry SQL timed out")?
+        .context("tenant registry SQL timed out")??;
+    match committed {
+        Committed::Poll(prepare) => prepare.await,
+        Committed::Edit(mirror) => Ok(*mirror),
+    }
 }
 
 type Rejections = BTreeMap<String, &'static str>;

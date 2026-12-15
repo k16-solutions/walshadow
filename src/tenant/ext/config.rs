@@ -50,6 +50,35 @@ impl ResolvedConfig {
 }
 
 impl ConfigResolver {
+    pub(super) async fn tenant_config(
+        &self,
+        merged: toml::Table,
+    ) -> Result<Option<(toml::Table, Option<crate::tenant::TenantDecl>)>, EmitterError> {
+        crate::tenant::reject_database_sections(&merged)
+            .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
+        let tenants = if merged.contains_key("tenants") || merged.contains_key("tenant") {
+            let mut destinations = crate::tenant::check::Destinations::default();
+            self.collect_reservations(&mut destinations);
+            destinations
+                .validate_async(&merged)
+                .await
+                .map_err(|e| EmitterError::Config(format!("{e:#}")))?
+        } else {
+            None
+        };
+        if let Some(id) = self.tenant.get() {
+            let tenants = tenants
+                .ok_or_else(|| EmitterError::Config("tenants are no longer configured".into()))?;
+            // Removal and detach are the tenant supervisor's; this tenant's
+            // snapshot stays until it tears the tenant down
+            let Some(decl) = tenants.get(id) else {
+                return Ok(None);
+            };
+            return Ok(Some((decl.effective_table(&merged), Some(decl.clone()))));
+        }
+        Ok(Some((merged, None)))
+    }
+
     /// Replace the activation layer; the next [`reload`](Self::reload)
     /// publishes it
     pub async fn set_activation(&self, activation: Activation) {

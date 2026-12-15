@@ -1032,7 +1032,9 @@ async fn session_body(
             tenants.push(t);
         }
         Some(tcfg) => {
-            supervisor.reconcile_detached(&args.spill_dir, tcfg).await;
+            supervisor
+                .reconcile_detached(&args.spill_dir, tcfg, None)
+                .await;
             let cluster = cluster_cfg.clone().unwrap_or_default();
             let (resolver, _rx) = ConfigResolver::new(
                 &cluster,
@@ -1519,7 +1521,9 @@ async fn session_body(
                         for id in plan.attach {
                             supervisor.queue_attach(&id);
                         }
-                        supervisor.reconcile_detached(&args.spill_dir, tcfg).await;
+                        supervisor
+                            .reconcile_detached(&args.spill_dir, tcfg, Some(&old))
+                            .await;
                         if let Err(e) = tenant::publish_tenant_bridges(
                             &shadow_lifecycle,
                             tenant::wanted_databases(tcfg),

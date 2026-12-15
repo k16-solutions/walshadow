@@ -22,6 +22,22 @@ impl fmt::Debug for RegistryStatus {
 }
 
 impl MetricsRegistry {
+    pub(super) async fn fill_registry_metrics(&self, snapshot: &mut MetricsSnapshot) {
+        let registry = self.registry.read().await;
+        snapshot.tenant_registry_rejected_rows = registry.rejected.len() as u64;
+        for tenant in &mut snapshot.tenants {
+            if let Some((schema, revision)) = &tenant.registry_applied
+                && (schema != &registry.schema
+                    || registry
+                        .accepted
+                        .get(&tenant.id)
+                        .is_none_or(|(current, _)| current != revision))
+            {
+                tenant.registry_applied = None;
+            }
+        }
+    }
+
     pub async fn registry_revision(
         &self,
         registry: &TenantRegistry,
@@ -183,6 +199,62 @@ mod tests {
     use crate::emit::pipeline::fatal::Fatal;
     use crate::emit::stats::{EmitterStats, ReplicationLatency};
     use crate::pos::Monotone;
+
+    #[test]
+    fn tenant_families_propagate_a_refused_flush() {
+        #[derive(Debug)]
+        struct Pad(String);
+        impl Collector for Pad {
+            fn encode(&self, mut enc: DescriptorEncoder) -> fmt::Result {
+                gauge(&mut enc, "walshadow_pad", &self.0, 0u64)?;
+                encode_tenants(
+                    &[TenantMetrics {
+                        id: "acme".into(),
+                        dbname: "finance".into(),
+                        phase: "active",
+                        registry_applied: Some(("walshadow".into(), "42:1700000000.000000".into())),
+                        ..Default::default()
+                    }],
+                    &mut enc,
+                )
+            }
+        }
+        struct Refuse {
+            allow: usize,
+            offered: usize,
+        }
+        impl fmt::Write for Refuse {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.offered += s.len();
+                if self.allow == 0 {
+                    return Err(fmt::Error);
+                }
+                self.allow -= 1;
+                Ok(())
+            }
+        }
+        let name_at = |text: &str| text.split(' ').next().unwrap().to_owned();
+        let mut families = std::collections::BTreeSet::new();
+        let mut refused_in = std::collections::BTreeSet::new();
+        for pad in (0..4096).step_by(8) {
+            let mut registry = Registry::default();
+            registry.register_collector(Box::new(Pad("p".repeat(pad))));
+            let mut whole = String::new();
+            text::encode(&mut whole, &registry).unwrap();
+            families.extend(whole.split("# HELP ").skip(1).map(name_at));
+            for allow in 0.. {
+                let mut refuse = Refuse { allow, offered: 0 };
+                if text::encode(&mut refuse, &registry).is_ok() {
+                    break;
+                }
+                let (head, _) = whole[..refuse.offered].rsplit_once("# HELP ").unwrap();
+                refused_in.insert(name_at(&whole[head.len() + "# HELP ".len()..]));
+            }
+        }
+        refused_in.remove("walshadow_pad");
+        families.remove("walshadow_pad");
+        assert_eq!(refused_in, families);
+    }
 
     #[test]
     fn render_labels_every_tenant_series() {

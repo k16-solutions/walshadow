@@ -766,19 +766,7 @@ impl MetricsRegistry {
 
     pub async fn snapshot(&self) -> MetricsSnapshot {
         let mut snapshot = self.inner.read().await.clone();
-        let registry = self.registry.read().await;
-        snapshot.tenant_registry_rejected_rows = registry.rejected.len() as u64;
-        for tenant in &mut snapshot.tenants {
-            if let Some((schema, revision)) = &tenant.registry_applied
-                && (schema != &registry.schema
-                    || registry
-                        .accepted
-                        .get(&tenant.id)
-                        .is_none_or(|(current, _)| current != revision))
-            {
-                tenant.registry_applied = None;
-            }
-        }
+        self.fill_registry_metrics(&mut snapshot).await;
         snapshot
     }
 }
@@ -1303,23 +1291,16 @@ mod tests {
         }
     }
 
+    /// Stage and log families span more than one encoder buffer, so a leading
+    /// pad of swept length lands the first and the second flush, refused, in
+    /// each of them
     #[test]
-    fn tenant_stage_and_log_families_propagate_a_refused_flush() {
+    fn stage_and_log_families_propagate_a_refused_flush() {
         #[derive(Debug)]
         struct Pad(String);
         impl Collector for Pad {
             fn encode(&self, mut enc: DescriptorEncoder) -> fmt::Result {
-                gauge(&mut enc, "walshadow_pad", &self.0, 0u64)?;
-                tenant::encode_tenants(
-                    &[TenantMetrics {
-                        id: "acme".into(),
-                        dbname: "finance".into(),
-                        phase: "active",
-                        registry_applied: Some(("walshadow".into(), "42:1700000000.000000".into())),
-                        ..Default::default()
-                    }],
-                    &mut enc,
-                )
+                gauge(&mut enc, "walshadow_pad", &self.0, 0u64)
             }
         }
         /// Refuses the write after `allow` accepted ones, keeping the bytes
@@ -1341,21 +1322,19 @@ mod tests {
         let name_at = |text: &str| text.split(' ').next().unwrap().to_owned();
         let mut families = std::collections::BTreeSet::new();
         let mut refused_in = std::collections::BTreeSet::new();
-        for pad in (0..4096).step_by(8) {
-            let mut registry = Registry::default();
-            registry.register_collector(Box::new(Pad("p".repeat(pad))));
-            registry.register_collector(Box::new(crate::ops::stages::StageCollector));
-            registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
-            let mut whole = String::new();
-            text::encode(&mut whole, &registry).unwrap();
-            families.extend(whole.split("# HELP ").skip(1).map(name_at));
-            for allow in 0.. {
+        for allow in 0..2 {
+            for pad in (0..4096).step_by(8) {
+                let mut registry = Registry::default();
+                registry.register_collector(Box::new(Pad("p".repeat(pad))));
+                registry.register_collector(Box::new(crate::ops::stages::StageCollector));
+                registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
+                let mut whole = String::new();
+                text::encode(&mut whole, &registry).unwrap();
                 let mut refuse = Refuse { allow, offered: 0 };
-                if text::encode(&mut refuse, &registry).is_ok() {
-                    break;
-                }
+                text::encode(&mut refuse, &registry).unwrap_err();
                 let (head, _) = whole[..refuse.offered].rsplit_once("# HELP ").unwrap();
                 refused_in.insert(name_at(&whole[head.len() + "# HELP ".len()..]));
+                families.extend(whole.split("# HELP ").skip(1).map(name_at));
             }
         }
         refused_in.remove("walshadow_pad");

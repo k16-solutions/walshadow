@@ -1094,10 +1094,30 @@ async fn require_recovery(state: &TenantState, decl: &TenantDecl) -> Result<()> 
 }
 
 async fn discard_unpublished(dir: &Path, candidate: &TenantState) {
-    let Some(id) = candidate.attachment else {
+    let Ok(current) = TenantState::load(dir).await else {
         return;
     };
-    let Ok(current) = TenantState::load(dir).await else {
+    let Some(id) = candidate.attachment else {
+        if candidate.db_oid != 0
+            && let Some(ref published) = current
+            && published.id == candidate.id
+            && published.attachment.is_some()
+        {
+            for name in [
+                walshadow::desc_log::CKPT_FILE,
+                walshadow::desc_log::TAIL_FILE,
+                walshadow::toast_retire::RETIRE_LEDGER_FILENAME,
+                walshadow::visibility_pending::PENDING_LEDGER_FILENAME,
+                "backfills.toml",
+            ] {
+                let path = dir.join(name);
+                if let Err(e) = tokio::fs::remove_file(&path).await
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(target: "walshadow::tenant", tenant = %candidate.id, file = name, error = %e, "could not remove legacy tenant history");
+                }
+            }
+        }
         return;
     };
     let data = candidate.data_dir(dir);
@@ -1151,19 +1171,38 @@ impl Supervisor {
         &mut self,
         spill_dir: &Path,
         config: &walshadow::tenant::TenantsConfig,
+        previous: Option<&walshadow::tenant::TenantsConfig>,
     ) {
         use walshadow::tenant::{Desired, Registry};
-        self.drained.clear();
-        self.pending_drains.clear();
-        if !matches!(config.registry, Registry::Sql { .. }) {
+        let Registry::Sql { schema, .. } = &config.registry else {
+            self.drained.clear();
+            self.pending_drains.clear();
             return;
+        };
+        let mut before = std::collections::BTreeMap::new();
+        if let Some(old) = previous
+            && let Registry::Sql { schema: prior, .. } = &old.registry
+            && prior == schema
+        {
+            for decl in &old.decls {
+                if decl.desired == Desired::Detached {
+                    before.insert(decl.id.as_str(), decl);
+                }
+            }
+        } else {
+            self.drained.clear();
+            self.pending_drains.clear();
         }
         for decl in &config.decls {
-            if decl.desired != Desired::Detached {
+            if decl.desired != Desired::Detached || before.remove(decl.id.as_str()) == Some(decl) {
                 continue;
             }
             self.forget(&decl.id);
             self.check_drain(spill_dir, decl).await;
+        }
+        for id in before.keys() {
+            self.drained.remove(*id);
+            self.pending_drains.remove(*id);
         }
     }
 
@@ -2063,6 +2102,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registry_rechecks_changed_drains_and_retries_only_io_failures() {
+        let root = toml::toml! {
+            [tenants]
+            registry = "sql"
+            [tenant.acme]
+            dbname = "finance"
+            state = "detached"
+            [tenant.other]
+            dbname = "orders"
+            state = "detached"
+        };
+        let config = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = tmp.path();
+        let dir = tenant_dir(spill, "acme");
+        let mut state = TenantState::new("acme", "finance", 42);
+        state.phase = Phase::Detached;
+        state.drained = true;
+        state.store(&dir).await.unwrap();
+        let mut supervisor = Supervisor::default();
+        supervisor.reconcile_detached(spill, &config, None).await;
+        assert_eq!(supervisor.drained.len(), 2);
+
+        let marker = dir.join("tenant.toml");
+        tokio::fs::rename(&marker, dir.join("saved")).await.unwrap();
+        tokio::fs::create_dir(&marker).await.unwrap();
+        let mut changed = config.clone();
+        changed
+            .decls
+            .iter_mut()
+            .find(|d| d.id == "other")
+            .unwrap()
+            .desired = walshadow::tenant::Desired::Active;
+        supervisor
+            .reconcile_detached(spill, &changed, Some(&config))
+            .await;
+        assert!(supervisor.drained.contains("acme"));
+        assert!(!supervisor.drained.contains("other"));
+        assert!(supervisor.pending_drains.is_empty());
+
+        let mut updated = changed.clone();
+        updated
+            .decls
+            .iter_mut()
+            .find(|d| d.id == "acme")
+            .unwrap()
+            .max_lag_bytes = Some(8192);
+        supervisor
+            .reconcile_detached(spill, &updated, Some(&changed))
+            .await;
+        assert!(supervisor.drained.is_empty());
+        assert!(supervisor.pending_drains.contains("acme"));
+        tokio::fs::remove_dir(&marker).await.unwrap();
+        tokio::fs::rename(dir.join("saved"), &marker).await.unwrap();
+        supervisor
+            .reconcile_detached(spill, &updated, Some(&updated))
+            .await;
+        assert!(supervisor.pending_drains.contains("acme"));
+        supervisor.retry_drains(spill, &updated).await;
+        assert!(supervisor.drained.contains("acme"));
+        let mut removed = updated.clone();
+        removed.decls.clear();
+        supervisor
+            .reconcile_detached(spill, &removed, Some(&updated))
+            .await;
+        assert!(supervisor.drained.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_history_survives_until_the_replacement_is_durable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = tmp.path();
+        let dir = tenant_dir(spill, "acme");
+        let mut old = TenantState::new("acme", "finance", 42);
+        old.phase = Phase::Detached;
+        old.store(&dir).await.unwrap();
+        let marker = dir.join("tenant.toml");
+        let legacy = tokio::fs::read_to_string(&marker)
+            .await
+            .unwrap()
+            .replace("drained = false\n", "");
+        assert!(!legacy.contains("drained"));
+        tokio::fs::write(&marker, legacy).await.unwrap();
+        let mut supervisor = Supervisor::default();
+        let root = toml::toml! {
+            [tenants]
+            registry = "sql"
+            [tenant.acme]
+            dbname = "finance"
+            state = "detached"
+        };
+        let config = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let decl = config.get("acme").unwrap();
+        supervisor.reconcile_detached(spill, &config, None).await;
+        assert!(supervisor.drained.is_empty());
+        let files = [
+            "desc_log.ckpt",
+            "desc_log.tail",
+            "toast_retires.toml",
+            "visibility_carry.toml",
+            "backfills.toml",
+        ];
+        for file in files {
+            tokio::fs::write(dir.join(file), b"old").await.unwrap();
+        }
+        let outbox = dir.join("outbox");
+        tokio::fs::create_dir(&outbox).await.unwrap();
+        tokio::fs::write(outbox.join("pending"), b"keep")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.join("operator"), b"keep")
+            .await
+            .unwrap();
+        discard_unpublished(&dir, &old).await;
+        assert!(files.iter().all(|name| dir.join(name).exists()));
+
+        let mut fresh = old.clone();
+        fresh.attachment = Some(uuid::Uuid::new_v4());
+        fresh.phase = Phase::Active;
+        let new_data = fresh.data_dir(&dir);
+        tokio::fs::create_dir(&new_data).await.unwrap();
+        tokio::fs::write(new_data.join("desc_log.tail"), b"new")
+            .await
+            .unwrap();
+        fresh.store(&dir).await.unwrap();
+        discard_unpublished(&dir, &old).await;
+        assert!(files.iter().all(|name| !dir.join(name).exists()));
+        assert!(new_data.join("desc_log.tail").exists());
+        assert!(dir.join("operator").exists());
+        assert!(outbox.join("pending").exists());
+        assert_eq!(TenantState::load(&dir).await.unwrap(), Some(fresh));
+        supervisor
+            .record_detached(spill, decl, "operator".into(), Some(true))
+            .await;
+        supervisor.reconcile_detached(spill, &config, None).await;
+        assert!(supervisor.drained.contains("acme"));
+    }
+
+    #[tokio::test]
     async fn history_cleanup_preserves_published_or_ambiguous_state_and_either_outbox() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
@@ -2150,17 +2328,17 @@ mod tests {
         let spill = temp.path();
         let dir = tenant_dir(spill, &decl.id);
         let mut supervisor = Supervisor::default();
-        supervisor.reconcile_detached(spill, &config).await;
+        supervisor.reconcile_detached(spill, &config, None).await;
         assert!(supervisor.drained.contains(&decl.id));
         tokio::fs::create_dir(&outbox).await.unwrap();
-        supervisor.reconcile_detached(spill, &config).await;
+        supervisor.reconcile_detached(spill, &config, None).await;
         assert!(supervisor.drained.is_empty());
         let mut legacy = TenantState::new(&decl.id, &decl.dbname, 0);
         legacy.phase = Phase::Detached;
         legacy.drained = true;
         legacy.reason = Some("attach failed".into());
         legacy.store(&dir).await.unwrap();
-        supervisor.reconcile_detached(spill, &config).await;
+        supervisor.reconcile_detached(spill, &config, None).await;
         assert!(supervisor.drained.is_empty());
         supervisor
             .record_detached(spill, decl, "open failed".into(), None)
@@ -2178,7 +2356,7 @@ mod tests {
         tokio::fs::remove_dir(&outbox).await.unwrap();
         assert!(require_recovery(&state, decl).await.is_err());
         let mut restart = Supervisor::default();
-        restart.reconcile_detached(spill, &config).await;
+        restart.reconcile_detached(spill, &config, None).await;
         assert!(restart.drained.is_empty());
 
         let mut recovered = state;
@@ -2186,11 +2364,11 @@ mod tests {
         recovered.attachment = Some(uuid::Uuid::new_v4());
         recovered.drained = true;
         recovered.store(&dir).await.unwrap();
-        restart.reconcile_detached(spill, &config).await;
+        restart.reconcile_detached(spill, &config, None).await;
         assert!(restart.drained.contains(&decl.id));
         let mut changed = config.clone();
         changed.decls[0].body["snowflake"]["state"]["directory"] = "other".into();
-        restart.reconcile_detached(spill, &changed).await;
+        restart.reconcile_detached(spill, &changed, None).await;
         assert!(restart.drained.is_empty());
     }
 
@@ -2214,22 +2392,22 @@ mod tests {
         let mut local = config.clone();
         local.registry = walshadow::tenant::Registry::Config;
         supervisor.queue_attach(&decl.id);
-        supervisor.reconcile_detached(spill, &local).await;
+        supervisor.reconcile_detached(spill, &local, None).await;
         assert_eq!(supervisor.next_attach().as_deref(), Some("acme"));
         supervisor.queue_attach(&decl.id);
-        supervisor.reconcile_detached(spill, &config).await;
+        supervisor.reconcile_detached(spill, &config, None).await;
         assert!(supervisor.next_attach().is_none());
         assert!(supervisor.drained.contains(&decl.id));
         let mut state = TenantState::new(&decl.id, &decl.dbname, 42);
         state.phase = Phase::Active;
         state.store(&dir).await.unwrap();
-        supervisor.reconcile_detached(spill, &config).await;
+        supervisor.reconcile_detached(spill, &config, None).await;
         assert!(!supervisor.drained.contains(&decl.id));
         supervisor
             .record_detached(spill, decl, "abandoned".into(), Some(false))
             .await;
         let mut restart = Supervisor::default();
-        restart.reconcile_detached(spill, &config).await;
+        restart.reconcile_detached(spill, &config, None).await;
         assert!(!restart.drained.contains(&decl.id));
         restart
             .record_detached(spill, decl, "operator".into(), Some(true))
@@ -2237,7 +2415,7 @@ mod tests {
         let mut drained = Supervisor::default();
         let permissions = std::fs::metadata(&dir).unwrap().permissions();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-        drained.reconcile_detached(spill, &config).await;
+        drained.reconcile_detached(spill, &config, None).await;
         for _ in 0..2 {
             drained.retry_drains(spill, &config).await;
             assert!(drained.drained.is_empty());
@@ -2247,7 +2425,7 @@ mod tests {
         removed.decls.clear();
         drained.retry_drains(spill, &removed).await;
         assert!(drained.pending_drains.is_empty());
-        drained.reconcile_detached(spill, &config).await;
+        drained.reconcile_detached(spill, &config, None).await;
         std::fs::set_permissions(&dir, permissions).unwrap();
         drained.retry_drains(spill, &config).await;
         assert!(drained.pending_drains.is_empty());
@@ -2272,7 +2450,7 @@ mod tests {
                 tokio::fs::remove_file(&state).await.unwrap();
             }
             let mut restart = Supervisor::default();
-            restart.reconcile_detached(spill, &config).await;
+            restart.reconcile_detached(spill, &config, None).await;
             assert!(!restart.drained.contains(&decl.id));
         }
     }

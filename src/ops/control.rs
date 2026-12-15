@@ -23,7 +23,6 @@ use crate::introspect;
 use crate::metrics::MetricsRegistry;
 use crate::schema::RelName;
 use crate::source_feed::open_sql_client;
-use crate::tenant::audit;
 
 /// Holds the running session's resolvers so the control socket + SIGHUP can
 /// trigger a live `reload()`. The daemon streams one session; there is no
@@ -39,7 +38,7 @@ pub struct Reloader {
     resolvers: Mutex<Vec<Arc<crate::config::ConfigResolver>>>,
     tenants: Mutex<std::collections::BTreeMap<String, Arc<crate::config::ConfigResolver>>>,
     reconcile: std::sync::atomic::AtomicBool,
-    pub(crate) fragment_lock: Mutex<Option<audit::Pending>>,
+    pub(crate) fragment_lock: Mutex<Option<crate::tenant::audit::Pending>>,
 }
 
 impl Reloader {
@@ -76,14 +75,6 @@ impl Reloader {
         {
             tracing::warn!(target: "walshadow::control", tenant = %id, error = %e, "tenant reload during attachment failed");
         }
-    }
-
-    pub(crate) async fn tenant_destinations(&self) -> crate::tenant::check::Destinations {
-        let mut destinations = crate::tenant::check::Destinations::default();
-        for resolver in self.tenants.lock().await.values() {
-            resolver.collect_reservations(&mut destinations);
-        }
-        destinations
     }
 
     /// Whether a reload happened since the last call
@@ -268,7 +259,7 @@ async fn handle_conn(mut stream: UnixStream, ctx: &SharedCtx) -> std::io::Result
     // EOF framing allows newlines in TOML values
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await?;
-    let resp = audit::control(&stream, &buf, dispatch(&buf, ctx)).await;
+    let resp = crate::tenant::audit::control(&stream, &buf, dispatch(&buf, ctx)).await;
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
@@ -280,7 +271,7 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx) -> String {
         Ok(r) => r,
         Err(e) => return err(format!("{e:#}")),
     };
-    audit::target(req.verb, &req.config);
+    crate::tenant::audit::target(req.verb, &req.config);
     let res: Result<String> = match req.verb {
         "apply" => apply(ctx, &req).await,
         "unset" => unset(ctx, &req).await,
@@ -309,7 +300,7 @@ async fn apply(ctx: &SharedCtx, req: &Request<'_>) -> Result<String> {
     }
     let _guard = ctx.reloader.fragment_lock.lock().await;
     let mut root = load(&ctx.fragment.path()).await?;
-    audit::edit(&mut root, |root| {
+    crate::tenant::audit::edit(&mut root, |root| {
         crate::emitter_config::merge_tables(root, req.config.clone())
     });
     commit(ctx, &ctx.fragment, &root).await
@@ -319,7 +310,7 @@ async fn apply(ctx: &SharedCtx, req: &Request<'_>) -> Result<String> {
 async fn unset(ctx: &SharedCtx, req: &Request<'_>) -> Result<String> {
     let _guard = ctx.reloader.fragment_lock.lock().await;
     let mut root = load(&ctx.fragment.path()).await?;
-    audit::edit(&mut root, |root| apply_mask(root, &req.config));
+    crate::tenant::audit::edit(&mut root, |root| apply_mask(root, &req.config));
     commit(ctx, &ctx.fragment, &root).await
 }
 
@@ -342,7 +333,7 @@ async fn commit(ctx: &SharedCtx, frag: &Fragment, root: &Table) -> Result<String
         .await
         .context("rejected: merged config invalid")?;
     save(frag, root).await?;
-    audit::saved();
+    crate::tenant::audit::saved();
     let unfollowed = ctx.reloader.reload().await?;
     Ok(ok_note(&unfollowed))
 }
@@ -357,12 +348,7 @@ pub(crate) async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Resu
     crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    ctx.reloader
-        .tenant_destinations()
-        .await
-        .validate_async(&merged)
-        .await
-        .map(drop)
+    ctx.reloader.validate_destinations(&merged).await
 }
 
 /// A request naming `tenant = "<id>"` reads through that tenant's view:
@@ -1586,3 +1572,6 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
     }
 }
+
+#[path = "../tenant/ext/ops/control.rs"]
+mod tenant;
