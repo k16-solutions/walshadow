@@ -27,6 +27,7 @@
 pub mod check;
 pub mod ctl;
 pub mod router;
+pub mod validate;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+use crate::snowflake::{Keyed, serde_key};
 
 /// Tenant id of the single-database layout
 pub const LEGACY_TENANT: &str = "default";
@@ -167,8 +170,11 @@ pub fn clickhouse_scopes(cfg: &crate::emitter_config::EmitterConfig) -> ChScopes
 pub fn reject_database_sections(root: &toml::Table) -> Result<()> {
     ensure!(
         !root.contains_key("database"),
-        "`[database.<dbname>]` sections are not supported: declare a `[tenant.<id>]` \
-         with its own `dbname` for each further database (docs/tenants.md)"
+        Keyed::new(
+            "database",
+            "`[database.<dbname>]` sections are not supported: declare a `[tenant.<id>]` \
+             with its own `dbname` for each further database (docs/tenants.md)",
+        )
     );
     Ok(())
 }
@@ -176,14 +182,27 @@ pub fn reject_database_sections(root: &toml::Table) -> Result<()> {
 impl TenantsConfig {
     /// `None`: no `[tenants]` and no `[tenant.*]`, the single-database layout
     pub fn from_table(root: &toml::Table) -> Result<Option<Self>> {
-        if !root.contains_key("tenants") && !root.contains_key("tenant") {
-            return Ok(None);
+        let (cfg, errors) = Self::parse_all(root);
+        if let Some(err) = errors.into_iter().next() {
+            return Err(err);
         }
+        Ok(cfg)
+    }
+
+    pub(crate) fn parse_all(root: &toml::Table) -> (Option<Self>, Vec<anyhow::Error>) {
+        if !root.contains_key("tenants") && !root.contains_key("tenant") {
+            return (None, Vec::new());
+        }
+        let mut errors = Vec::new();
         for section in TENANT_SECTIONS {
-            ensure!(
-                !root.contains_key(*section),
-                "[{section}] belongs inside a [tenant.<id>] table once tenants are configured"
-            );
+            if root.contains_key(*section) {
+                errors.push(anyhow::Error::new(Keyed::new(
+                    *section,
+                    format!(
+                        "[{section}] belongs inside a [tenant.<id>] table once tenants are configured"
+                    ),
+                )));
+            }
         }
         #[derive(Deserialize, Default)]
         #[serde(deny_unknown_fields)]
@@ -198,31 +217,62 @@ impl TenantsConfig {
             bridge_workers: Option<usize>,
             capacity: Option<usize>,
         }
-        let d: Defaults = root
+        let d: Defaults = match root
             .get("tenants")
             .cloned()
             .map(|v| v.try_into())
             .transpose()
-            .context("[tenants]")?
-            .unwrap_or_default();
+        {
+            Ok(d) => d.unwrap_or_default(),
+            Err(e) => {
+                let msg = crate::toml_de::message(e);
+                let key =
+                    serde_key(&msg).map_or_else(|| "tenants".into(), |k| format!("tenants.{k}"));
+                errors.push(anyhow::Error::new(Keyed::wrap(
+                    key,
+                    "[tenants]",
+                    anyhow::Error::msg(msg),
+                )));
+                Defaults::default()
+            }
+        };
         let registry = match d.registry.as_deref().unwrap_or("config") {
             "config" => Registry::Config,
             "sql" => Registry::Sql {
                 schema: d.registry_schema.unwrap_or_else(|| "walshadow".into()),
                 poll: Duration::from_secs(d.registry_poll_secs.unwrap_or(10).max(1)),
             },
-            other => bail!("[tenants] registry must be 'config' or 'sql', not {other:?}"),
+            other => {
+                errors.push(anyhow::Error::new(Keyed::new(
+                    "tenants.registry",
+                    format!("[tenants] registry must be 'config' or 'sql', not {other:?}"),
+                )));
+                Registry::Config
+            }
         };
         let mut decls = Vec::new();
+        let mut declared_count = 0usize;
         if let Some(tenants) = root.get("tenant") {
-            let tenants = tenants
-                .as_table()
-                .context("[tenant] must hold [tenant.<id>] tables")?;
-            for (id, body) in tenants {
-                let body = body
-                    .as_table()
-                    .with_context(|| format!("[tenant.{id}] must be a table"))?;
-                decls.push(TenantDecl::parse(id, body)?);
+            if let Some(tenants) = tenants.as_table() {
+                declared_count = tenants.len();
+                for (id, body) in tenants {
+                    let Some(body) = body.as_table() else {
+                        errors.push(anyhow::Error::new(Keyed::new(
+                            format!("tenant.{id}"),
+                            format!("[tenant.{id}] must be a table"),
+                        )));
+                        continue;
+                    };
+                    match TenantDecl::parse(id, body) {
+                        Ok(decl) => decls.push(decl),
+                        Err(e) => errors.push(e),
+                    }
+                }
+            } else {
+                errors.push(anyhow::Error::new(Keyed::new(
+                    "tenant",
+                    "[tenant] must hold [tenant.<id>] tables",
+                )));
             }
         }
         let cfg = Self {
@@ -238,28 +288,32 @@ impl TenantsConfig {
                 .clamp(1, crate::ops::bridge::MAX_BRIDGE_WORKERS),
             capacity: d.capacity.unwrap_or(64).max(1),
         };
-        cfg.validate()?;
-        Ok(Some(cfg))
+        cfg.validate_all(declared_count, &mut errors);
+        (Some(cfg), errors)
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate_all(&self, declared_count: usize, errors: &mut Vec<anyhow::Error>) {
         let mut dbs = BTreeMap::new();
         for decl in &self.decls {
             if let Some(other) = dbs.insert(decl.dbname.clone(), decl.id.clone()) {
-                bail!(
-                    "tenants {other} and {} both follow database {}",
-                    decl.id,
-                    decl.dbname
-                );
+                errors.push(anyhow::Error::new(Keyed::new(
+                    format!("tenant.{}.dbname", decl.id),
+                    format!(
+                        "tenants {other} and {} both follow database {}",
+                        decl.id, decl.dbname
+                    ),
+                )));
             }
         }
-        ensure!(
-            self.decls.len() <= self.capacity,
-            "{} tenants exceed [tenants] capacity {}",
-            self.decls.len(),
-            self.capacity
-        );
-        Ok(())
+        if declared_count > self.capacity {
+            errors.push(anyhow::Error::new(Keyed::new(
+                "tenants.capacity",
+                format!(
+                    "{declared_count} tenants exceed [tenants] capacity {}",
+                    self.capacity
+                ),
+            )));
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&TenantDecl> {
@@ -272,43 +326,72 @@ impl TenantDecl {
         validate_id(id)?;
         ensure!(
             id != LEGACY_TENANT,
-            "tenant id {id:?} is reserved for the single-database layout"
+            Keyed::new(
+                format!("tenant.{id}"),
+                format!("tenant id {id:?} is reserved for the single-database layout"),
+            )
         );
         let mut body = body.clone();
         let dbname = match body.remove("dbname") {
             Some(toml::Value::String(s)) if !s.is_empty() => s,
-            _ => bail!("[tenant.{id}] requires dbname"),
+            _ => bail!(Keyed::new(
+                format!("tenant.{id}.dbname"),
+                format!("[tenant.{id}] requires dbname"),
+            )),
         };
         ensure!(
             !dbname.contains('\0') && dbname.len() < 64,
-            "[tenant.{id}] dbname is not a PostgreSQL database name"
+            Keyed::new(
+                format!("tenant.{id}.dbname"),
+                format!("[tenant.{id}] dbname is not a PostgreSQL database name"),
+            )
         );
         let desired = match body.remove("state") {
             None => Desired::Active,
-            Some(v) => v
-                .try_into()
-                .with_context(|| format!("[tenant.{id}] state: active or detached"))?,
+            Some(v) => v.try_into().map_err(|e: toml::de::Error| {
+                Keyed::wrap(
+                    format!("tenant.{id}.state"),
+                    format!("[tenant.{id}] state: active or detached"),
+                    anyhow::Error::msg(crate::toml_de::message(e)),
+                )
+            })?,
         };
         let max_lag_bytes = match body.remove("max_lag_bytes") {
             None => None,
             Some(toml::Value::Integer(n)) if n > 0 => Some(n as u64),
-            Some(_) => bail!("[tenant.{id}] max_lag_bytes must be a positive integer"),
+            Some(_) => bail!(Keyed::new(
+                format!("tenant.{id}.max_lag_bytes"),
+                format!("[tenant.{id}] max_lag_bytes must be a positive integer"),
+            )),
         };
         let initial_load = match body.remove("initial_load") {
             None => "copy".to_string(),
             Some(toml::Value::String(mode)) => {
                 mode.parse::<crate::mapping::InitialLoadMode>()
-                    .map_err(|e| anyhow::anyhow!("[tenant.{id}] initial_load: {e}"))?;
+                    .map_err(|e| {
+                        Keyed::new(
+                            format!("tenant.{id}.initial_load"),
+                            format!("[tenant.{id}] initial_load: {e}"),
+                        )
+                    })?;
                 mode
             }
-            Some(_) => bail!("[tenant.{id}] initial_load must be a string"),
+            Some(_) => bail!(Keyed::new(
+                format!("tenant.{id}.initial_load"),
+                format!("[tenant.{id}] initial_load must be a string"),
+            )),
         };
         for key in body.keys() {
             ensure!(
                 TENANT_SECTIONS.contains(&key.as_str()),
-                "[tenant.{id}] has unknown key {key:?}; tenant tables carry dbname, state, \
-                 max_lag_bytes, initial_load and the sections {}",
-                TENANT_SECTIONS.join(", ")
+                Keyed::new(
+                    format!("tenant.{id}.{key}"),
+                    format!(
+                        "[tenant.{id}] has unknown key {key:?}; tenant tables carry dbname, state, \
+                         max_lag_bytes, initial_load and the sections {}",
+                        TENANT_SECTIONS.join(", ")
+                    ),
+                )
             );
         }
         Ok(Self {
@@ -396,7 +479,10 @@ pub fn validate_id(id: &str) -> Result<()> {
             && id
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'),
-        "tenant id {id:?} must be 1-63 of [a-z0-9_-]"
+        Keyed::new(
+            format!("tenant.{id}"),
+            format!("tenant id {id:?} must be 1-63 of [a-z0-9_-]"),
+        )
     );
     Ok(())
 }
