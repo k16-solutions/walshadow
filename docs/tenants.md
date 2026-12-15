@@ -116,6 +116,8 @@ privileges a single-database deployment needs there (runtime-config tables,
 Set `[source] replica_host` or `replica_user` to route bulk reads to a hot
 standby. Grant the standby login `REPLICATION`, `CONNECT` on each tenant
 database, `USAGE` on selected schemas and `SELECT` on selected tables.
+For tables with row security, use a login exempt from their policies.
+COPY sets `row_security = off` to prevent silently omitting rows.
 Allow both physical replication and SQL connections in `pg_hba.conf`.
 COPY uses the default access to `pg_stat_replication` and
 `pg_stat_wal_receiver`. It needs no `pg_read_all_stats` membership or
