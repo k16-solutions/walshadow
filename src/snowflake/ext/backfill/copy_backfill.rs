@@ -159,11 +159,12 @@ impl CopyBackfiller {
 
     pub(super) async fn copy_once_snowflake(
         &self,
-        client: &tokio_postgres::Client,
+        session: &standby::CopySession,
         desc: &Arc<RelDescriptor>,
         s_lsn: Pos<Snapshot>,
         runtime: Arc<SnowflakeRuntime>,
     ) -> anyhow::Result<CopyOutcome> {
+        let client = &session.client;
         let redact = |e| redact_pg_copy_error(e, &desc.rel_name, s_lsn.get());
         let mapping = self.mapping.snapshot();
         let table = mapping.get(&desc.rel_name).with_context(|| {
@@ -230,6 +231,7 @@ impl CopyBackfiller {
         let (rows, batch_ids) = if nonempty {
             let (tx, rx) = mpsc::channel::<Vec<BackfillTuple>>(BOOTSTRAP_TUPLE_CHANNEL_CAP);
             let copy = async {
+                let client = session.checked().await.map_err(redact)?;
                 let result = crate::ops::stages::COPY
                     .measure(copy_rows_into(
                         client,

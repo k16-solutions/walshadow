@@ -301,11 +301,22 @@ async fn session_body(
     metrics
         .update(|snap| snap.source_mode = walshadow::metrics::SourceMode::Reconnecting.one_hot())
         .await;
-    let mut feed = or_signal(
-        shutdown,
-        connect_source_waiting(args, &mut source_conn, &mut cfg, SOURCE_SWAP_RETRY),
-    )
-    .await?;
+    let mut feed = if args.temporary_slot {
+        let mut owner = cfg.clone();
+        owner.application_name = source_conn
+            .slot
+            .clone()
+            .context("--temporary-slot requires --slot or [source] slot")?;
+        or_signal(shutdown, SourceFeed::connect(&owner))
+            .await?
+            .with_status_interval(Duration::from_secs(args.status_interval))
+    } else {
+        or_signal(
+            shutdown,
+            connect_source_waiting(args, &mut source_conn, &mut cfg, SOURCE_SWAP_RETRY),
+        )
+        .await?
+    };
 
     let ident = feed.identify_system().await.context("IDENTIFY_SYSTEM")?;
     tracing::info!(
@@ -319,6 +330,10 @@ async fn session_body(
     walshadow::tenant::check::validate_with(&merged, Some(&args.spill_dir))?;
     let mut tenants_cfg = walshadow::tenant::TenantsConfig::from_table(&merged)
         .context("parse [tenants] / [tenant.*]")?;
+    anyhow::ensure!(
+        !args.temporary_slot || tenants_cfg.is_some(),
+        "--temporary-slot requires the [tenants] layout"
+    );
     if let Some(tcfg) = &tenants_cfg {
         let _ = TENANT_BRIDGES.set((tcfg.bridge_workers, tcfg.capacity));
         anyhow::ensure!(
@@ -394,7 +409,9 @@ async fn session_body(
     }
     let bridge_workers = bridge_pool_size(ch_config.as_ref());
     // Slot before bootstrap
-    if let Some(slot) = source_conn.slot.as_deref() {
+    if args.temporary_slot {
+        temporary_slot::validate(args, &shadow_start)?;
+    } else if let Some(slot) = source_conn.slot.as_deref() {
         feed.ensure_physical_slot(slot)
             .await
             .context(format!("ensure physical replication slot {slot}"))?;
@@ -425,6 +442,10 @@ async fn session_body(
             .into_result()
             .context("pre-flight rejected bootstrap")?;
         }
+        if args.temporary_slot {
+            let slot = source_conn.slot.as_deref().expect("temporary slot owner");
+            or_signal(shutdown, temporary_slot::reserve(&mut feed, slot)).await?;
+        }
         let (handoff, stage) = or_signal(
             shutdown,
             run_bootstrap(
@@ -439,6 +460,7 @@ async fn session_body(
                     metrics: &metrics,
                     emitter_stats: emitter_stats.clone(),
                     uptime_from: start_instant,
+                    source_identity: ident,
                 },
             ),
         )
@@ -477,13 +499,17 @@ async fn session_body(
                 .context("write standby.signal")?;
             or_signal(
                 shutdown,
-                walshadow::ops::stages::SHADOW_REPLAY.measure(start_owned_shadow(
-                    &owned.shadow,
-                    bootstrap_end_lsn,
-                    args.keep_shadow_running,
-                )),
+                crate::bootstrap::temporary_slot::during(
+                    args.temporary_slot.then_some(ident),
+                    async || feed.identify_system().await,
+                    walshadow::ops::stages::SHADOW_REPLAY.measure(start_owned_shadow(
+                        &owned.shadow,
+                        bootstrap_end_lsn,
+                        args.keep_shadow_running,
+                    )),
+                ),
             )
-            .await?;
+            .await??;
             owned
         }
     };
@@ -714,16 +740,23 @@ async fn session_body(
     // 16384 pre-attach" hole the < 16384 bootstrap rule misses. Idempotent.
     {
         let source_cfg = feed.pg_config().clone();
-        let sql_client = feed
-            .sql_client()
+        let (sql_client, identify) = feed
+            .bootstrap_clients()
             .await
             .context("open sidecar sql client for seed_from_source")?;
-        let added = walshadow::source_feed::seed_all_databases(
-            stream.filter_mut().tracker_mut(),
-            sql_client,
-            &source_cfg,
+        let added = or_signal(
+            shutdown,
+            crate::bootstrap::temporary_slot::during(
+                args.temporary_slot.then_some(ident),
+                identify,
+                walshadow::source_feed::seed_all_databases(
+                    stream.filter_mut().tracker_mut(),
+                    sql_client,
+                    &source_cfg,
+                ),
+            ),
         )
-        .await
+        .await?
         .context("seed_from_source")?;
         let observed_from = stream
             .filter_mut()
@@ -1215,6 +1248,9 @@ async fn session_body(
         )
         .await
     {
+        if args.temporary_slot {
+            return Err(e.context("cannot start replication on the temporary slot"));
+        }
         source_recovery
             .mode_stats
             .note_stream_error(stream_error_kind(Some(&e)));
@@ -1296,7 +1332,7 @@ async fn session_body(
         waited_secs: 0.0,
     };
     let mut barrier_logged: Option<Instant> = None;
-    let shutdown_reason = loop {
+    let shutdown_reason = 'pump: loop {
         pump_clock.lap(record_sink.decoder_xact.send_wait_seconds());
         // Switch timelines at a switchpoint. Reconnecting may find a switchpoint
         // missing from `history`; use that connection to fetch updated history.
@@ -1313,6 +1349,10 @@ async fn session_body(
             .as_ref()
             .map(|rx| rx.borrow().paused)
             .unwrap_or(false);
+        anyhow::ensure!(
+            !args.temporary_slot || !paused,
+            "cannot pause a temporary slot"
+        );
         if paused && !pause_left_stream && matches!(path, SourcePath::Live) && !crossing.pending() {
             pause_left_stream = true;
             resume_restreams = true;
@@ -1362,8 +1402,18 @@ async fn session_body(
         }
         // Slot changes require reconnect because START_REPLICATION binds slot
         if let Some(rx) = pump_config_rx.as_ref() {
-            let desired = rx.borrow().source.clone();
-            if desired != source_conn {
+            let desired = &rx.borrow().source;
+            if desired.replica_host != source_conn.replica_host {
+                source_conn.replica_host.clone_from(&desired.replica_host);
+            }
+            if desired.replica_user != source_conn.replica_user {
+                source_conn.replica_user.clone_from(&desired.replica_user);
+            }
+            if desired != &source_conn {
+                anyhow::ensure!(
+                    !args.temporary_slot,
+                    "cannot switch sources or slots with --temporary-slot"
+                );
                 tracing::info!(
                     target: "walshadow",
                     from = source_conn.endpoint(),
@@ -1372,7 +1422,7 @@ async fn session_body(
                     to_slot = desired.slot.as_deref(),
                     "source changed — swapping feed",
                 );
-                source_conn = desired;
+                source_conn.clone_from(desired);
                 cfg = source_conn.to_pg_config();
                 swap.requested();
             }
@@ -1454,6 +1504,11 @@ async fn session_body(
             .then(|| revisions.borrow_and_update().clone());
         // Tenant lifecycle
         if tenants_cfg.is_some() {
+            let mut lifecycle = temporary_slot::TenantWork {
+                feed: &mut feed,
+                shutdown,
+                temporary: args.temporary_slot,
+            };
             // A revision (HTTP API, control socket, SIGHUP, SQL registry) may
             // add, remove, detach or re-bind tenants
             if let Some(rev) = &revision {
@@ -1480,21 +1535,28 @@ async fn session_body(
                         let tcfg = tenants_cfg.as_ref().expect("just set");
                         let mut still_attached = Vec::new();
                         for (id, reason) in plan.detach {
-                            if !tenant::detach(
-                                &id,
-                                reason,
-                                true,
-                                tcfg.stall_timeout,
-                                &mut tenants,
-                                &mut record_sink.decoder_xact,
-                                &mut stream,
-                                &mut supervisor,
-                                reloader,
-                                &args.spill_dir,
-                                tcfg.get(&id),
-                            )
-                            .await
-                            {
+                            let Some(detached) = lifecycle
+                                .run(tcfg.stall_timeout, async |_| {
+                                    tenant::detach(
+                                        &id,
+                                        reason,
+                                        true,
+                                        tcfg.stall_timeout,
+                                        &mut tenants,
+                                        &mut record_sink.decoder_xact,
+                                        &mut stream,
+                                        &mut supervisor,
+                                        reloader,
+                                        &args.spill_dir,
+                                        tcfg.get(&id),
+                                    )
+                                    .await
+                                })
+                                .await?
+                            else {
+                                break 'pump "signal";
+                            };
+                            if !detached {
                                 still_attached.push(id);
                             }
                         }
@@ -1552,20 +1614,27 @@ async fn session_body(
                 }
             }
             for (id, reason) in evict {
-                tenant::detach(
-                    &id,
-                    reason,
-                    false,
-                    tcfg.stall_timeout,
-                    &mut tenants,
-                    &mut record_sink.decoder_xact,
-                    &mut stream,
-                    &mut supervisor,
-                    reloader,
-                    &args.spill_dir,
-                    tcfg.get(&id),
-                )
-                .await;
+                let Some(_) = lifecycle
+                    .run(tcfg.stall_timeout, async |_| {
+                        tenant::detach(
+                            &id,
+                            reason,
+                            false,
+                            tcfg.stall_timeout,
+                            &mut tenants,
+                            &mut record_sink.decoder_xact,
+                            &mut stream,
+                            &mut supervisor,
+                            reloader,
+                            &args.spill_dir,
+                            tcfg.get(&id),
+                        )
+                        .await
+                    })
+                    .await?
+                else {
+                    break 'pump "signal";
+                };
             }
             // Attach at most one queued tenant per iteration, at a position
             // every earlier record has been routed up to and shadow replayed
@@ -1601,47 +1670,52 @@ async fn session_body(
                     Err(e) => Some(Err(e)),
                     Ok(Ok(())) => {
                         supervisor.stop_waiting(&id);
-                        Some(
-                            async {
-                                record_sink.decoder_xact.flush().await?;
-                                let p0 = match record_sink.decoder_xact.last_record_end() {
-                                    0 => stream.next_lsn().get(),
-                                    end => end,
-                                };
-                                tenant::wait_shadow_replay(
-                                    &shadow_state,
-                                    record_sink.decoder_xact.last_record_start(),
-                                    Duration::from_secs(args.catalog_hold_timeout),
-                                )
-                                .await?;
-                                let shadow_sql = open_shadow_sql_client(
-                                    &args.shadow_socket_dir,
-                                    args.shadow_port,
-                                    &args.shadow_user,
-                                    &primary_dbname,
-                                )
-                                .await?;
-                                if !tenant::attachment_ready(
-                                    feed.sql_client().await?,
-                                    &shadow_sql,
-                                    &decl.dbname,
-                                )
+                        let attach = async |cached: Option<&mut SourceFeed>| {
+                            record_sink.decoder_xact.flush().await?;
+                            let p0 = match record_sink.decoder_xact.last_record_end() {
+                                0 => stream.next_lsn().get(),
+                                end => end,
+                            };
+                            tenant::wait_shadow_replay(
+                                &shadow_state,
+                                record_sink.decoder_xact.last_record_start(),
+                                Duration::from_secs(args.catalog_hold_timeout),
+                            )
+                            .await?;
+                            let shadow_sql = open_shadow_sql_client(
+                                &args.shadow_socket_dir,
+                                args.shadow_port,
+                                &args.shadow_user,
+                                &primary_dbname,
+                            )
+                            .await?;
+                            let source;
+                            let source_sql = if let Some(feed) = cached {
+                                feed.sql_client().await?
+                            } else {
+                                source = walshadow::source_feed::open_sql_client(&cfg).await?;
+                                &source
+                            };
+                            if !tenant::attachment_ready(source_sql, &shadow_sql, &decl.dbname)
                                 .await?
-                                {
-                                    return Ok(None);
-                                }
-                                tenant::publish_tenant_bridges(
-                                    &shadow_lifecycle,
-                                    tenant::wanted_databases(tcfg),
-                                )
-                                .await?;
-                                let (t, sink) = supervisor
-                                    .attach(&shared, args, &merged, tcfg, decl, p0, reloader)
-                                    .await?;
-                                anyhow::Ok(Some((t, sink, p0)))
+                            {
+                                return Ok(None);
                             }
-                            .await,
-                        )
+                            tenant::publish_tenant_bridges(
+                                &shadow_lifecycle,
+                                tenant::wanted_databases(tcfg),
+                            )
+                            .await?;
+                            let (t, sink) = supervisor
+                                .attach(&shared, args, &merged, tcfg, decl, p0, reloader)
+                                .await?;
+                            anyhow::Ok(Some((t, sink, p0)))
+                        };
+                        let Some(attached) = lifecycle.run(tcfg.stall_timeout, attach).await?
+                        else {
+                            break 'pump "signal";
+                        };
+                        Some(attached)
                     }
                 };
                 match attached {
@@ -1702,7 +1776,15 @@ async fn session_body(
                 let Some(decl) = tcfg.get(&id) else {
                     continue;
                 };
-                if let Err(e) = tenant::activate(t, args, &merged, decl, start, reloader).await {
+                let Some(activated) = lifecycle
+                    .run(tcfg.stall_timeout, async |_| {
+                        tenant::activate(t, args, &merged, decl, start, reloader).await
+                    })
+                    .await?
+                else {
+                    break 'pump "signal";
+                };
+                if let Err(e) = activated {
                     tracing::error!(
                         target: "walshadow::tenant",
                         tenant = %id,
@@ -1917,6 +1999,10 @@ async fn session_body(
             res = feed.next_event(status, &mut chunk_buf),
                 if matches!(path, SourcePath::Live) && !paused && !crossing.pending() => match res {
                 Ok(SourceEvent::Wal(c)) => Some(c),
+                res if args.temporary_slot => {
+                    res.context("temporary slot source stream interrupted")?;
+                    anyhow::bail!("temporary slot source stream ended");
+                }
                 Ok(SourceEvent::TimelineEnd) => {
                     ancestor_ended = true;
                     None
@@ -1993,6 +2079,9 @@ async fn session_body(
             );
             tokio::pin!(push);
             loop {
+                if args.temporary_slot {
+                    feed.check_temporary_feedback()?;
+                }
                 let status_due = feed.parked_status_due();
                 tokio::select! {
                     biased;
@@ -2565,6 +2654,9 @@ async fn session_body(
         }
     };
     drop(path);
+    if args.temporary_slot {
+        drop(feed);
+    }
     tracing::info!(
         target: "walshadow",
         reason = shutdown_reason,
@@ -3027,3 +3119,6 @@ mod tests {
         assert!(check_branch_begin(2, 0x300_0000, 0x500_0000, true).is_ok());
     }
 }
+
+#[path = "../../temporary_slot/ext/bin/stream/session.rs"]
+mod temporary_slot;

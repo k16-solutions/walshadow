@@ -1374,6 +1374,11 @@ impl CopyBackfiller {
         mode: InitialLoadMode,
         reqs: &[BackupRequest],
     ) -> Result<PassOutcome, PassError> {
+        if mode == InitialLoadMode::BaseBackup && self.replica_configured() {
+            return Err(PassError::Load(anyhow::anyhow!(
+                "a base_backup initial load requires the primary, use COPY for standby reads"
+            )));
+        }
         let emitter = self.dest.current();
         if let Some(runtime) = emitter.snowflake.get() {
             // Snowflake failures keep the copy fallback they had before the
@@ -1721,7 +1726,7 @@ impl CopyBackfiller {
                 target: "walshadow::backfill",
                 qname = %name,
                 error = %format!("{e:#}"),
-                "swap resume failed; entry stays swapped (retry next boot)",
+                "swap resume failed; boot resumes from the recorded phase",
             );
         }
         let mut inner = self.inner.lock().await;
@@ -1778,10 +1783,10 @@ impl CopyBackfiller {
                         self.inner.lock().await.ledger.clear_swapped(name).await,
                         "swap clear unrecorded; staging kept for next boot"
                     );
-                    sess.drop_staging(&rel).await?;
                     if self.pending_rows.lock().await.discard_held(name) {
                         self.persist_pending().await;
                     }
+                    sess.drop_staging(&rel).await?;
                     anyhow::bail!(
                         "destination schema changed before exchange; load discarded, entry re-pends"
                     );
@@ -1934,22 +1939,23 @@ impl CopyBackfiller {
             quote_ident(&desc.rel_name.name)
         );
         self.seed_toast(desc, s_lsn).await?;
-        let client = self.open_copy_client(s_lsn).await?;
+        let session = self.open_copy_client(s_lsn).await?;
 
         if let Some(runtime) = self.dest.current().snowflake.get() {
             return self
-                .copy_once_snowflake(&client, desc, s_lsn, runtime)
+                .copy_once_snowflake(&session, desc, s_lsn, runtime)
                 .await;
         }
 
         // Empty table ⇒ streaming alone suffices, skip COPY + tail entirely
+        let client = &session.client;
         let nonempty: bool = client
             .query_one(&format!("SELECT EXISTS (SELECT 1 FROM ONLY {qtable})"), &[])
             .await
             .context("backfill: emptiness probe")?
             .get(0);
         if !nonempty {
-            let p_hi = snapshot_wal_lsn(&client).await?;
+            let p_hi = snapshot_wal_lsn(client).await?;
             return Ok(CopyOutcome {
                 rows: 0,
                 skipped_empty: true,
@@ -1957,9 +1963,9 @@ impl CopyBackfiller {
             });
         }
 
-        let rows = self.copy_chunks(&client, desc, s_lsn).await?;
+        let rows = self.copy_chunks(&session, desc, s_lsn).await?;
         // Upper bound on the COPY snapshot; WAL apply past it = converged
-        let p_hi = snapshot_wal_lsn(&client).await?;
+        let p_hi = snapshot_wal_lsn(client).await?;
         Ok(CopyOutcome {
             rows,
             skipped_empty: false,
@@ -1972,10 +1978,11 @@ impl CopyBackfiller {
     /// the cursor it invalidates restarts the table rather than skipping pages
     async fn copy_chunks(
         &self,
-        client: &tokio_postgres::Client,
+        session: &standby::CopySession,
         desc: &Arc<RelDescriptor>,
         s_lsn: Pos<Snapshot>,
     ) -> anyhow::Result<u64> {
+        let client = &session.client;
         let chunk = self
             .dest
             .current()
@@ -2004,7 +2011,7 @@ impl CopyBackfiller {
             loop {
                 let end = start.checked_add(chunk).filter(|e| *e < blocks);
                 rows += self
-                    .copy_chunk(client, desc, s_lsn, BlockRange { start, end })
+                    .copy_chunk(session, desc, s_lsn, BlockRange { start, end })
                     .await?;
                 let Some(end) = end else { return Ok(rows) };
                 if relation_extent(client, desc.oid).await?.0 != relfilenode {
@@ -2033,7 +2040,7 @@ impl CopyBackfiller {
     /// write, so each chunk owns a seq space a restart can discard whole
     async fn copy_chunk(
         &self,
-        client: &tokio_postgres::Client,
+        session: &standby::CopySession,
         desc: &Arc<RelDescriptor>,
         s_lsn: Pos<Snapshot>,
         range: BlockRange,
@@ -2083,14 +2090,10 @@ impl CopyBackfiller {
         }));
 
         let copied = crate::ops::stages::COPY
-            .measure(copy_rows_into(
-                client,
-                desc,
-                s_lsn.get(),
-                &tup_tx,
-                &self.stats,
-                range,
-            ))
+            .measure(async {
+                let client = session.checked().await?;
+                copy_rows_into(client, desc, s_lsn.get(), &tup_tx, &self.stats, range).await
+            })
             .await;
         drop(tup_tx);
         let outcome = drain
@@ -2109,25 +2112,6 @@ impl CopyBackfiller {
             .await
             .map_err(anyhow::Error::msg)?;
         Ok(rows)
-    }
-
-    /// Session for one load's reads. On a standby it first waits for replay
-    /// to pass `S`: the load's rows stand in for every change at or below it
-    async fn open_copy_client(
-        &self,
-        s_lsn: Pos<Snapshot>,
-    ) -> anyhow::Result<tokio_postgres::Client> {
-        let client = open_sql_client(&self.copy_pg())
-            .await
-            .context("backfill: source sql connect")?;
-        client
-            .batch_execute(COPY_SESSION_SETUP)
-            .await
-            .context("backfill: source session setup")?;
-        await_replay(&client, s_lsn.get(), standby::REPLICA_REPLAY_WAIT)
-            .await
-            .context("backfill: standby replay")?;
-        Ok(client)
     }
 
     /// Copy the TOAST heap into the chunk mirror once per load, in
@@ -2151,8 +2135,9 @@ impl CopyBackfiller {
         }
         let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
             .map_err(anyhow::Error::msg)?;
-        let client = self.open_copy_client(s_lsn).await?;
-        let chunks = copy_toast_into(&client, &resolver, desc, s_lsn.get()).await?;
+        let session = self.open_copy_client(s_lsn).await?;
+        let chunks =
+            copy_toast_into(session.checked().await?, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(
             target: "walshadow::backfill",
             qname = %desc.rel_name,

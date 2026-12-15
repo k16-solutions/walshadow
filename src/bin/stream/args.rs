@@ -183,6 +183,12 @@ pub(crate) struct Args {
     /// for this process. Unset in both = slotless.
     #[arg(long)]
     pub(crate) slot: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["skip_preflight", "ignore_cursor", "start_lsn", "bootstrap_wal_from_archive", "keep_shadow_running"],
+        help = "Create the named slot for one fresh direct tenant bootstrap and stream. Disconnect ends the run and releases the slot"
+    )]
+    pub(crate) temporary_slot: bool,
     /// Start LSN in `X/Y` hex form. Defaults to source's current
     /// `pg_current_wal_lsn` (per `IDENTIFY_SYSTEM`), aligned down to a
     /// segment boundary.
