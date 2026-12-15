@@ -436,14 +436,7 @@ mod tests {
     async fn ctx_with_config(dir: &Path, config: &str) -> SharedCtx {
         let ch_config = dir.join("ch-config.toml");
         tokio::fs::write(&ch_config, config).await.unwrap();
-        SharedCtx {
-            fragment: fragment_path(&ch_config, DEFAULT_FRAGMENT).unwrap(),
-            ch_config,
-            cli_base: Table::new(),
-            metrics: MetricsRegistry::new(),
-            reloader: Arc::new(Reloader::default()),
-            frag_lock: Arc::new(Mutex::new(())),
-        }
+        ctx_for(&ch_config)
     }
 
     fn sf_spec(account_url: &str, token_file: &str, extra: &str) -> String {
@@ -476,10 +469,9 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
     fn ctx_for(config_path: &Path) -> SharedCtx {
         SharedCtx {
             ch_config: config_path.to_path_buf(),
-            fragment: crate::control::fragment_path(config_path, crate::control::DEFAULT_FRAGMENT)
-                .unwrap(),
+            fragment: fragment_path(config_path, DEFAULT_FRAGMENT).unwrap(),
             cli_base: Table::new(),
-            metrics: crate::metrics::MetricsRegistry::new(),
+            metrics: MetricsRegistry::new(),
             reloader: Arc::new(Reloader::default()),
         }
     }
@@ -701,7 +693,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
                 "tenant registry SQL timed out"
             );
             assert!(ctx.reloader.fragment_lock.try_lock().is_ok());
-            assert!(!ctx.reloader.take_reconcile());
+            assert!(ctx.reloader.take_reconcile().is_none());
         }
         for (after_login, expected) in [
             (false, "connect to tenant registry failed"),
