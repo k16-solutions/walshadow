@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn check(path: &Path, args: &[&str], code: i32) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_walshadow-preflight"))
+    let output = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-preflight").unwrap())
         .arg("--config")
         .arg(path)
         .args(args)
