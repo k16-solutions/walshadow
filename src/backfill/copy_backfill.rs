@@ -1673,7 +1673,7 @@ impl CopyBackfiller {
                 target: "walshadow::backfill",
                 qname = %name,
                 error = %format!("{e:#}"),
-                "swap resume failed; entry stays swapped (retry next boot)",
+                "swap resume failed; boot resumes from the recorded phase",
             );
         }
         let mut inner = self.inner.lock().await;
@@ -1730,10 +1730,10 @@ impl CopyBackfiller {
                         self.inner.lock().await.ledger.clear_swapped(name).await,
                         "swap clear unrecorded; staging kept for next boot"
                     );
-                    sess.drop_staging(&rel).await?;
                     if self.pending_rows.lock().await.discard_held(name) {
                         self.persist_pending().await;
                     }
+                    sess.drop_staging(&rel).await?;
                     anyhow::bail!(
                         "destination schema changed before exchange; load discarded, entry re-pends"
                     );
