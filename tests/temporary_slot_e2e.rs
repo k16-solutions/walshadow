@@ -8,8 +8,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use walshadow::shadow::Shadow;
-use walshadow::source_feed::SourceFeed;
+use walshadow::shadow::{Shadow, ShadowConfig};
+use walshadow::source_feed::{SourceEvent, SourceFeed, StandbyStatus, open_sql_client};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 const TENANTS: &str = "[tenants]\ncapacity=2\nbridge_workers=1\n";
@@ -323,6 +323,157 @@ async fn graceful_shutdown_releases_the_slot() -> Result<()> {
         no_slots(&source)
     }
     .await;
+    fx::finish_daemon(guard, &run, result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_long_attachment_resumes_the_idle_source_on_its_original_socket() -> Result<()> {
+    if !ready() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    let mut feed = SourceFeed::connect(&fx::pg_cfg(&source, "parked-attach")).await?;
+    let id = feed.identify_system().await?;
+    feed.create_temporary_slot("ws_trial").await?;
+    feed.start_physical_replication(Some("ws_trial"), id.xlogpos, id.timeline)
+        .await?;
+    let mut buf = Vec::new();
+    let status = StandbyStatus::collapsed(id.xlogpos);
+    while let Ok(event) =
+        tokio::time::timeout(Duration::from_millis(50), feed.next_event(status, &mut buf)).await
+    {
+        ensure!(matches!(event?, SourceEvent::Wal(_)));
+    }
+    tokio::time::pause();
+    feed.attach_with_temporary_slot(
+        Duration::from_secs(80),
+        tokio::time::sleep(Duration::from_secs(65)),
+    )
+    .await?;
+    tokio::time::resume();
+    source.psql_one("SELECT pg_logical_emit_message(false, 'test', 'resumed')")?;
+    let next = tokio::time::timeout(TIMEOUT, feed.next_event(status, &mut buf)).await??;
+    ensure!(matches!(next, SourceEvent::Wal(_)));
+    drop(feed);
+    no_slots(&source)
+}
+
+#[tokio::test]
+async fn lost_feedback_aborts_a_parked_catalog_boundary() -> Result<()> {
+    if !ready() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source.psql_one("CREATE DATABASE app_a")?;
+    let ports = fx::Ports::alloc();
+    let run = fx::DaemonRun::prepare(tmp.path(), ports.metrics)?;
+    let config = tmp.path().join("ws.toml");
+    fs::write(
+        &config,
+        format!("{SLOT}{TENANTS}[tenant.a]\ndbname='app_a'\n"),
+    )?;
+    let mut guard = fx::ChildGuard::new(run.spawn(
+        &source,
+        &config,
+        ports.walsender,
+        &["--temporary-slot", "--catalog-hold-timeout", "1"],
+    )?);
+    let result = async {
+        wait_for(&source, STREAMING, "1")?;
+        run.wait_for_log("tenant attached; priming", TIMEOUT)?;
+        let deadline = Instant::now() + TIMEOUT;
+        while !run
+            .stderr()
+            .contains("tenant primed; start scope published")
+        {
+            ensure!(Instant::now() < deadline, "tenant did not activate");
+            source.psql_one("SELECT pg_logical_emit_message(false, 'test', 'advance')")?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut shadow = ShadowConfig::new(run.shadow_data_dir.clone(), run.filter_dir.clone());
+        shadow.socket_dir = run.shadow_sock.clone();
+        shadow.port = ports.shadow;
+        Shadow::new(shadow).psql_one("SELECT pg_wal_replay_pause()")?;
+        let mut cfg = fx::pg_cfg(&source, "parked-ddl");
+        cfg.database = "app_a".into();
+        open_sql_client(&cfg)
+            .await?
+            .batch_execute("CREATE TABLE parked(id integer)")
+            .await?;
+        run.wait_for_log(
+            "catalog boundary stalled waiting for shadow replay",
+            TIMEOUT,
+        )?;
+        ensure!(source.psql_one(DISCONNECT)? == "t");
+        exit(&mut guard, false)?;
+        ensure!(
+            run.stderr()
+                .contains("temporary slot feedback failed while WAL was parked")
+        );
+        no_slots(&source)
+    }
+    .await;
+    fx::finish_daemon(guard, &run, result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn temporary_attach_keeps_feedback_alive_and_times_out() -> Result<()> {
+    blocked_attach(false).await
+}
+
+#[tokio::test]
+async fn lost_feedback_aborts_temporary_attach() -> Result<()> {
+    blocked_attach(true).await
+}
+
+async fn blocked_attach(disconnect: bool) -> Result<()> {
+    if !ready() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source.psql_one("ALTER SYSTEM SET wal_sender_timeout = '3s'")?;
+    source.psql_one("SELECT pg_reload_conf()")?;
+    wait_for(&source, "SHOW wal_sender_timeout", "3s")?;
+    source.psql_one("CREATE DATABASE app_a")?;
+    let ports = fx::Ports::alloc();
+    let run = fx::DaemonRun::prepare(tmp.path(), ports.metrics)?;
+    let config = tmp.path().join("ws.toml");
+    let base = format!("{SLOT}{TENANTS}stall_timeout_secs=5\n");
+    fs::write(&config, &base)?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", ports.ch_tcp)).await?;
+    let mut guard =
+        fx::ChildGuard::new(run.spawn(&source, &config, ports.walsender, &["--temporary-slot"])?);
+    let result = async {
+        wait_for(&source, STREAMING, "1")?;
+        fs::write(&config, format!("{base}[tenant.a]\ndbname='app_a'\n[tenant.a.ch]\nhost='127.0.0.1'\nport={}\ndatabase='tenant_a'\n", ports.ch_tcp))?;
+        signal(&guard, "-HUP")?;
+        let (_blocked, _) = tokio::time::timeout(TIMEOUT, listener.accept()).await??;
+        let owner = "SELECT active_pid || '/' || restart_lsn::text FROM pg_replication_slots WHERE temporary AND slot_name='ws_trial'";
+        let reply = "SELECT reply_time FROM pg_stat_replication WHERE application_name='walshadow'";
+        let before = source.psql_one(owner)?;
+        let first = source.psql_one(reply)?;
+        let reason = if disconnect {
+            ensure!(source.psql_one(DISCONNECT)? == "t");
+            "temporary slot feedback failed while WAL was parked"
+        } else {
+            tokio::time::sleep(Duration::from_millis(3300)).await;
+            ensure!(source.psql_one(STREAMING)? == "1");
+            ensure!(source.psql_one(owner)? == before);
+            ensure!(source.psql_one(reply)? != first);
+            "temporary slot tenant attachment timed out"
+        };
+        exit(&mut guard, false)?;
+        ensure!(run.stderr().contains(reason), "missing {reason}");
+        no_slots(&source)
+    }.await;
     fx::finish_daemon(guard, &run, result);
     Ok(())
 }

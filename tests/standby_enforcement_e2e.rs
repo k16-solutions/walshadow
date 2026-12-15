@@ -220,7 +220,7 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
     drop(conf);
     source.start()?;
     let _stop = fx::StopOnDrop { sh: &source };
-    for id in ["a", "b"] {
+    for id in ["a", "b", "c"] {
         let mut pg = fx::pg_cfg(&source, "prepare");
         pg.database = format!("app_{id}");
         source.psql_one(&format!("CREATE DATABASE app_{id}"))?;
@@ -263,7 +263,24 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
         ensure!(run.stderr().contains("retrying failed backup load through COPY"));
         ensure!(run.stderr().lines().any(|line| line.contains("BASE_BACKUP reads a standby") && !line.contains("user=")));
         verify_standby_reads(&fs::read_to_string(replica.config().data_dir.join("startup.log"))?)?;
-        fs::write(&file, format!("{}{a}{}", config(&source), tenant("b", ports.ch_tcp)))?;
+        ensure!(replica.psql_one("SELECT pg_promote(true, 10)")? == "t");
+        replica.psql_one("CHECKPOINT")?;
+        let fork_dir = tempfile::tempdir()?;
+        let fork = standby::start(&replica, &fork_dir)?;
+        let _fork_stop = fx::StopOnDrop { sh: &fork };
+        let identity = "SELECT system_identifier FROM pg_control_system()";
+        let timeline = "SELECT timeline_id FROM pg_control_checkpoint()";
+        ensure!(source.psql_one(identity)? == fork.psql_one(identity)?);
+        ensure!(source.psql_one(timeline)? != fork.psql_one(timeline)?);
+        ensure!(fork.psql_one("SELECT pg_is_in_recovery()")? == "t");
+        let fork_log = fork.config().data_dir.join("startup.log");
+        let before = fs::metadata(&fork_log)?.len() as usize;
+        let b = tenant("b", ports.ch_tcp);
+        fs::write(&file, format!("{}{a}{b}", config(&fork)))?;
+        reload(&guard)?;
+        wait_until(&source, "divergent standby rejection", || run.stderr().contains("COPY standby is outside the source timeline history"))?;
+        ensure!(!fs::read_to_string(fork_log)?[before..].contains("COPY (SELECT"));
+        fs::write(&file, format!("{}{a}{b}{}", config(&source), tenant("c", ports.ch_tcp)))?;
         reload(&guard)?;
         wait_until(&source, "misrouted COPY rejection", || run.stderr().contains("configured COPY replica is not a hot standby"))?;
         let primary_log = fs::read_to_string(source.config().data_dir.join("startup.log"))?;

@@ -1567,7 +1567,7 @@ async fn session_body(
                     .filter(|d| d.desired == walshadow::tenant::Desired::Active)
                 && !tenants.iter().any(|t| t.id == id)
             {
-                let attached = async {
+                let mut attach = async |cached: Option<&mut SourceFeed>| {
                     record_sink.decoder_xact.flush().await?;
                     let p0 = match record_sink.decoder_xact.last_record_end() {
                         0 => stream.next_lsn().get(),
@@ -1586,13 +1586,14 @@ async fn session_body(
                         &primary_dbname,
                     )
                     .await?;
-                    if !tenant::attachment_ready(
-                        feed.sql_client().await?,
-                        &shadow_sql,
-                        &decl.dbname,
-                    )
-                    .await?
-                    {
+                    let source;
+                    let source_sql = if let Some(feed) = cached {
+                        feed.sql_client().await?
+                    } else {
+                        source = walshadow::source_feed::open_sql_client(&cfg).await?;
+                        &source
+                    };
+                    if !tenant::attachment_ready(source_sql, &shadow_sql, &decl.dbname).await? {
                         return Ok(None);
                     }
                     tenant::publish_tenant_bridges(
@@ -1604,8 +1605,16 @@ async fn session_body(
                         .attach(&shared, args, &merged, tcfg, decl, p0, reloader)
                         .await?;
                     anyhow::Ok(Some((t, sink, p0)))
-                }
-                .await;
+                };
+                let attached = if args.temporary_slot {
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => break "signal",
+                        result = feed.attach_with_temporary_slot(tcfg.stall_timeout, attach(None)) => result?,
+                    }
+                } else {
+                    attach(Some(&mut feed)).await
+                };
                 match attached {
                     Ok(None) => supervisor.retry_attach(&id, Duration::from_secs(1)),
                     Ok(Some((t, sink, p0))) => {
@@ -1926,6 +1935,9 @@ async fn session_body(
             );
             tokio::pin!(push);
             loop {
+                if args.temporary_slot {
+                    feed.check_temporary_feedback()?;
+                }
                 let status_due = feed.parked_status_due();
                 tokio::select! {
                     biased;

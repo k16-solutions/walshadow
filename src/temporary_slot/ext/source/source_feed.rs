@@ -1,6 +1,35 @@
 use super::*;
 
 impl SourceFeed {
+    pub fn check_temporary_feedback(&mut self) -> Result<()> {
+        if let Some(error) = self.parked_status_error.take() {
+            return Err(error.context("temporary slot feedback failed while WAL was parked"));
+        }
+        Ok(())
+    }
+
+    pub async fn attach_with_temporary_slot<T>(
+        &mut self,
+        limit: Duration,
+        attach: impl Future<Output = T>,
+    ) -> Result<T> {
+        tokio::pin!(attach);
+        tokio::time::timeout(limit, async {
+            loop {
+                self.check_temporary_feedback()?;
+                tokio::select! {
+                    biased;
+                    result = &mut attach => return Ok(result),
+                    () = tokio::time::sleep_until(self.status_due()) => {}
+                }
+                self.send_parked_status(StandbyStatus::default()).await;
+                self.receive_deadline = None;
+            }
+        })
+        .await
+        .context("temporary slot tenant attachment timed out")?
+    }
+
     pub async fn bootstrap_clients(
         &mut self,
     ) -> Result<(&Client, impl AsyncFnMut() -> Result<SystemIdentity>)> {

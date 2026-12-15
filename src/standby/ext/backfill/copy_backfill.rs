@@ -5,7 +5,9 @@
 use super::*;
 
 use crate::pg::is_recovery_conflict;
+use crate::source::timeline::TimelineHistory;
 use tokio_postgres::Client;
+use tokio_postgres::types::PgLsn;
 
 /// A standby this far behind `S` is not one to load from
 pub(super) const REPLICA_REPLAY_WAIT: Duration = Duration::from_secs(600);
@@ -14,19 +16,36 @@ const RECOVERY_CONFLICT_ATTEMPTS: u32 = 5;
 
 pub(super) struct CopySession {
     pub(super) client: Client,
-    standby: bool,
+    history: Option<watch::Receiver<Arc<TimelineHistory>>>,
 }
 
 impl CopySession {
     pub(super) async fn checked(&self) -> anyhow::Result<&Client> {
-        if self.standby {
+        if let Some(history) = &self.history {
             let row = self
                 .client
-                .query_one("SELECT pg_catalog.pg_is_in_recovery()", &[])
-                .await?;
+                .query_one(
+                    "SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.pg_last_wal_replay_lsn(), \
+                     (pg_catalog.pg_control_checkpoint()).timeline_id, \
+                     (SELECT received_tli FROM pg_catalog.pg_stat_wal_receiver)",
+                    &[],
+                )
+                .await
+                .context("verify COPY standby timeline")?;
             anyhow::ensure!(
                 row.get::<_, bool>(0),
                 "COPY replica is no longer a hot standby"
+            );
+            let replay = row
+                .get::<_, Option<PgLsn>>(1)
+                .context("COPY standby has no replay position")?;
+            let checkpoint = row.get::<_, i32>(2) as u32;
+            let received = row.get::<_, Option<i32>>(3).map(|tli| tli as u32);
+            let history = history.borrow();
+            anyhow::ensure!(
+                history.proves_ancestor(checkpoint, replay.into())
+                    && received.is_none_or(|tli| tli == history.target()),
+                "COPY standby is outside the source timeline history"
             );
         }
         Ok(&self.client)
@@ -93,10 +112,14 @@ impl CopyBackfiller {
                 "COPY standby database or system ID differs from the source"
             );
         }
-        await_replay(&client, s_lsn.get(), REPLICA_REPLAY_WAIT)
+        let session = CopySession {
+            client,
+            history: standby.then(|| self.history_rx.clone()),
+        };
+        await_replay(session.checked().await?, s_lsn.get(), REPLICA_REPLAY_WAIT)
             .await
             .context("backfill: standby replay")?;
-        Ok(CopySession { client, standby })
+        Ok(session)
     }
 
     /// COPY reads this standby instead of the primary: `[source]
