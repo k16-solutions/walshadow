@@ -386,6 +386,7 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
         .await
         .expect("bring up harness");
 
+    const SECRET: &str = "status-test-password";
     let result = async {
         let addr = h.metrics_addr;
         ensure!(
@@ -400,7 +401,10 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
         );
         ensure!(http_request(addr, "POST", "/metrics")?.0 == 405);
 
+        let fragment = h.tmp.path().join("ch-config.d/credentials.toml");
+        fs::write(&fragment, format!("[ch]\npassword = \"{SECRET}\"\n"))?;
         let (status, body) = http_request(addr, "GET", "/status")?;
+        ensure!(!body.contains(SECRET), "/status exposed the password");
         ensure!(status == 200, "/status answered {status}: {body}");
         let json: serde_json::Value = serde_json::from_str(&body).context("parse /status")?;
         for key in [
@@ -416,6 +420,16 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
             };
             ensure!(http == ctl, "{key}: /status says {http}, ctl status {ctl}");
         }
+
+        fs::write(&fragment, format!("[ch]\npassword = \"{SECRET}\n"))?;
+        let (status, body) = http_request(addr, "GET", "/status")?;
+        ensure!(!body.contains(SECRET), "/status exposed the invalid TOML");
+        ensure!(status == 500 && body == "status unavailable\n");
+        for path in ["/healthz", "/readyz"] {
+            ensure!(http_request(addr, "GET", path)? == (200, "ok\n".into()));
+        }
+        fs::remove_file(&fragment)?;
+        ensure!(http_request(addr, "GET", "/status")?.0 == 200);
 
         // Down and held down: restart needs the socket directory, and only
         // initdb creates one, so every supervisor attempt fails until it is
@@ -469,6 +483,7 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
     .await;
 
     let stderr = h.teardown();
+    assert!(!stderr.contains(SECRET), "daemon logged the password");
     if let Err(e) = result {
         panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
     }

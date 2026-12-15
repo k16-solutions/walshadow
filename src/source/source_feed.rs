@@ -799,6 +799,19 @@ pub async fn seed_all_databases(
 /// with `/`, TLS-or-plain TCP otherwise. Shared with the COPY backfiller
 /// ([`crate::backfill::copy_backfill`]), which opens its own session per backfill.
 pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
+    let (client, conn) = sql_connection(cfg).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(client)
+}
+
+pub(crate) async fn sql_connection(
+    cfg: &PgConfig,
+) -> Result<(
+    Client,
+    impl Future<Output = Result<(), tokio_postgres::Error>> + use<>,
+)> {
     let mut tp_cfg = tokio_postgres::Config::new();
     tp_cfg
         .user(cfg.user.as_str())
@@ -833,11 +846,7 @@ pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
         }
     };
 
-    let (client, conn) = tp_cfg.connect_raw(stream, NoTls).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    Ok(client)
+    Ok(tp_cfg.connect_raw(stream, NoTls).await?)
 }
 
 #[cfg(test)]

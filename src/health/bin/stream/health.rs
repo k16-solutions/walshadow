@@ -15,7 +15,7 @@ use crate::shadow_proc::{SUPERVISE_PACE, ShadowLifecycle};
 
 /// Serve `/status` on the metrics port when `--metrics-status` asks for it,
 /// off its own context over the config, metrics and reloader the control
-/// socket's uses. Status only reads, so it needs no shared fragment lock
+/// socket's uses
 pub(crate) fn serve_status(
     args: &Args,
     metrics: &MetricsRegistry,
@@ -33,7 +33,6 @@ pub(crate) fn serve_status(
         cli_base: cli_base(args),
         metrics: metrics.clone(),
         reloader: reloader.clone(),
-        frag_lock: Arc::default(),
     };
     metrics.health().serve_status(Arc::new(ctx));
     tracing::info!(target: "walshadow::metrics", "serving /status on the metrics port");
@@ -88,6 +87,7 @@ async fn watch_shadow(shadow: Arc<Shadow>, health: Arc<Health>, every: Duration)
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use walshadow::shadow::ShadowConfig;
@@ -127,7 +127,6 @@ mod tests {
 
     /// Shadow whose `pg_ctl status` exits with the code in `rc`
     fn fake_shadow(dir: &std::path::Path) -> (Arc<Shadow>, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let (bin, rc) = (dir.join("bin"), dir.join("rc"));
         std::fs::create_dir(&bin).unwrap();
         std::fs::write(&rc, "0").unwrap();
@@ -172,7 +171,12 @@ mod tests {
         std::fs::write(&rc, "0").unwrap();
         until(&health, Ok(())).await;
         // A probe that cannot run leaves the last answer
-        std::fs::remove_file(dir.path().join("bin/pg_ctl")).unwrap();
+        std::fs::set_permissions(
+            dir.path().join("bin/pg_ctl"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        assert!(shadow.is_running().is_err());
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(health.readiness(), Ok(()));
         watch.abort();

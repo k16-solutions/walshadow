@@ -50,7 +50,6 @@ mod tests {
             cli_base: Table::new(),
             metrics,
             reloader: Arc::new(Reloader::default()),
-            frag_lock: Arc::new(Mutex::new(())),
         };
 
         let status = ctx.status().await.unwrap();

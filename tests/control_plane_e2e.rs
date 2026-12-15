@@ -1052,7 +1052,11 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
 
         // An external value dials the TOAST mirror, which is a CH connection
         // of its own and has to carry the rotated credential too
-        h.psql("UPDATE demo.users SET name = repeat('t', 200000) WHERE id = 1")?;
+        let stored = h.metric("walshadow_toast_chunks_stored_total")?;
+        h.psql(
+            "UPDATE demo.users SET name = \
+             (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 6250) i) WHERE id = 1",
+        )?;
         h.wait_ch(
             "SELECT length(argMax(name, _lsn)) FROM demo.demo_users WHERE _is_deleted = 0 AND id = 1",
             "200000",
@@ -1060,7 +1064,14 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
         )
         .await
         .context("TOASTed row after the password rotation never reached CH")?;
-        assert!(h.alive(), "daemon exited on the TOAST mirror dial");
+        h.wait_metric(
+            "walshadow_toast_chunks_stored_total",
+            stored + 1,
+            Duration::from_secs(30),
+        )
+        .await
+        .context("TOAST mirror did not persist chunks under the rotated password")?;
+        ensure!(h.alive(), "daemon exited on the TOAST mirror dial");
 
         // A credential the server rejects must surface as the inserter's own
         // refusal, which is what proves the dial reads live config rather than
