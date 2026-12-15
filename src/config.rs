@@ -246,6 +246,7 @@ struct OptInState {
     /// Mapped relations that are declarative partitions. Plain patterns skip
     /// them, so resolve must know which names they are
     partitions: HashSet<RelName>,
+    activation: Activation,
 }
 
 impl OptInState {
@@ -301,8 +302,7 @@ pub struct ConfigResolver {
     /// Tenant this resolver serves: a reload reads the merged file through
     /// that tenant's `[tenant.<id>]` view. Unset for the single-database layout
     tenant: std::sync::OnceLock<String>,
-    /// Scope a tenant attached mid-stream holds over what the file says
-    activation: std::sync::Mutex<Activation>,
+    applied_tenant: std::sync::RwLock<Option<crate::tenant::TenantDecl>>,
     reserved: std::sync::OnceLock<Arc<crate::tenant::ChScopes>>,
 }
 
@@ -315,6 +315,7 @@ pub struct ResolverBoot {
     /// TOAST heaps shadow can replay. `None` outside shadow mode, which reads
     /// values from destination mirror
     pub shadow_toast: Option<ShadowHeld>,
+    pub activation: Activation,
 }
 
 impl ConfigResolver {
@@ -332,8 +333,12 @@ impl ConfigResolver {
         let ResolverBoot {
             overlay,
             shadow_toast,
+            activation,
         } = boot;
-        let opt_in = OptInState::default();
+        let opt_in = OptInState {
+            activation,
+            ..Default::default()
+        };
         let (initial, _) = Self::resolve(base, &overlay, &cli, &opt_in, &ColumnRules::default());
         let (tx, rx) = watch::channel(Arc::new(initial));
         let this = Arc::new(Self {
@@ -354,7 +359,7 @@ impl ConfigResolver {
             opt_out_total: AtomicU64::new(0),
             shadow_toast,
             tenant: std::sync::OnceLock::new(),
-            activation: std::sync::Mutex::new(Activation::default()),
+            applied_tenant: Default::default(),
             reserved: std::sync::OnceLock::new(),
         });
         (this, rx)
@@ -599,14 +604,7 @@ impl ConfigResolver {
 
     /// Rebuild the resolved snapshot, write the fenced routing map, publish.
     async fn republish(&self, inner: &MergeInputs) {
-        let prev = self.tx.borrow().clone();
-        let (resolved, rejections) = Self::resolve(
-            &inner.base,
-            &inner.overlay,
-            &self.cli,
-            &inner.opt_in,
-            &prev.column_rules,
-        );
+        let (resolved, rejections) = self.resolve_live(&inner.base, inner);
         if let Err(e) = self.check_destinations(&resolved) {
             self.rejections.store(rejections + 1, Ordering::Relaxed);
             tracing::warn!(target: "walshadow::config", error = %e, "routing update rejected; keeping prior snapshot");
@@ -891,6 +889,9 @@ impl ConfigResolver {
         }
         rc.tables
             .retain(|rel, _| settings_of(rel).replicate != Some(false));
+        opt_in
+            .activation
+            .apply(&mut rc, base.runtime_config_schema.as_deref());
 
         // Layer 1: CLI (top). Survives SIGHUP + stale overlay rows.
         if let Some(v) = cli.drop_table_strategy {
@@ -929,6 +930,7 @@ impl ConfigResolver {
         } else {
             None
         };
+        let mut applied = None;
         if let Some(id) = self.tenant.get() {
             let tenants = tenants
                 .ok_or_else(|| EmitterError::Config("tenants are no longer configured".into()))?;
@@ -938,13 +940,14 @@ impl ConfigResolver {
                 return Ok(());
             };
             merged = decl.effective_table(&merged);
+            applied = Some(decl.clone());
         }
         let selection = crate::snowflake::config::DestinationConfig::from_table_async(&merged)
             .await
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         // This resolver's own database, not whichever one `[source]` names
         let mut base = EmitterConfig::for_database(&merged, &self.dbname)?;
-        match (inner.base.snowflake.get(), selection.snowflake) {
+        let settings = match (inner.base.snowflake.get(), selection.snowflake) {
             (Some(runtime), Some(config)) => {
                 if base.source.dbname != inner.base.source.dbname {
                     return Err(EmitterError::Config("the source database is bound for the session; detach and re-attach the tenant to follow another".into()));
@@ -953,9 +956,6 @@ impl ConfigResolver {
                 // durable state is bound to, and pool sizes, do not
                 crate::snowflake::config::check_snowflake_routing(&base)
                     .map_err(|e| EmitterError::Config(e.to_string()))?;
-                runtime
-                    .apply_validated_settings(&config)
-                    .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
                 if !base.column_entries.is_empty() || !base.tables.is_empty() {
                     return Err(EmitterError::Config(
                         "Snowflake requires source-shaped tables without explicit column mappings"
@@ -967,21 +967,28 @@ impl ConfigResolver {
                 base.flush_timeout = Duration::from_millis(config.flush_interval_ms);
                 base.snowflake = inner.base.snowflake.clone();
                 base.snowflake_snapshots = inner.base.snowflake_snapshots.clone();
+                Some((runtime, config))
             }
-            (None, None) => {}
+            (None, None) => None,
             _ => {
                 return Err(EmitterError::Config(
                     "changing the destination requires a daemon restart and separate durable state"
                         .into(),
                 ));
             }
-        }
-        self.activation.lock().unwrap().apply(&mut base);
-        let prev = self.tx.borrow().column_rules.clone();
-        let (resolved, _) = Self::resolve(&base, &inner.overlay, &self.cli, &inner.opt_in, &prev);
+        };
+        inner.opt_in.activation.prepare(&mut base);
+        let (resolved, _) = self.resolve_live(&base, &inner);
         self.check_destinations(&resolved)?;
+        if let Some((runtime, config)) = settings {
+            runtime
+                .apply_validated_settings(&config)
+                .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
+        }
+        *self.applied_tenant.write().unwrap() = None;
         inner.base = base;
         self.republish(&inner).await;
+        *self.applied_tenant.write().unwrap() = applied;
         Ok(())
     }
 }

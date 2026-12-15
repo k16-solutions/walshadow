@@ -76,7 +76,7 @@ impl SharedCtx {
     }
 
     async fn change_tenant(&self, change: Change<'_>) -> Result<String> {
-        let guard = self.reloader.fragment_lock.lock().await;
+        let mut guard = self.reloader.fragment_lock.lock().await;
         let root = merged(self).await?;
         let tenants = tenants_of(&root)?;
         match &tenants.registry {
@@ -116,16 +116,20 @@ impl SharedCtx {
                     crate::emitter_config::merge_tables(&mut preview, decl.to_fragment());
                     crate::tenant::check::validate_async(&preview).await?;
                 }
-                registry::sync(
+                let id = change.id();
+                let mirror = registry::snapshot(
                     &self.ch_config,
                     &self.cli_base,
                     schema,
-                    &self.metrics,
                     root,
                     self.reloader.tenant_destinations().await,
                     Some(change),
                 )
                 .await?;
+                mirror
+                    .publish(&self.ch_config, &self.metrics, &mut guard)
+                    .await
+                    .with_context(|| format!("tenant {id} saved in SQL, mirror update failed"))?;
             }
         }
         drop(guard);
@@ -149,7 +153,7 @@ async fn list(ctx: &SharedCtx) -> Result<String> {
     let tenants = tenants_of(&root)?;
     let live = ctx.metrics.snapshot().await.tenants;
     let mut rejected = match tenants.registry {
-        Registry::Sql { .. } => ctx.metrics.registry_rejections.read().await.clone(),
+        Registry::Sql { .. } => ctx.metrics.registry.read().await.rejected.clone(),
         Registry::Config => Default::default(),
     };
     let mut rows = Vec::new();
@@ -225,7 +229,8 @@ async fn write_validated(ctx: &SharedCtx, path: &Path, fragment: Option<Table>) 
             .with_context(|| format!("remove {}", path.display()))?,
     }
     audit::tenant_saved(|id| {
-        audit::registry_changes(&previous, &fragment.unwrap_or_default())
+        audit::Pending::new(previous)
+            .changes(&fragment.unwrap_or_default())
             .remove(id)
             .unwrap_or_default()
     });
@@ -261,17 +266,26 @@ impl Reloader {
         schema: &str,
         metrics: &MetricsRegistry,
     ) -> Result<bool> {
-        let _guard = self.fragment_lock.lock().await;
-        registry::sync(
-            config,
-            cli_base,
-            schema,
-            metrics,
-            crate::emitter_config::load_effective(config, cli_base.clone()).await?,
-            self.tenant_destinations().await,
-            None,
-        )
-        .await
+        let mut guard = self.fragment_lock.lock().await;
+        let result = async {
+            registry::snapshot(
+                config,
+                cli_base,
+                schema,
+                crate::emitter_config::load_effective(config, cli_base.clone()).await?,
+                self.tenant_destinations().await,
+                None,
+            )
+            .await
+        }
+        .await;
+        match result {
+            Ok(mirror) => mirror.publish(config, metrics, &mut guard).await,
+            Err(error) => {
+                metrics.registry.write().await.accepted.clear();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -371,6 +385,14 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
         std::fs::write(&mirror, prior).unwrap();
         let ctx = ctx_for(&config);
+        let tenants = tenants_of(&merged(&ctx).await.unwrap()).unwrap();
+        ctx.metrics.registry.write().await.accepted.insert(
+            "a".into(),
+            (
+                "42:1700000000.000000".into(),
+                tenants.get("a").unwrap().clone(),
+            ),
+        );
         let accept = async |after_login: bool| {
             timeout(Duration::from_secs(3), async {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -401,13 +423,14 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         };
         let (poll, _) = tokio::join!(
             ctx.reloader
-                .poll_registry(&config, &ctx.cli_base, "walshadow"),
+                .mirror_registry(&config, &ctx.cli_base, "walshadow", &ctx.metrics),
             stall(false)
         );
         assert_eq!(
             poll.unwrap_err().to_string(),
             "tenant registry SQL timed out"
         );
+        assert!(ctx.metrics.registry.read().await.accepted.is_empty());
         assert!(ctx.reloader.fragment_lock.try_lock().is_ok());
         let state = "id = 'a'\nstate = 'detached'".parse().unwrap();
         let put = prior.parse().unwrap();
@@ -442,7 +465,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
     #[tokio::test]
     async fn registry_poll_and_ctl_queue_before_reading_the_registry() {
         async fn check<T: std::fmt::Debug>(
-            lock: &Mutex<()>,
+            lock: &Mutex<Option<audit::Pending>>,
             operation: impl Future<Output = Result<T>>,
         ) {
             let guard = lock.lock().await;
@@ -484,17 +507,20 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
     }
 
     async fn mirror(ctx: &SharedCtx, rows: Vec<crate::tenant::RegistryRow>) -> Result<bool> {
+        let mut guard = ctx.reloader.fragment_lock.lock().await;
         registry::Mirror::prepare(
             &ctx.ch_config,
             &ctx.cli_base,
             "walshadow",
             merged(ctx).await?,
-            rows,
+            rows.into_iter()
+                .map(|row| (row, "42:1700000000.000000".into()))
+                .collect(),
             ctx.reloader.tenant_destinations().await,
             None,
         )
         .await?
-        .publish(&ctx.ch_config, &ctx.metrics)
+        .publish(&ctx.ch_config, &ctx.metrics, &mut guard)
         .await
     }
 
@@ -590,6 +616,89 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         assert_eq!(
             tenants.get("a").unwrap().desired,
             crate::tenant::Desired::Active
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_acknowledgment_requires_an_accepted_matching_row_and_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("walshadow.toml");
+        let ctx = sql_config(&cfg, "").await;
+        let first = row("acme", "[ch]\nhost='ch'\ndatabase='a'\n");
+        mirror(&ctx, vec![first.clone()]).await.unwrap();
+        let tenants = tenants_of(&merged(&ctx).await.unwrap()).unwrap();
+        let decl = tenants.get("acme").unwrap();
+        let revision = ctx.metrics.registry_revision(&tenants.registry, decl).await;
+        let debug = format!("{:?}", ctx.metrics.registry.read().await);
+        assert!(debug.contains("acme") && !debug.contains("database"));
+        assert_eq!(
+            revision,
+            Some(("walshadow".into(), "42:1700000000.000000".into()))
+        );
+        let other = Registry::Sql {
+            schema: "other".into(),
+            poll: std::time::Duration::from_secs(1),
+        };
+        for registry in [Registry::Config, other] {
+            assert!(
+                ctx.metrics
+                    .registry_revision(&registry, decl)
+                    .await
+                    .is_none()
+            );
+        }
+        let mut overlay = decl.clone();
+        overlay.desired = crate::tenant::Desired::Detached;
+        assert!(
+            ctx.metrics
+                .registry_revision(&tenants.registry, &overlay)
+                .await
+                .is_none()
+        );
+        ctx.metrics
+            .update(|s| {
+                s.tenants = vec![crate::metrics::TenantMetrics {
+                    id: decl.id.clone(),
+                    dbname: decl.dbname.clone(),
+                    phase: "active",
+                    registry_applied: revision,
+                    ..Default::default()
+                }];
+            })
+            .await;
+        let active = ctx.metrics.snapshot().await;
+        assert!(active.tenants[0].registry_applied.is_some());
+        let rejected = row("acme", "[");
+        assert!(!mirror(&ctx, vec![rejected]).await.unwrap());
+        assert!(
+            ctx.metrics
+                .registry_revision(&tenants.registry, decl)
+                .await
+                .is_none()
+        );
+        assert!(
+            ctx.metrics.snapshot().await.tenants[0]
+                .registry_applied
+                .is_none()
+        );
+        assert!(!mirror(&ctx, vec![first]).await.unwrap());
+        assert!(
+            ctx.metrics
+                .registry_revision(&tenants.registry, decl)
+                .await
+                .is_some()
+        );
+        tokio::fs::write(&cfg, "[").await.unwrap();
+        assert!(
+            ctx.reloader
+                .mirror_registry(&cfg, &ctx.cli_base, "walshadow", &ctx.metrics)
+                .await
+                .is_err()
+        );
+        assert!(
+            ctx.metrics.snapshot().await.tenants[0]
+                .registry_applied
+                .is_none()
         );
     }
 
@@ -852,7 +961,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         let swap = vec![detached("b", "second"), detached("z", "first")];
         assert!(mirror(&ctx, swap.clone()).await.unwrap());
         assert!(!mirror(&ctx, swap).await.unwrap());
-        assert!(ctx.metrics.registry_rejections.read().await.is_empty());
+        assert!(ctx.metrics.registry.read().await.rejected.is_empty());
         let before = merged(&ctx).await.unwrap();
         assert_eq!(
             before["tenant"]["b"]["ch"]["database"].as_str(),
@@ -868,7 +977,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         let claims = vec![detached("a", "free"), detached("b", "first"), invalid];
         assert!(!mirror(&ctx, claims).await.unwrap());
         assert_eq!(merged(&ctx).await.unwrap(), before);
-        let rejected = ctx.metrics.registry_rejections.read().await;
+        let rejected = &ctx.metrics.registry.read().await.rejected;
         assert_eq!(rejected["a"], "tenant capacity exceeded");
         assert_eq!(rejected["b"], "invalid or shared destination database");
         assert_eq!(rejected["z"], "invalid tenant configuration");
@@ -893,7 +1002,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         for (id, dest) in [("a", "a"), ("b", "c"), ("c", "d"), ("d", "b")] {
             assert_eq!(current["tenant"][id]["ch"]["database"].as_str(), Some(dest));
         }
-        assert_eq!(ctx.metrics.registry_rejections.read().await.len(), 1);
+        assert_eq!(ctx.metrics.registry.read().await.rejected.len(), 1);
     }
 
     #[tokio::test]
@@ -914,7 +1023,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         let mut b = row("b", &first);
         std::mem::swap(&mut a.1, &mut b.1);
         assert!(mirror(&ctx, vec![a, b]).await.unwrap());
-        assert!(ctx.metrics.registry_rejections.read().await.is_empty());
+        assert!(ctx.metrics.registry.read().await.rejected.is_empty());
         let current = merged(&ctx).await.unwrap();
         assert_eq!(current["tenant"]["a"]["dbname"].as_str(), Some("b_db"));
         assert_eq!(

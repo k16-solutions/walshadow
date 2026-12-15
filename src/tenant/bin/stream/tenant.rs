@@ -24,7 +24,7 @@ use walshadow::atomic_stats::HistogramSnapshot;
 use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
-use walshadow::config::ConfigResolver;
+use walshadow::config::{Activation, ConfigResolver};
 use walshadow::desc_log::DescriptorLog;
 use walshadow::emit::pipeline::fatal::Fatal;
 use walshadow::emit::stats::EmitterStats;
@@ -40,7 +40,7 @@ use walshadow::record::WAL_SEG_SIZE;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
-use walshadow::tenant::LEGACY_TENANT;
+use walshadow::tenant::{LEGACY_TENANT, Phase, TenantDecl, TenantState, tenant_dir};
 use walshadow::timeline::TimelineHistory;
 use walshadow::toastdb::ToastDb;
 use walshadow::wal_stream::WalStream;
@@ -105,12 +105,7 @@ pub(crate) struct TenantBoot<'a> {
     pub span_tracing: bool,
     /// Commits below this drain as nothing
     pub min_commit_lsn: u64,
-    /// Attach with no table in scope; the table set arrives once the tenant
-    /// is primed past every transaction it saw only part of
-    pub priming: bool,
-    /// Tables the tenant started with and their initial loads, re-applied
-    /// so an unfinished load resumes
-    pub activation_opt_ins: foldhash::HashMap<RelName, walshadow::runtime_config::TableRow>,
+    pub activation: Activation,
     /// Databases the shadow has yet to replay, attached by a session restart
     pub pending: PendingDatabases,
     /// Session I/O tracker, waited out before an attach restart reopens files
@@ -192,8 +187,7 @@ impl SessionShared {
             decoder_queue_capacity: self.decoder_queue_capacity,
             span_tracing: self.span_tracing,
             min_commit_lsn: 0,
-            priming: false,
-            activation_opt_ins: Default::default(),
+            activation: Activation::default(),
             pending: PendingDatabases::default(),
             io: self.io.clone(),
             metrics: self.metrics.clone(),
@@ -266,23 +260,14 @@ pub(crate) async fn publish_tenant_bridges(
     Ok(())
 }
 
-/// Start tables as the resolver's opt-in rows
-pub(crate) fn start_opt_ins(
-    tables: &[walshadow::tenant::StartTable],
-) -> foldhash::HashMap<RelName, walshadow::runtime_config::TableRow> {
-    tables
-        .iter()
-        .map(|t| {
-            (
-                RelName::new(&t.namespace, &t.name),
-                walshadow::runtime_config::TableRow {
-                    replicate: Some(true),
-                    initial_load: Some(t.initial_load.clone()),
-                    ..Default::default()
-                },
-            )
-        })
-        .collect()
+fn start_activation(tables: &[walshadow::tenant::StartTable]) -> Activation {
+    Activation {
+        priming: false,
+        initial_loads: tables
+            .iter()
+            .map(|t| (RelName::new(&t.namespace, &t.name), t.initial_load.clone()))
+            .collect(),
+    }
 }
 
 pub(crate) struct Tenant {
@@ -292,7 +277,6 @@ pub(crate) struct Tenant {
     pub db_oid: u32,
     /// Every followed database, primary included
     pub db_oids: Vec<u32>,
-    pub dir: PathBuf,
     /// Shadow catalog session in the primary database
     pub catalog: Arc<Mutex<ShadowCatalog>>,
     /// Bridge pools, one per followed database, for the status line
@@ -389,6 +373,7 @@ impl Tenant {
         }
         if let Some(task) = self.snowflake_maintenance.take() {
             task.abort();
+            let _ = task.await;
         }
         if let Some(msg) = self.gc_fatal.message() {
             anyhow::bail!("tenant {}: {msg}", self.id);
@@ -448,14 +433,12 @@ pub(crate) async fn open_tenant(
         decoder_queue_capacity,
         span_tracing,
         min_commit_lsn,
-        priming,
-        activation_opt_ins,
+        activation,
         pending,
         io,
         metrics,
         toastdb,
     } = boot;
-    let mut tasks = tasks;
     tokio::fs::create_dir_all(&dir)
         .await
         .with_context(|| format!("create tenant dir {}", dir.display()))?;
@@ -733,16 +716,12 @@ pub(crate) async fn open_tenant(
                 from: aligned,
             };
             migration.begin().await.context("begin toast migration")?;
-            if let Some(tasks) = tasks.as_deref_mut() {
+            if let Some(tasks) = tasks {
                 tasks.spawn("toast migration", migration.run_retrying());
             }
         }
         let mut dbs: Vec<Arc<SourceDb>> = Vec::with_capacity(db_conns.len());
         let mut ddl: HashMap<Oid, walshadow::pipeline::reorder::DbDdl> = HashMap::new();
-        let activation = walshadow::config::Activation {
-            priming,
-            opt_ins: activation_opt_ins,
-        };
         for (i, conn) in db_conns.iter().enumerate() {
             let built = build_source_db(SourceDbInputs {
                 args,
@@ -761,7 +740,6 @@ pub(crate) async fn open_tenant(
                 shadow_toast_held: shadow_toast_held.as_ref(),
                 system_id: sysid_num,
                 pending_rows: &pending_rows,
-                tasks: tasks.as_deref_mut(),
                 tenant: (!legacy).then_some(id.as_str()),
                 activation: activation.clone(),
             })
@@ -979,7 +957,6 @@ pub(crate) async fn open_tenant(
             dbname,
             db_oid: primary_oid,
             db_oids: db_conns.iter().map(|conn| conn.oid).collect(),
-            dir,
             catalog: db_conns[primary].catalog.clone(),
             bridges: db_conns
                 .iter()
@@ -1048,9 +1025,87 @@ struct Priming {
 #[derive(Default)]
 pub(crate) struct Supervisor {
     attach_queue: std::collections::VecDeque<String>,
+    drained: std::collections::BTreeSet<String>,
     priming: std::collections::HashMap<String, Priming>,
     /// Attaches waiting on shadow replay, not retried before their instant
     retry_at: std::collections::HashMap<String, Instant>,
+}
+
+fn snowflake_dir(decl: &TenantDecl) -> Option<&Path> {
+    decl.body
+        .get("snowflake")?
+        .get("state")?
+        .get("directory")?
+        .as_str()
+        .map(Path::new)
+}
+
+async fn prior_state(dir: &Path, decl: &TenantDecl) -> Result<TenantState> {
+    let mut state = if let Some(state) = TenantState::load(dir).await? {
+        state
+    } else {
+        let mut empty = TenantState::new(&decl.id, &decl.dbname, 0);
+        empty.phase = Phase::Detached;
+        empty.drained = !tokio::fs::try_exists(dir).await?;
+        empty
+    };
+    state.drained &= state.phase == Phase::Detached;
+    if state.attachment.is_none()
+        && state.snowflake_dir.is_none()
+        && state.id == decl.id
+        && state.dbname == decl.dbname
+        && let Some(outbox) = snowflake_dir(decl)
+        && tokio::fs::try_exists(outbox).await?
+    {
+        state.snowflake_dir = Some(outbox.to_owned());
+        state.drained &= state.db_oid != 0;
+    }
+    Ok(state)
+}
+
+fn matches_binding(state: &TenantState, decl: &TenantDecl) -> bool {
+    state.id == decl.id
+        && state.dbname == decl.dbname
+        && (state.attachment.is_none() && state.snowflake_dir.is_none()
+            || state.snowflake_dir.as_deref() == snowflake_dir(decl))
+}
+
+async fn require_recovery(state: &TenantState, decl: &TenantDecl) -> Result<()> {
+    if !state.drained {
+        anyhow::ensure!(
+            matches_binding(state, decl),
+            "tenant {} must drain its previous database and destination before rebinding",
+            decl.id
+        );
+        if let Some(outbox) = state.snowflake_dir.as_deref() {
+            anyhow::ensure!(
+                tokio::fs::try_exists(outbox).await?,
+                "tenant {} must recover its previous Snowflake state at {}",
+                decl.id,
+                outbox.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn discard_unpublished(dir: &Path, candidate: &TenantState) {
+    let Some(id) = candidate.attachment else {
+        return;
+    };
+    let Ok(current) = TenantState::load(dir).await else {
+        return;
+    };
+    let data = candidate.data_dir(dir);
+    if current.as_ref().is_some_and(|s| s.attachment == Some(id))
+        || std::iter::once(candidate)
+            .chain(current.as_ref())
+            .filter_map(|s| s.snowflake_dir.as_ref())
+            .any(|outbox| outbox.starts_with(&data))
+    {
+        return;
+    }
+    let _ = tokio::fs::remove_dir_all(data).await;
 }
 
 impl Supervisor {
@@ -1081,9 +1136,35 @@ impl Supervisor {
     }
 
     pub fn forget(&mut self, id: &str) {
+        self.drained.remove(id);
         self.attach_queue.retain(|q| q != id);
         self.retry_at.remove(id);
         self.priming.remove(id);
+    }
+
+    pub async fn reconcile_detached(
+        &mut self,
+        spill_dir: &Path,
+        config: &walshadow::tenant::TenantsConfig,
+    ) {
+        use walshadow::tenant::{Desired, Registry};
+        self.drained.clear();
+        if !matches!(config.registry, Registry::Sql { .. }) {
+            return;
+        }
+        for decl in &config.decls {
+            if decl.desired != Desired::Detached {
+                continue;
+            }
+            self.forget(&decl.id);
+            let dir = tenant_dir(spill_dir, &decl.id);
+            if prior_state(&dir, decl)
+                .await
+                .is_ok_and(|state| state.drained && matches_binding(&state, decl))
+            {
+                self.drained.insert(decl.id.clone());
+            }
+        }
     }
 
     /// Reopen a tenant that was active before this boot. `None`: it has no
@@ -1101,28 +1182,26 @@ impl Supervisor {
         aligned: Pos<Floor>,
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<Option<(Tenant, BoundaryHoldSink, u64)>> {
-        use walshadow::tenant::{Phase, TenantState, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
-        let Some(state) = TenantState::load(&dir).await? else {
-            return Ok(None);
-        };
+        let state = prior_state(&dir, decl).await?;
         if state.phase != Phase::Active || state.dbname != decl.dbname || args.ignore_cursor {
             return Ok(None);
         }
+        require_recovery(&state, decl).await?;
         let emitter = shared.tenant_emitter(args, merged, tenants, decl).await?;
         let from = state.attached_lsn;
         let mut boot = shared.boot(
             args,
             decl.id.clone(),
             emitter,
-            dir,
+            state.data_dir(&dir),
             Arc::new(EmitterStats::default()),
             Pos::new(raw_start.get().max(from)),
             Pos::new(aligned.get().max(from)),
         );
         boot.expect_log = true;
         boot.min_commit_lsn = state.start_lsn;
-        boot.activation_opt_ins = start_opt_ins(&state.start_tables);
+        boot.activation = start_activation(&state.start_tables);
         let (t, sink) = open_tenant(boot, None).await?;
         if t.db_oid != state.db_oid {
             let (id, now, was) = (t.id.clone(), t.db_oid, state.db_oid);
@@ -1134,6 +1213,7 @@ impl Supervisor {
             );
         }
         if let Some(r) = &t.config_resolver {
+            r.tenant_opened(decl);
             reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
         }
         tracing::info!(
@@ -1163,34 +1243,46 @@ impl Supervisor {
         p0: u64,
         reloader: &Arc<walshadow::control::Reloader>,
     ) -> Result<(Tenant, BoundaryHoldSink)> {
-        use walshadow::tenant::{Phase, TenantState, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
-        // A fresh attachment owns none of an earlier one's history or ledgers
-        if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
-            tokio::fs::remove_dir_all(&dir)
-                .await
-                .with_context(|| format!("clear tenant dir {}", dir.display()))?;
-        }
+        let prior = prior_state(&dir, decl).await?;
+        require_recovery(&prior, decl).await?;
         let emitter = shared.tenant_emitter(args, merged, tenants, decl).await?;
+        let mut state = TenantState::new(&decl.id, &decl.dbname, 0);
+        state.attachment = Some(uuid::Uuid::new_v4());
+        state.snowflake_dir = snowflake_dir(decl).map(Path::to_owned);
+        let data = state.data_dir(&dir);
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::create_dir(&data).await?;
         // The tenant's descriptor history and floor both start at the attachment
         let mut boot = shared.boot(
             args,
             decl.id.clone(),
             emitter,
-            dir.clone(),
+            data,
             Arc::new(EmitterStats::default()),
             Pos::new(p0),
             Pos::new(p0),
         );
-        boot.priming = true;
+        boot.activation.priming = true;
         let mut cfg = boot.source_conn.to_pg_config();
         cfg.database = decl.dbname.clone();
-        let (t, sink) = open_tenant(boot, None).await?;
-        let mut state = TenantState::new(&decl.id, &decl.dbname, t.db_oid);
-        state.phase = Phase::Priming;
+        let (t, sink) = match open_tenant(boot, None).await {
+            Ok(opened) => opened,
+            Err(e) => {
+                discard_unpublished(&dir, &state).await;
+                return Err(e);
+            }
+        };
+        state.db_oid = t.db_oid;
         state.attached_lsn = p0;
-        state.store(&dir).await?;
+        if let Err(e) = state.store(&dir).await {
+            t.abandon();
+            discard_unpublished(&dir, &state).await;
+            return Err(e);
+        }
+        discard_unpublished(&dir, &prior).await;
         if let Some(r) = &t.config_resolver {
+            r.tenant_opened(decl);
             reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
         }
         self.priming.insert(
@@ -1265,16 +1357,21 @@ impl Supervisor {
         spill_dir: &Path,
         decl: &walshadow::tenant::TenantDecl,
         reason: String,
+        drained: Option<bool>,
     ) {
-        use walshadow::tenant::{Phase, TenantState, tenant_dir};
         self.forget(&decl.id);
         let dir = tenant_dir(spill_dir, &decl.id);
-        let mut state = TenantState::load(&dir)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| TenantState::new(&decl.id, &decl.dbname, 0));
+        let mut state = match prior_state(&dir, decl).await {
+            Ok(state) => state,
+            Err(e) => {
+                tracing::error!(target: "walshadow::tenant", tenant = %decl.id, error = %e, "could not read tenant state while detaching");
+                return;
+            }
+        };
         state.phase = Phase::Detached;
+        if let Some(drained) = drained {
+            state.drained = drained;
+        }
         state.reason = Some(reason);
         if let Err(e) = state.store(&dir).await {
             tracing::error!(
@@ -1336,7 +1433,7 @@ pub(crate) async fn activate(
     decl: &walshadow::tenant::TenantDecl,
     start: u64,
 ) -> Result<usize> {
-    use walshadow::tenant::{Phase, StartTable, TenantState};
+    use walshadow::tenant::StartTable;
     t.xact_buffer.lock().await.set_min_commit_lsn(start);
     let mut tables = Vec::new();
     if let Some(resolver) = &t.config_resolver {
@@ -1345,21 +1442,11 @@ pub(crate) async fn activate(
         let snap = resolver.preview(&full).await;
         let schema = full.runtime_config_schema.as_deref();
         for rel in t.desc_log.user_rel_names_at(start, schema) {
-            let rule = snap.rules.settings(&rel);
-            let explicit = snap.table_opt_ins.get(&rel);
-            let replicate = explicit
-                .and_then(|row| row.replicate)
-                .or(rule.replicate)
-                .unwrap_or(
-                    snap.replicate_all
-                        && !walshadow::pg::is_system_namespace(&rel.namespace, schema),
-                );
-            if !replicate {
+            let Some(rule) = snap.tenant_rule(&rel, schema) else {
                 continue;
-            }
-            let initial_load = explicit
-                .and_then(|row| row.initial_load.clone())
-                .or(rule.initial_load)
+            };
+            let initial_load = rule
+                .initial_load
                 .unwrap_or_else(|| decl.initial_load.clone());
             tables.push(StartTable {
                 namespace: rel.namespace.to_string(),
@@ -1370,25 +1457,22 @@ pub(crate) async fn activate(
         tables.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
     }
     prewarm_start_tables(t, &tables).await;
-    let mut state = TenantState::load(&t.dir)
+    let dir = tenant_dir(&args.spill_dir, &t.id);
+    let mut state = TenantState::load(&dir)
         .await?
-        .unwrap_or_else(|| TenantState::new(&t.id, &t.dbname, t.db_oid));
+        .context("missing tenant state during activation")?;
     state.phase = Phase::Active;
     state.start_lsn = start;
     state.start_tables = tables.clone();
     state.reason = None;
-    state.store(&t.dir).await?;
+    state.store(&dir).await?;
     if let Some(resolver) = &t.config_resolver {
-        resolver.set_activation(walshadow::config::Activation {
-            priming: false,
-            opt_ins: start_opt_ins(&tables),
-        });
+        resolver.set_activation(start_activation(&tables)).await;
         resolver
             .reload()
             .await
             .map_err(|e| anyhow::anyhow!("tenant {}: publish start scope: {e}", t.id))?;
     }
-    let _ = args;
     tracing::info!(
         target: "walshadow::tenant",
         tenant = %t.id,
@@ -1480,9 +1564,20 @@ pub(crate) async fn detach(
     }
     let dbname = t.dbname.clone();
     let sink = routed.map(|r| r.sink);
+    let mut drained = false;
     if graceful {
-        match tokio::time::timeout(drain_limit, t.shutdown(sink)).await {
-            Ok(Ok(_)) => {}
+        let drain = async {
+            let snowflake = t.snowflake.clone();
+            t.shutdown(sink).await?;
+            if let Some(runtime) = snowflake {
+                runtime.quiesce().await?;
+            }
+            anyhow::Ok(())
+        };
+        match tokio::time::timeout(drain_limit, drain).await {
+            Ok(Ok(())) => {
+                drained = true;
+            }
             Ok(Err(e)) => tracing::warn!(
                 target: "walshadow::tenant",
                 tenant = %id,
@@ -1520,7 +1615,9 @@ pub(crate) async fn detach(
         reason = %reason,
         "tenant detached; it no longer holds WAL, and re-attaching resyncs it",
     );
-    supervisor.record_detached(spill_dir, decl, reason).await;
+    supervisor
+        .record_detached(spill_dir, decl, reason, Some(drained))
+        .await;
 }
 
 /// What a reload changes in the tenant set
@@ -1646,14 +1743,32 @@ pub(crate) async fn metrics_view(
     config: &walshadow::tenant::TenantsConfig,
     supervisor: &Supervisor,
     router: &walshadow::tenant::router::TenantRouter,
+    metrics: &walshadow::metrics::MetricsRegistry,
 ) -> Vec<walshadow::metrics::TenantMetrics> {
+    use walshadow::tenant::Desired;
     let head = router.last_record_end();
     let mut out = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
-        let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
+        let attached = tenants.iter().find(|t| t.id == decl.id);
+        let routed = router.tenants().iter().find(|r| r.id == decl.id);
+        let effective = match (decl.desired, attached, routed) {
+            (Desired::Detached, None, None) => supervisor.drained.contains(&decl.id),
+            (Desired::Active, Some(t), Some(r)) if r.evicted().is_none() => t
+                .config_resolver
+                .as_ref()
+                .is_some_and(|resolver| resolver.tenant_applied(decl)),
+            _ => false,
+        };
+        let registry_applied = if effective {
+            metrics.registry_revision(&config.registry, decl).await
+        } else {
+            None
+        };
+        let Some(t) = attached else {
             out.push(walshadow::metrics::TenantMetrics {
                 id: decl.id.clone(),
                 dbname: decl.dbname.clone(),
+                registry_applied,
                 phase: match decl.desired {
                     walshadow::tenant::Desired::Detached => "detached",
                     walshadow::tenant::Desired::Active => "pending",
@@ -1678,14 +1793,11 @@ pub(crate) async fn metrics_view(
                     s.replication_latency.snapshot(1e6),
                 )
             });
-        let queue_depth = router
-            .tenants()
-            .iter()
-            .find(|r| r.id == t.id)
-            .map_or(0, |r| r.sink.in_flight());
+        let queue_depth = routed.map_or(0, |r| r.sink.in_flight());
         out.push(walshadow::metrics::TenantMetrics {
             id: t.id.clone(),
             dbname: t.dbname.clone(),
+            registry_applied,
             phase: if supervisor.is_priming(&t.id) {
                 "priming"
             } else {
@@ -1751,17 +1863,20 @@ pub(crate) fn spawn_registry_poller(
     let stop = tokio_util::sync::CancellationToken::new();
     let guard = stop.clone().drop_guard();
     io.spawn(async move {
+        let mut retry_reload = false;
         while !stop.is_cancelled() {
             match reloader
                 .mirror_registry(&config, &cli_base, &schema, &metrics)
                 .await
             {
-                Ok(true) => {
-                    if let Err(e) = reloader.reload().await {
+                Ok(changed) if changed || retry_reload => {
+                    let result = reloader.reload().await;
+                    retry_reload = result.is_err();
+                    if let Err(e) = result {
                         tracing::warn!(target: "walshadow::tenant", error = %format!("{e:#}"), "reload after registry change failed");
                     }
                 }
-                Ok(false) => {}
+                Ok(_) => {}
                 Err(e) => tracing::warn!(
                     target: "walshadow::tenant",
                     error = %format!("{e:#}"),
@@ -1866,6 +1981,7 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+    use walshadow::tenant::TenantsConfig;
 
     #[tokio::test]
     async fn registry_boot_does_not_replace_bad_operator_input_without_a_mirror() {
@@ -1922,5 +2038,203 @@ mod tests {
         tokio::time::resume();
         drop(source);
         timeout(Duration::from_secs(2), io.wait()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_cleanup_preserves_published_or_ambiguous_state_and_either_outbox() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut old = TenantState::new("acme", "finance", 42);
+        old.attachment = Some(uuid::Uuid::new_v4());
+        let data = old.data_dir(dir);
+        let outbox = data.join("outbox");
+        tokio::fs::create_dir_all(&outbox).await.unwrap();
+        old.store(dir).await.unwrap();
+        discard_unpublished(dir, &old).await;
+        assert!(outbox.exists());
+        tokio::fs::write(dir.join("tenant.toml"), "[")
+            .await
+            .unwrap();
+        discard_unpublished(dir, &old).await;
+        assert!(outbox.exists());
+        let mut next = old.clone();
+        next.attachment = Some(uuid::Uuid::new_v4());
+        next.snowflake_dir = Some(outbox.clone());
+        next.store(dir).await.unwrap();
+        discard_unpublished(dir, &old).await;
+        assert!(outbox.exists());
+        old.snowflake_dir = next.snowflake_dir.take();
+        next.store(dir).await.unwrap();
+        discard_unpublished(dir, &old).await;
+        assert!(outbox.exists());
+        old.snowflake_dir = None;
+        discard_unpublished(dir, &old).await;
+        assert!(!data.exists());
+        assert_eq!(TenantState::load(dir).await.unwrap(), Some(next));
+    }
+
+    #[tokio::test]
+    async fn failed_registry_attach_before_open_preserves_the_durable_drain_result() {
+        let root = toml::toml! {
+            [tenants]
+            registry = "sql"
+            [tenant.acme]
+            dbname = "finance"
+        };
+        let config = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let decl = config.get("acme").unwrap();
+        for (phase, drained) in [
+            (Phase::Active, false),
+            (Phase::Priming, false),
+            (Phase::Detached, false),
+            (Phase::Detached, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = tenant_dir(temp.path(), &decl.id);
+            let mut state = TenantState::new(&decl.id, &decl.dbname, 42);
+            state.phase = phase;
+            state.drained = drained;
+            state.attached_lsn = 100;
+            state.store(&dir).await.unwrap();
+            for _ in 0..2 {
+                let mut replacement = Supervisor::default();
+                replacement
+                    .record_detached(temp.path(), decl, "attach failed".into(), None)
+                    .await;
+                let saved = TenantState::load(&dir).await.unwrap().unwrap();
+                assert_eq!(saved.drained, drained, "{phase:?}");
+                assert_eq!(saved.attached_lsn, 100);
+                assert!(replacement.drained.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outbox_without_a_marker_needs_recovery_before_detach_or_rebinding() {
+        let temp = tempfile::tempdir().unwrap();
+        let outbox = temp.path().join("outbox");
+        let mut root = toml::toml! {
+            [tenants]
+            registry = "sql"
+            [tenant.acme]
+            dbname = "finance"
+            state = "detached"
+            [tenant.acme.snowflake.state]
+            directory = "outbox"
+        };
+        root["tenant"]["acme"]["snowflake"]["state"]["directory"] = outbox.to_str().unwrap().into();
+        let config = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let decl = config.get("acme").unwrap();
+        let spill = temp.path();
+        let dir = tenant_dir(spill, &decl.id);
+        let mut supervisor = Supervisor::default();
+        supervisor.reconcile_detached(spill, &config).await;
+        assert!(supervisor.drained.contains(&decl.id));
+        tokio::fs::create_dir(&outbox).await.unwrap();
+        supervisor.reconcile_detached(spill, &config).await;
+        assert!(supervisor.drained.is_empty());
+        let mut legacy = TenantState::new(&decl.id, &decl.dbname, 0);
+        legacy.phase = Phase::Detached;
+        legacy.drained = true;
+        legacy.reason = Some("attach failed".into());
+        legacy.store(&dir).await.unwrap();
+        supervisor.reconcile_detached(spill, &config).await;
+        assert!(supervisor.drained.is_empty());
+        supervisor
+            .record_detached(spill, decl, "open failed".into(), None)
+            .await;
+        let state = TenantState::load(&dir).await.unwrap().unwrap();
+        assert!(!state.drained);
+        assert_eq!(state.snowflake_dir.as_ref(), Some(&outbox));
+        require_recovery(&state, decl).await.unwrap();
+        let mut changed = decl.clone();
+        changed.dbname = "marketing".into();
+        assert!(require_recovery(&state, &changed).await.is_err());
+        let mut changed = decl.clone();
+        changed.body.clear();
+        assert!(require_recovery(&state, &changed).await.is_err());
+        tokio::fs::remove_dir(&outbox).await.unwrap();
+        assert!(require_recovery(&state, decl).await.is_err());
+        let mut restart = Supervisor::default();
+        restart.reconcile_detached(spill, &config).await;
+        assert!(restart.drained.is_empty());
+
+        let mut recovered = state;
+        recovered.db_oid = 42;
+        recovered.attachment = Some(uuid::Uuid::new_v4());
+        recovered.drained = true;
+        recovered.store(&dir).await.unwrap();
+        restart.reconcile_detached(spill, &config).await;
+        assert!(restart.drained.contains(&decl.id));
+        let mut changed = config.clone();
+        changed.decls[0].body["snowflake"]["state"]["directory"] = "other".into();
+        restart.reconcile_detached(spill, &changed).await;
+        assert!(restart.drained.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_or_incomplete_drains_stay_unacknowledged_after_restart() {
+        let root = toml::toml! {
+            [tenants]
+            registry = "sql"
+            [tenant.acme]
+            dbname = "finance"
+            state = "detached"
+        };
+        let config = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let decl = config.get("acme").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let spill = temp.path();
+        let dir = tenant_dir(spill, &decl.id);
+        let mut supervisor = Supervisor::default();
+        let mut local = config.clone();
+        local.registry = walshadow::tenant::Registry::Config;
+        supervisor.queue_attach(&decl.id);
+        supervisor.reconcile_detached(spill, &local).await;
+        assert_eq!(supervisor.next_attach().as_deref(), Some("acme"));
+        supervisor.queue_attach(&decl.id);
+        supervisor.reconcile_detached(spill, &config).await;
+        assert!(supervisor.next_attach().is_none());
+        assert!(supervisor.drained.contains(&decl.id));
+        let mut state = TenantState::new(&decl.id, &decl.dbname, 42);
+        state.phase = Phase::Active;
+        state.store(&dir).await.unwrap();
+        supervisor.reconcile_detached(spill, &config).await;
+        assert!(!supervisor.drained.contains(&decl.id));
+        supervisor
+            .record_detached(spill, decl, "abandoned".into(), Some(false))
+            .await;
+        let mut restart = Supervisor::default();
+        restart.reconcile_detached(spill, &config).await;
+        assert!(!restart.drained.contains(&decl.id));
+        restart
+            .record_detached(spill, decl, "operator".into(), Some(true))
+            .await;
+        let mut drained = Supervisor::default();
+        drained.reconcile_detached(spill, &config).await;
+        assert!(drained.drained.contains(&decl.id));
+        tokio::fs::create_dir(dir.join("tenant.toml.tmp"))
+            .await
+            .unwrap();
+        drained
+            .record_detached(spill, decl, "operator".into(), Some(true))
+            .await;
+        assert!(!drained.drained.contains(&decl.id));
+        let state = dir.join("tenant.toml");
+        tokio::fs::write(&state, "[").await.unwrap();
+        let mut corrupt = Supervisor::default();
+        corrupt
+            .record_detached(spill, decl, "open failed".into(), None)
+            .await;
+        assert!(!corrupt.drained.contains(&decl.id));
+        assert_eq!(tokio::fs::read_to_string(&state).await.unwrap(), "[");
+        for missing in [false, true] {
+            if missing {
+                tokio::fs::remove_file(&state).await.unwrap();
+            }
+            let mut restart = Supervisor::default();
+            restart.reconcile_detached(spill, &config).await;
+            assert!(!restart.drained.contains(&decl.id));
+        }
     }
 }

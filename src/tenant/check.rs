@@ -458,7 +458,6 @@ name = "{database}.INTERNAL.LOAD_STAGE"
             root(&cluster),
             declarations,
             Destinations::default(),
-            None,
         )
         .unwrap();
         let checks = VALIDATIONS.get();

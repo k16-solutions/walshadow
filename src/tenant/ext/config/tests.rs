@@ -7,32 +7,199 @@
 /// names none, and leaves one that does alone
 #[test]
 fn activation_fills_a_missing_initial_load_only() {
-    let mut base = EmitterConfig::from_toml_str(
+    let base = EmitterConfig::from_toml_str(
         "[ch]\n[table.public.early]\nreplicate = true\ntarget_table = \"early\"\n\
          [table.public.kept]\nreplicate = true\ninitial_load = \"none\"\n",
     )
     .unwrap();
-    let row = |load: &str| TableRow {
-        replicate: Some(true),
-        initial_load: Some(load.into()),
-        ..TableRow::default()
-    };
     let early = RelName::new("public", "early");
     let kept = RelName::new("public", "kept");
-    Activation {
+    let activation = Activation {
         priming: false,
-        opt_ins: [(early.clone(), row("copy")), (kept.clone(), row("copy"))]
-            .into_iter()
-            .collect(),
-    }
-    .apply(&mut base);
-    let load = |rel: &RelName| base.table_opt_ins[rel].initial_load.clone();
+        initial_loads: [
+            (early.clone(), "copy".into()),
+            (kept.clone(), "copy".into()),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let (_resolver, rx) = ConfigResolver::new(
+        &base,
+        CliOverrides::default(),
+        None,
+        toml::Table::new(),
+        dummy_handles(),
+        ResolverBoot {
+            activation,
+            ..Default::default()
+        },
+    );
+    let snap = rx.borrow();
+    let load = |rel: &RelName| snap.table_opt_ins[rel].initial_load.clone();
     assert_eq!(load(&early).as_deref(), Some("copy"));
     assert_eq!(load(&kept).as_deref(), Some("none"));
     assert_eq!(
-        base.table_opt_ins[&early].target_table.as_deref(),
+        snap.table_opt_ins[&early].target_table.as_deref(),
         Some("early")
     );
+}
+
+#[test]
+fn start_loads_follow_patterns_exclusions_and_the_runtime_overlay() {
+    let mut base = EmitterConfig::from_toml_str(
+        "[ch]\n[table.public.'orders*']\nmatch = 'glob'\nreplicate = true\n\
+         [table.public.orders_old]\nreplicate = false\n\
+         [table.public.manual]\nreplicate = true\n",
+    )
+    .unwrap();
+    let rel = |name: &str| RelName::new("public", name);
+    let mut overlay = ConfigOverlay::default();
+    overlay.tables.insert(
+        rel("manual"),
+        TableRow {
+            replicate: Some(false),
+            ..Default::default()
+        },
+    );
+    let activation = Activation {
+        priming: false,
+        initial_loads: [
+            rel("orders"),
+            rel("orders_old"),
+            rel("manual"),
+            rel("other"),
+            RelName::new("pg_catalog", "pg_class"),
+        ]
+        .map(|name| (name, "copy".into()))
+        .into_iter()
+        .collect(),
+    };
+    for replicate_all in [false, true] {
+        base.replicate_all = replicate_all;
+        let (_resolver, rx) = ConfigResolver::new(
+            &base,
+            CliOverrides::default(),
+            None,
+            toml::Table::new(),
+            dummy_handles(),
+            ResolverBoot {
+                activation: activation.clone(),
+                overlay: overlay.clone(),
+                ..Default::default()
+            },
+        );
+        let snap = rx.borrow();
+        let selected = &snap.table_opt_ins;
+        assert_eq!(
+            selected[&rel("orders")].initial_load.as_deref(),
+            Some("copy")
+        );
+        assert_eq!(selected.contains_key(&rel("other")), replicate_all);
+        assert_eq!(selected.len(), 1 + usize::from(replicate_all));
+    }
+}
+
+#[tokio::test]
+async fn tenant_reload_drops_deselected_start_tables_before_acknowledging_the_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let one = "[source]\ndbname = 'postgres'\n[tenants]\nregistry = 'sql'\n\
+        [tenant.acme]\ndbname = 'finance'\n[tenant.acme.ch]\ndatabase = 'acme'\n\
+        [tenant.acme.stream]\nreplicate_all = false\n\
+        [tenant.acme.table.public.orders]\nreplicate = true\n";
+    let all = format!("{one}[tenant.acme.table.public.lines]\nreplicate = true\n")
+        .replace("replicate_all = false", "replicate_all = true");
+    let write = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let root = toml::from_str(text).unwrap();
+        let decl = crate::tenant::TenantsConfig::from_table(&root)
+            .unwrap()
+            .unwrap()
+            .decls
+            .remove(0);
+        (decl, root)
+    };
+    let (original, root) = write(&all);
+    let base = EmitterConfig::from_table(&original.effective_table(&root)).unwrap();
+    let mapping = dummy_handles();
+    let (resolver, rx) = ConfigResolver::new(
+        &base,
+        CliOverrides::default(),
+        Some(path.clone()),
+        toml::Table::new(),
+        mapping.clone(),
+        ResolverBoot::default(),
+    );
+    let orders = rel_desc("public", "orders");
+    let lines = rel_desc("public", "lines");
+    resolver.bind_tenant(&original.id);
+    resolver
+        .set_activation(Activation {
+            priming: false,
+            initial_loads: [&orders, &lines]
+                .map(|desc| (desc.rel_name.clone(), "copy".into()))
+                .into_iter()
+                .collect(),
+        })
+        .await;
+    resolver.reload().await.unwrap();
+    for desc in [&orders, &lines] {
+        resolver.materialize_opt_in(desc, None, None).await;
+    }
+    let late = rel_desc("public", "late");
+    let derived = TableMapping {
+        target: TableTarget::new("acme", "late"),
+        columns: Vec::new(),
+        tees: Vec::new(),
+    };
+    resolver
+        .register_derived_mapping(&late, derived.clone())
+        .await;
+    assert_eq!(mapping.snapshot().len(), 3);
+    let (narrowed, _) = write(one);
+    assert!(resolver.tenant_applied(&original));
+    assert!(!resolver.tenant_applied(&narrowed));
+    let broad = mapping.snapshot();
+    let selected = std::slice::from_ref(&late.rel_name);
+    let held = mapping.guard_matches(&broad, selected).await.unwrap();
+    let mut delayed = rx.clone();
+    let stale = delayed.borrow_and_update().clone();
+    let writer = {
+        let resolver = resolver.clone();
+        tokio::spawn(async move { resolver.reload().await })
+    };
+    while resolver.tenant_applied(&original) {
+        assert!(!writer.is_finished());
+        tokio::task::yield_now().await;
+    }
+    assert!(!resolver.tenant_applied(&narrowed));
+    assert!(mapping.unmoved(&broad));
+    drop(held);
+    writer.await.unwrap().unwrap();
+    assert!(resolver.tenant_applied(&narrowed));
+    assert!(stale.tables.contains_key(&late.rel_name));
+    delayed.changed().await.unwrap();
+    assert!(!delayed.borrow().tables.contains_key(&late.rel_name));
+    assert!(mapping.guard_matches(&broad, selected).await.is_none());
+    let snap = rx.borrow().clone();
+    assert_eq!(snap.table_opt_ins.len(), 1);
+    assert_eq!(
+        snap.table_opt_ins[&orders.rel_name].initial_load.as_deref(),
+        Some("copy")
+    );
+    assert!(snap.tables.contains_key(&orders.rel_name));
+    assert!(!snap.tables.contains_key(&lines.rel_name));
+    assert!(!mapping.snapshot().contains_key(&lines.rel_name));
+    assert!(!snap.tables.contains_key(&late.rel_name));
+    assert!(!mapping.snapshot().contains_key(&late.rel_name));
+    assert!(!resolver.tenant_applied(&original));
+    resolver.register_derived_mapping(&late, derived).await;
+    assert!(!mapping.snapshot().contains_key(&late.rel_name));
+    write(&format!(
+        "{one}[tenant.acme.namespace.public]\nauto_create = true\n"
+    ));
+    resolver.reload().await.unwrap();
+    assert!(mapping.snapshot().contains_key(&late.rel_name));
 }
 
 #[tokio::test]
@@ -199,7 +366,12 @@ async fn tenant_reload_rejects_shared_destinations_before_publishing() {
         &base.conn,
         "reserved_at_attachment",
     ));
+    scopes.insert(crate::tenant::ch_scope(&base.conn, "next"));
     resolver.reserve_destinations(Arc::new(scopes)).unwrap();
+    let current = tenants.get("a").unwrap();
+    assert!(!resolver.tenant_applied(current));
+    resolver.tenant_opened(current);
+    assert!(resolver.tenant_applied(current));
     tokio::fs::write(&path, config("b")).await.unwrap();
     resolver.reload().await.unwrap();
     let prior = rx.borrow().clone();
@@ -210,7 +382,9 @@ async fn tenant_reload_rejects_shared_destinations_before_publishing() {
         assert!(Arc::ptr_eq(&prior, &rx.borrow()));
     }
     let reloader = crate::control::Reloader::default();
-    reloader.set_tenant_resolver("a", Some(resolver)).await;
+    reloader
+        .set_tenant_resolver("a", Some(resolver.clone()))
+        .await;
     assert!(
         reloader
             .load_tenants(&path, toml::Table::new())
@@ -222,4 +396,21 @@ async fn tenant_reload_rejects_shared_destinations_before_publishing() {
         .load_tenants(&path, toml::Table::new())
         .await
         .unwrap();
+    let mut proposed = current.clone();
+    proposed.body["ch"]["database"] = "next".into();
+    let update = |other| config(other).replace("database = 'a'", "database = 'next'");
+    tokio::fs::write(&path, update("next")).await.unwrap();
+    let err = resolver.reload().await.unwrap_err().to_string();
+    assert!(err.contains("both reach ClickHouse database"), "{err}");
+    assert!(Arc::ptr_eq(&prior, &rx.borrow()));
+    assert!(resolver.tenant_applied(current));
+    assert!(!resolver.tenant_applied(&proposed));
+    tokio::fs::write(&path, update("b")).await.unwrap();
+    reloader.reload().await.unwrap();
+    reloader
+        .set_tenant_resolver("a", Some(resolver.clone()))
+        .await;
+    assert!(!resolver.tenant_applied(current));
+    assert!(resolver.tenant_applied(&proposed));
+    assert_eq!(rx.borrow().conn.database, "next");
 }

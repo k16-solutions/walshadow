@@ -24,7 +24,7 @@ pub(super) enum Change<'a> {
     State(&'a str, &'a str),
 }
 
-fn registry_row(row: Row) -> RegistryRow {
+fn registry_row(row: &Row) -> RegistryRow {
     (row.get(0), row.get(1), row.get(2), row.get(3))
 }
 
@@ -97,20 +97,19 @@ impl<'a> Change<'a> {
         ensure!(count == 1, "no tenant {id} in SQL registry");
         Ok(audit::SqlEdit {
             id: id.into(),
-            before: before.map(registry_row),
+            before: before.as_ref().map(registry_row),
         })
     }
 }
 
-pub(super) async fn sync(
+pub(super) async fn snapshot(
     config: &Path,
     cli_base: &Table,
     schema: &str,
-    metrics: &MetricsRegistry,
     root: Table,
     destinations: Destinations,
     change: Option<Change<'_>>,
-) -> Result<bool> {
+) -> Result<Mirror> {
     let source = crate::control::pg_source(&root)?;
     let sql = async {
         let (mut client, connection) = crate::source_feed::sql_connection(&source.to_pg_config())
@@ -135,21 +134,27 @@ pub(super) async fn sync(
             let s = crate::pg::quote_ident(schema);
             let rows = tx
                 .query(
-                    &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
+                    &format!(
+                        "SELECT id, dbname, spec, state, \
+                         xmin::text || ':' || extract(epoch FROM updated_at)::text \
+                         FROM {s}.tenant ORDER BY id"
+                    ),
                     &[],
                 )
                 .await?;
-            let rows = rows.into_iter().map(registry_row).collect();
-            let mut mirror =
+            let rows = rows
+                .iter()
+                .map(|row| (registry_row(row), row.get(4)))
+                .collect();
+            let mirror =
                 Mirror::prepare(config, cli_base, schema, root, rows, destinations, edit).await?;
-            let command = mirror.changes.command.take();
-            if let Some((id, _)) = &command
-                && let Some(reason) = mirror.rejected.get(id)
+            if let Some(edit) = &mirror.edit
+                && let Some(reason) = mirror.rejected.get(&edit.id)
             {
-                anyhow::bail!("rejected registry tenant {id}: {reason}");
+                anyhow::bail!("rejected registry tenant {}: {reason}", edit.id);
             }
             tx.commit().await?;
-            Ok((mirror, command))
+            Ok(mirror)
         };
         tokio::try_join!(transaction, async {
             connection.await.map_err(anyhow::Error::from)
@@ -166,25 +171,21 @@ pub(super) async fn sync(
             }
         })
     };
-    let (mirror, command) = tokio::time::timeout(SQL_TIMEOUT, sql)
+    tokio::time::timeout(SQL_TIMEOUT, sql)
         .await
-        .context("tenant registry SQL timed out")??;
-    if let Some((id, diff)) = command {
-        audit::tenant_saved(|_| diff);
-        return mirror
-            .publish(config, metrics)
-            .await
-            .with_context(|| format!("tenant {id} saved in SQL, mirror update failed"));
-    }
-    mirror.publish(config, metrics).await
+        .context("tenant registry SQL timed out")?
 }
 
 type Rejections = BTreeMap<String, &'static str>;
 
 pub(super) struct Mirror {
+    schema: String,
     text: Option<String>,
-    changes: audit::Changes,
-    pub(super) rejected: Rejections,
+    prior: audit::Pending,
+    fragment: Table,
+    edit: Option<audit::SqlEdit>,
+    accepted: BTreeMap<String, (String, TenantDecl)>,
+    rejected: Rejections,
 }
 
 impl Mirror {
@@ -193,7 +194,7 @@ impl Mirror {
         cli_base: &Table,
         schema: &str,
         root: Table,
-        rows: Vec<RegistryRow>,
+        rows: Vec<(RegistryRow, String)>,
         destinations: Destinations,
         edit: Option<audit::SqlEdit>,
     ) -> Result<Self> {
@@ -206,10 +207,12 @@ impl Mirror {
         let prior: Table = toml::from_str(&previous).context("parse registry mirror")?;
         let mut proposed = Table::new();
         let mut declarations = BTreeMap::new();
-        for row in rows {
+        let mut accepted = BTreeMap::new();
+        for (row, revision) in rows {
             let decl = decl_from_row(&row);
             if let Ok(decl) = &decl {
                 merge_tables(&mut proposed, decl.to_fragment());
+                accepted.insert(row.0.clone(), (revision, decl.clone()));
             }
             declarations.insert(row.0, decl);
         }
@@ -223,19 +226,12 @@ impl Mirror {
             &mut operators,
             load_merged_with(config, Some((&path, &Table::new()))).await?,
         );
-        let (mirror, rejected, changes) = tokio::task::spawn_blocking(move || {
-            select_rows(
-                merged,
-                root,
-                prior,
-                operators,
-                declarations,
-                destinations,
-                edit,
-            )
+        let (mirror, rejected, prior) = tokio::task::spawn_blocking(move || {
+            select_rows(merged, root, prior, operators, declarations, destinations)
         })
         .await??;
         if !rejected.is_empty() {
+            accepted.retain(|id, _| !rejected.contains_key(id));
             let mut preview = cli_base.clone();
             merge_tables(
                 &mut preview,
@@ -248,27 +244,54 @@ impl Mirror {
             toml::to_string(&mirror)?
         );
         Ok(Self {
+            schema: schema.to_owned(),
             text: (text != previous).then_some(text),
-            changes,
+            prior,
+            fragment: mirror,
+            edit,
+            accepted,
             rejected,
         })
     }
 
-    pub(super) async fn publish(self, config: &Path, metrics: &MetricsRegistry) -> Result<bool> {
-        if let Some(text) = &self.text {
-            let dir = config.with_extension("d");
-            tokio::fs::create_dir_all(&dir).await?;
-            crate::fs::write_atomic(&dir, MIRROR, text.as_bytes()).await?;
-            audit::published(self.changes.sync);
+    pub(super) async fn publish(
+        mut self,
+        config: &Path,
+        metrics: &MetricsRegistry,
+        pending: &mut Option<audit::Pending>,
+    ) -> Result<bool> {
+        if let Some(edit) = self.edit {
+            let publication = pending.as_mut().unwrap_or(&mut self.prior);
+            let diff = publication.account(&edit, &self.fragment);
+            audit::tenant_saved(|_| diff);
         }
-        let mut last = metrics.registry_rejections.write().await;
+        let changed = self.text.is_some() || pending.is_some();
+        if changed {
+            let mut last = metrics.registry.write().await;
+            let same_schema = last.schema == self.schema;
+            last.accepted
+                .retain(|id, row| same_schema && self.accepted.get(id) == Some(row));
+            drop(last);
+            let dir = config.with_extension("d");
+            if let Some(text) = self.text {
+                tokio::fs::create_dir_all(&dir).await?;
+                crate::fs::write_and_rename(&dir, MIRROR, text.as_bytes()).await?;
+            }
+            let publication = pending.get_or_insert(self.prior);
+            crate::fs::fsync_dir(&dir).await?;
+            publication.published(&self.fragment);
+            *pending = None;
+        }
+        let mut last = metrics.registry.write().await;
         for (id, reason) in &self.rejected {
-            if last.get(id) != Some(reason) {
+            if last.rejected.get(id) != Some(reason) {
                 tracing::warn!(target: "walshadow::tenant", tenant = ?id, reason, "rejected tenant registry row");
             }
         }
-        *last = self.rejected;
-        Ok(self.text.is_some())
+        last.schema = self.schema;
+        last.accepted = self.accepted;
+        last.rejected = self.rejected;
+        Ok(changed)
     }
 }
 
@@ -387,8 +410,7 @@ pub(super) fn select_rows(
     operators: Table,
     declarations: BTreeMap<String, Result<TenantDecl>>,
     destinations: Destinations,
-    edit: Option<audit::SqlEdit>,
-) -> Result<(Table, Rejections, audit::Changes)> {
+) -> Result<(Table, Rejections, audit::Pending)> {
     let mut cluster = merged.clone();
     cluster.remove("tenant");
     super::check::validate(&cluster)?;
@@ -541,6 +563,5 @@ pub(super) fn select_rows(
     for decl in reserved.into_values().flatten() {
         merge_tables(&mut mirror, decl.to_fragment());
     }
-    let changes = audit::Changes::prepare(&prior, &mirror, edit);
-    Ok((mirror, rejected, changes))
+    Ok((mirror, rejected, audit::Pending::new(prior)))
 }

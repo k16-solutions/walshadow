@@ -2,6 +2,39 @@
 //! `tenant` child module. See FORK.md.
 
 use super::*;
+use crate::tenant::{Registry as TenantRegistry, TenantDecl};
+
+#[derive(Default)]
+pub(crate) struct RegistryStatus {
+    pub schema: String,
+    pub accepted: BTreeMap<String, (String, TenantDecl)>,
+    pub rejected: BTreeMap<String, &'static str>,
+}
+
+impl fmt::Debug for RegistryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryStatus")
+            .field("schema", &self.schema)
+            .field("accepted", &self.accepted.keys())
+            .field("rejected", &self.rejected)
+            .finish()
+    }
+}
+
+impl MetricsRegistry {
+    pub async fn registry_revision(
+        &self,
+        registry: &TenantRegistry,
+        decl: &TenantDecl,
+    ) -> Option<(String, String)> {
+        let TenantRegistry::Sql { schema, .. } = registry else {
+            return None;
+        };
+        let rows = self.registry.read().await;
+        let (revision, accepted) = rows.accepted.get(&decl.id)?;
+        (schema == &rows.schema && accepted == decl).then(|| (schema.clone(), revision.clone()))
+    }
+}
 
 /// One tenant's view: where it stands and how far it trails the pump
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -10,6 +43,7 @@ pub struct TenantMetrics {
     pub dbname: String,
     /// `priming`, `active` or `detached`
     pub phase: &'static str,
+    pub registry_applied: Option<(String, String)>,
     pub ack_lsn: u64,
     pub resume_safe_lsn: u64,
     /// Bytes between the pump's routing position and the tenant's resume floor
@@ -43,6 +77,23 @@ pub(super) fn encode_tenants(
             ("phase", t.phase),
         ])?
         .encode_gauge(&1u64)?;
+    }
+    let mut applied = declare(
+        enc,
+        "walshadow_tenant_registry_applied",
+        "SQL registry row applied to the running tenant or reconciled after drain.",
+        MetricType::Gauge,
+    )?;
+    for t in tenants {
+        if let Some((schema, revision)) = &t.registry_applied {
+            applied
+                .encode_family(&[
+                    ("tenant", t.id.as_str()),
+                    ("registry_schema", schema),
+                    ("revision", revision),
+                ])?
+                .encode_gauge(&1u64)?;
+        }
     }
     type Pick = fn(&TenantMetrics) -> u64;
     let gauges: [(&str, &str, Pick); 6] = [
@@ -143,6 +194,7 @@ mod tests {
                     id: "acme".into(),
                     dbname: "acme_db".into(),
                     phase: "active",
+                    registry_applied: Some(("order".into(), "42:1700000000.000000".into())),
                     lag_bytes: 7,
                     rows_emitted: 3,
                     ack_commit_ts: Some(1_500_000),
@@ -161,6 +213,10 @@ mod tests {
         assert!(out.contains(
             "walshadow_tenant_info{tenant=\"acme\",dbname=\"acme_db\",phase=\"active\"} 1"
         ));
+        assert!(out.contains(
+            r#"walshadow_tenant_registry_applied{tenant="acme",registry_schema="order",revision="42:1700000000.000000"} 1"#
+        ));
+        assert!(!out.contains(r#"walshadow_tenant_registry_applied{tenant="globex""#));
         assert!(out.contains("walshadow_tenant_lag_bytes{tenant=\"acme\"} 7"));
         assert!(out.contains("walshadow_tenant_rows_emitted_total{tenant=\"acme\"} 3"));
         assert!(out.contains("phase=\"detached\""));

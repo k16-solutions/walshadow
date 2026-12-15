@@ -39,7 +39,7 @@ pub struct Reloader {
     resolvers: Mutex<Vec<Arc<crate::config::ConfigResolver>>>,
     tenants: Mutex<std::collections::BTreeMap<String, Arc<crate::config::ConfigResolver>>>,
     reconcile: std::sync::atomic::AtomicBool,
-    pub(crate) fragment_lock: Mutex<()>,
+    pub(crate) fragment_lock: Mutex<Option<audit::Pending>>,
 }
 
 impl Reloader {
@@ -66,14 +66,15 @@ impl Reloader {
         id: &str,
         r: Option<Arc<crate::config::ConfigResolver>>,
     ) {
-        let mut tenants = self.tenants.lock().await;
-        match r {
-            Some(r) => {
-                tenants.insert(id.to_string(), r);
-            }
-            None => {
-                tenants.remove(id);
-            }
+        let Some(r) = r else {
+            self.tenants.lock().await.remove(id);
+            return;
+        };
+        self.tenants.lock().await.insert(id.to_owned(), r.clone());
+        if self.reconcile.load(std::sync::atomic::Ordering::Acquire)
+            && let Err(e) = r.reload().await
+        {
+            tracing::warn!(target: "walshadow::control", tenant = %id, error = %e, "tenant reload during attachment failed");
         }
     }
 
@@ -1003,8 +1004,11 @@ mod tests {
         );
         tokio::fs::write(&path, "[ch\n").await.unwrap();
         let reloader = Reloader::default();
-        reloader.set_resolvers(vec![resolver]).await;
+        reloader.set_resolvers(vec![resolver.clone()]).await;
         assert!(reloader.reload().await.is_err());
+        reloader.set_tenant_resolver("a", Some(resolver)).await;
+        reloader.set_tenant_resolver("a", None).await;
+        assert!(reloader.tenants.lock().await.is_empty());
     }
 
     #[tokio::test]
