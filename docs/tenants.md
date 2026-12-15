@@ -129,6 +129,14 @@ A spec holds the tenant's sections without the `tenant.<id>.` prefix
 (`[snowflake]`, `[stream]`, `[table.public.orders]`, …); `--spec -` reads
 stdin. Every change is validated against the whole merged config before it
 lands, then reloaded; SIGHUP after editing fragments by hand does the same.
+Run `walshadow-stream validate --config <path>` in CI or pre-install hooks to
+run the config-parsing and destination checks boot and reload run against root
+config, `.d` fragments and tenant declarations offline; with `registry = "sql"`,
+it validates the mirrored `70-registry.toml` if present without connecting to
+PostgreSQL. It fails when neither the path nor its `.d` fragments exist, so a
+mistyped path does not pass. Checks needing CLI arguments, files or connections
+(key and state files, the TOAST dir, the bridge database seat limit, bootstrap
+resolution) run only at startup.
 
 | Change | Effect |
 |---|---|
