@@ -303,11 +303,7 @@ impl Harness {
             .context("write ctl body")?;
         let out = child.wait_with_output().context("ctl output")?;
         if !out.status.success() {
-            bail!(
-                "ctl {:?} failed: {}",
-                words,
-                String::from_utf8_lossy(&out.stderr)
-            );
+            bail!("ctl failed: {}", String::from_utf8_lossy(&out.stderr));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
