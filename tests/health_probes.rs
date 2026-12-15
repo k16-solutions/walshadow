@@ -11,50 +11,39 @@ mod fx;
 
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use walshadow::shadow::{Shadow, ShadowConfig};
 
-/// Running daemon + its source PG + CH, with the paths the test pokes. A
-/// trimmed copy of `control_plane_e2e`'s harness, with `--metrics-status`
-struct Harness {
-    tmp: tempfile::TempDir,
-    source: Shadow,
+struct Harness<'a> {
+    source: fx::StopOnDrop<'a>,
     ch: fx::ChServer,
-    child: Option<Child>,
-    bin: String,
+    child: Child,
+    run: &'a fx::DaemonRun,
     control_socket: PathBuf,
-    metrics_addr: SocketAddr,
-    stderr_path: PathBuf,
-    shadow_data: PathBuf,
-    shadow_sock: PathBuf,
-    shadow_filter_dir: PathBuf,
-    shadow_port: u16,
 }
 
-impl Harness {
-    /// Bootstrap source + CH + daemon and block until the pump runs and the
-    /// seed row has drained to CH
-    async fn up(ports: &fx::Ports) -> Result<Self> {
-        let tmp = tempfile::tempdir().unwrap();
+impl Drop for Harness<'_> {
+    fn drop(&mut self) {
+        fx::tools::stop_gracefully(&mut self.child);
+        self.run.stop_shadow();
+    }
+}
 
-        let mut scfg = ShadowConfig::new(
-            tmp.path().join("source-data"),
-            tmp.path().join("source-filtered"),
-        );
-        scfg.port = ports.source;
-        scfg.socket_dir = tmp.path().join("source-sock");
-        scfg.ctl_timeout = Duration::from_secs(60);
-        fs::create_dir_all(&scfg.filter_out_dir).unwrap();
-        fs::create_dir_all(&scfg.socket_dir).unwrap();
-        let source = Shadow::new(scfg);
+impl<'a> Harness<'a> {
+    async fn up(
+        tmp: &tempfile::TempDir,
+        source: &'a Shadow,
+        run: &'a fx::DaemonRun,
+        ports: &fx::Ports,
+    ) -> Result<Self> {
         source.initdb().context("initdb source")?;
         source.write_base_conf().context("source base conf")?;
-        fx::append_source_conf(&source).context("append source conf")?;
+        fx::append_source_conf(source).context("append source conf")?;
+        let guard = fx::StopOnDrop { sh: source };
         source.start().context("start source")?;
         source
             .apply_schema_dump(
@@ -103,84 +92,27 @@ impl Harness {
         .context("write base ch-config")?;
         fs::create_dir_all(ch_config_path.with_extension("d")).context("create conf.d dir")?;
 
-        let shadow_data = tmp.path().join("shadow-data");
-        let shadow_sock = tmp.path().join("shadow-sock");
-        fs::create_dir_all(&shadow_sock).unwrap();
-        let shadow_filter_dir = tmp.path().join("filtered");
-        fs::create_dir_all(&shadow_filter_dir).unwrap();
-        let spill_dir = tmp.path().join("spill");
-        fs::create_dir_all(&spill_dir).unwrap();
         let control_socket = tmp.path().join("control.sock");
-
-        let bin = std::env::var("CARGO_BIN_EXE_walshadow-stream").unwrap();
-        let pgext_dir = fx::pgext_dir();
-        let stderr_path = tmp.path().join("daemon.stderr.log");
-        let metrics_addr: SocketAddr = format!("127.0.0.1:{}", ports.metrics).parse().unwrap();
-        let args: Vec<String> = [
-            "--host",
-            source.config().socket_dir.to_str().unwrap(),
-            "--port",
-            &ports.source.to_string(),
-            "--user",
-            "postgres",
-            "--dbname",
-            "postgres",
-            "--sslmode",
-            "disable",
-            "--out-dir",
-            shadow_filter_dir.to_str().unwrap(),
-            "--shadow-socket-dir",
-            shadow_sock.to_str().unwrap(),
-            "--shadow-port",
-            &ports.shadow.to_string(),
-            "--shadow-user",
-            "postgres",
-            "--shadow-dbname",
-            "postgres",
-            "--spill-dir",
-            spill_dir.to_str().unwrap(),
-            "--status-interval",
-            "1",
-            "--metrics-bind",
-            &metrics_addr.to_string(),
-            "--metrics-status",
-            "--walsender-bind",
-            &format!("127.0.0.1:{}", ports.walsender),
-            "--retention-bytes",
-            "0",
-            "--ch-config",
-            ch_config_path.to_str().unwrap(),
-            "--control-socket",
-            control_socket.to_str().unwrap(),
-            "--bootstrap-mode",
-            "direct",
-            "--bootstrap-shadow-data-dir",
-            shadow_data.to_str().unwrap(),
-            "--bridge-lib-dir",
-            pgext_dir.to_str().unwrap(),
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let child = spawn_daemon(&bin, &args, &stderr_path).context("spawn walshadow-stream")?;
-
-        let mut h = Harness {
-            tmp,
+        let child = run.spawn(
             source,
+            &ch_config_path,
+            ports.walsender,
+            &[
+                "--metrics-status",
+                "--control-socket",
+                control_socket.to_str().unwrap(),
+            ],
+        )?;
+        let mut h = Harness {
+            source: guard,
             ch,
-            child: Some(child),
-            bin,
+            child,
+            run,
             control_socket,
-            metrics_addr,
-            stderr_path,
-            shadow_data,
-            shadow_sock,
-            shadow_filter_dir,
-            shadow_port: ports.shadow,
         };
 
         let started = async {
-            fx::wait_for_listen(h.metrics_addr, Duration::from_secs(60))
+            fx::wait_for_listen(h.run.metrics_addr, Duration::from_secs(60))
                 .context("daemon metrics endpoint never came up")?;
             h.wait_ch(USER_EMAIL, "alice@seed", Duration::from_secs(30))
                 .await
@@ -190,16 +122,16 @@ impl Harness {
                 .context("bootstrap never handed off to the pump")
         }
         .await;
-        // Nothing stops the daemon or the postmasters on drop
         if let Err(e) = started {
-            bail!("{e:#}\n--- daemon stderr ---\n{}", h.teardown());
+            drop(h);
+            bail!("{e:#}\n--- daemon stderr ---\n{}", run.stderr());
         }
         Ok(h)
     }
 
     /// One `ctl status` field, as text
     fn status_field(&self, key: &str) -> Result<String> {
-        let out = Command::new(&self.bin)
+        let out = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-stream")?)
             .arg("ctl")
             .arg("--socket")
             .arg(&self.control_socket)
@@ -227,11 +159,11 @@ impl Harness {
     }
 
     fn psql(&self, sql: &str) -> Result<String> {
-        Ok(self.source.psql_one(sql)?)
+        Ok(self.source.sh.psql_one(sql)?)
     }
 
     fn alive(&mut self) -> bool {
-        matches!(self.child.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     /// Wait until the pump loop has run once: `walshadow_source_timeline` is
@@ -242,7 +174,7 @@ impl Harness {
             if !self.alive() {
                 bail!("daemon exited before the pump resumed");
             }
-            let body = fx::http_get(self.metrics_addr, "/metrics").unwrap_or_default();
+            let body = fx::http_get(self.run.metrics_addr, "/metrics").unwrap_or_default();
             if fx::parse_metric(&body, "walshadow_source_timeline").unwrap_or(0) > 0 {
                 return Ok(());
             }
@@ -258,7 +190,7 @@ impl Harness {
     async fn wait_http(&self, path: &str, want: u16, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
         loop {
-            let last = http_request(self.metrics_addr, "GET", path);
+            let last = http_request(self.run.metrics_addr, "GET", path);
             if let Ok((status, body)) = &last
                 && *status == want
             {
@@ -275,10 +207,7 @@ impl Harness {
     async fn wait_log(&self, needle: &str, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if fs::read_to_string(&self.stderr_path)
-                .unwrap_or_default()
-                .contains(needle)
-            {
+            if self.run.stderr().contains(needle) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -290,16 +219,19 @@ impl Harness {
 
     /// Handle on the daemon-owned shadow
     fn shadow(&self) -> Shadow {
-        let mut cfg = ShadowConfig::new(self.shadow_data.clone(), self.shadow_filter_dir.clone());
-        cfg.port = self.shadow_port;
-        cfg.socket_dir = self.shadow_sock.clone();
+        let mut cfg = ShadowConfig::new(
+            self.run.shadow_data_dir.clone(),
+            self.run.filter_dir.clone(),
+        );
+        cfg.port = fx::PG_SHADOW_PORT;
+        cfg.socket_dir = self.run.shadow_sock.clone();
         cfg.ctl_timeout = Duration::from_secs(60);
         Shadow::new(cfg)
     }
 
     /// Shadow's own `pg_ctl -l` log
     fn shadow_log(&self) -> String {
-        fs::read_to_string(self.shadow_data.join("startup.log")).unwrap_or_default()
+        fs::read_to_string(self.run.shadow_data_dir.join("startup.log")).unwrap_or_default()
     }
 
     /// Poll `sql` until it equals `want` or the deadline passes
@@ -319,36 +251,6 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
-
-    /// Stop the daemon and every postmaster so nothing outlives the tempdir,
-    /// then return the daemon's stderr for a failure message
-    fn teardown(mut self) -> String {
-        if let Some(mut c) = self.child.take() {
-            fx::tools::stop_gracefully(&mut c);
-        }
-        if self.shadow_data.join("postmaster.pid").exists() {
-            let _ = self.shadow().stop();
-        }
-        let _ = self.source.stop();
-        fs::read_to_string(&self.stderr_path).unwrap_or_default()
-    }
-}
-
-/// One daemon process, stderr to a file the test reads
-fn spawn_daemon(bin: &str, args: &[String], stderr_path: &Path) -> Result<Child> {
-    let stderr_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(stderr_path)
-        .context("open daemon stderr")?;
-    Command::new(bin)
-        .args(args)
-        .env("RUST_LOG", "warn,walshadow=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .process_group(0)
-        .spawn()
-        .context("spawn daemon")
 }
 
 /// Any method against the metrics port, with the status code: what a probe
@@ -380,6 +282,25 @@ fn gated() -> bool {
 const USER_EMAIL: &str =
     "SELECT argMax(email, _lsn) FROM demo.demo_users WHERE _is_deleted = 0 AND id = 1";
 
+#[tokio::test]
+async fn failed_health_setup_stops_the_source() -> Result<()> {
+    if !gated() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let ports = fx::Ports::alloc();
+    let source = fx::make_source(&tmp);
+    let run = fx::DaemonRun::prepare(tmp.path(), ports.metrics)?;
+    fs::create_dir(tmp.path().join("ch-config.toml"))?;
+    let error = Harness::up(&tmp, &source, &run, &ports)
+        .await
+        .err()
+        .context("expected setup to reject the config directory")?;
+    ensure!(error.to_string() == "write base ch-config", "{error:#}");
+    ensure!(!source.is_running()?, "source survived failed setup");
+    Ok(())
+}
+
 /// `/healthz` answers while the daemon does; `/readyz` once the pump runs,
 /// failing while the shadow postmaster is down and recovering after the
 /// supervisor restarts it; `/status` is `ctl status` as JSON; no other path
@@ -389,13 +310,17 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
     if !gated() {
         return;
     }
-    let mut h = Harness::up(&fx::Ports::alloc())
+    let tmp = tempfile::tempdir().unwrap();
+    let ports = fx::Ports::alloc();
+    let source = fx::make_source(&tmp);
+    let run = fx::DaemonRun::prepare(tmp.path(), ports.metrics).unwrap();
+    let mut h = Harness::up(&tmp, &source, &run, &ports)
         .await
         .expect("bring up harness");
 
     const SECRET: &str = "status-test-password";
     let result = async {
-        let addr = h.metrics_addr;
+        let addr = h.run.metrics_addr;
         ensure!(
             http_request(addr, "GET", "/healthz")? == (200, "ok\n".into()),
             "liveness"
@@ -408,7 +333,7 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
         );
         ensure!(http_request(addr, "POST", "/metrics")?.0 == 405);
 
-        let fragment = h.tmp.path().join("ch-config.d/credentials.toml");
+        let fragment = tmp.path().join("ch-config.d/credentials.toml");
         fs::write(&fragment, format!("[ch]\npassword = \"{SECRET}\"\n"))?;
         let (status, body) = http_request(addr, "GET", "/status")?;
         ensure!(!body.contains(SECRET), "/status exposed the password");
@@ -441,8 +366,8 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
         // Down and held down: restart needs the socket directory, and only
         // initdb creates one, so every supervisor attempt fails until it is
         // back. Hidden before the stop, so no attempt can slip in between
-        let held = h.tmp.path().join("shadow-sock.held");
-        fs::rename(&h.shadow_sock, &held).context("hide shadow socket dir")?;
+        let held = tmp.path().join("shadow-sock.held");
+        fs::rename(&run.shadow_sock, &held).context("hide shadow socket dir")?;
         h.shadow().stop().context("stop shadow")?;
         let down = h.wait_http("/readyz", 503, Duration::from_secs(30)).await?;
         ensure!(down.contains("shadow postmaster is down"), "{down}");
@@ -465,13 +390,13 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
             bail!(
                 "/readyz answered {status} {body:?} with the socket dir hidden; \
                  socket dir exists: {}, held exists: {}, shadow log tail:\n{}",
-                h.shadow_sock.exists(),
+                run.shadow_sock.exists(),
                 held.exists(),
                 tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
             );
         }
 
-        fs::rename(&held, &h.shadow_sock).context("restore shadow socket dir")?;
+        fs::rename(&held, &run.shadow_sock).context("restore shadow socket dir")?;
         h.wait_http("/readyz", 200, Duration::from_secs(90))
             .await
             .context("the supervisor never brought the shadow back")?;
@@ -489,9 +414,14 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
     }
     .await;
 
-    let stderr = h.teardown();
-    assert!(!stderr.contains(SECRET), "daemon logged the password");
+    let daemon_pid = h.child.id();
+    drop(h);
+    let stderr = run.stderr();
     if let Err(e) = result {
         panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
     }
+    assert!(!source.is_running().unwrap(), "source survived harness");
+    assert!(!run.shadow_data_dir.join("postmaster.pid").exists());
+    assert!(!PathBuf::from(format!("/proc/{daemon_pid}")).exists());
+    assert!(!stderr.contains(SECRET), "daemon logged the password");
 }

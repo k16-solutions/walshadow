@@ -20,23 +20,23 @@ pub(crate) fn serve_status(
     args: &Args,
     metrics: &MetricsRegistry,
     reloader: &Arc<Reloader>,
-) -> Result<()> {
+) -> Result<Option<Arc<SharedCtx>>> {
     if !args.metrics_status {
-        return Ok(());
+        return Ok(None);
     }
     let (Some(_), Some(ch_config)) = (args.metrics_bind, &args.ch_config) else {
         bail!("--metrics-status requires --metrics-bind and --config");
     };
-    let ctx = SharedCtx {
+    let ctx = Arc::new(SharedCtx {
         fragment: fragment_path(ch_config, &args.control_fragment)?,
         ch_config: ch_config.clone(),
         cli_base: cli_base(args),
         metrics: metrics.clone(),
         reloader: reloader.clone(),
-    };
-    metrics.health().serve_status(Arc::new(ctx));
+    });
+    metrics.health().serve_status(&ctx);
     tracing::info!(target: "walshadow::metrics", "serving /status on the metrics port");
-    Ok(())
+    Ok(Some(ctx))
 }
 
 /// `/readyz`'s inputs while the pump loop runs: streaming, and whether the
@@ -108,7 +108,9 @@ mod tests {
             &["--metrics-status", "--config", "/tmp/w.toml"][..],
             &["--metrics-status", "--metrics-bind", "127.0.0.1:0"],
         ] {
-            let err = serve_status(&args_from(argv), &metrics, &reloader).unwrap_err();
+            let err = serve_status(&args_from(argv), &metrics, &reloader)
+                .err()
+                .unwrap();
             assert!(
                 err.to_string()
                     .contains("requires --metrics-bind and --config")
@@ -121,9 +123,15 @@ mod tests {
             "--config",
             "/tmp/w.toml",
         ];
-        serve_status(&args_from(&argv), &metrics, &reloader).unwrap();
-        let served = format!("{:?}", metrics.health());
-        assert!(served.contains("status: true"), "{served}");
+        let health = Arc::downgrade(metrics.health());
+        {
+            let _status = serve_status(&args_from(&argv), &metrics, &reloader).unwrap();
+            let served = format!("{:?}", metrics.health());
+            assert!(served.contains("status: true"), "{served}");
+        }
+        drop(metrics);
+        assert!(health.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&reloader), 1);
     }
 
     /// Shadow whose `pg_ctl status` exits with the code in `rc`
