@@ -48,7 +48,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bubblewrap build-essential cmake curl libclang-dev liblz4-dev libzstd-dev \
+            build-essential cmake curl libclang-dev liblz4-dev libzstd-dev \
             openssl postgresql-16 postgresql-client-16 python3-venv
           python3 -m venv tenant-api
           tenant-api/bin/pip install -r "$GITHUB_WORKSPACE/deploy/tenant-api/tests/requirements.txt"
