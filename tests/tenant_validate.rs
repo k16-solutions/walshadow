@@ -67,47 +67,32 @@ fn retry_errors_name_the_offending_fragment_alongside_capacity_errors() {
     .unwrap();
     let initial = confd.join("10-initial.toml");
     let max = confd.join("20-max.toml");
-    std::fs::write(&max, "[tenants]\nretry_max_backoff_secs=30\n").unwrap();
-    for (delay, file, key) in [
-        (None, &max, "retry_max_backoff_secs"),
-        (Some("0"), &initial, "retry_initial_backoff_secs"),
-        (Some("60"), &max, "retry_max_backoff_secs"),
-        (
-            Some("'bad-initial'"),
-            &initial,
-            "retry_initial_backoff_secs",
-        ),
-        (Some("-1"), &initial, "retry_initial_backoff_secs"),
+    for (start, limit, bad_initial, bad_max) in [
+        (None, "30", false, true),
+        (Some("0"), "30", true, false),
+        (Some("60"), "30", false, true),
+        (Some("'bad-initial'"), "30", true, false),
+        (Some("-1"), "30", true, false),
+        (Some("'bad-initial'"), "'bad-max'", true, true),
+        (Some("0"), "'bad-max'", true, true),
+        (Some("'bad-initial'"), "0", true, true),
+        (Some("10"), "30", false, false),
     ] {
-        if let Some(delay) = delay {
-            std::fs::write(
-                &initial,
-                format!("[tenants]\nretry_initial_backoff_secs={delay}\n"),
-            )
-            .unwrap();
-        }
+        let retry = start.map_or_else(String::new, |v| format!("retry_initial_backoff_secs={v}"));
+        std::fs::write(&initial, format!("[tenants]\n{retry}\n")).unwrap();
+        std::fs::write(&max, format!("[tenants]\nretry_max_backoff_secs={limit}\n")).unwrap();
         let out = validate(&base);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!stderr.contains("bad-initial"), "{stderr}");
-        for expected in [
-            format!("{}: tenants.{key}:", file.display()),
-            format!("{}: tenants.capacity:", base.display()),
+        assert!(!stderr.contains("bad-"), "{stderr}");
+        for (file, key, invalid) in [
+            (&base, "capacity", true),
+            (&initial, "retry_initial_backoff_secs", bad_initial),
+            (&max, "retry_max_backoff_secs", bad_max),
         ] {
-            assert!(stderr.contains(&expected), "stderr was: {stderr}");
+            let expected = format!("{}: tenants.{key}:", file.display());
+            assert_eq!(stderr.contains(&expected), invalid, "{stderr}");
         }
-    }
-    std::fs::write(&max, "[tenants]\nretry_max_backoff_secs='bad-max'\n").unwrap();
-    let out = validate(&base);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("bad-max"), "{stderr}");
-    for expected in [
-        format!("{}: tenants.retry_initial_backoff_secs:", initial.display()),
-        format!("{}: tenants.retry_max_backoff_secs:", max.display()),
-        format!("{}: tenants.capacity:", base.display()),
-    ] {
-        assert!(stderr.contains(&expected), "stderr was: {stderr}");
     }
 }
 

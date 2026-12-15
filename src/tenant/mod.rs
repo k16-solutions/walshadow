@@ -289,8 +289,9 @@ impl TenantsConfig {
                 .map(|v| {
                     v.as_integer()
                         .and_then(|secs| u64::try_from(secs).ok())
+                        .filter(|secs| *secs > 0)
                         .ok_or_else(|| {
-                            anyhow::Error::new(Keyed::new(key, "expected a nonnegative integer"))
+                            anyhow::Error::new(Keyed::new(key, "expected a positive integer"))
                         })
                 })
                 .transpose()
