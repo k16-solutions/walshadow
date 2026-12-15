@@ -156,6 +156,22 @@ struct Series {
 
 pub const FRESH: i64 = 90;
 
+pub fn prometheus_client(credentials: &std::path::Path) -> Result<Client> {
+    let mut client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10));
+    let ca = credentials.join("prometheus-ca.crt");
+    if ca.try_exists()? {
+        let roots = reqwest::Certificate::from_pem_bundle(&std::fs::read(ca)?)?;
+        ensure!(!roots.is_empty(), "empty Prometheus CA bundle");
+        for root in roots {
+            client = client.add_root_certificate(root);
+        }
+    }
+    Ok(client.build()?)
+}
+
 pub async fn observe(
     http: &Client,
     p: &Placement<'_>,
@@ -170,14 +186,20 @@ pub async fn observe(
         r#"{{__name__=~"walshadow_tenant_(info|registry_applied|lag_bytes|backfill_copy_rows|detach_reason)|heartbeat_freshness_seconds",namespace="{}",walshadow_release="{}",tenant="{}"}}[{FRESH}s]"#,
         p.release.namespace, p.release.release, p.id
     );
-    let response: Value = http
-        .get(url)
-        .query(&[("query", query)])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let request = http.get(url).query(&[("query", query)]);
+    let token = p.cfg.credentials.join("prometheus-token");
+    let request = if tokio::fs::try_exists(&token).await? {
+        let bearer = tokio::fs::read_to_string(token).await?;
+        let bearer = bearer.trim();
+        ensure!(
+            !bearer.is_empty() && !bearer.contains(char::is_whitespace),
+            "invalid Prometheus token"
+        );
+        request.bearer_auth(bearer)
+    } else {
+        request
+    };
+    let response: Value = request.send().await?.error_for_status()?.json().await?;
     ensure!(
         response["status"] == "success"
             && response["data"]["resultType"] == "matrix"

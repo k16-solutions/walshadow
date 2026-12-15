@@ -91,9 +91,17 @@ impl Reloader {
     pub async fn reload(&self) -> anyhow::Result<Vec<String>> {
         self.reconcile
             .store(true, std::sync::atomic::Ordering::Release);
-        let resolvers = self.resolvers.lock().await.clone();
-        for r in &resolvers {
-            r.reload()
+        let resolvers = self.resolvers.lock().await;
+        self.publish(&resolvers, None).await
+    }
+
+    async fn publish(
+        &self,
+        resolvers: &[Arc<crate::config::ConfigResolver>],
+        over: Option<(&Path, &Table)>,
+    ) -> Result<Vec<String>> {
+        for r in resolvers {
+            r.reload_with(over)
                 .await
                 .map_err(|e| anyhow::anyhow!("reload: {e}"))?;
         }
@@ -106,7 +114,7 @@ impl Reloader {
             .map(|(id, r)| (id.clone(), r.clone()))
             .collect();
         for (id, r) in tenants {
-            if let Err(e) = r.reload().await {
+            if let Err(e) = r.reload_with(over).await {
                 tracing::warn!(
                     target: "walshadow::control",
                     tenant = %id,
@@ -273,10 +281,7 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx) -> String {
     let res: Result<String> = match req.verb {
         "apply" => apply(ctx, &req).await,
         "unset" => unset(ctx, &req).await,
-        "reload" if ctx.reloader.resolvers.lock().await.is_empty() => {
-            Ok("PENDING no configuration resolver yet, retry reload\n".into())
-        }
-        "reload" => ctx.reloader.reload().await.map(|dbs| ok_note(&dbs)),
+        "reload" => live::reload(ctx).await,
         "show" => config_show(ctx).await,
         "status" => stream_status(ctx).await,
         "tables" => tables_list(ctx, &req).await,
@@ -338,11 +343,12 @@ async fn commit(ctx: &SharedCtx, frag: &Fragment, root: &Table) -> Result<String
 
 /// Matches startup validation so accepted fragments remain restart-safe
 async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
-    let mut merged = ctx.cli_base.clone();
-    crate::emitter_config::merge_tables(
-        &mut merged,
-        crate::emitter_config::load_merged_with(&ctx.ch_config, Some((frag, root))).await?,
-    );
+    let merged = crate::emitter_config::load_effective_with(
+        &ctx.ch_config,
+        ctx.cli_base.clone(),
+        Some((frag, root)),
+    )
+    .await?;
     crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1567,3 +1573,6 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
     }
 }
+
+#[path = "../live/ext/ops/control.rs"]
+mod live;

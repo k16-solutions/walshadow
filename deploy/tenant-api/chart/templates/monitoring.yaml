@@ -33,7 +33,7 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: A tenant operation failed. Check the tenant status and audit log
+            summary: A tenant operation failed. Check tenant status and tenant_api_audit events in the API pod logs
         - alert: WalshadowTenantOperationStuck
           expr: walshadow_tenant_api_oldest_operation_seconds{namespace="{{ .Release.Namespace }}",service="{{ .Release.Name }}"} > 900
           for: 5m

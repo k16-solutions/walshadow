@@ -32,5 +32,10 @@ CREATE TABLE IF NOT EXISTS audit (
 ) STRICT;
 CREATE TRIGGER IF NOT EXISTS audit_update BEFORE UPDATE ON audit
 BEGIN SELECT raise(ABORT,'audit is append only'); END;
-CREATE TRIGGER IF NOT EXISTS audit_delete BEFORE DELETE ON audit
+DROP TRIGGER IF EXISTS audit_delete;
+CREATE TRIGGER audit_delete BEFORE DELETE ON audit
+WHEN OLD.seq > (SELECT max(seq) FROM audit) - 100000
 BEGIN SELECT raise(ABORT,'audit is append only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_retain AFTER INSERT ON audit
+WHEN NEW.seq > 100000
+BEGIN DELETE FROM audit WHERE seq <= NEW.seq - 100000; END;

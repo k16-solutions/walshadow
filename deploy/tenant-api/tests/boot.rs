@@ -5,7 +5,7 @@ use std::process::Command;
 use anyhow::{Result, ensure};
 
 #[test]
-fn isolated_binary_uses_tls_and_persists_denials() -> Result<()> {
+fn isolated_binary_uses_tls_and_counts_denials() -> Result<()> {
     let dir = tempfile::tempdir_in("/dev/shm")?;
     let ca = dir.path().join("tls.crt");
     let key = dir.path().join("tls.key");
@@ -88,6 +88,7 @@ test "$(probe --retry-connrefused --retry 3 --retry-delay 1 -o /dev/null -w '%{h
 test "$(probe -w '%{http_code}' -o /dev/shm/denied "$url/tenants")" = 401
 test "$(cat /dev/shm/denied)" = '{"error":"unauthenticated"}'
 probe "$url/metrics" | grep -q '^walshadow_tenant_api_failed 0$'
+probe "$url/metrics" | grep -q '^walshadow_tenant_api_unauthenticated_total 1$'
 kill -TERM "$pid"
 wait "$pid"
 "#;
@@ -131,6 +132,6 @@ wait "$pid"
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(count, 1);
+    assert_eq!(count, 0);
     Ok(())
 }

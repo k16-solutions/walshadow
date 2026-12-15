@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use aws_sdk_secretsmanager::operation::describe_secret::DescribeSecretOutput;
 use aws_sdk_secretsmanager::types::Tag;
@@ -48,6 +49,39 @@ const SECRET_ERROR: Failure = Failure::Retry("secret_unavailable");
 const CONFLICT: Failure = Failure::Stop("secret_conflict");
 const STAGE_ERROR: Failure = Failure::Retry("stage_unavailable");
 
+fn request_failure(
+    p: &Placement<'_>,
+    operation: &str,
+    code: Option<&str>,
+    failure: Failure,
+) -> Failure {
+    let code = code.filter(|value| {
+        [
+            "AccessDenied",
+            "AccessDeniedException",
+            "InvalidRequestException",
+            "InvalidParameterException",
+            "ResourceExistsException",
+            "ThrottlingException",
+            "DecryptionFailure",
+            "EncryptionFailure",
+            "LimitExceededException",
+            "SlowDown",
+            "NoSuchBucket",
+            "ServiceUnavailable",
+            "ExpiredToken",
+            "InvalidToken",
+        ]
+        .contains(value)
+    });
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"tenant_aws_failed", "tenant":p.id,
+        "operation":operation, "code":code})
+    );
+    failure
+}
+
 impl Aws {
     pub async fn metadata(
         &self,
@@ -64,7 +98,7 @@ impl Aws {
             {
                 Ok(None)
             }
-            Err(_) => Err(SECRET_ERROR),
+            Err(e) => Err(request_failure(p, "DescribeSecret", e.code(), SECRET_ERROR)),
         }
     }
 
@@ -105,7 +139,7 @@ impl Aws {
             .secret_string(private)
             .send()
             .await
-            .map_err(|_| SECRET_ERROR)?;
+            .map_err(|e| request_failure(p, "CreateSecret", e.code(), SECRET_ERROR))?;
         if response.version_id() != Some(&id) || response.name() != Some(p.key_name().as_str()) {
             return Err(CONFLICT);
         }
@@ -127,7 +161,7 @@ impl Aws {
                 .recovery_window_in_days(7)
                 .send()
                 .await
-                .map_err(|_| SECRET_ERROR)?;
+                .map_err(|e| request_failure(p, "DeleteSecret", e.code(), SECRET_ERROR))?;
         }
         Ok(false)
     }
@@ -145,7 +179,7 @@ impl Aws {
             .max_keys(1000)
             .send()
             .await
-            .map_err(|_| STAGE_ERROR)?;
+            .map_err(|e| request_failure(p, "ListObjectVersions", e.code(), STAGE_ERROR))?;
         if page.name() != Some(stage.bucket.as_str())
             || page.prefix() != Some(prefix.as_str())
             || page.is_truncated().is_none()
@@ -185,9 +219,14 @@ impl Aws {
             .delete(batch)
             .send()
             .await
-            .map_err(|_| STAGE_ERROR)?;
-        if !response.errors().is_empty() {
-            return Err(STAGE_ERROR);
+            .map_err(|e| request_failure(p, "DeleteObjects", e.code(), STAGE_ERROR))?;
+        if let Some(error) = response.errors().first() {
+            return Err(request_failure(
+                p,
+                "DeleteObjects",
+                error.code(),
+                STAGE_ERROR,
+            ));
         }
         Ok(false)
     }

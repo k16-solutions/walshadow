@@ -28,6 +28,13 @@ PostgreSQL major must equal the source's. Start with
 [the SQL registry](ci/sql-registry-values.yaml). Replace example hosts, AZ,
 volume size, credentials references, stage paths, role and endpoint CIDRs.
 
+Use an image that implements file-backed PostgreSQL logins and the
+`|replica` suffix ([#28](https://github.com/k16-solutions/walshadow/pull/28))
+for generated sources. The HTTP probes and Helm test require dedicated
+`/healthz` and `/readyz` handlers ([#9](https://github.com/k16-solutions/walshadow/pull/9)).
+Older binaries can accept unknown TOML keys or serve metrics on both paths.
+Offline validation alone cannot verify these capabilities.
+
 ## Bounded trial
 
 Use a new Helm release with [trial values](ci/trial-values.yaml). This
@@ -66,7 +73,8 @@ For ID `c2-test-2`, `dbname: client-2`, run `a1` and stage prefix
 | Objects relative to the stage | `trial_a1/` |
 
 Only listed `public` tables replicate. The Job requires a fresh volume, uses
-direct bootstrap and never retries. `trial.bootstrapMaxRateKiB` caps base
+direct bootstrap, permits one COPY at a time and never retries.
+`trial.bootstrapMaxRateKiB` caps base
 backup transfer. WAL streaming and COPY traffic have separate costs. Check
 source health, standby latency, remaining disk space and WAL retention before
 starting and throughout the run. `maxLagBytes` controls tenant eviction and
@@ -89,7 +97,9 @@ grants and older schemas.
 
 `source` generates `/etc/walshadow/walshadow.toml` with `verify-full`, a
 mounted login and a Snowflake credential directory. Set `tenantRegistry.maxLagBytes`
-based on source headroom. The default registry uses static fragments.
+based on source headroom. Long-running releases use the daemon's COPY
+concurrency unless you set `tenantRegistry.copyConcurrency` explicitly.
+The default registry uses static fragments.
 Choosing `tenantRegistry.mode: sql` creates a schema and registry table on
 the source. Enable it only on a source approved for registry writes.
 
@@ -104,16 +114,20 @@ An init container copies the config into a writable `/etc/walshadow` at every
 pod start, so `ctl apply` and `ctl tenant` keep working. Their changes last
 until pod recreation in static mode. Changes to startup config roll the pod.
 Place reloadable root overrides in `liveConfig`. After the kubelet updates
-`walshadow.d/40-live.toml`, run `walshadow-stream ctl reload` or enable
+`/etc/walshadow-live/40-live.toml`, run `walshadow-stream ctl reload` or enable
 `reloader.enabled`. The optional `walshadow-reload` container uses the same
 image, UID and control socket as the daemon. It checks the projected
 `..data` link once per second. After two stable seconds it requests a reload
 on startup and each rotation. Socket failures and pending requests during
 bootstrap retry after 15 seconds. A pending request does not count as a
 successful or failed reload.
-A rejected configuration leaves the last valid snapshot in effect. Fix the
-ConfigMap before restarting the pod. Registry rows reload through the
-registry poll. Use fresh state for destination changes.
+
+On first boot, init validates the projected fragment with the startup config
+before saving it on the data volume. Subsequent starts use the last accepted
+`live/40-live.toml` from that volume. A rejected change leaves it intact.
+Fix the ConfigMap and reload to apply a correction. Without the sidecar,
+retry a pending manual reload once the session starts. Registry rows reload
+through the registry poll. Use fresh state for destination changes.
 
 ## Credentials
 
@@ -209,19 +223,17 @@ The reloader reports attempts, failures, latest result and last successful
 reload time without logging replies. Match PodMonitor and PrometheusRule
 labels to the Prometheus selectors.
 
-The alert rules, dashboards and PostgreSQL queries come from the
-[monitoring bundle](https://github.com/k16-solutions/walshadow/tree/7d9b383438c8d874a8e1d717c117bd36b86dd6dc/monitoring).
-From the repository root, use `export MONITORING_DIR="$PWD/monitoring"` if
-your checkout includes the bundle. Otherwise extract this tested revision
-into a temporary directory for both examples below.
+The published chart includes the alert rules, dashboards and PostgreSQL
+queries from its release. Pull the same version you installed. In a source
+checkout that includes the monitoring bundle, set `CHART_DIR=charts/walshadow`
+and `MONITORING_DIR=monitoring` instead.
 
 ```bash
-revision=7d9b383438c8d874a8e1d717c117bd36b86dd6dc
 assets=$(mktemp -d)
-git fetch --no-tags https://github.com/k16-solutions/walshadow.git "$revision"
-git archive "$revision" monitoring/rules.yaml monitoring/dashboards \
-  monitoring/postgres-exporter.yaml | tar -x -C "$assets"
-export MONITORING_DIR="$assets/monitoring"
+helm pull "oci://$REGISTRY/charts/walshadow" --version "$VERSION" \
+  --untar --untardir "$assets"
+export CHART_DIR="$assets/walshadow"
+export MONITORING_DIR="$CHART_DIR/monitoring"
 ```
 
 Install the shared rules and Grafana dashboards once per monitoring stack.
@@ -239,7 +251,7 @@ for dashboard in "$MONITORING_DIR"/dashboards/*.json; do
   name=$(basename "$dashboard" .json)
   monitoring+=(--set-file "metrics.dashboards.files.$name=$dashboard")
 done
-helm upgrade --install walshadow charts/walshadow -n walshadow \
+helm upgrade --install walshadow "$CHART_DIR" -n walshadow \
   -f values.yaml "${monitoring[@]}"
 ```
 

@@ -173,6 +173,18 @@ spec:
                   items:
                     - { key: ca.crt, path: postgres-ca.crt }
               {{- end }}
+              {{- with .Values.prometheusCaConfigMap }}
+              - configMap:
+                  name: {{ . | quote }}
+                  items:
+                    - { key: ca.crt, path: prometheus-ca.crt }
+              {{- end }}
+              {{- with .Values.prometheusTokenSecret }}
+              - secret:
+                  name: {{ . | quote }}
+                  items:
+                    - { key: token, path: prometheus-token }
+              {{- end }}
               - secret:
                   name: {{ required "Supply an existing TLS secret" .Values.tlsSecret | quote }}
                   items:
@@ -208,7 +220,39 @@ metadata:
 spec:
   podSelector:
     matchLabels: {{ include "api.labels" . | nindent 6 }}
-  policyTypes: [Ingress]
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    {{- $sources := dict }}
+    {{- range $source := $inventory.clusters }}
+    {{- $_ := set $sources (toString $source.port) true }}
+    {{- end }}
+    {{- $policy := .Values.networkPolicy }}
+    {{- $ports := dict "apiServerCIDRs" (list 443 6443) "sourceCIDRs" (keys $sources | sortAlpha) "httpsCIDRs" (list 443) "prometheusCIDRs" (list $policy.prometheusPort) }}
+    {{- range $field := list "apiServerCIDRs" "sourceCIDRs" "httpsCIDRs" "prometheusCIDRs" }}
+    {{- $ranges := index $policy $field }}
+    - to:
+        {{- range $cidr := $ranges }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        {{- range $port := index $ports $field }}
+        {{- if or (lt (int $port) 1) (gt (int $port) 65535) }}
+        {{- fail (printf "Use a valid TCP port for %s" $field) }}
+        {{- end }}
+        - { protocol: TCP, port: {{ int $port }} }
+        {{- end }}
+    {{- end }}
   ingress:
     - ports:
         - port: 8443

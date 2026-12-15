@@ -1,6 +1,8 @@
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use axum::http::StatusCode;
@@ -15,6 +17,7 @@ use crate::model::{Command, Job, State, Step};
 pub struct Store {
     db: Mutex<Connection>,
     _lock: File,
+    pub unauthenticated: AtomicU64,
 }
 
 pub enum Request {
@@ -57,12 +60,21 @@ fn audit(
     action: &str,
     result: &str,
     details: Value,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Value> {
     tx.execute(
         "INSERT INTO audit(at,actor,tenant,action,result,details) VALUES(?,?,?,?,?,?)",
         params![now, actor, target, action, result, details.to_string()],
     )?;
-    Ok(())
+    Ok(json!({
+        "event": "tenant_api_audit", "seq": tx.last_insert_rowid(), "at": now,
+        "actor": actor, "tenant": target, "action": action, "result": result, "details": details,
+    }))
+}
+
+fn publish_audit(event: Option<Value>) {
+    if let Some(event) = event {
+        let _ = writeln!(std::io::stdout().lock(), "{event}");
+    }
 }
 
 fn get(db: &Connection, id: &str) -> Result<Option<Job>, Error> {
@@ -255,6 +267,7 @@ impl Store {
         Ok(Self {
             db: Mutex::new(db),
             _lock: lock,
+            unauthenticated: AtomicU64::default(),
         })
     }
 
@@ -281,7 +294,7 @@ impl Store {
         } else {
             Value::Null
         };
-        audit(
+        let event = audit(
             &tx,
             now,
             call.actor,
@@ -291,6 +304,8 @@ impl Store {
             details,
         )?;
         tx.commit()?;
+        drop(db);
+        publish_audit(Some(event));
         let (value, code) = result?;
         Ok((
             if code == "accepted" {
@@ -316,8 +331,8 @@ impl Store {
         let job: Job = serde_json::from_str(&row)?;
         let seats = reservations(&tx, &job.cluster)?;
         tx.execute("UPDATE jobs SET busy=1 WHERE id=?", [&job.id])?;
-        if job.step != Step::Monitor {
-            audit(
+        let event = if job.step != Step::Monitor {
+            Some(audit(
                 &tx,
                 now,
                 &job.actor,
@@ -325,9 +340,13 @@ impl Store {
                 "step",
                 "started",
                 json!({"step":job.step,"revision":job.revision}),
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         tx.commit()?;
+        drop(db);
+        publish_audit(event);
         Ok(Some((job, seats)))
     }
 
@@ -342,8 +361,9 @@ impl Store {
         {
             job.after = now;
         }
-        if old.step != Step::Monitor || old.state != job.state || old.error != job.error {
-            audit(
+        let event = if old.step != Step::Monitor || old.state != job.state || old.error != job.error
+        {
+            Some(audit(
                 &tx,
                 now,
                 &job.actor,
@@ -351,10 +371,14 @@ impl Store {
                 "step",
                 job.error.as_deref().unwrap_or("ok"),
                 json!({"step":old.step,"next":job.step,"state":job.state,"revision":job.revision}),
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         put(&tx, &mut job)?;
         tx.commit()?;
+        drop(db);
+        publish_audit(event);
         Ok(())
     }
 
@@ -364,13 +388,14 @@ impl Store {
             "SELECT count(*) FILTER (WHERE state='failed' OR json_extract(body,'$.error')='unexpected_detach'),
              max(0,coalesce(max(? - json_extract(body,'$.started') -
                 CASE WHEN json_extract(body,'$.step')='await_deletion' THEN 604800 ELSE 0 END)
-                FILTER (WHERE state IN ('priming','registered')
+                FILTER (WHERE state='registered'
                   OR (state!='failed' AND json_extract(body,'$.step') NOT IN ('idle','monitor'))),0))
              FROM jobs",
             [now], |r| Ok((r.get(0)?, r.get(1)?))
         )?;
+        let unauthenticated = self.unauthenticated.load(Ordering::Relaxed);
         Ok(format!(
-            "walshadow_tenant_api_failed {failed}\nwalshadow_tenant_api_oldest_operation_seconds {age}\n"
+            "# TYPE walshadow_tenant_api_unauthenticated_total counter\nwalshadow_tenant_api_unauthenticated_total {unauthenticated}\nwalshadow_tenant_api_failed {failed}\nwalshadow_tenant_api_oldest_operation_seconds {age}\n"
         ))
     }
 }

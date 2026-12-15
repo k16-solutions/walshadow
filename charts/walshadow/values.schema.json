@@ -91,7 +91,7 @@
           "properties": {
             "bucket": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$" },
             "region": { "type": "string", "pattern": "^[a-z]{2}(-[a-z]+)+-[0-9]+$" },
-            "prefix": { "type": "string", "pattern": "^([a-zA-Z0-9_-]+/)+c2-test$" }
+            "prefix": { "type": "string", "pattern": "^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$" }
           }
         },
         "verifiedDestinations": {
@@ -133,7 +133,7 @@
     },
     "tenantRegistry": {
       "type": "object", "additionalProperties": false,
-      "required": ["mode", "schema", "pollSeconds", "capacity", "bridgeWorkers", "decoderPoolSize", "inserterPoolSize", "stallTimeoutSeconds", "copyConcurrency"],
+      "required": ["mode", "schema", "pollSeconds", "capacity", "bridgeWorkers", "decoderPoolSize", "inserterPoolSize", "stallTimeoutSeconds"],
       "properties": {
         "mode": { "enum": ["config", "sql"], "description": "sql creates and writes a registry in the source admin database." },
         "schema": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },

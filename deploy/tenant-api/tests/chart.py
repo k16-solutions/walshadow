@@ -85,6 +85,44 @@ class Deployment(unittest.TestCase):
         self.assertEqual(resources["PersistentVolumeClaim", NAMESPACE, "tenant-api-journal"]["spec"]["accessModes"], ["ReadWriteOncePod"])
         self.assertEqual(resources["Service", NAMESPACE, "tenant-api"]["spec"]["type"], "ClusterIP")
 
+    def test_egress_and_optional_prometheus_credentials(self):
+        self.inventory["clusters"]["west"]["port"] = 5433
+        result = render(self.shared, self.inventory, "--set", "prometheusCaConfigMap=metrics-ca,prometheusTokenSecret=metrics-reader")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        docs = list(yaml.safe_load_all(result.stdout))
+        policy, = (d["spec"] for d in docs if d["kind"] == "NetworkPolicy")
+        self.assertEqual(set(policy["policyTypes"]), {"Ingress", "Egress"})
+        dns, api, source, https, metrics = policy["egress"]
+        self.assertEqual(dns["to"], [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+        }])
+        self.assertEqual({(p["protocol"], p["port"]) for p in dns["ports"]}, {("UDP", 53), ("TCP", 53)})
+        for rule, expected, ports in [
+            (api, ["192.0.2.1/32"], {443, 6443}),
+            (source, ["192.0.2.16/28"], {5432, 5433}),
+            (https, ["198.51.100.0/24"], {443}),
+            (metrics, ["203.0.113.42/32"], {443}),
+        ]:
+            self.assertEqual(rule["to"], [{"ipBlock": {"cidr": cidr}} for cidr in expected])
+            self.assertEqual({(p["protocol"], p["port"]) for p in rule["ports"]}, {("TCP", p) for p in ports})
+        pod, = (d["spec"]["template"]["spec"] for d in docs if d["kind"] == "Deployment")
+        sources, = (v["projected"]["sources"] for v in pod["volumes"] if v["name"] == "credentials")
+        self.assertIn({"configMap": {"name": "metrics-ca", "items": [
+            {"key": "ca.crt", "path": "prometheus-ca.crt"},
+        ]}}, sources)
+        self.assertIn({"secret": {"name": "metrics-reader", "items": [
+            {"key": "token", "path": "prometheus-token"},
+        ]}}, sources)
+
+    def test_egress_rejects_missing_or_unrestricted_ranges(self):
+        for field in ("apiServerCIDRs", "sourceCIDRs", "httpsCIDRs", "prometheusCIDRs"):
+            for value in ("[]", '["0.0.0.0/0"]', '["::/0"]'):
+                with self.subTest(field=field, value=value):
+                    result = render(self.shared, self.inventory, "--set-json", f"networkPolicy.{field}={value}")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(field, result.stderr)
+
     def test_reject_unsafe_inputs(self):
         for extra in [
             ["-n", "default"],

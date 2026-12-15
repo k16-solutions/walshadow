@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
@@ -95,6 +96,14 @@ class Chart(unittest.TestCase):
         self.assertTrue(all(e["to"] for e in policy["egress"]))
         self.assertEqual(docs["PodDisruptionBudget", "walshadow"]["spec"]["maxUnavailable"], 1)
 
+    def test_copy_concurrency(self):
+        root = tomllib.loads(config(render("snowflake-tenants"))["walshadow.toml"])
+        self.assertNotIn("copy_concurrency", root["bootstrap"])
+        docs = render("snowflake-tenants", {"tenantRegistry": {"copyConcurrency": 3}})
+        self.assertEqual(tomllib.loads(config(docs)["walshadow.toml"])["bootstrap"]["copy_concurrency"], 3)
+        render("snowflake-tenants", {"tenantRegistry": {"copyConcurrency": 0}}, reject=True)
+        render("trial", {"tenantRegistry": {"copyConcurrency": 2}}, reject=True)
+
     def test_sql(self):
         docs = render("sql-registry")
         root = tomllib.loads(config(docs)["walshadow.toml"])
@@ -137,6 +146,9 @@ class Chart(unittest.TestCase):
             self.assertEqual({r["targetLabel"]: r["replacement"] for r in endpoint["relabelings"]},
                              {"job": job, "cluster": "source-example", "walshadow_release": "walshadow"})
         rules = check_rules(docs)
+        expression = rules["groups"][0]["rules"][0]["expr"]
+        self.assertIn("increase(walshadow_config_reload_failures_total", expression)
+        self.assertNotIn("walshadow_config_reload_success", expression)
         summary = rules["groups"][0]["rules"][0]["annotations"]["summary"]
         self.assertIn("{{ $labels.cluster }}", summary)
         dashboard = docs["ConfigMap", "walshadow-dashboards"]
@@ -149,12 +161,23 @@ class Chart(unittest.TestCase):
             directory = Path(self.enterContext(TemporaryDirectory()))
             metrics = yaml.safe_load((FIXTURES / "monitoring-values.yaml").read_text())["metrics"]
             (directory / "rules.yaml").write_text(metrics["rules"]["file"])
+            (directory / "postgres-exporter.yaml").write_text("walshadow_pg_expected_slot: {}\n")
             (directory / "dashboards").mkdir()
             for name, dashboard in metrics["dashboards"]["files"].items():
                 (directory / "dashboards" / f"{name}.json").write_text(dashboard)
-        else:
-            queries = yaml.safe_load((directory / "postgres-exporter.yaml").read_text())
-            self.assertIn("walshadow_pg_expected_slot", queries)
+        output = Path(self.enterContext(TemporaryDirectory()))
+        subprocess.run(["bash", FIXTURES / "package.sh", directory, output], check=True)
+        package, = output.glob("walshadow-*.tgz")
+        with tarfile.open(package) as archive:
+            archive.extractall(output, filter="data")
+        chart = output / "walshadow"
+        original = directory
+        directory = chart / "monitoring"
+        for path in [original / "rules.yaml", original / "postgres-exporter.yaml",
+                     *(original / "dashboards").glob("*.json")]:
+            self.assertEqual((directory / path.relative_to(original)).read_bytes(), path.read_bytes())
+        queries = yaml.safe_load((directory / "postgres-exporter.yaml").read_text())
+        self.assertIn("walshadow_pg_expected_slot", queries)
         rules = directory / "rules.yaml"
         dashboards = sorted((directory / "dashboards").glob("*.json"))
         self.assertTrue(dashboards)
@@ -163,7 +186,7 @@ class Chart(unittest.TestCase):
         docs = render("snowflake-tenants", {"metrics": {
             "rules": {"enabled": True},
             "dashboards": {"enabled": True},
-        }}, files=files)
+        }}, chart=chart, files=files)
         self.assertEqual(check_rules(docs), yaml.safe_load(rules.read_text()))
         for path in dashboards:
             data = docs["ConfigMap", "walshadow-dashboards"]["data"]
@@ -207,6 +230,17 @@ class Chart(unittest.TestCase):
             self.assertEqual(sf["internal_schema"], "WALSHADOW_RUN_A1_INTERNAL")
             self.assertEqual(sf["schema_mapping"], {"public": "WALSHADOW_RUN_A1_PUBLIC"})
             self.assertEqual(sf["auth"]["private_key_file"], f"/run/secrets/walshadow/{ident}.p8")
+
+    def test_trial_prefix(self):
+        trial = {"stage": {"prefix": "test_02/region-a"}}
+        render("trial", {"trial": trial}, reject=True)
+        trial["verifiedDestinations"] = {
+            ident: {"stageUrl": f"s3://walshadow-test-stage/test_02/region-a/{database}/"}
+            for ident, database in (("c2_test_1", "client1"), ("c2-test-2", "client-2"))
+        }
+        docs = render("trial", {"trial": trial})
+        tenant = tomllib.loads(config(docs)["60-tenant-c2_test_1.toml"])["tenant"]["c2_test_1"]
+        self.assertEqual(tenant["snowflake"]["stage"]["prefix"], "test_02/region-a/client1")
 
     def test_trial_binding(self):
         for key, value in [
@@ -265,6 +299,36 @@ class Chart(unittest.TestCase):
         render("legacy", {"probes": {"readiness": {
             "tcpSocket": {"port": 9484}, "httpGet": {"path": "/readyz", "port": 9484},
         }}}, reject=True, upgrade=True)
+
+    @unittest.skipUnless(os.environ.get("WALSHADOW_STREAM"), "set WALSHADOW_STREAM to run chart init")
+    def test_live_restart(self):
+        docs = render("legacy")
+        command = stateful(docs)["template"]["spec"]["initContainers"][0]["command"]
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            chart, live, work = (root / name for name in ("walshadow-chart", "walshadow-live", "walshadow"))
+            for path in (chart, live, work):
+                path.mkdir()
+            for name, body in config(docs).items():
+                (chart / name).write_text(body)
+            script = command[-1].replace("/etc/walshadow", f"{root}/walshadow")
+            script = script.replace("/var/lib/walshadow", f"{root}/data")
+            script = script.replace("walshadow-stream validate", '"$WALSHADOW_STREAM" validate')
+            projected = live / "40-live.toml"
+            loaded = work / "walshadow.d/40-live.toml"
+            projected.write_text("invalid = [")
+            result = subprocess.run([*command[:-1], script], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            initial = "[stream]\npaused = true\n"
+            projected.write_text(initial)
+            subprocess.run([*command[:-1], script], check=True)
+            self.assertEqual(loaded.read_text(), initial)
+            self.assertTrue(loaded.resolve().is_relative_to(root / "data"))
+            self.assertEqual((work / "walshadow.live").resolve(), projected)
+            projected.write_text("invalid = [")
+            loaded.unlink()
+            subprocess.run([*command[:-1], script], check=True)
+            self.assertEqual(loaded.read_text(), initial)
 
     def test_rollout(self):
         before = stateful(render("legacy"))

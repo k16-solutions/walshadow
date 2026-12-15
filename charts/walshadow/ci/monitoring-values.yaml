@@ -30,8 +30,10 @@ metrics:
         - name: walshadow-config
           rules:
             - alert: WalshadowReloadFailed
-              expr: walshadow_config_reload_success{job="walshadow-reloader"} == 0
-              for: 2m
+              expr: |
+                (increase(walshadow_config_reload_failures_total{job="walshadow-reloader"}[10m]) > 0)
+                or ((walshadow_config_reload_failures_total{job="walshadow-reloader"} > 0)
+                    and (walshadow_config_reload_last_success_timestamp_seconds{job="walshadow-reloader"} == 0))
               labels:
                 severity: ticket
               annotations:

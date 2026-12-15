@@ -329,9 +329,29 @@ async fn daemon_validation_preflight_and_conditional_writes() {
     job.registry_revision = registry::change(&p, &job, Change::Update, &[])
         .await
         .unwrap();
+    let (mut db, connection) = tokio_postgres::Config::new()
+        .host_path(source.0.path())
+        .user("fixture")
+        .dbname("postgres")
+        .connect(tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let writer = db.transaction().await.unwrap();
+    writer
+        .batch_execute("LOCK TABLE walshadow.tenant IN ROW EXCLUSIVE MODE")
+        .await
+        .unwrap();
     registry::change(&p, &job, Change::VerifyApplied, &[])
         .await
         .unwrap();
+    assert_eq!(
+        registry::change(&p, &job, Change::VerifyAbsent, &[]).await,
+        Err(Failure::Stop("registry_conflict"))
+    );
+    writer.commit().await.unwrap();
+    drop(db);
+    driver.await.unwrap().unwrap();
     source.sql("UPDATE walshadow.tenant SET state = state");
     assert_eq!(
         registry::change(&p, &job, Change::VerifyApplied, &[]).await,

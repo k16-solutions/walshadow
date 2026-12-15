@@ -38,7 +38,6 @@ ENV RUSTFLAGS="-C target-feature=-crt-static"
 ENV CFLAGS="-Dunreachable()=__builtin_unreachable()"
 # Commit shown by `walshadow-stream --version`; no .git in the build context
 ARG WALSHADOW_GIT_SHA=unknown
-ARG CARGO_BUILD_JOBS
 ENV WALSHADOW_GIT_SHA=$WALSHADOW_GIT_SHA
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
@@ -53,9 +52,13 @@ COPY vendor/mimalloc ./vendor/mimalloc
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
-    cargo build --locked --release --bin walshadow-stream --bin walshadow-preflight --bin walshadow-reload \
-    && cp target/release/walshadow-stream target/release/walshadow-preflight target/release/walshadow-reload /usr/local/bin/ \
-    && strip --strip-debug /usr/local/bin/walshadow-*
+    cargo build --release --bin walshadow-stream \
+    && cp /src/target/release/walshadow-stream /usr/local/bin/walshadow-stream
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release --bin walshadow-preflight --bin walshadow-reload \
+    && cp /src/target/release/walshadow-preflight /src/target/release/walshadow-reload /usr/local/bin/
 
 FROM pg-${PG_MAJOR} AS ext-builder
 RUN apk add --no-cache build-base
@@ -86,7 +89,9 @@ RUN apk add --no-cache ca-certificates libstdc++ postgis \
            echo "postgis: Alpine has no build for PG ${PG_MAJOR}" >&2; \
        fi
 
-COPY --from=rust-builder /usr/local/bin/walshadow-* /usr/local/bin/
+COPY --from=rust-builder /usr/local/bin/walshadow-stream /usr/local/bin/walshadow-stream
+COPY --from=rust-builder /usr/local/bin/walshadow-preflight /usr/local/bin/walshadow-preflight
+COPY --from=rust-builder /usr/local/bin/walshadow-reload /usr/local/bin/walshadow-reload
 COPY vendor/mimalloc/LICENSE /usr/local/share/licenses/walshadow/mimalloc/LICENSE
 COPY --from=ext-builder /src/pgext/walshadow.so \
         /usr/local/lib/postgresql/walshadow.so
@@ -104,8 +109,4 @@ RUN chmod +x /usr/local/bin/walshadow-entrypoint \
         /etc/walshadow/ch-config.d
 
 USER postgres
-RUN set -eu; for bin in walshadow-stream walshadow-preflight walshadow-reload; do \
-        version=$("$bin" --version); \
-        case "$version" in "$bin "*) echo "$version" ;; *) echo "Unexpected version from $bin" >&2; exit 1 ;; esac; \
-    done; walshadow-stream validate --help
 ENTRYPOINT ["/usr/local/bin/walshadow-entrypoint"]

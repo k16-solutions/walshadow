@@ -147,25 +147,36 @@ async fn dispatch(State(app): State<Arc<App>>, request: Request<Body>) -> Respon
     if !valid_id {
         target = None;
     }
-    let actor = authorized.as_deref().unwrap_or("anonymous");
-    let operation = match &authorized {
-        Err(e) => Err(*e),
-        Ok(_) if !app.config.inventory.callers.contains_key(actor) => Err(DENIED),
-        Ok(_) if !valid_id || parts.uri.query().is_some() => Err(BAD),
-        Ok(_) => match to_bytes(body, 64 * 1024).await {
-            Ok(bytes) => parse(&app.config, action, &mut target, &parts.headers, &bytes),
-            Err(_) => Err(Error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large")),
-        },
+    let result = match &authorized {
+        Ok(actor) => {
+            let operation = if !app.config.inventory.callers.contains_key(actor) {
+                Err(DENIED)
+            } else if !valid_id || parts.uri.query().is_some() {
+                Err(BAD)
+            } else {
+                match to_bytes(body, 64 * 1024).await {
+                    Ok(bytes) => parse(&app.config, action, &mut target, &parts.headers, &bytes),
+                    Err(_) => Err(Error(StatusCode::PAYLOAD_TOO_LARGE, "request_too_large")),
+                }
+            };
+            let call = Call {
+                actor,
+                action,
+                target: target.as_deref(),
+                request: operation,
+            };
+            app.store
+                .call(&app.config, call, chrono::Utc::now().timestamp())
+        }
+        Err(failure) => {
+            if *failure == AUTH {
+                app.store
+                    .unauthenticated
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(*failure)
+        }
     };
-    let call = Call {
-        actor,
-        action,
-        target: target.as_deref(),
-        request: operation,
-    };
-    let result = app
-        .store
-        .call(&app.config, call, chrono::Utc::now().timestamp());
     let mut response = match result {
         Ok((status, value)) => (status, Json(value)).into_response(),
         Err(e) => error(e),
