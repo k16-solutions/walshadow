@@ -414,7 +414,7 @@ impl TenantService {
             },
             _ => None,
         };
-        let written = match self.persist(&tx, &root, &stored, id, next.as_ref()).await {
+        let written = match self.persist(&tx, &stored, id, next.as_ref()).await {
             Ok(written) => written,
             Err(e) => {
                 // A change that stands although persisting failed keeps
@@ -447,7 +447,7 @@ impl TenantService {
                 Ok(outcome)
             }
             Err(refused) => {
-                let restored = self.restore(&tx, &root, &stored, &written, id).await;
+                let restored = self.restore(&tx, &stored, &written, id).await;
                 // Only a rollback that put the old config back retires the
                 // fence and the detach record; whatever stands keeps them
                 if restored.is_ok() {
@@ -638,7 +638,6 @@ impl TenantService {
     async fn persist(
         &self,
         tx: &ReloadTx<'_>,
-        root: &Table,
         stored: &Stored,
         id: &str,
         next: Option<&TenantDecl>,
@@ -671,7 +670,9 @@ impl TenantService {
                 let wanted = next.map(row_of);
                 self.swap_row(schema, id, row.as_ref(), wanted.as_ref())
                     .await?;
-                if let Err(e) = mirror_registry(tx, &self.ctx.ch_config, root, schema).await {
+                if let Err(e) =
+                    mirror_registry(tx, &self.ctx.ch_config, &self.ctx.cli_base, schema).await
+                {
                     // The row committed: put it back, or the poller would
                     // publish the accepted change later without its fence
                     return Err(
@@ -702,7 +703,6 @@ impl TenantService {
     async fn restore(
         &self,
         tx: &ReloadTx<'_>,
-        root: &Table,
         stored: &Stored,
         written: &Written,
         id: &str,
@@ -742,7 +742,7 @@ impl TenantService {
                             e
                         }
                     })?;
-                mirror_registry(tx, &self.ctx.ch_config, root, schema)
+                mirror_registry(tx, &self.ctx.ch_config, &self.ctx.cli_base, schema)
                     .await
                     .map_err(ServiceError::internal)?;
                 Ok(())

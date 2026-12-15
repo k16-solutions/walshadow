@@ -5,6 +5,9 @@ all-features = true
 
 [advisories]
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Reached only through arrow and parquet for Snowflake staging; no maintained chrono release exists. Remove once arrow drops chrono" },
+]
 
 [licenses]
 allow = [

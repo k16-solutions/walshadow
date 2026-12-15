@@ -217,7 +217,10 @@ impl SessionShared {
             &effective,
             self.sysid_num,
             &decl.dbname,
-            Some((tenants.decoder_pool_size, tenants.inserter_pool_size)),
+            Some((
+                decl.id.as_str(),
+                (tenants.decoder_pool_size, tenants.inserter_pool_size),
+            )),
         )
         .await
         .with_context(|| format!("tenant {}: config", decl.id))?;
@@ -2246,10 +2249,7 @@ pub(crate) fn spawn_registry_poller(
             // other config writer
             let pass = async {
                 let mut tx = reloader.begin().await;
-                let root = walshadow::emitter_config::load_effective(&config, cli_base.clone())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                if !walshadow::tenant::registry::mirror_registry(&tx, &config, &root, &schema)
+                if !walshadow::tenant::registry::mirror_registry(&tx, &config, &cli_base, &schema)
                     .await?
                 {
                     return anyhow::Ok(false);

@@ -242,3 +242,143 @@ fn single_tenant(body: &Table) -> Result<(String, Table)> {
         .with_context(|| format!("[tenant.{id}] must be a table"))?;
     Ok((id.clone(), t.clone()))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::tenant::registry::tenant_fragment_path;
+    use crate::tenant::registry::tests::sf_spec;
+
+    fn ctx_for(config_path: &Path) -> SharedCtx {
+        SharedCtx {
+            ch_config: config_path.to_path_buf(),
+            fragment: crate::control::fragment_path(config_path, crate::control::DEFAULT_FRAGMENT)
+                .unwrap(),
+            cli_base: Table::new(),
+            metrics: crate::metrics::MetricsRegistry::new(),
+            reloader: Arc::new(crate::control::Reloader::new(
+                Some(config_path.to_path_buf()),
+                Table::new(),
+            )),
+            mutation_lock: crate::control::mutation_lock(),
+            spill_dir: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn control_socket_tenant_put_enforces_host_and_credential_allowlists() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let good_tok = secrets.join("acme.tok");
+        let bad_tok = outside.join("other.tok");
+        std::fs::write(&good_tok, "tok\n").unwrap();
+        std::fs::write(&bad_tok, "NEVER_PRINT_THIS\n").unwrap();
+
+        let cfg_path = dir.path().join("walshadow.toml");
+        let base = format!(
+            "[source]\nhost = 'pg'\ndbname = 'postgres'\n\
+             [tenants]\n\
+             [snowflake_policy]\n\
+             credential_dir = {:?}\n",
+            secrets.to_str().unwrap()
+        );
+        tokio::fs::write(&cfg_path, &base).await.unwrap();
+        let ctx = ctx_for(&cfg_path);
+
+        let put_body = |url: &str, tok: &str, extra: &str| -> Table {
+            let mut body: Table = toml::from_str(&sf_spec(url, tok, extra)).unwrap();
+            body.insert("dbname".into(), "acme_db".into());
+            let mut tenant = Table::new();
+            tenant.insert("acme".into(), Value::Table(body));
+            let mut root = Table::new();
+            root.insert("tenant".into(), Value::Table(tenant));
+            root
+        };
+
+        let err = format!(
+            "{:#}",
+            ctx.tenant_put(
+                &put_body("https://evil.example.com", good_tok.to_str().unwrap(), ""),
+                &Actor::default()
+            )
+            .await
+            .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains("evil.example.com"), "{err}");
+        assert!(!tenant_fragment_path(&cfg_path, "acme").exists());
+
+        let err = format!(
+            "{:#}",
+            ctx.tenant_put(
+                &put_body(
+                    "https://acme-test.snowflakecomputing.com",
+                    bad_tok.to_str().unwrap(),
+                    ""
+                ),
+                &Actor::default()
+            )
+            .await
+            .unwrap_err()
+        );
+        assert!(err.contains("tenant acme"), "{err}");
+        assert!(err.contains(&bad_tok.display().to_string()), "{err}");
+        assert!(!err.contains("NEVER_PRINT_THIS"), "{err}");
+        assert!(!tenant_fragment_path(&cfg_path, "acme").exists());
+
+        assert!(
+            ctx.tenant_put(
+                &put_body(
+                    "https://acme-test.snowflakecomputing.com",
+                    good_tok.to_str().unwrap(),
+                    "[snowflake_policy]\nallowed_host_suffixes = ['evil.example.com']\n"
+                ),
+                &Actor::default()
+            )
+            .await
+            .is_err()
+        );
+
+        ctx.tenant_put(
+            &put_body(
+                "https://acme-test.snowflakecomputing.com",
+                good_tok.to_str().unwrap(),
+                "",
+            ),
+            &Actor::default(),
+        )
+        .await
+        .unwrap();
+        assert!(tenant_fragment_path(&cfg_path, "acme").exists());
+
+        let sql_cfg = dir.path().join("sql-walshadow.toml");
+        tokio::fs::write(
+            &sql_cfg,
+            "[source]\nhost = '127.0.0.1'\nport = 1\ndbname = 'postgres'\n\
+             [tenants]\nregistry = 'sql'\n",
+        )
+        .await
+        .unwrap();
+        let sql_ctx = ctx_for(&sql_cfg);
+        let err = format!(
+            "{:#}",
+            sql_ctx
+                .tenant_put(
+                    &put_body("https://evil.example.com", good_tok.to_str().unwrap(), ""),
+                    &Actor::default()
+                )
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            !crate::tenant::registry::registry_mirror_path(&sql_cfg).exists(),
+            "{err}"
+        );
+    }
+}

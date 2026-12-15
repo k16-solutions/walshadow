@@ -1,6 +1,9 @@
 //! Bounded selection of fully ingested live batches for one state-table MERGE.
 
-use crate::snowflake::{state::DurableBatch, types::TableSchema};
+use crate::snowflake::{
+    state::{DurableBatch, decode_payload},
+    types::TableSchema,
+};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -25,7 +28,7 @@ pub(super) fn select(
         if batch.sequence < first.sequence || batch.channel != first.channel {
             continue;
         }
-        let header: PayloadHeader = serde_json::from_slice(&batch.payload)?;
+        let header: PayloadHeader = decode_payload("batch", &batch.id, &batch.payload)?;
         if header.schema != *schema
             || header.snapshot.is_some()
             || header.pending_generation.is_some()
@@ -59,7 +62,7 @@ pub(super) fn select_snapshot(
         if batch.id == first.id || batch.channel != first.channel {
             continue;
         }
-        let header: PayloadHeader = serde_json::from_slice(&batch.payload)?;
+        let header: PayloadHeader = decode_payload("batch", &batch.id, &batch.payload)?;
         let same_generation = header.snapshot.as_ref().is_some_and(|t| {
             t.operation_id == target.operation_id && t.generation_id == target.generation_id
         });
@@ -153,5 +156,39 @@ mod tests {
             request_id("state", &selected),
             request_id("other", &selected)
         );
+    }
+
+    #[test]
+    fn malformed_candidate_payload_decode_omits_stored_values() {
+        let first = batch("first", 1, false);
+        let snap = batch("snap", 1, true);
+        let secret = "secret-sentinel";
+        let malformed = DurableBatch {
+            id: "bad-candidate".into(),
+            channel: "pipe".into(),
+            sequence: 2,
+            expected_rows: 1,
+            payload: format!(r#"{{"schema":"{secret}"}}"#).into_bytes(),
+        };
+        let target = SnapshotTarget {
+            operation_id: "snapshot".into(),
+            generation_id: 1,
+        };
+        for err in [
+            select(&first, vec![first.clone(), malformed.clone()], &schema())
+                .unwrap_err()
+                .to_string(),
+            select_snapshot(&snap, vec![snap.clone(), malformed], &schema(), &target)
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(!err.contains(secret), "{err}");
+            assert!(
+                err.contains(
+                    "decode durable Snowflake batch bad-candidate: Data at line 1 column "
+                ),
+                "{err}"
+            );
+        }
     }
 }
