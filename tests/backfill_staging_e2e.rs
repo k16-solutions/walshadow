@@ -557,13 +557,7 @@ fn write_swapped_ledger(dir: &Path, uuid: &str) {
     std::fs::write(dir.join("backfills.toml"), format!("version = 1\n[[backfill]]\nnamespace = 'public'\nrelname = 't'\ns_lsn = '0/64'\ndone = false\nmode = 'base_backup'\nswapped = true\nstaging_uuid = '{uuid}'\n")).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn staged_schema_change_discards_load_and_keeps_retry_pending() {
-    if !fx::tools::requirements_available() {
-        return;
-    }
-    let fx = Fixture::new().await;
-    let dir = tempfile::tempdir().unwrap();
+async fn stage_before_schema_change(fx: &Fixture, dir: &Path) -> (StagingSession, String) {
     fx.ch
         .query("INSERT INTO default.t (id, name, _lsn) VALUES (9, 'live', 101)")
         .unwrap();
@@ -571,37 +565,49 @@ async fn staged_schema_change_discards_load_and_keeps_retry_pending() {
     fx.ch
         .query("INSERT INTO default.t__wsstg (id, name, _lsn) VALUES (8, 'discard', 100)")
         .unwrap();
-    let mut session = StagingSession::connect(walshadow::config::DestEmitter::new(
-        Arc::new(fx.emitter.clone()),
-        None,
-    ))
-    .await
-    .unwrap();
+    let mut session = staging_session(fx).await;
     let uuid = session
         .table_uuid("default", "t__wsstg")
         .await
         .unwrap()
         .unwrap();
-    write_swapped_ledger(dir.path(), &uuid);
-    write_held_pending(&fx, dir.path());
+    write_swapped_ledger(dir, &uuid);
+    write_held_pending(fx, dir);
     fx.ch
         .query("ALTER TABLE default.t ADD COLUMN extra String DEFAULT 'new'")
         .unwrap();
+    (session, uuid)
+}
+
+async fn wait_backfill_idle(backfiller: &Arc<CopyBackfiller>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(backfiller) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("backfill task ends");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn staged_schema_change_discards_load_and_keeps_retry_pending() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let fx = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _) = stage_before_schema_change(&fx, dir.path()).await;
     let backfiller = fx.backfiller(dir.path()).await;
     backfiller
         .note_opt_in(&fx.desc, InitialLoadMode::BaseBackup, 999)
         .await;
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while read_ledger(dir.path())["backfill"][0]["swapped"].as_bool() != Some(false) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("schema mismatch clears swap phase");
-    assert_eq!(
-        read_ledger(dir.path())["backfill"][0]["done"].as_bool(),
-        Some(false)
-    );
+    wait_backfill_idle(&backfiller).await;
+    let ledger = read_ledger(dir.path());
+    let entry = &ledger["backfill"][0];
+    assert_eq!(entry["swapped"].as_bool(), Some(false));
+    assert_eq!(entry["done"].as_bool(), Some(false));
+    assert_eq!(entry["s_lsn"].as_str(), Some("0/64"));
+    assert!(entry.get("staging_uuid").is_none());
     assert_eq!(backfiller.pending_by_mode(), [0, 1, 0]);
     assert_eq!(fx.rows(), "9\tlive");
     assert!(
@@ -627,6 +633,57 @@ async fn staged_schema_change_discards_load_and_keeps_retry_pending() {
             .unwrap(),
         "1\tnew"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_staging_drop_cannot_promote_discarded_rows_on_retry() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let mut fx = Fixture::new().await;
+    fx.emitter.retry.max_attempts = 0;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, uuid) = stage_before_schema_change(&fx, dir.path()).await;
+    fx.ch
+        .query("CREATE SETTINGS PROFILE block_drop SETTINGS max_table_size_to_drop = 1 TO default")
+        .unwrap();
+    let backfiller = fx.backfiller(dir.path()).await;
+    backfiller
+        .note_opt_in(&fx.desc, InitialLoadMode::BaseBackup, 999)
+        .await;
+    wait_backfill_idle(&backfiller).await;
+    assert_eq!(
+        read_ledger(dir.path())["backfill"][0]["swapped"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        session.table_uuid("default", "t__wsstg").await.unwrap(),
+        Some(uuid)
+    );
+    assert_eq!(fx.rows(), "9\tlive");
+    fx.ch.query("DROP SETTINGS PROFILE block_drop").unwrap();
+
+    let u = fx.toastless_rel().await;
+    let open = walshadow::source_feed::open_sql_client(&fx::pg_cfg(&fx.source, "pending-retry"))
+        .await
+        .unwrap();
+    open.batch_execute("BEGIN; INSERT INTO public.u VALUES (10, 'open')")
+        .await
+        .unwrap();
+    for desc in [&fx.desc, &u] {
+        backfiller
+            .note_opt_in(desc, InitialLoadMode::BaseBackup, 999)
+            .await;
+    }
+    wait_backfill_idle(&backfiller).await;
+    assert_eq!(backfiller.pending_count(), 0);
+    assert_eq!(fx.rows(), "1\tone\n2\ttwo\n3\tthree\n9\tlive");
+    let pending = PendingLedger::load(dir.path(), fx.system_id())
+        .await
+        .unwrap();
+    assert_eq!(pending.entries().len(), 1);
+    assert_eq!(pending.entries()[0].relname, "u");
+    open.batch_execute("ROLLBACK").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1813,10 +1870,7 @@ async fn unrecorded_swap_clear_keeps_staging() {
     let (logs, _guard) = Logs::capture();
     let fx = Fixture::new().await;
     let dir = tempfile::tempdir().unwrap();
-    fx.prepare_staging().await;
-    let mut sess = staging_session(&fx).await;
-    let uuid = sess.table_uuid("default", "t__wsstg").await.unwrap();
-    write_swapped_ledger(dir.path(), uuid.as_deref().unwrap());
+    let (mut sess, uuid) = stage_before_schema_change(&fx, dir.path()).await;
     // Stamped, so load needs no upgrade write
     let ledger = std::fs::read_to_string(dir.path().join("backfills.toml")).unwrap();
     std::fs::write(
@@ -1824,9 +1878,6 @@ async fn unrecorded_swap_clear_keeps_staging() {
         format!("system_id = {}\n{ledger}", fx.system_id()),
     )
     .unwrap();
-    fx.ch
-        .query("ALTER TABLE default.t ADD COLUMN extra String DEFAULT 'new'")
-        .unwrap();
     block_ledger(dir.path());
     let backfiller = fx.backfiller(dir.path()).await;
     backfiller
@@ -1838,7 +1889,15 @@ async fn unrecorded_swap_clear_keeps_staging() {
         logs.text()
             .contains("backfill ledger persist failed on swap clear")
     );
-    assert_eq!(sess.table_uuid("default", "t__wsstg").await.unwrap(), uuid);
+    assert_eq!(
+        sess.table_uuid("default", "t__wsstg").await.unwrap(),
+        Some(uuid)
+    );
+    let pending = PendingLedger::load(dir.path(), fx.system_id())
+        .await
+        .unwrap();
+    assert_eq!(pending.entries().len(), 1);
+    assert!(pending.entries()[0].held);
     assert_eq!(
         read_ledger(dir.path())["backfill"][0]["swapped"].as_bool(),
         Some(true)
@@ -1880,14 +1939,7 @@ async fn opt_out_during_swap_resume_leaves_no_entry() {
             .note_opt_in(&fx.desc, InitialLoadMode::BaseBackup, 999)
             .await;
         backfiller.note_opt_out(&fx.desc.rel_name).await;
-        // Resume task holds the other handle until it ends
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while Arc::strong_count(&backfiller) > 1 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("swap resume ends");
+        wait_backfill_idle(&backfiller).await;
         assert_eq!(sess.table_uuid("default", "t__wsstg").await.unwrap(), None);
         assert!(
             read_ledger(dir.path())
