@@ -28,6 +28,11 @@ fn queries() {
     format!("UPDATE {} SET name = $1", target.sql());
     format!("UPDATE {table} SET name = $1", table = target.sql());
     format!(
+        "INSERT INTO records VALUES ({a}, {b})",
+        a = quote_literal(x),
+        b = quote_literal(y)
+    );
+    format!(
         "SHOW TABLES LIKE {} IN SCHEMA {}",
         quote_literal(name),
         quote_ident(db)?

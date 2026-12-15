@@ -5,6 +5,17 @@ fn queries() {
     format!("SELECT id, {column} FROM users");
     // ruleid: walshadow-sql-interpolation
     format!("INSERT INTO records VALUES ($1, {value})");
+    format!(
+        // ruleid: walshadow-sql-interpolation
+        "INSERT INTO t VALUES ({raw}, {safe})",
+        safe = quote_literal(x)
+    );
+    format!(
+        // ruleid: walshadow-sql-interpolation
+        "INSERT INTO t VALUES ({a}, {b}, {c})",
+        a = sql_str(x),
+        c = sql_str(y)
+    );
     // ruleid: walshadow-sql-interpolation
     format!("SELECT * FROM {table}");
     // ruleid: walshadow-sql-interpolation

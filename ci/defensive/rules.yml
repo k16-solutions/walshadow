@@ -25,7 +25,7 @@ rules:
                   | \. | ' | \x60 | \\?" | \blike\s+
                   | (?:\b(?:select|order\s+by|group\s+by)\s+|,\s*) (?= \{ (?:\w+_)?(?:name|column|col|field|identifier|ident|key|sort|raw|untrusted|input|expr)\} )
                   | \b(?:where|and|or|set)\s+(?:\w+\.)?\w+\s*=\s*
-                  | \bvalues\s*\(\s*(?:[^()";]*?,\s*)?
+                  | \bvalues\s*\(\s* | ,\s*(?=\{\w+\} [^()";]* \))
                 )
                 \K \{ (?P<RAW>[a-z_]\w*) \}
             - regex: |
