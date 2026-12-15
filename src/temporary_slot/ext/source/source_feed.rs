@@ -8,18 +8,18 @@ impl SourceFeed {
         Ok(())
     }
 
-    pub async fn attach_with_temporary_slot<T>(
+    pub async fn with_temporary_slot_feedback<T>(
         &mut self,
         limit: Duration,
-        attach: impl Future<Output = T>,
+        work: impl Future<Output = T>,
     ) -> Result<T> {
-        tokio::pin!(attach);
+        tokio::pin!(work);
         tokio::time::timeout(limit, async {
             loop {
                 self.check_temporary_feedback()?;
                 tokio::select! {
                     biased;
-                    result = &mut attach => return Ok(result),
+                    result = &mut work => return Ok(result),
                     () = tokio::time::sleep_until(self.status_due()) => {}
                 }
                 self.send_parked_status(StandbyStatus::default()).await;
@@ -27,7 +27,7 @@ impl SourceFeed {
             }
         })
         .await
-        .context("temporary slot tenant attachment timed out")?
+        .context("temporary slot tenant operation timed out")?
     }
 
     pub async fn bootstrap_clients(

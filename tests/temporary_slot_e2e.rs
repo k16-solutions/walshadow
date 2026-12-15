@@ -348,7 +348,7 @@ async fn a_long_attachment_resumes_the_idle_source_on_its_original_socket() -> R
         ensure!(matches!(event?, SourceEvent::Wal(_)));
     }
     tokio::time::pause();
-    feed.attach_with_temporary_slot(
+    feed.with_temporary_slot_feedback(
         Duration::from_secs(80),
         tokio::time::sleep(Duration::from_secs(65)),
     )
@@ -457,7 +457,7 @@ async fn blocked_attach(disconnect: bool) -> Result<()> {
         signal(&guard, "-HUP")?;
         let (_blocked, _) = tokio::time::timeout(TIMEOUT, listener.accept()).await??;
         let owner = "SELECT active_pid || '/' || restart_lsn::text FROM pg_replication_slots WHERE temporary AND slot_name='ws_trial'";
-        let reply = "SELECT reply_time FROM pg_stat_replication WHERE application_name='walshadow'";
+        let reply = "SELECT reply_time FROM pg_stat_replication WHERE application_name='ws_trial'";
         let before = source.psql_one(owner)?;
         let first = source.psql_one(reply)?;
         let reason = if disconnect {
@@ -468,7 +468,7 @@ async fn blocked_attach(disconnect: bool) -> Result<()> {
             ensure!(source.psql_one(STREAMING)? == "1");
             ensure!(source.psql_one(owner)? == before);
             ensure!(source.psql_one(reply)? != first);
-            "temporary slot tenant attachment timed out"
+            "temporary slot tenant operation timed out"
         };
         exit(&mut guard, false)?;
         ensure!(run.stderr().contains(reason), "missing {reason}");
@@ -522,6 +522,75 @@ async fn standby_backup_and_live_attach_keep_the_primary_slot_until_rotation() -
         signal(&guard, "-HUP")?;
         exit(&mut guard, false)?;
         ensure!(run.stderr().contains("cannot switch sources or slots"));
+        no_slots(&source)
+    }.await;
+    fx::finish_daemon(guard, &run, result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_activation_retains_the_same_sender_until_publication() -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !ready() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source.psql_one("ALTER SYSTEM SET wal_sender_timeout = '3s'")?;
+    source.psql_one("SELECT pg_reload_conf()")?;
+    wait_for(&source, "SHOW wal_sender_timeout", "3s")?;
+    source.psql_one("CREATE DATABASE app_a")?;
+    let ports = fx::Ports::alloc();
+    let run = fx::DaemonRun::prepare(tmp.path(), ports.metrics)?;
+    let config = tmp.path().join("ws.toml");
+    let base = format!("{SLOT}{TENANTS}stall_timeout_secs=8\n");
+    fs::write(&config, &base)?;
+    let mut guard =
+        fx::ChildGuard::new(run.spawn(&source, &config, ports.walsender, &["--temporary-slot"])?);
+    let result = async {
+        wait_for(&source, STREAMING, "1")?;
+        let sql = open_sql_client(&fx::pg_cfg(&source, "hold-activation")).await?;
+        sql.batch_execute("BEGIN; SELECT pg_current_xact_id()").await?;
+        fs::write(&config, format!("{base}[tenant.a]\ndbname='app_a'\n"))?;
+        signal(&guard, "-HUP")?;
+        let deadline = Instant::now() + TIMEOUT;
+        while !run.stderr().contains("tenant attached; priming") {
+            ensure!(Instant::now() < deadline, "tenant did not attach");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let state = run.spill_dir.join("tenants/a/tenant.toml");
+        let priming = fs::read(&state)?;
+        fs::remove_file(&state)?;
+        ensure!(Command::new("mkfifo").arg(&state).status()?.success());
+        sql.batch_execute("COMMIT").await?;
+        let mut blocked = loop {
+            match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&state) {
+                Ok(writer) => break writer,
+                Err(e) if e.raw_os_error()==Some(libc::ENXIO) => {}
+                Err(e) => return Err(e.into()),
+            }
+            ensure!(Instant::now() < deadline, "activation never reached publication");
+            source.psql_one("SELECT pg_logical_emit_message(false, 'test', 'advance')")?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let owner = "SELECT r.pid FROM pg_stat_replication r JOIN pg_replication_slots s ON r.pid=s.active_pid WHERE s.slot_name='ws_trial' AND s.temporary AND r.state='streaming'";
+        let before = source.psql_one(owner)?;
+        ensure!(!before.is_empty());
+        tokio::time::sleep(Duration::from_millis(3300)).await;
+        blocked.write_all(&priming)?;
+        drop(blocked);
+        ensure!(source.psql_one(owner)? == before, "sender lost during activation");
+        run.wait_for_log("tenant primed; start scope published", TIMEOUT)?;
+        ensure!(source.psql_one("SELECT application_name FROM pg_stat_replication WHERE pid=(SELECT active_pid FROM pg_replication_slots WHERE slot_name='ws_trial')")? == "ws_trial");
+        fs::write(&config, base)?;
+        signal(&guard, "-HUP")?;
+        run.wait_for_log("tenant detached; it no longer holds WAL", TIMEOUT)?;
+        ensure!(source.psql_one(owner)? == before);
+        signal(&guard, "-TERM")?;
+        exit(&mut guard,true)?;
         no_slots(&source)
     }.await;
     fx::finish_daemon(guard, &run, result);

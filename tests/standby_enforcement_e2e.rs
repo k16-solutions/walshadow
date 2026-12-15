@@ -137,7 +137,7 @@ async fn idle_slot_survives_wal_sender_timeout_before_streaming() -> Result<()> 
         feed.parked_status_due().unwrap()
             <= tokio::time::Instant::now() + Duration::from_millis(34)
     );
-    feed.attach_with_temporary_slot(
+    feed.with_temporary_slot_feedback(
         Duration::from_secs(2),
         tokio::time::sleep(Duration::from_millis(320)),
     )

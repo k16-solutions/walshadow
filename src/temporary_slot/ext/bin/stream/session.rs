@@ -38,3 +38,26 @@ pub(super) async fn reserve(feed: &mut SourceFeed, slot: &str) -> Result<()> {
     tracing::info!(target: "walshadow", slot, "temporary physical replication slot ready");
     Ok(())
 }
+
+pub(super) struct TenantWork<'a> {
+    pub feed: &'a mut SourceFeed,
+    pub shutdown: &'a CancellationToken,
+    pub temporary: bool,
+}
+
+impl TenantWork<'_> {
+    pub async fn run<T>(
+        &mut self,
+        limit: Duration,
+        work: impl AsyncFnOnce(Option<&mut SourceFeed>) -> T,
+    ) -> Result<Option<T>> {
+        if !self.temporary {
+            return Ok(Some(work(Some(self.feed)).await));
+        }
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => Ok(None),
+            result = self.feed.with_temporary_slot_feedback(limit, work(None)) => result.map(Some),
+        }
+    }
+}

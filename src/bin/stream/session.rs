@@ -296,7 +296,12 @@ async fn session_body(
         .update(|snap| snap.source_mode = walshadow::metrics::SourceMode::Reconnecting.one_hot())
         .await;
     let mut feed = if args.temporary_slot {
-        or_signal(shutdown, SourceFeed::connect(&cfg))
+        let mut owner = cfg.clone();
+        owner.application_name = source_conn
+            .slot
+            .clone()
+            .context("--temporary-slot requires --slot or [source] slot")?;
+        or_signal(shutdown, SourceFeed::connect(&owner))
             .await?
             .with_status_interval(Duration::from_secs(args.status_interval))
     } else {
@@ -432,10 +437,7 @@ async fn session_body(
             .context("pre-flight rejected bootstrap")?;
         }
         if args.temporary_slot {
-            let slot = source_conn
-                .slot
-                .as_deref()
-                .context("--temporary-slot requires --slot or [source] slot")?;
+            let slot = source_conn.slot.as_deref().expect("temporary slot owner");
             or_signal(shutdown, temporary_slot::reserve(&mut feed, slot)).await?;
         }
         let (handoff, stage) = or_signal(
@@ -1298,7 +1300,7 @@ async fn session_body(
         waited_secs: 0.0,
     };
     let mut barrier_logged: Option<Instant> = None;
-    let shutdown_reason = loop {
+    let shutdown_reason = 'pump: loop {
         pump_clock.lap(record_sink.decoder_xact.send_wait_seconds());
         // Switch timelines at a switchpoint. Reconnecting may find a switchpoint
         // missing from `history`; use that connection to fetch updated history.
@@ -1463,6 +1465,11 @@ async fn session_body(
         }
         // Tenant lifecycle, between chunks where no record is mid-flight
         if tenants_cfg.is_some() {
+            let mut lifecycle = temporary_slot::TenantWork {
+                feed: &mut feed,
+                shutdown,
+                temporary: args.temporary_slot,
+            };
             // A reload (control socket, SIGHUP) may add, remove, detach or
             // re-bind tenants; tenant resolvers already took their own knobs
             if reloader.take_reconcile()
@@ -1488,20 +1495,27 @@ async fn session_body(
                         tenants_cfg = Some(next);
                         let tcfg = tenants_cfg.as_ref().expect("just set");
                         for (id, reason) in plan.detach {
-                            tenant::detach(
-                                &id,
-                                reason,
-                                true,
-                                tcfg.stall_timeout,
-                                &mut tenants,
-                                &mut record_sink.decoder_xact,
-                                &mut stream,
-                                &mut supervisor,
-                                reloader,
-                                &args.spill_dir,
-                                tcfg.get(&id),
-                            )
-                            .await;
+                            let Some(()) = lifecycle
+                                .run(tcfg.stall_timeout, async |_| {
+                                    tenant::detach(
+                                        &id,
+                                        reason,
+                                        true,
+                                        tcfg.stall_timeout,
+                                        &mut tenants,
+                                        &mut record_sink.decoder_xact,
+                                        &mut stream,
+                                        &mut supervisor,
+                                        reloader,
+                                        &args.spill_dir,
+                                        tcfg.get(&id),
+                                    )
+                                    .await
+                                })
+                                .await?
+                            else {
+                                break 'pump "signal";
+                            };
                         }
                         for id in plan.attach {
                             supervisor.queue_attach(&id);
@@ -1548,20 +1562,27 @@ async fn session_body(
                 }
             }
             for (id, reason) in evict {
-                tenant::detach(
-                    &id,
-                    reason,
-                    false,
-                    tcfg.stall_timeout,
-                    &mut tenants,
-                    &mut record_sink.decoder_xact,
-                    &mut stream,
-                    &mut supervisor,
-                    reloader,
-                    &args.spill_dir,
-                    tcfg.get(&id),
-                )
-                .await;
+                let Some(()) = lifecycle
+                    .run(tcfg.stall_timeout, async |_| {
+                        tenant::detach(
+                            &id,
+                            reason,
+                            false,
+                            tcfg.stall_timeout,
+                            &mut tenants,
+                            &mut record_sink.decoder_xact,
+                            &mut stream,
+                            &mut supervisor,
+                            reloader,
+                            &args.spill_dir,
+                            tcfg.get(&id),
+                        )
+                        .await
+                    })
+                    .await?
+                else {
+                    break 'pump "signal";
+                };
             }
             // Attach at most one queued tenant per iteration, at a position
             // every earlier record has been routed up to and shadow replayed
@@ -1573,7 +1594,7 @@ async fn session_body(
                     .filter(|d| d.desired == walshadow::tenant::Desired::Active)
                 && !tenants.iter().any(|t| t.id == id)
             {
-                let mut attach = async |cached: Option<&mut SourceFeed>| {
+                let attach = async |cached: Option<&mut SourceFeed>| {
                     record_sink.decoder_xact.flush().await?;
                     let p0 = match record_sink.decoder_xact.last_record_end() {
                         0 => stream.next_lsn().get(),
@@ -1612,14 +1633,8 @@ async fn session_body(
                         .await?;
                     anyhow::Ok(Some((t, sink, p0)))
                 };
-                let attached = if args.temporary_slot {
-                    tokio::select! {
-                        biased;
-                        () = shutdown.cancelled() => break "signal",
-                        result = feed.attach_with_temporary_slot(tcfg.stall_timeout, attach(None)) => result?,
-                    }
-                } else {
-                    attach(Some(&mut feed)).await
+                let Some(attached) = lifecycle.run(tcfg.stall_timeout, attach).await? else {
+                    break 'pump "signal";
                 };
                 match attached {
                     Ok(None) => supervisor.retry_attach(&id, Duration::from_secs(1)),
@@ -1659,7 +1674,15 @@ async fn session_body(
                 let Some(decl) = tcfg.get(&id) else {
                     continue;
                 };
-                if let Err(e) = tenant::activate(t, args, &merged, decl, start).await {
+                let Some(activated) = lifecycle
+                    .run(tcfg.stall_timeout, async |_| {
+                        tenant::activate(t, args, &merged, decl, start).await
+                    })
+                    .await?
+                else {
+                    break 'pump "signal";
+                };
+                if let Err(e) = activated {
                     tracing::error!(
                         target: "walshadow::tenant",
                         tenant = %id,
