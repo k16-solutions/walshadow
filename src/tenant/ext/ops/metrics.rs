@@ -11,6 +11,12 @@ pub(super) struct ActiveCredentials {
     snowflake: BTreeMap<String, Weak<JwtSource>>,
 }
 
+impl fmt::Debug for ActiveCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveCredentials").finish_non_exhaustive()
+    }
+}
+
 impl ActiveCredentials {
     pub(super) fn sample(&self, snap: &mut MetricsSnapshot) {
         snap.source_role = self.source.as_deref().map(str::to_owned);
@@ -23,14 +29,14 @@ impl ActiveCredentials {
 }
 
 impl MetricsRegistry {
-    pub fn observe_source(&self, role: &Arc<str>) {
+    pub fn observe_source(&self, role: Arc<str>) {
         let mut active = self
             .credentials
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.source.as_ref() != Some(role) {
+        if active.source.as_ref() != Some(&role) {
             tracing::info!(target: "walshadow::source", role = ?role, "source replication role active");
-            active.source = Some(Arc::clone(role));
+            active.source = Some(role);
         }
     }
 
@@ -219,6 +225,15 @@ mod tests {
     use crate::emit::pipeline::fatal::Fatal;
     use crate::emit::stats::{EmitterStats, ReplicationLatency};
     use crate::pos::Monotone;
+
+    #[test]
+    fn registry_debug_omits_the_active_login() {
+        let registry = MetricsRegistry::new();
+        registry.observe_source("replication-role-canary".into());
+        let rendered = format!("{registry:?}");
+        assert!(rendered.contains("ActiveCredentials"));
+        assert!(!rendered.contains("replication-role-canary"));
+    }
 
     #[test]
     fn credential_series_propagate_refused_writes() {

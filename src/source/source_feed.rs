@@ -285,7 +285,7 @@ pub struct SourceFeed {
     last_server_wal_end: u64,
     /// Started on first `horizon_samples` call, stops with feed
     horizon: Option<HorizonSampler>,
-    pub replication_role: std::sync::Arc<str>,
+    pub pending_replication_role: Option<std::sync::Arc<str>>,
 }
 
 /// Running-xacts records arrive every 15s (`LOG_SNAPSHOT_INTERVAL_MS`)
@@ -368,7 +368,7 @@ impl SourceFeed {
             floors: StatusFloors::default(),
             last_server_wal_end: 0,
             horizon: None,
-            replication_role,
+            pending_replication_role: Some(replication_role),
         })
     }
 

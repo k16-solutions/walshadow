@@ -572,7 +572,6 @@ pub(crate) struct SourceRecovery<'a> {
     pub(crate) prefetch: usize,
     pub(crate) backoff: ReconnectBackoff,
     pub(crate) mode_stats: SourceModeStats,
-    pub(crate) metrics: walshadow::metrics::MetricsRegistry,
 }
 
 impl SourceRecovery<'_> {
@@ -624,10 +623,7 @@ impl SourceRecovery<'_> {
                         "source reconnected",
                     );
                     return Ok(match point {
-                        ResumePoint::OnBranch => {
-                            self.metrics.observe_source(&feed.replication_role);
-                            SourcePath::Live
-                        }
+                        ResumePoint::OnBranch => SourcePath::Live,
                         ResumePoint::AtSwitchpoint => SourcePath::AtSwitchpoint,
                     });
                 }
@@ -735,7 +731,6 @@ mod tests {
             prefetch: 1,
             backoff: ReconnectBackoff::default(),
             mode_stats: SourceModeStats::default(),
-            metrics: Default::default(),
         }
     }
 

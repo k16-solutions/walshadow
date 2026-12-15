@@ -744,7 +744,7 @@ db_snapshot! {
         "initial_load backfills recorded in the ledger but not yet complete.",
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
     credentials: Arc<std::sync::Mutex<tenant::ActiveCredentials>>,

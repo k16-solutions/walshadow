@@ -1178,16 +1178,15 @@ pub(crate) async fn run_bootstrap(
     if live_leg_ran || window_leg_error.is_some() {
         let (host, port) = (&src_cfg.host, src_cfg.port);
         let reconnect = format!("bootstrap: reconnect source {host}:{port} after the window leg");
-        let mut fresh = SourceFeed::connect(src_cfg)
+        *feed = SourceFeed::connect(src_cfg)
             .await
             .context(reconnect)?
             .with_status_interval(Duration::from_secs(args.status_interval));
-        let now = fresh
+        let now = feed
             .identify_system()
             .await
             .context("bootstrap: IDENTIFY_SYSTEM after the window leg")?;
         same_source(&source_ident, &now)?;
-        *feed = fresh;
     }
 
     tracing::info!(

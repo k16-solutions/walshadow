@@ -1200,7 +1200,6 @@ async fn session_body(
     .await?;
 
     let mut source_recovery = SourceRecovery {
-        metrics: metrics.clone(),
         system_id: live_identity.system_id,
         status_interval: Duration::from_secs(args.status_interval),
         backup: archive.as_ref(),
@@ -1241,8 +1240,6 @@ async fn session_body(
                 &mut timeline_stats,
             )
             .await?;
-    } else {
-        metrics.observe_source(&feed.replication_role);
     }
 
     let mut segments_shipped = 0u64;
@@ -1447,7 +1444,6 @@ async fn session_body(
                     resume_restreams = false;
                     swap.settled();
                     if point == ResumePoint::OnBranch {
-                        metrics.observe_source(&feed.replication_role);
                         swap.swaps += 1;
                     }
                     tracing::info!(
@@ -2248,9 +2244,7 @@ async fn session_body(
                             slot = source_conn.slot.as_deref(),
                             "crossed source timeline",
                         );
-                        if crossed.prefix_origin == PrefixOrigin::Live {
-                            metrics.observe_source(&feed.replication_role);
-                        } else {
+                        if crossed.prefix_origin == PrefixOrigin::Archive {
                             source_recovery.backoff.reset();
                             path = SourcePath::Redial;
                         }
@@ -2276,6 +2270,12 @@ async fn session_body(
                     Err(e) => crossing.park(e, stream.next_lsn().get(), Some(probed.switch_lsn)),
                 }
             }
+        }
+        if matches!(path, SourcePath::Live)
+            && !crossing.pending()
+            && let Some(role) = feed.pending_replication_role.take()
+        {
+            metrics.observe_source(role);
         }
         // Flush pump-side accumulator so partial batches don't strand
         // commits in `decoder_xact.buf` when source goes idle (kill-restart
