@@ -21,7 +21,7 @@ pub(crate) use fixed::{
 pub use inet::{InetValue, PGSQL_AF_INET, PGSQL_AF_INET6, decode_inet};
 pub use interval::{IntervalValue, decode_interval};
 pub use jsonb::{decode_jsonb, jsonb_text_len, render_jsonb_text};
-pub(crate) use numeric::{NUMERIC_DSCALE_MASK, Numeric, parse_numeric, scaled_groups};
+pub(crate) use numeric::{Numeric, parse_numeric, scaled_groups};
 pub use numeric::{
     Special, numeric_body, numeric_from_text, numeric_special_body, numeric_text_len,
     render_numeric_text,

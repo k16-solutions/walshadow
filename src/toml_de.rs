@@ -6,16 +6,6 @@ use serde::de::{Deserializer, Error};
 
 use crate::ch::EmitterError;
 
-pub fn parse_table(text: &str) -> anyhow::Result<toml::Table> {
-    toml::from_str(text).map_err(|err| {
-        let location = err
-            .span()
-            .map(|span| format!(" at byte {}", span.start))
-            .unwrap_or_default();
-        anyhow::anyhow!("invalid TOML{location}")
-    })
-}
-
 pub(crate) fn de_parse<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -59,9 +49,7 @@ pub(crate) fn de_port<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> 
     }
 }
 
-pub(crate) fn message(e: toml::de::Error) -> String {
-    e.to_string().trim().replace('\n', " ")
-}
+pub(crate) use crate::hardening::typed_message as message;
 
 pub(crate) fn config_error(e: toml::de::Error) -> EmitterError {
     EmitterError::Config(message(e))

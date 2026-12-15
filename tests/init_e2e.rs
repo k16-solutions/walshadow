@@ -19,7 +19,7 @@ mod fx;
 use std::fs;
 
 use walshadow::emitter_config::{EmitterConfig, SourceConn};
-use walshadow::init::{Destination, InitOpts, run};
+use walshadow::init::{InitOpts, run};
 use walshadow::schema::RelName;
 
 /// Percent-encode a socket dir into the libpq URL spelling
@@ -67,10 +67,10 @@ async fn init_probes_both_ends_and_writes_a_bootable_config() {
         config: config.clone(),
         source_url: Some(socket_url(&source.config().socket_dir, "postgres")),
         // `cdc` does not exist yet: init has to create it
-        destination: Destination::ClickHouse(Some(format!(
+        ch_url: Some(format!(
             "clickhouse://default@127.0.0.1:{}/cdc",
             slot.ch_tcp
-        ))),
+        )),
         tables: Vec::new(),
         all_tables: true,
         namespace: None,
@@ -118,10 +118,10 @@ async fn init_probes_both_ends_and_writes_a_bootable_config() {
     let again = run(InitOpts {
         config: config.clone(),
         source_url: Some(socket_url(&source.config().socket_dir, "postgres")),
-        destination: Destination::ClickHouse(Some(format!(
+        ch_url: Some(format!(
             "clickhouse://default@127.0.0.1:{}/cdc",
             slot.ch_tcp
-        ))),
+        )),
         tables: Vec::new(),
         all_tables: true,
         namespace: None,

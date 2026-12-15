@@ -1213,7 +1213,8 @@ impl EmitterConfig {
     /// ]
     /// ```
     pub fn from_toml_str(s: &str) -> Result<Self, EmitterError> {
-        let root: toml::Table = toml::from_str(s).map_err(crate::toml_de::config_error)?;
+        let root = crate::hardening::parse_table(s)
+            .map_err(|err| EmitterError::Config(err.to_string()))?;
         Self::from_table(&root)
     }
 
@@ -1517,13 +1518,8 @@ pub async fn load_merged_with(
     over: Option<(&std::path::Path, &toml::Table)>,
 ) -> Result<toml::Table, EmitterError> {
     let mut root: toml::Table = match tokio::fs::read_to_string(ch_config).await {
-        Ok(s) => toml::from_str(&s).map_err(|e| {
-            EmitterError::Config(format!(
-                "parse {}: {}",
-                ch_config.display(),
-                crate::toml_de::message(e)
-            ))
-        })?,
+        Ok(s) => crate::hardening::parse_table(&s)
+            .map_err(|e| EmitterError::Config(format!("parse {}: {e}", ch_config.display())))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
         Err(e) => {
             return Err(EmitterError::Config(format!(
@@ -1556,13 +1552,8 @@ pub async fn load_merged_with(
         let s = tokio::fs::read_to_string(&p)
             .await
             .map_err(|e| EmitterError::Config(format!("read {}: {e}", p.display())))?;
-        let frag: toml::Table = toml::from_str(&s).map_err(|e| {
-            EmitterError::Config(format!(
-                "parse {}: {}",
-                p.display(),
-                crate::toml_de::message(e)
-            ))
-        })?;
+        let frag = crate::hardening::parse_table(&s)
+            .map_err(|e| EmitterError::Config(format!("parse {}: {e}", p.display())))?;
         merge_tables(&mut root, frag);
     }
     Ok(root)

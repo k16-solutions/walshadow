@@ -633,7 +633,7 @@ pub fn registry_ddl(schema: &str) -> String {
 pub fn decls_from_rows(rows: &[(String, String, String, String)]) -> Result<Vec<TenantDecl>> {
     rows.iter()
         .map(|(id, dbname, spec, state)| {
-            let mut body = crate::toml_de::parse_table(spec)
+            let mut body = crate::hardening::parse_table(spec)
                 .with_context(|| format!("registry tenant {id}"))?;
             body.insert("dbname".into(), dbname.clone().into());
             body.insert("state".into(), state.clone().into());

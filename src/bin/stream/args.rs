@@ -26,27 +26,22 @@ pub(crate) fn positive_usize(name: &str, cli: Option<usize>, toml: usize) -> usi
     }
 }
 
+/// `walshadow-stream init`: write a config from two connection URLs, so a
+/// first run needs no TOML. Detected before daemon-arg parsing, same as `ctl`.
 #[derive(Parser)]
 #[command(
     name = "walshadow-stream init",
     version = walshadow::VERSION,
-    about = "Probe PostgreSQL, pick tables and write the config."
+    about = "Probe source + destination, pick tables, write the config."
 )]
 pub(crate) struct InitArgs {
+    /// Config to write; the daemon then runs with `--ch-config <path>`
     #[arg(
         long,
-        help = "Config to write and pass to the daemon with --config",
         env = "WALSHADOW_CH_CONFIG",
         default_value = "/etc/walshadow/ch-config.toml"
     )]
     pub(crate) config: PathBuf,
-    #[arg(
-        long,
-        value_parser = ["clickhouse", "snowflake"],
-        default_value = "clickhouse",
-        help = "Probe ClickHouse or write Snowflake placeholders without connecting to Snowflake"
-    )]
-    pub(crate) destination: String,
     #[arg(long, env = walshadow::init::PG_URL_ENV, hide_env_values = true)]
     pub(crate) source_url: Option<String>,
     #[arg(long, env = walshadow::init::CH_URL_ENV, hide_env_values = true)]
@@ -66,6 +61,13 @@ pub(crate) struct InitArgs {
     /// Overwrite an existing config
     #[arg(long)]
     pub(crate) force: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "clickhouse",
+        help = "Probe ClickHouse or write Snowflake settings without connecting to Snowflake"
+    )]
+    pub(crate) destination: walshadow::snowflake::config::DestinationKind,
 }
 
 impl InitArgs {
@@ -73,11 +75,7 @@ impl InitArgs {
         walshadow::init::InitOpts {
             config: self.config,
             source_url: self.source_url,
-            destination: if self.destination == "snowflake" {
-                walshadow::init::Destination::Snowflake
-            } else {
-                walshadow::init::Destination::ClickHouse(self.ch_url)
-            },
+            ch_url: self.ch_url,
             tables: self
                 .table
                 .as_chunks::<2>()

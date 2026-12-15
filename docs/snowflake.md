@@ -45,8 +45,9 @@ separate validation.
 
 ## Install and configure
 
-Use a [recursive checkout](getting-started.md#1-clone-and-set-connection-urls)
-and put the source PostgreSQL major's binaries on `PATH`. Build from the
+Clone [the K16 fork](https://github.com/k16-solutions/walshadow) with
+`--recurse-submodules` and put the source PostgreSQL major's binaries on
+`PATH`. Build from the
 repository root with the [development dependencies](development.md).
 Run as the daemon user with write access to `/etc/walshadow` and
 `/var/lib/walshadow`. Replace the sample source URL and table with yours.
@@ -74,8 +75,9 @@ above. The file has mode `0600` and includes any password in the PostgreSQL
 URL. To supply that password only at runtime, remove `password` from
 `[source]` and keep `WALSHADOW_PG_URL` in the daemon's protected environment.
 
-Keep `[destination] kind = "snowflake"` and replace the example values before
-starting, even if validation succeeds.
+Keep `[destination] kind = "snowflake"`. The generated `account_url` and
+`stage.bucket` are empty so validation fails until you set both. Replace
+the other examples with your provisioned values before starting.
 
 | Section | Values to set |
 |---|---|

@@ -44,10 +44,11 @@ impl SnowflakePolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum DestinationKind {
     #[default]
+    #[value(name = "clickhouse")]
     #[serde(rename = "clickhouse")]
     ClickHouse,
     Snowflake,
@@ -279,7 +280,7 @@ pub fn check_snowflake_routing(cfg: &crate::emitter_config::EmitterConfig) -> Re
 
 impl DestinationConfig {
     pub fn parse(text: &str) -> Result<Self> {
-        Self::from_table(&toml::from_str(text)?)
+        Self::from_table(&crate::hardening::parse_table(text)?)
     }
 
     pub fn from_table(root: &toml::Table) -> Result<Self> {

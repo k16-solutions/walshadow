@@ -82,10 +82,11 @@ fn main() -> Result<()> {
     }
     if argv.get(1).map(String::as_str) == Some("init") {
         let rest = std::iter::once(format!("{} init", argv[0])).chain(argv.into_iter().skip(2));
-        let opts = InitArgs::parse_from(rest).into_opts();
+        let init = InitArgs::parse_from(rest);
         return runtime(None)?.block_on(async {
             init_tracing(None);
-            walshadow::init::run(opts).await
+            let destination = init.destination;
+            walshadow::init::run_for(init.into_opts(), destination).await
         });
     }
     if let Some(r) = validate::dispatch(&argv) {

@@ -77,6 +77,11 @@ env: []
 envFrom: []
 
 secrets:
+  external:
+    enabled: false
+    environment: ""
+    region: ""
+    roleArn: ""
   # Projected volume sources mounted read-only at /run/secrets/walshadow.
   # Point Snowflake private_key_file / token_file here. Projected, never
   # subPath, so rotated secret contents reach the pod. Example:

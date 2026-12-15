@@ -1,8 +1,9 @@
 # Get started
 
 Connect an existing PostgreSQL database to an existing ClickHouse service with
-Docker Compose. For Snowflake, follow [Snowflake setup](snowflake.md#install-and-configure)
-and use `walshadow-stream init --destination snowflake`
+Docker Compose. For Snowflake, clone [the K16 fork](https://github.com/k16-solutions/walshadow)
+with submodules and follow [Snowflake setup](snowflake.md#install-and-configure)
+to run `walshadow-stream init --destination snowflake`
 
 ## Before starting
 
@@ -36,7 +37,7 @@ Clone repository with submodules, then export source major and both endpoints
 
 ```bash
 # Clone walshadow and required submodules
-git clone --recurse-submodules https://github.com/k16-solutions/walshadow.git
+git clone --recurse-submodules https://github.com/ClickHouse/walshadow.git
 cd walshadow
 
 # Match image to source PostgreSQL major

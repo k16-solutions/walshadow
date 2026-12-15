@@ -140,11 +140,23 @@ fn snowflake_init_needs_only_postgres_and_validates_after_editing() {
     let orders = &root["table"]["public"]["orders"];
     assert_eq!(orders["replicate"].as_bool(), Some(true));
     assert_eq!(orders["initial_load"].as_str(), Some("copy"));
-    let example = DestinationConfig::parse(include_str!("../config/snowflake.toml")).unwrap();
-    assert_eq!(
-        DestinationConfig::from_table(&root).unwrap().snowflake,
-        example.snowflake
-    );
+    let unedited = Command::new(&bin)
+        .args(["validate", "--config"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!unedited.status.success());
+    assert!(!String::from_utf8_lossy(&unedited.stderr).contains("source-canary"));
+    assert_eq!(root["snowflake"]["account_url"].as_str(), Some(""));
+    assert_eq!(root["snowflake"]["stage"]["bucket"].as_str(), Some(""));
+    let mut example = include_str!("../config/snowflake.toml")
+        .parse::<toml::Table>()
+        .unwrap();
+    let snowflake = example.get_mut("snowflake").unwrap();
+    snowflake["account_url"] = "".into();
+    snowflake["stage"]["bucket"] = "".into();
+    assert_eq!(root["snowflake"], example["snowflake"]);
+    assert!(DestinationConfig::from_table(&root).is_err());
 
     let sf = root.get_mut("snowflake").unwrap();
     sf["account_url"] = "https://acme-test.snowflakecomputing.com".into();
