@@ -16,7 +16,7 @@ use walrus::pg::replication::conn::{ReplicationConn, SystemIdentity};
 use walshadow::backup_source::{BackupSink, BackupSource, FileAction, FileMeta, PumpStats};
 use walshadow::backup_source_direct::{DirectSource, WalLeg};
 use walshadow::shadow::Shadow;
-use walshadow::source_feed::{SourceFeed, open_sql_client};
+use walshadow::source_feed::{SourceEvent, SourceFeed, StandbyStatus, open_sql_client};
 use walshadow::timeline::TimelineHistory;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -133,6 +133,24 @@ async fn idle_slot_survives_wal_sender_timeout_before_streaming() -> Result<()> 
     tokio::time::sleep(Duration::from_millis(500)).await;
     feed.start_physical_replication(Some("waiting_for_backup"), id.xlogpos, id.timeline)
         .await?;
+    ensure!(
+        feed.parked_status_due().unwrap()
+            <= tokio::time::Instant::now() + Duration::from_millis(34)
+    );
+    feed.attach_with_temporary_slot(
+        Duration::from_secs(2),
+        tokio::time::sleep(Duration::from_millis(320)),
+    )
+    .await?;
+    let mut buf = Vec::new();
+    let status = StandbyStatus::collapsed(id.xlogpos);
+    let until = tokio::time::Instant::now() + Duration::from_millis(320);
+    while let Ok(event) = tokio::time::timeout_at(until, feed.next_event(status, &mut buf)).await {
+        ensure!(matches!(event?, SourceEvent::Wal(_)));
+    }
+    primary.psql_one("SELECT pg_logical_emit_message(false, 'test', 'resumed')")?;
+    let event = tokio::time::timeout(TIMEOUT, feed.next_event(status, &mut buf)).await??;
+    ensure!(matches!(event, SourceEvent::Wal(_)));
     Ok(())
 }
 

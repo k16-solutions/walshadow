@@ -384,7 +384,7 @@ impl SourceFeed {
     }
 
     pub fn with_status_interval(mut self, interval: Duration) -> Self {
-        self.status_interval = interval;
+        self.status_interval = interval.clamp(Duration::from_millis(50), RECEIVE_TIMEOUT / 2);
         self
     }
 
@@ -455,9 +455,8 @@ impl SourceFeed {
                 "source replication receive timeout"
             );
             self.report(status, false).await;
-            let wake = self
-                .status_due()
-                .max(Instant::now() + Duration::from_millis(50));
+            let delay = self.status_interval.min(Duration::from_millis(50));
+            let wake = self.status_due().max(Instant::now() + delay);
             let Ok(msg) =
                 tokio::time::timeout_at(deadline.min(wake), self.conn.recv_message()).await
             else {
@@ -541,10 +540,7 @@ impl SourceFeed {
     }
 
     fn status_due(&self) -> Instant {
-        self.last_status
-            + self
-                .status_interval
-                .clamp(Duration::from_millis(50), RECEIVE_TIMEOUT / 2)
+        self.last_status + self.status_interval
     }
 
     pub fn parked_status_due(&self) -> Option<Instant> {
