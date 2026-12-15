@@ -1,0 +1,19 @@
+[postgres]
+host = "standby.example.invalid"
+port = 5432
+database = "trial"
+role = "reconcile_reader"
+password_file = "/run/secrets/postgres-password"
+sslrootcert = "/run/secrets/postgres-ca.pem"
+
+[snowflake]
+account_url = "https://org-account.snowflakecomputing.com/"
+role = "RECONCILE_READER"
+warehouse = "RECONCILE_XS"
+query_tag = "walshadow-reconcile"
+
+[snowflake.auth]
+method = "jwt"
+account = "ORG-ACCOUNT"
+user = "RECONCILE_READER"
+private_key_file = "/run/secrets/snowflake-key.p8"
