@@ -417,11 +417,11 @@ async fn probes_follow_the_pump_and_the_shadow_postmaster() {
     let daemon_pid = h.child.id();
     drop(h);
     let stderr = run.stderr();
+    if let Err(e) = result {
+        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
+    }
     assert!(!source.is_running().unwrap(), "source survived harness");
     assert!(!run.shadow_data_dir.join("postmaster.pid").exists());
     assert!(!PathBuf::from(format!("/proc/{daemon_pid}")).exists());
     assert!(!stderr.contains(SECRET), "daemon logged the password");
-    if let Err(e) = result {
-        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
-    }
 }
