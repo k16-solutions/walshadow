@@ -1,0 +1,163 @@
+rules:
+  - id: walshadow-sql-interpolation
+    languages: [rust]
+    severity: ERROR
+    message: Use quote_ident or quote_qualified_ident for identifiers and bind parameters or quote_literal for values.
+    match:
+      all:
+        - inside:
+            any:
+              - pattern: format!($...ARGS)
+              - pattern: std::format!($...ARGS)
+              - pattern: format_args!($...ARGS)
+              - pattern: write!($...ARGS)
+              - pattern: writeln!($...ARGS)
+            where:
+              - metavariable: $...ARGS
+                regex: |
+                  (?ix) ^ (?: [^",]+ , \s* )? (?:r\#*)? " \s*
+                  (?:select|from|where|with|insert|merge|update|delete|create|alter|drop|truncate|rename|copy(?=.*\b(?:from|to|into)\b)|show|grant|revoke|use|set)\s
+        - any:
+            - regex: |
+                (?ix)
+                (?: \b(?:from|join|into|using|update|table|schema|database|role|view|column|pipe|stage|copy|use|to)\s+
+                    (?: (?:if\s+(?:not\s+)?exists|only) \s+ )? @?
+                  | \. | ' | \x60 | \\?" | \blike\s+
+                  | \b(?:select|order\s+by|group\s+by)\s+ (?= \{ (?:\w+_)?(?:name|column|col|field|identifier|ident|key|sort|raw|untrusted|input|expr)\} )
+                  | \b(?:where|and|or|set)\s+(?:\w+\.)?\w+\s*=\s* | \bvalues\s*\(\s*
+                )
+                \K \{ (?P<RAW>[a-z_]\w*) \}
+            - regex: |
+                (?sx)
+                (?: ! \s* \( \s* (?: [^",()]+ , \s* )? (?: r\#* )? " (?: \\. | [^"\\] )* "
+                  | \b\w+\([^()]*\) ) (*SKIP)(*F)
+                | , \s* (?: \w+ \s* = \s* )? &? \s*
+                  (?: (?:config|cfg|args|req|request|params) \s* \. \s*
+                    | (?: \w+ \s* \. \s* )+ (?= (?:\w+_)?(?:name|schema|database|column|identifier|value|user|role|tenant|id|raw|input)\b | (?:(?:source|target|raw)_)?table\b )
+                  )?
+                  (?P<RAW>[a-z_]\w*)
+                  (?: \. (?:as_str|as_ref|clone|to_string|trim|to_owned) \( \) )* \s* (?=[,)])
+        - not:
+            regex: |
+              (?sx) \{ (?P<RAW>\w+) \}
+              (?= (?: \\. | [^"\\] )* " \#* [^;]*? , \s* \k<RAW> \s* = \s*
+                  (?:\w+::)* (?:quote_ident|quote_qualified_ident|quote_literal|sql_str) \( )
+        - not:
+            all:
+              - inside:
+                  any:
+                    - pattern: |
+                        let $BOUND = $QUOTE(...);
+                        ...
+                    - pattern: |
+                        let $BOUND = $QUOTE(...)?;
+                        ...
+                    - pattern: |
+                        let $BOUND = $QUOTE(...).map_err(...)?;
+                        ...
+                    - pattern: |
+                        let $BOUND = $OBJ.$QUOTE(...);
+                        ...
+              - not:
+                  inside:
+                    regex: |
+                      (?msx) \blet\s+(?P<RAW>\w+)\s*=\s*(?:\w+::)*(?:quote_ident|quote_qualified_ident|quote_literal|sql_str)\(
+                      (?:(?!^[ \t]*\}).)*? \K \blet\s+\k<RAW>\s*=
+                      (?:(?!^[ \t]*\}).)*
+              - regex: '(?:\{|,\s*&?\s*)(?P<RAW>\w+)(?:\}|(?:\.(?:as_str|as_ref|clone|to_string|trim|to_owned)\(\))*\s*(?=[,)]))'
+            where:
+              - comparison: str($RAW) == str($BOUND)
+              - metavariable: $QUOTE
+                regex: '^(?:\w+::)*(?:quote_ident|quote_qualified_ident|quote_literal|qualified|ident|sql_str|sql|(?:real|target|staging|pending)_sql|toast_table)$'
+
+  - id: walshadow-credential-log
+    languages: [rust]
+    severity: ERROR
+    message: Remove credential values from logs and formatting implementations.
+    match:
+      any:
+        - pattern: trace!($...ARGS)
+        - pattern: debug!($...ARGS)
+        - pattern: info!($...ARGS)
+        - pattern: warn!($...ARGS)
+        - pattern: error!($...ARGS)
+        - pattern: event!($...ARGS)
+        - pattern: log!($...ARGS)
+        - pattern: tracing::trace!($...ARGS)
+        - pattern: tracing::debug!($...ARGS)
+        - pattern: tracing::info!($...ARGS)
+        - pattern: tracing::warn!($...ARGS)
+        - pattern: tracing::error!($...ARGS)
+        - pattern: tracing::event!($...ARGS)
+        - pattern: log::trace!($...ARGS)
+        - pattern: log::debug!($...ARGS)
+        - pattern: log::info!($...ARGS)
+        - pattern: log::warn!($...ARGS)
+        - pattern: log::error!($...ARGS)
+        - pattern: log::log!($...ARGS)
+        - pattern: print!($...ARGS)
+        - pattern: println!($...ARGS)
+        - pattern: eprint!($...ARGS)
+        - pattern: eprintln!($...ARGS)
+        - pattern: dbg!($...ARGS)
+        - all:
+            - inside: |
+                fn fmt(...) -> $RETURN { ... }
+            - any:
+                - pattern: write!($...ARGS)
+                - pattern: writeln!($...ARGS)
+      where:
+        - metavariable: $...ARGS
+          regex: |
+            (?isx) .*?
+            (?: (?<!\{) \{ | (?: ^ | [,=] ) \s* [%?&]* \s* (?: \w+ \s* \. \s* )* )
+            (?:(?:\w+_)?(?:password|passwd|passphrase|token|secret|secret_key|access_key|private_key|api_key|dsn|bearer|jwt|credentials?|authorization)|source_url|ch_url|database_url|connection_string)
+            (?: (?: : [^}]* )? \}
+              | (?:\(\))? (?: \. (?:as_ref|as_deref|as_str|clone|unwrap|unwrap_or_default|expose_secret|to_string) \(\) )*
+                (?: \. (?:unwrap_or|expect) \([^()]*\) )? \s* (?: , | $ )
+              | \s* = \s* [%?&]* \s* (?: \w+ \. )* \w+ \s* (?: , | $ )
+            )
+
+  - id: walshadow-credential-debug
+    languages: [rust]
+    severity: ERROR
+    message: Remove derived Debug from credential-bearing types or implement redacted Debug.
+    match:
+      any:
+        - pattern: |
+            #[derive($...TRAITS)]
+            struct $TYPE { ..., $FIELD: $T, ... }
+          where:
+            - metavariable: $...TRAITS
+              regex: '(?s).*\bDebug\b'
+        - all:
+            - inside:
+                regex: |
+                  (?msx) ^ \s* \# \s* \[ \s* derive \s* \( [^)]* \bDebug\b [^)]* \) \s* \]
+                  (?: \s* \#\[ [^\]]* \] )* \s* (?:pub(?:\([^)]*\))?\s+)?
+                  enum \s+ \w+ [^{]* \{ (?: [^{}]++ | \{ [^{}]* \} )* \}
+            - regex: '\b(?P<FIELD>\w+)\s*(?::(?!:)|\(\s*(?:String|Vec<u8>|&str)\s*\))'
+      where:
+        - metavariable: $FIELD
+          regex: '(?i)^(?:(?:\w+_)?(?:password|passwd|passphrase|secret|secret_key|access_key|private_key|api_key|dsn|bearer|jwt|credentials?)|(?:(?:access|auth|oauth|session|refresh|api|bearer|id)_)?token|source_url|ch_url|database_url|connection_string)$'
+        - focus: $FIELD
+
+  - id: walshadow-credential-debug-field
+    languages: [rust]
+    severity: ERROR
+    message: Omit or redact the credential before adding a Debug field.
+    patterns:
+      - pattern-either:
+          - pattern: $BUILDER.field($LABEL, $VALUE)
+          - pattern: $BUILDER.field($VALUE)
+          - patterns:
+              - pattern-inside: |
+                  fn fmt(...) -> $RETURN { ... }
+              - pattern: $BUILDER.write_str($VALUE)
+      - metavariable-regex:
+          metavariable: $VALUE
+          regex: |
+            (?ix) ^ &* \s* (?: \w+ \s* \. \s* )*
+            (?:(?:\w+_)?(?:password|passwd|passphrase|token|secret|secret_key|access_key|private_key|api_key|dsn|bearer|jwt|credentials?)|source_url|ch_url|database_url|connection_string)
+            (?:\(\))? (?: \. (?:as_ref|as_deref|as_str|unwrap|expose_secret) \(\) )* $
+      - focus-metavariable: $VALUE
