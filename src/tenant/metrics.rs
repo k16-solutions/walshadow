@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{Mutex, watch};
@@ -14,11 +15,12 @@ use crate::ops::metrics::{
 };
 use crate::ops::oracle::OracleStats;
 use crate::pos::{Drain, Pos};
+use crate::schema::RelName;
 use crate::snowflake::config::DestinationKind;
 use crate::source::boundary_hold::BoundaryHoldStats;
 use crate::xact::xact_buffer::{XactBuffer, XactBufferStats};
 
-const UNMAPPED_STATUS_ROWS: usize = 20;
+const TABLE_SERIES_LIMIT: usize = 20;
 
 const EMITTER_WORKER_SLOTS: [(&str, WorkerState); 5] = [
     ("batcher", WorkerState::Busy),
@@ -195,20 +197,37 @@ fn add_arr<const N: usize>(dst: &mut [u64; N], src: [u64; N]) {
     }
 }
 
+type TableCounts = BTreeMap<(Arc<str>, RelName), u64>;
+
 fn add_table_counts(
-    dst: &mut BTreeMap<(String, String), u64>,
+    dst: &mut TableCounts,
     src: &TableRowCounts,
-    db_name: &dyn Fn(u32) -> String,
+    db_name: &dyn Fn(u32) -> Arc<str>,
 ) {
     for (key, rows) in src.snapshot() {
-        *dst.entry((db_name(key.db_oid), key.rel.to_string()))
-            .or_default() += rows;
+        *dst.entry((db_name(key.db_oid), key.rel)).or_default() += rows;
     }
+}
+
+fn by_count<K: Ord>(l: &(K, u64), r: &(K, u64)) -> std::cmp::Ordering {
+    r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0))
+}
+
+fn table_series(counts: TableCounts) -> Vec<(String, String, u64)> {
+    let mut rows: Vec<_> = counts.into_iter().collect();
+    if rows.len() > TABLE_SERIES_LIMIT {
+        rows.select_nth_unstable_by(TABLE_SERIES_LIMIT, by_count);
+        rows.truncate(TABLE_SERIES_LIMIT);
+    }
+    rows.sort_unstable_by(by_count);
+    rows.into_iter()
+        .map(|((db, rel), rows)| (db.to_string(), rel.to_string(), rows))
+        .collect()
 }
 
 fn sorted_pairs<A: Ord, B: Ord>(map: BTreeMap<(A, B), u64>) -> Vec<(A, B, u64)> {
     let mut rows: Vec<_> = map.into_iter().collect();
-    rows.sort_unstable_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
+    rows.sort_unstable_by(by_count);
     rows.into_iter().map(|((a, b), n)| (a, b, n)).collect()
 }
 
@@ -361,7 +380,7 @@ struct CounterTotals {
     decoder: DecoderScalars,
     decoder_records_by_op: [u64; 5],
     raw_stash_records_by_kind_op: [[u64; 7]; 2],
-    skipped_by_rel: BTreeMap<(String, u32, &'static str, SkipReason), u64>,
+    skipped_by_rel: BTreeMap<(Arc<str>, u32, &'static str, SkipReason), u64>,
     has_emitter: bool,
     emitter_rows_total: u64,
     emitter_by_destination: BTreeMap<DestinationKind, DestinationEmitterMetrics>,
@@ -375,13 +394,13 @@ struct CounterTotals {
     xact_plan_failures_by_reason: [u64; 12],
     raw_decode_records_by_kind_op: [[u64; 7]; 2],
     raw_decode_rows_by_op: [u64; 7],
-    unmapped_rows_by_table: BTreeMap<(String, String), u64>,
-    rows_inserted_by_table: BTreeMap<(String, String), u64>,
+    unmapped_rows_by_table: TableCounts,
+    rows_inserted_by_table: TableCounts,
     cells_inserted_by_type: BTreeMap<(String, &'static str), u64>,
 }
 
 impl CounterTotals {
-    fn add_decoder(&mut self, d: &DecoderStats, db_name: &dyn Fn(u32) -> String) {
+    fn add_decoder(&mut self, d: &DecoderStats, db_name: &dyn Fn(u32) -> Arc<str>) {
         self.decoder.add(d);
         add_arr(
             &mut self.decoder_records_by_op,
@@ -414,7 +433,7 @@ impl CounterTotals {
         &mut self,
         s: &EmitterStats,
         rows_emitted: u64,
-        db_name: &dyn Fn(u32) -> String,
+        db_name: &dyn Fn(u32) -> Arc<str>,
     ) {
         self.has_emitter = true;
         self.emitter.add(s);
@@ -501,7 +520,7 @@ impl CounterTotals {
         xact: XactCounters,
         t: &RetiredTenant<'_>,
         overlap: OverlappingCounters,
-        db_name: &dyn Fn(u32) -> String,
+        db_name: &dyn Fn(u32) -> Arc<str>,
     ) {
         self.spill_evictions_total += xact.spill_evictions_total;
         self.xacts_committed_total += xact.committed_xacts_total;
@@ -546,17 +565,17 @@ impl CounterTotals {
         snap.raw_stash_records_by_kind_op = self.raw_stash_records_by_kind_op;
 
         let mut skipped: Vec<_> = self.skipped_by_rel.into_iter().collect();
-        skipped.sort_unstable_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
+        skipped.sort_unstable_by(by_count);
         let mut per_reason: BTreeMap<SkipReason, usize> = BTreeMap::new();
         snap.skipped_records_by_rel = skipped
             .into_iter()
             .filter(|((_, _, _, reason), _)| {
                 let seen = per_reason.entry(*reason).or_default();
                 *seen += 1;
-                *seen <= UNMAPPED_STATUS_ROWS
+                *seen <= TABLE_SERIES_LIMIT
             })
             .map(|((database, rel_node, op, reason), records)| SkippedRel {
-                database,
+                database: database.to_string(),
                 rel_node: rel_node.to_string(),
                 op,
                 reason: reason.label(),
@@ -590,10 +609,8 @@ impl CounterTotals {
         snap.xact_plan_failures_by_reason = self.xact_plan_failures_by_reason;
         snap.raw_decode_records_by_kind_op = self.raw_decode_records_by_kind_op;
         snap.raw_decode_rows_by_op = self.raw_decode_rows_by_op;
-        let mut unmapped = sorted_pairs(self.unmapped_rows_by_table);
-        unmapped.truncate(UNMAPPED_STATUS_ROWS);
-        snap.unmapped_rows_by_table = unmapped;
-        snap.rows_inserted_by_table = sorted_pairs(self.rows_inserted_by_table);
+        snap.unmapped_rows_by_table = table_series(self.unmapped_rows_by_table);
+        snap.rows_inserted_by_table = table_series(self.rows_inserted_by_table);
         snap.cells_inserted_by_type = sorted_pairs(self.cells_inserted_by_type);
     }
 }
@@ -748,7 +765,7 @@ impl TenantAggregator {
         &mut self,
         id: &str,
         tenant: &RetiredTenant<'_>,
-        db_name: &dyn Fn(u32) -> String,
+        db_name: &dyn Fn(u32) -> Arc<str>,
     ) {
         let fallback = self.last_xact_counters.remove(id);
         let xact = tenant
@@ -772,7 +789,7 @@ impl TenantAggregator {
         snap: &mut MetricsSnapshot,
         entries: &[TenantMetricsEntry<'_>],
         bootstrap_oracle: Option<&OracleStats>,
-        db_name: &dyn Fn(u32) -> String,
+        db_name: &dyn Fn(u32) -> Arc<str>,
     ) {
         let mut tenant_views = Vec::with_capacity(entries.len());
         let mut totals = self.retired.clone();
@@ -836,19 +853,24 @@ impl TenantAggregator {
 }
 
 #[cfg(test)]
+pub(crate) fn render_for_test(snap: MetricsSnapshot) -> String {
+    crate::ops::metrics::render(snap)
+}
+
+#[cfg(test)]
 mod tests {
+    use super::render_for_test as render;
     use super::*;
     use crate::decode::heap_decoder::{XLOG_HEAP_DELETE, XLOG_HEAP_INSERT};
-    use crate::ops::metrics::render;
-    use crate::schema::{RelName, TableKey};
+    use crate::schema::TableKey;
     use crate::xact::xact_buffer::XactBufferConfig;
     use walrus::pg::walparser::{RmId, XLogRecordHeader};
 
-    fn db_label(oid: u32) -> String {
+    fn db_label(oid: u32) -> Arc<str> {
         match oid {
             10 => "acme_db".into(),
             20 => "globex_db".into(),
-            _ => format!("db{oid}"),
+            _ => format!("db{oid}").into(),
         }
     }
 
@@ -1854,6 +1876,40 @@ mod tests {
     }
 
     #[test]
+    fn table_series_bound_each_scrape_without_losing_emitter_totals() {
+        let decoder = DecoderStats::default();
+        let hold = BoundaryHoldStats::default();
+        let emitter = EmitterStats::default();
+        for i in 1..=50_u64 {
+            let rel = RelName::new("public", &format!("orders_{i}"));
+            emitter
+                .rows_inserted_by_table
+                .counter(&TableKey::new(10, rel))
+                .store(i, Ordering::Relaxed);
+            emitter.rows_emitted.fetch_add(i, Ordering::Relaxed);
+        }
+        let mut tenant = attached("acme", "acme_db", "active", &decoder, &hold);
+        tenant.emitter = Some(&emitter);
+        let entries = [TenantMetricsEntry::Attached(Box::new(tenant))];
+        let mut snap = MetricsSnapshot::default();
+        TenantAggregator::default().apply(&mut snap, &entries, None, &db_label);
+        assert_eq!(snap.rows_inserted_by_table.len(), 20);
+        assert_eq!(
+            snap.rows_inserted_by_table[0],
+            ("acme_db".into(), "public.orders_50".into(), 50)
+        );
+        assert_eq!(snap.rows_inserted_by_table.last().unwrap().2, 31);
+        assert_eq!(snap.emitter_rows_total, 1275);
+        assert_eq!(
+            render(snap)
+                .lines()
+                .filter(|line| line.starts_with("walshadow_table_rows_inserted_total{"))
+                .count(),
+            20
+        );
+    }
+
+    #[test]
     fn drain_resident_reads_buffer_and_skipped_caps_per_reason() {
         let dir = tempfile::tempdir().unwrap();
         let buf = XactBuffer::new(XactBufferConfig::new(dir.path().to_path_buf())).unwrap();
@@ -1884,7 +1940,7 @@ mod tests {
             .iter()
             .filter(|r| r.reason == "not_covered")
             .collect();
-        assert_eq!(not_covered.len(), UNMAPPED_STATUS_ROWS);
+        assert_eq!(not_covered.len(), TABLE_SERIES_LIMIT);
         assert!(not_covered.iter().all(|r| r.database == "acme_db"));
         assert!(
             snap.skipped_records_by_rel

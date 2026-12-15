@@ -1054,9 +1054,21 @@ pub(crate) struct Supervisor {
     /// Attaches waiting on shadow replay, not retried before their instant
     retry_at: std::collections::HashMap<String, Instant>,
     metrics: walshadow::tenant::metrics::TenantAggregator,
+    last_metrics: Option<Instant>,
 }
 
 impl Supervisor {
+    pub(crate) fn metrics_due(&mut self, now: Instant) -> bool {
+        if self
+            .last_metrics
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.last_metrics = Some(now);
+        true
+    }
+
     pub fn queue_attach(&mut self, id: &str) {
         if !self.attach_queue.iter().any(|q| q == id) {
             self.attach_queue.push_back(id.to_string());
@@ -1481,10 +1493,7 @@ pub(crate) async fn detach(
         supervisor.forget(id);
         return;
     };
-    let db_names: HashMap<u32, String> = tenants
-        .iter()
-        .flat_map(|t| t.db_oids.iter().map(move |&oid| (oid, t.dbname.clone())))
-        .collect();
+    let db_names = database_names(tenants);
     let t = tenants.remove(at);
     for db in &t.db_oids {
         stream.filter_mut().remove_target_db(*db);
@@ -1736,6 +1745,16 @@ pub(crate) async fn status_lines(
     (decoder, xacts.join(" "), oracle)
 }
 
+fn database_names(tenants: &[Tenant]) -> HashMap<u32, Arc<str>> {
+    tenants
+        .iter()
+        .flat_map(|tenant| {
+            let label = Arc::<str>::from(tenant.dbname.as_str());
+            tenant.db_oids.iter().map(move |&oid| (oid, label.clone()))
+        })
+        .collect()
+}
+
 pub(crate) async fn stage_metrics(
     tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
     metrics: &walshadow::metrics::MetricsRegistry,
@@ -1760,12 +1779,18 @@ pub(crate) async fn publish_metrics(
     };
     let mut snap = staged.snapshot().await;
     let head = router.last_record_end();
+    let by_id: HashMap<_, _> = tenants.iter().map(|t| (t.id.as_str(), t)).collect();
+    let queues: HashMap<_, _> = router
+        .tenants()
+        .iter()
+        .map(|r| (r.id.as_str(), r.sink.in_flight()))
+        .collect();
     let mut entries = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
         let destination = decl
             .destination_kind()
             .expect("tenant destination validated on load");
-        let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
+        let Some(&t) = by_id.get(decl.id.as_str()) else {
             entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Inactive {
                 id: &decl.id,
                 dbname: &decl.dbname,
@@ -1779,11 +1804,7 @@ pub(crate) async fn publish_metrics(
         };
         let sample =
             walshadow::tenant::metrics::BufferSample::capture(&t.ack_probe, &t.xact_buffer).await;
-        let queue_depth = router
-            .tenants()
-            .iter()
-            .find(|r| r.id == t.id)
-            .map_or(0, |r| r.sink.in_flight());
+        let queue_depth = queues.get(t.id.as_str()).copied().unwrap_or_default();
         entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Attached(
             Box::new(walshadow::tenant::metrics::AttachedTenantMetrics {
                 id: &t.id,
@@ -1808,13 +1829,8 @@ pub(crate) async fn publish_metrics(
             }),
         ));
     }
-    let db_name = |oid: u32| {
-        tenants
-            .iter()
-            .find(|t| t.db_oids.contains(&oid))
-            .map(|t| t.dbname.clone())
-            .unwrap_or_default()
-    };
+    let db_names = database_names(tenants);
+    let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
     supervisor
         .metrics
         .apply(&mut snap, &entries, bootstrap_oracle, &db_name);
@@ -1946,6 +1962,19 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    #[test]
+    fn tenant_metrics_publish_immediately_then_once_per_second() {
+        let mut supervisor = Supervisor::default();
+        let start = Instant::now();
+        assert!(supervisor.metrics_due(start));
+        for millis in [0, 50, 250, 999] {
+            assert!(!supervisor.metrics_due(start + Duration::from_millis(millis)));
+        }
+        assert!(supervisor.metrics_due(start + Duration::from_secs(1)));
+        assert!(!supervisor.metrics_due(start + Duration::from_millis(1999)));
+        assert!(supervisor.metrics_due(start + Duration::from_secs(2)));
+    }
 
     #[tokio::test]
     async fn registry_shutdown_drains_the_current_pass_and_skips_the_poll_interval() {

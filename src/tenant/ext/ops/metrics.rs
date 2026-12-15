@@ -256,6 +256,7 @@ mod tests {
     use crate::emit::pipeline::fatal::Fatal;
     use crate::emit::stats::{EmitterStats, ReplicationLatency};
     use crate::pos::Monotone;
+    use crate::tenant::metrics::render_for_test as render;
 
     #[test]
     fn render_labels_attached_and_omits_pipeline_series_for_inactive() {

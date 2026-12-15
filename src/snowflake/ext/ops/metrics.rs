@@ -148,6 +148,7 @@ mod tests {
     use super::*;
     use crate::emit::stats::EmitterStats;
     use crate::emitter_config::EmitterConfig;
+    use crate::tenant::metrics::render_for_test as render;
 
     const CLICKHOUSE_ONLY_FAMILIES: &[&str] = &[
         "walshadow_emitter_retries_attempted",
