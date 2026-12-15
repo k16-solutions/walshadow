@@ -185,7 +185,11 @@ fn check_distinct_destinations(
                 let key = (endpoint.clone(), database.clone());
                 if let Some(other) = seen_ch.insert(key, decl.id.clone()) {
                     errors.push(anyhow::Error::new(Keyed::new(
-                        format!("tenant.{}.{}", decl.id, ch_database_key(&cfg, &database)),
+                        format!(
+                            "tenant.{}.{}",
+                            decl.id,
+                            ch_database_key(&cfg, &endpoint, &database)
+                        ),
                         format!(
                             "tenants {other} and {} both reach ClickHouse database {database} on \
                              {endpoint}; give each tenant its own databases, including \
@@ -201,15 +205,18 @@ fn check_distinct_destinations(
 
 /// The section that names `database`, so a collision points at the file
 /// declaring it rather than at `[ch]`
-fn ch_database_key(cfg: &crate::emitter_config::EmitterConfig, database: &str) -> String {
-    if cfg.conn.database == database {
+fn ch_database_key(
+    cfg: &crate::emitter_config::EmitterConfig,
+    endpoint: &str,
+    database: &str,
+) -> String {
+    let matches_endpoint = |conn| crate::tenant::ch_scope(conn, database).0 == endpoint;
+    if cfg.conn.database == database && matches_endpoint(&cfg.conn) {
         return "ch.database".into();
     }
-    if let Some(name) = cfg
-        .instances
-        .iter()
-        .find_map(|(name, inst)| (inst.database == database).then_some(name))
-    {
+    if let Some(name) = cfg.instances.iter().find_map(|(name, inst)| {
+        (inst.database == database && matches_endpoint(inst)).then_some(name)
+    }) {
         return format!("ch.instances.{name}.database");
     }
     if let Some(ns) = cfg
@@ -231,7 +238,15 @@ fn ch_database_key(cfg: &crate::emitter_config::EmitterConfig, database: &str) -
                 rule.tee
                     .iter()
                     .flatten()
-                    .any(|tee| tee.database.as_deref() == Some(database))
+                    .any(|tee| {
+                        let conn = tee
+                            .instance
+                            .as_ref()
+                            .or(rule.target_instance.as_ref())
+                            .and_then(|name| cfg.instances.get(name))
+                            .unwrap_or(&cfg.conn);
+                        tee.database.as_deref() == Some(database) && matches_endpoint(conn)
+                    })
                     .then(|| format!("{table}.tee"))
             }
         })
