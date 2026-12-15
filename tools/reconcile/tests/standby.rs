@@ -328,9 +328,9 @@ fn compare_public_views_after_replay() {
             vec![metadata(), page(heartbeat())],
             0,
         );
-        let report = report(out);
-        assert_eq!(report["status"], "equal");
-        let table = &report["tables"][0];
+        let result = report(out);
+        assert_eq!(result["status"], "equal");
+        let table = &result["tables"][0];
         assert_eq!(table["passes"], 1);
         assert_eq!(table["source_rows"], 3);
         assert_eq!(table["view_rows"], 3);
@@ -437,8 +437,8 @@ fn compare_public_views_after_replay() {
             "123456789012345678901234567890.00001",
             "1.2300",
             "0012ABFF",
-            "0.10000000149011612",
-            "0.0",
+            "f4",
+            "f8",
             "2000-02-29",
             "03:04:05.100000",
             "1990-01-01 23:59:59.000001",
@@ -485,15 +485,25 @@ fn compare_public_views_after_replay() {
                 2,
             );
         }
-        let mut changed = data;
-        changed[0][2] = json!("false");
-        pg.run(
-            &pg.standby,
-            "public.types",
-            ORACLE,
-            vec![tick(1), tick(2), meta, page(changed), tick(3), tick(4)],
-            1,
-        );
+        for (index, replacement) in [(2, "false"), (7, "1.0000000000000000E0")] {
+            let mut changed = data.clone();
+            changed[0][index] = json!(replacement);
+            let out = pg.run(
+                &pg.standby,
+                "public.types",
+                ORACLE,
+                vec![
+                    tick(1),
+                    tick(2),
+                    meta.clone(),
+                    page(changed),
+                    tick(3),
+                    tick(4),
+                ],
+                1,
+            );
+            assert_eq!(report(out)["tables"][0]["changed_rows"], 1);
+        }
     });
 }
 

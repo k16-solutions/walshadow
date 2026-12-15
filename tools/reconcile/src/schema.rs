@@ -89,6 +89,10 @@ impl Column {
         let name = quote(&self.name);
         match self.kind {
             Kind::Binary => format!("HEX_ENCODE({name})"),
+            Kind::Float => {
+                let text = format!("TO_CHAR({name}, 'FM0.0000000000000000EE')");
+                format!("IFF({name} IS NULL OR TRY_TO_DOUBLE({text}) = {name}, {text}, 'invalid')")
+            }
             Kind::Date => format!("TO_CHAR({name}, 'YYYY-MM-DD')"),
             Kind::Time => format!("TO_CHAR({name}, 'HH24:MI:SS.FF9')"),
             Kind::TimestampNtz => format!("TO_CHAR({name}, 'YYYY-MM-DD HH24:MI:SS.FF9')"),
@@ -308,6 +312,33 @@ mod tests {
         assert_eq!(decimal("-001.230", Some((3, 2))).unwrap(), "-1.23");
         assert!(decimal("100.50", Some((3, 2))).is_err());
         assert!(decimal("1.009", Some((3, 2))).is_err());
+    }
+
+    #[test]
+    fn compare_the_exact_binary64_value_including_float_keys() {
+        let column = col(Type::FLOAT8);
+        assert_eq!(
+            column.snowflake_expression(),
+            r#"IFF("a" IS NULL OR TRY_TO_DOUBLE(TO_CHAR("a", 'FM0.0000000000000000EE')) = "a", TO_CHAR("a", 'FM0.0000000000000000EE'), 'invalid')"#
+        );
+        let schema = Schema {
+            columns: vec![column],
+            keys: vec![0],
+        };
+        for x in [
+            f64::MIN,
+            -f64::MIN_POSITIVE,
+            -0.0,
+            f64::from_bits(1),
+            f64::from(0.1f32),
+            1.0f64.next_up(),
+            f64::MAX,
+        ] {
+            let row = schema.encode(&[Some(&x.to_string())], true).unwrap();
+            let exact = schema.encode(&[Some(&format!("{x:.16E}"))], false).unwrap();
+            assert_eq!(row, exact);
+        }
+        assert!(schema.encode(&[Some("invalid")], false).is_err());
     }
 
     #[test]

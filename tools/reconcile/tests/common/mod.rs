@@ -459,7 +459,7 @@ impl Fixture<'_> {
         message
     }
 
-    fn serve(&self, socket: TcpStream, (status, body): Reply, jwt: bool) {
+    fn serve(&self, socket: TcpStream, (status, mut body): Reply, jwt: bool) {
         let tls = ServerConnection::new(self.tls.clone()).unwrap();
         let mut stream = BufReader::new(StreamOwned::new(tls, socket));
         let mut headers = String::new();
@@ -500,6 +500,13 @@ impl Fixture<'_> {
                     if sql.contains("\"types\"") {
                         assert!(sql.contains("ORDER BY \"part\", \"id\", \"raw\" LIMIT "));
                         assert!(sql.contains("\"Quote\"\"Here\""));
+                        for (name, value) in [("f4", f64::from(0.1f32)), ("f8", 1.0f64.next_up())] {
+                            let projection =
+                                format!("TO_CHAR(\"{name}\", 'FM0.0000000000000000EE')");
+                            let digits = if sql.contains(&projection) { 16 } else { 14 };
+                            body = body
+                                .replace(&format!("\"{name}\""), &format!("\"{value:.digits$E}\""));
+                        }
                     } else {
                         assert!(sql.contains("ORDER BY \"id\" LIMIT "));
                     }
