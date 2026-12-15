@@ -59,6 +59,7 @@ EOF
 done
 
 export GITHUB_SERVER_URL=https://github.com
+export GITHUB_REF=refs/heads/main
 export GITHUB_WORKFLOW_REF=example/walshadow/.github/workflows/docker.yml@refs/heads/main
 export GITHUB_SHA=0123456789abcdef0123456789abcdef01234567
 export GITHUB_STEP_SUMMARY=$temp/summary
@@ -83,6 +84,10 @@ cosign() {
 export -f aws docker oras cosign
 
 reject env TAGS=sha-0123456-pg17 ci/docker/publish.sh "$temp" 17
+reject env GITHUB_REF=refs/tags/v1.2.3 ci/docker/publish.sh "$temp" 17
+reject env GITHUB_REF=refs/tags/v1.2.3 TAGS=sha-0123456-pg17 ci/docker/publish.sh "$temp" 17
+reject env GITHUB_REF=refs/tags/v1.2.3 TAGS=1.2.3-pg18 ci/docker/publish.sh "$temp" 17
+reject env GITHUB_REF=refs/heads/feature ci/docker/publish.sh "$temp" 17
 test ! -e "$trace"
 for fail in sign verify; do
   reject env fail="$fail" ci/docker/publish.sh "$temp" 17
@@ -101,3 +106,11 @@ cosign sign --yes --oidc-provider github-actions $ref
 cosign verify --certificate-identity $GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha $GITHUB_SHA $ref
 oras tag $ref pg17 sha-0123456-pg17
 EOF
+for version in 1.2.3 1.2.3-rc.4; do
+  export GITHUB_REF="refs/tags/v$version"
+  export GITHUB_WORKFLOW_REF="example/walshadow/.github/workflows/docker.yml@$GITHUB_REF"
+  export TAGS="$version-pg17"
+  rm "$trace"
+  ci/docker/publish.sh "$temp" 17
+  diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref $version-pg17"
+done

@@ -87,7 +87,7 @@ jobs:
           flavor: latest=false
           tags: |
             type=raw,value=pg${{ matrix.pg-major }},enable={{is_default_branch}}
-            type=sha,suffix=-pg${{ matrix.pg-major }}
+            type=sha,suffix=-pg${{ matrix.pg-major }},enable=${{ github.ref_type != 'tag' }}
             type=semver,pattern={{version}},suffix=-pg${{ matrix.pg-major }}
 
       - name: Build OCI image with SPDX SBOM and SLSA provenance
