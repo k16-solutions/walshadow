@@ -1,4 +1,5 @@
 use std::fs::{File, Metadata};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,12 @@ use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{Mode, OFlags, open, openat, readlinkat};
 use rustix::io::Errno;
 
+#[cfg(target_os = "linux")]
 const HANDLE: OFlags = OFlags::PATH.union(OFlags::CLOEXEC);
+#[cfg(not(target_os = "linux"))]
+const HANDLE: OFlags = OFlags::RDONLY
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
 
 pub(super) fn directory(dir: &Path) -> Result<Option<File>> {
     ensure!(
@@ -27,8 +33,14 @@ pub(super) fn directory(dir: &Path) -> Result<Option<File>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn descriptor(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+enum Entry {
+    Open(File, Metadata),
+    Link(std::ffi::CString),
 }
 
 pub(super) fn resolve(path: &Path, dir: &Path, root: Option<&File>) -> Result<Option<File>> {
@@ -53,7 +65,10 @@ pub(super) fn resolve(path: &Path, dir: &Path, root: Option<&File>) -> Result<Op
         if let Ok(tail) = absolute.strip_prefix(dir) {
             return Ok(tail.to_owned());
         }
+        #[cfg(target_os = "linux")]
         let canonical = std::fs::read_link(descriptor(root.with_context(outside)?))?;
+        #[cfg(not(target_os = "linux"))]
+        let canonical = dir.canonicalize()?;
         Ok(absolute
             .strip_prefix(canonical)
             .with_context(outside)?
@@ -74,34 +89,51 @@ pub(super) fn resolve(path: &Path, dir: &Path, root: Option<&File>) -> Result<Op
             parents.pop().with_context(outside)?;
         } else if name != "." {
             let parent = parents.last().or(root);
-            let fd = parent.map(|d| openat(d, name, HANDLE | OFlags::NOFOLLOW, Mode::empty()));
-            let file: File = match fd {
-                Some(Ok(fd)) => fd.into(),
+            let opened =
+                parent.map(|dir| openat(dir, name, HANDLE | OFlags::NOFOLLOW, Mode::empty()));
+            let entry = match opened {
+                Some(Ok(fd)) => {
+                    let file = File::from(fd);
+                    let meta = file.metadata()?;
+                    #[cfg(target_os = "linux")]
+                    if meta.is_symlink() {
+                        Entry::Link(readlinkat(&file, "", Vec::new())?)
+                    } else {
+                        Entry::Open(file, meta)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Entry::Open(file, meta)
+                }
+                #[cfg(not(target_os = "linux"))]
+                Some(Err(Errno::LOOP)) => {
+                    Entry::Link(readlinkat(parent.with_context(outside)?, name, Vec::new())?)
+                }
                 None | Some(Err(Errno::NOENT)) => {
                     ensure!(!parts.any(|part| part == ".."), "{}", outside());
                     return Ok(None);
                 }
                 Some(Err(e)) => return Err(e.into()),
             };
-            let meta = file.metadata()?;
-            if meta.is_symlink() {
-                links += 1;
-                ensure!(links <= 40, "too many symlinks");
-                let target = readlinkat(&file, "", Vec::new())?;
-                let target = Path::new(std::ffi::OsStr::from_bytes(target.to_bytes()));
-                if parts.as_path().as_os_str().is_empty() {
-                    check_file(target)?;
+            let (file, meta) = match entry {
+                Entry::Open(file, meta) => (file, meta),
+                Entry::Link(target) => {
+                    links += 1;
+                    ensure!(links <= 40, "too many symlinks");
+                    let target = Path::new(std::ffi::OsStr::from_bytes(target.to_bytes()));
+                    if parts.as_path().as_os_str().is_empty() {
+                        check_file(target)?;
+                    }
+                    let mut next = if target.is_absolute() {
+                        parents.clear();
+                        relative(target)?
+                    } else {
+                        target.to_owned()
+                    };
+                    next.extend(parts);
+                    pending = next;
+                    continue;
                 }
-                let mut next = if target.is_absolute() {
-                    parents.clear();
-                    relative(target)?
-                } else {
-                    target.to_owned()
-                };
-                next.extend(parts);
-                pending = next;
-                continue;
-            }
+            };
             if parts.as_path().as_os_str().is_empty() {
                 ensure!(
                     meta.is_file(),
@@ -137,7 +169,9 @@ pub(super) async fn open_file(
                 Some(file) => file,
                 None => lookup()?.context("credential file not found")?,
             };
-            File::open(descriptor(&handle))?
+            #[cfg(target_os = "linux")]
+            let handle = File::open(descriptor(&handle))?;
+            handle
         } else {
             File::open(&path)?
         };

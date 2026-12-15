@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use toml::Table;
 
-use crate::snowflake::config::DestinationValidator;
+#[cfg(not(test))]
+pub(super) use crate::snowflake::config::DestinationValidator;
 use crate::snowflake::{Keyed, serde_key};
 use crate::tenant::{Registry, TenantDecl, TenantsConfig};
+#[cfg(test)]
+pub(super) use tests::CountingValidator as DestinationValidator;
 
 /// Every tenant parses and every tenant's effective config parses: what
 /// the daemon checks at boot, so an accepted change stays restart-safe
@@ -120,8 +123,6 @@ fn check_destination_all(
     crate::snowflake::config::DestinationConfig,
     crate::emitter_config::EmitterConfig,
 )> {
-    #[cfg(test)]
-    tests::VALIDATIONS.set(tests::VALIDATIONS.get() + 1);
     let dest = match validator.destination(root).context("destination") {
         Ok(dest) => Some(dest),
         Err(e) => {
@@ -402,7 +403,23 @@ name = "{database}.INTERNAL.LOAD_STAGE"
     const CLUSTER: &str = "[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\n";
 
     thread_local! {
-        pub(super) static VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(in crate::tenant) struct CountingValidator(crate::snowflake::config::DestinationValidator);
+
+    impl CountingValidator {
+        pub(in crate::tenant) fn new(root: &Table) -> Result<Self> {
+            crate::snowflake::config::DestinationValidator::new(root).map(Self)
+        }
+
+        pub(super) fn destination(
+            &self,
+            root: &Table,
+        ) -> Result<crate::snowflake::config::DestinationConfig> {
+            VALIDATIONS.set(VALIDATIONS.get() + 1);
+            self.0.destination(root)
+        }
     }
 
     #[test]

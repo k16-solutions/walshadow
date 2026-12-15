@@ -1,0 +1,18 @@
+{
+  "automountServiceAccountToken": false,
+  "secrets": {
+    "external": {
+      "enabled": true,
+      "environment": "production",
+      "region": "us-east-2",
+      "roleArn": "arn:aws:iam::222222222222:role/ws-eso-prod-prod-east"
+    }
+  },
+  "serviceAccount": {
+    "annotations": {
+      "eks.amazonaws.com/role-arn": "arn:aws:iam::222222222222:role/ws-production-prod-east"
+    },
+    "create": true,
+    "name": "prod-daemon"
+  }
+}

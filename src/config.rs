@@ -916,29 +916,10 @@ impl ConfigResolver {
             return Ok(());
         };
         let mut inner = self.inner.lock().await;
-        let mut merged = crate::emitter_config::load_effective(path, self.cli_base.clone()).await?;
-        crate::tenant::reject_database_sections(&merged)
-            .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
-        let tenants = if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            let mut destinations = crate::tenant::check::Destinations::default();
-            self.collect_reservations(&mut destinations);
-            destinations
-                .validate_async(&merged)
-                .await
-                .map_err(|e| EmitterError::Config(format!("{e:#}")))?
-        } else {
-            None
+        let merged = crate::emitter_config::load_effective(path, self.cli_base.clone()).await?;
+        let Some(merged) = self.tenant_config(merged).await? else {
+            return Ok(());
         };
-        if let Some(id) = self.tenant.get() {
-            let tenants = tenants
-                .ok_or_else(|| EmitterError::Config("tenants are no longer configured".into()))?;
-            // Removal and detach are the tenant supervisor's; this tenant's
-            // snapshot stays until it tears the tenant down
-            let Some(decl) = tenants.get(id) else {
-                return Ok(());
-            };
-            merged = decl.effective_table(&merged);
-        }
         let selection = crate::snowflake::config::DestinationConfig::from_table_async(&merged)
             .await
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;

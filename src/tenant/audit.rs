@@ -77,11 +77,11 @@ pub(crate) fn target(verb: &str, body: &Table) {
 pub(crate) fn edit(root: &mut Table, update: impl FnOnce(&mut Table)) {
     let before = root.clone();
     update(root);
-    CONTROL.with(|record| record.borrow_mut().diff = diff(&before, root));
+    let _ = CONTROL.try_with(|record| record.borrow_mut().diff = diff(&before, root));
 }
 
 pub(crate) fn saved() {
-    CONTROL.with(|record| record.borrow_mut().saved = true);
+    let _ = CONTROL.try_with(|record| record.borrow_mut().saved = true);
 }
 
 pub(super) fn tenant_saved(change_for: impl FnOnce(&str) -> String) {
@@ -258,6 +258,16 @@ fn emit(command: &str, tenant: &str, outcome: &str, diff: &str, peer: Option<UCr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_and_save_without_a_control_request() {
+        let mut root = Table::new();
+        edit(&mut root, |root| {
+            root.insert("stream".into(), Value::Table(Table::new()));
+        });
+        saved();
+        assert!(root["stream"].is_table());
+    }
 
     fn row(spec: &str) -> RegistryRow {
         ("a".into(), "a_db".into(), spec.into(), "active".into())
