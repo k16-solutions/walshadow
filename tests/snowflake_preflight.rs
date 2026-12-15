@@ -154,6 +154,52 @@ fn preflight_checks_every_selected_table_without_replication_privileges() {
 }
 
 #[test]
+fn extension_requirements_follow_nested_type_dependencies_once_per_column() {
+    if !fx::tools::pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source
+        .apply_schema_dump(
+            r#"
+            CREATE ROLE inspector LOGIN;
+            CREATE TYPE color AS ENUM ('red', 'blue');
+            ALTER EXTENSION plpgsql ADD TYPE color;
+            CREATE DOMAIN shade AS color;
+            CREATE TYPE colors AS RANGE (subtype = color, multirange_type_name = palettes);
+            CREATE TYPE wrapper AS (value color, shades shade[], other palettes);
+            CREATE DOMAIN wrapped AS wrapper[];
+            CREATE TYPE partial AS (retained integer, removed color);
+            ALTER TYPE partial DROP ATTRIBUTE removed;
+            CREATE TABLE nested (
+                id integer PRIMARY KEY, one wrapper, many wrapped,
+                span colors, spans palettes, dropped partial
+            );
+            "#,
+        )
+        .unwrap();
+    let path = tmp.path().join("source.toml");
+    let host = source.config().socket_dir.display();
+    fs::write(
+        &path,
+        format!("[source]\nhost = '{host}'\nuser = 'inspector'\ndbname = 'postgres'\n"),
+    )
+    .unwrap();
+    let blocked = check(&path, &[], 1);
+    let issues = blocked["tenants"][0]["findings"].as_array().unwrap();
+    let columns: Vec<_> = issues
+        .iter()
+        .map(|i| i["column"].as_str().unwrap())
+        .collect();
+    assert_eq!(columns, ["one", "many", "span", "spans"]);
+    assert!(issues.iter().all(|i| i["code"] == "extension"));
+    let ready = check(&path, &["--shadow-extension", "plpgsql"], 0);
+    assert_eq!(ready["tenants"][0]["selected_tables"], 1);
+}
+
+#[test]
 fn namespace_scope_checks_partition_roots_and_materialized_views_without_reading_them() {
     if !fx::tools::pg_available() {
         return;
@@ -365,6 +411,68 @@ fn copy_checks_toast_access_for_each_selected_heap_before_reading_rows() {
     .unwrap();
     let skipped = check(&path, &[], 0);
     assert_eq!(skipped["tenants"][0]["copy_tables"], 0);
+}
+
+#[test]
+fn sampling_refuses_a_sequential_scan_of_a_sparse_heap() {
+    if !fx::tools::pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source
+        .apply_schema_dump(
+            r#"
+            CREATE ROLE inspector LOGIN;
+            ALTER ROLE inspector SET enable_tidscan = off;
+            CREATE TABLE sparse (id integer PRIMARY KEY, value float, pad char(1024))
+                WITH (autovacuum_enabled = false);
+            INSERT INTO sparse SELECT n, 'NaN', 'x' FROM generate_series(1,5000) n;
+            DELETE FROM sparse WHERE id < 4999;
+            ANALYZE sparse;
+            GRANT SELECT ON sparse TO inspector;
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        source
+            .psql_one("SELECT bool_and(ctid > '(127,65534)'::tid) FROM sparse")
+            .unwrap(),
+        "t"
+    );
+    source
+        .psql_one("SELECT pg_stat_reset_single_table_counters('sparse'::regclass)")
+        .unwrap();
+    let path = tmp.path().join("source.toml");
+    let host = source.config().socket_dir.display();
+    fs::write(
+        &path,
+        format!("[source]\nhost = '{host}'\nuser = 'inspector'\ndbname = 'postgres'\n"),
+    )
+    .unwrap();
+    let refused = check(&path, &["--sample-rows", "10"], 1);
+    let app = &refused["tenants"][0];
+    assert_eq!(app["sampled_tables"], 0, "{app}");
+    assert_eq!(app["findings"][0]["code"], "sample_failed");
+    assert!(
+        app["findings"][0]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("Tid Range Scan")
+    );
+    assert_eq!(
+        source
+            .psql_one("SELECT seq_scan FROM pg_stat_user_tables WHERE relname = 'sparse'")
+            .unwrap(),
+        "0"
+    );
+    source
+        .psql_one("ALTER ROLE inspector RESET enable_tidscan")
+        .unwrap();
+    let bounded = check(&path, &["--sample-rows", "10"], 0);
+    assert_eq!(bounded["tenants"][0]["sampled_tables"], 1);
+    assert_eq!(bounded["tenants"][0]["sampled_rows"], 0);
 }
 
 #[test]

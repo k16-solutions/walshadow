@@ -5,7 +5,7 @@ use walshadow::emitter_config::EmitterConfig;
 use walshadow::pg::snapshot_wal_lsn;
 use walshadow::preflight::{self, SourceInputs};
 use walshadow::runtime_config::MatchKind;
-use walshadow::schema::RelName;
+use walshadow::schema::{FIRST_NORMAL_OBJECT_ID, RelName};
 use walshadow::snowflake::config::SnowflakeConfig;
 use walshadow::snowflake::types::{column_name_key, supported_key_type};
 use walshadow::table_rules::TableRulesBuilder;
@@ -35,7 +35,7 @@ pub async fn inspect(
     if cfg.runtime_config_schema.is_some() {
         return Err("Export active runtime table overrides to TOML before checking scope");
     }
-    let (db, standby) = connect(&cfg.source, args.require_standby).await?;
+    let (mut db, standby) = connect(&cfg.source, args.require_standby).await?;
     report.standby = Some(standby);
     let version: i32 = db
         .query_one("SELECT current_setting('server_version_num')::int", &[])
@@ -55,7 +55,7 @@ pub async fn inspect(
         report.finding(Blocker, "source", None, None, error.to_string());
     }
     let mut rows = db
-        .query(include_str!("catalog.sql"), &[])
+        .query(include_str!("catalog.sql"), &[&FIRST_NORMAL_OBJECT_ID])
         .await
         .map_err(|_| "Check access to PostgreSQL catalogs and statement duration")?;
     rows.sort_by_cached_key(|r| (r.get::<_, u32>(0), r.get::<_, Option<i16>>(1)));
@@ -184,7 +184,7 @@ pub async fn inspect(
         return Err("Reduce selected tables to the configured limit");
     }
     for (name, checks) in samples {
-        if let Err(fix) = sample::inspect(&db, &name, &checks, args.sample_rows, report).await {
+        if let Err(fix) = sample::inspect(&mut db, &name, &checks, args.sample_rows, report).await {
             report.finding(Blocker, "sample_failed", Some(&name), None, fix);
             break;
         }
@@ -285,9 +285,13 @@ fn inspect_table<'a>(
                 );
             }
         }
-        if let Some(ext) = row.get::<_, Option<&str>>("extension")
-            && !args.shadow_extension.iter().any(|e| e == ext)
+        for ext in row
+            .get::<_, Option<Vec<&str>>>("extensions")
+            .unwrap_or_default()
         {
+            if args.shadow_extension.iter().any(|e| e == ext) {
+                continue;
+            }
             issue(
                 Blocker,
                 "extension",

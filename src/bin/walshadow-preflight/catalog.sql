@@ -6,11 +6,29 @@ WITH RECURSIVE domains AS (
     SELECT d.oid, b.base_oid, coalesce(nullif(d.typtypmod, -1), b.typmod)
     FROM pg_type d JOIN domains b ON b.oid = d.typbasetype
     WHERE d.typbasetype <> 0
+), dependencies(seed, oid) AS (
+    SELECT DISTINCT a.atttypid, a.atttypid
+    FROM pg_attribute a
+    WHERE a.attnum > 0 AND NOT a.attisdropped AND a.atttypid >= $1::oid
+    UNION
+    SELECT deps.seed, child.oid
+    FROM dependencies deps JOIN pg_type t ON t.oid = deps.oid
+    CROSS JOIN LATERAL (
+        SELECT t.typelem
+        UNION ALL SELECT t.typbasetype
+        UNION ALL SELECT a.atttypid FROM pg_attribute a
+            WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped
+        UNION ALL SELECT r.rngsubtype FROM pg_range r WHERE r.rngtypid = t.oid
+        UNION ALL SELECT r.rngtypid FROM pg_range r WHERE r.rngmultitypid = t.oid
+    ) child(oid)
+    WHERE child.oid >= $1::oid
 ), extensions AS (
-    SELECT d.objid, e.extname
-    FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+    SELECT deps.seed, array_agg(DISTINCT e.extname::text ORDER BY e.extname::text) AS names
+    FROM dependencies deps JOIN pg_depend d ON d.objid = deps.oid
+    JOIN pg_extension e ON e.oid = d.refobjid
     WHERE d.classid = 'pg_type'::regclass AND d.refclassid = 'pg_extension'::regclass
       AND d.deptype = 'e'
+    GROUP BY deps.seed
 )
 SELECT c.oid, a.attnum, n.nspname, c.relname, c.relispartition,
        c.relkind = 'p' AS partitioned, c.relkind = 'm' AS materialized_view,
@@ -25,7 +43,7 @@ SELECT c.oid, a.attnum, n.nspname, c.relname, c.relispartition,
        a.attname, a.attnotnull, a.attnum = ANY(i.indkey) AS key_column,
        col.collisdeterministic IS FALSE AS nonbinary,
        a.attgenerated = 'v' AS virtual, b.oid AS base_oid, coalesce(d.typmod, a.atttypmod) AS typmod,
-       coalesce(ext.extname, elem.extname) AS extension
+       ext.names AS extensions
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisvalid AND i.indimmediate
     AND ((c.relreplident IN ('d', 'f') AND i.indisprimary)
@@ -34,8 +52,6 @@ LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisd
 LEFT JOIN pg_collation col ON col.oid = i.indcollation[array_position(i.indkey::int2[], a.attnum)]
 LEFT JOIN domains d ON d.oid = a.atttypid
 LEFT JOIN pg_type b ON b.oid = coalesce(d.base_oid, a.atttypid)
-LEFT JOIN domains element ON element.oid = b.typelem
-LEFT JOIN extensions ext ON ext.objid = b.oid
-LEFT JOIN extensions elem ON elem.objid = coalesce(element.base_oid, b.typelem)
+LEFT JOIN extensions ext ON ext.seed = a.atttypid
 WHERE c.relkind IN ('r', 'p', 'm') AND c.relpersistence <> 't'
   AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
