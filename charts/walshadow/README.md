@@ -72,7 +72,10 @@ With `secrets.external.enabled`, use the release prefix
 `walshadow/<environment>/<release>` in Secrets Manager.
 Store the PostgreSQL username and password as JSON at `source/postgres`
 and each private key at `tenant/<tenant>/snowflake-key`.
-Set `source.credentials_file` to `/run/secrets/walshadow-source/source.json`.
+The chart mounts the login at `/run/secrets/walshadow-source/source.json`.
+Use this mount for authentication only with a daemon that supports
+`[source] credentials_file`. Set it to the mounted path. Earlier daemons
+ignore the setting and still need the source login configured as above.
 Keep the source login outside `snowflake_policy.credential_dir`,
 which holds `/run/secrets/walshadow/<tenant>.p8`.
 
