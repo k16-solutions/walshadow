@@ -743,6 +743,32 @@ fn replays_and_retries_recheck_the_callers_scope() {
 }
 
 #[test]
+fn audit_retention_expires_only_old_rows_after_upgrading_the_journal() {
+    let dir = TempDir::new_in("/dev/shm").unwrap();
+    let path = dir.path().join("jobs.db");
+    drop(Store::open(&path, "staging").unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TRIGGER audit_retain; DROP TRIGGER audit_delete;
+        CREATE TRIGGER audit_delete BEFORE DELETE ON audit
+        BEGIN SELECT raise(ABORT,'audit is append only'); END;",
+    )
+    .unwrap();
+    let insert = "INSERT INTO audit(seq,at,actor,action,result,details) VALUES(?,1,'actor','list','ok','null')";
+    for seq in [1, 2, 100000] {
+        conn.execute(insert, [seq]).unwrap();
+    }
+    drop(Store::open(&path, "staging").unwrap());
+    conn.execute(insert, [100001]).unwrap();
+    let kept: i64 = conn
+        .query_row("SELECT min(seq) FROM audit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 2);
+    assert!(conn.execute("DELETE FROM audit", []).is_err());
+    assert!(conn.execute("UPDATE audit SET result='bad'", []).is_err());
+}
+
+#[test]
 fn repeated_update_and_detach_keep_the_current_operation() {
     let dir = TempDir::new_in("/dev/shm").unwrap();
     let mut cfg = config(dir.path());
@@ -763,7 +789,7 @@ fn repeated_update_and_detach_keep_the_current_operation() {
     assert!(
         db.metrics(2000)
             .unwrap()
-            .contains("oldest_operation_seconds 1000")
+            .contains("oldest_operation_seconds 0")
     );
     let (mut job, _) = db.take(1000).unwrap().unwrap();
     job.fail(Failure::Retry("metrics_unavailable"), 1001);

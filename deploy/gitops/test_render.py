@@ -6,12 +6,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-import tomllib
 import yaml
 from inventory import Invalid, load, validate
+from render import API, daemon_values, helm
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
@@ -55,6 +57,38 @@ def daemon_manifests(text):
 
 
 class Inventory(unittest.TestCase):
+    def test_canary_revision_defaults_and_validation(self):
+        data = load(FIXTURES / "inventory/staging.json")
+        east = data["clusters"]["east"]
+        west = data["clusters"]["west"]
+        west["revision"] = "sha-9999999"
+        validate(data, "staging")
+        for key, cluster, revision in [
+            ("east", east, data["daemon"]["revision"]),
+            ("west", west, "sha-9999999"),
+        ]:
+            image = daemon_values(data, key, cluster)["image"]
+            self.assertEqual(image["tag"], f"{revision}-pg{cluster['pg_major']}")
+        for bad in ("", "latest", "v1:DO-NOT-PRINT", None):
+            west["revision"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(Invalid, "revision"):
+                validate(data, "staging")
+
+    def test_helm_reports_only_literal_fail_messages(self):
+        safe = "Use distinct API and External Secrets roles from the KMS account"
+        template = "Error: execution error at (tenant-api/templates/workload.yaml:1:4): "
+        for line, expected in [
+            (template + safe, safe),
+            (template + safe + " DO-NOT-PRINT", "values.schema.json"),
+            ("Error: cannot parse DO-NOT-PRINT", "values.schema.json"),
+        ]:
+            result = subprocess.CompletedProcess([], 1, "DO-NOT-PRINT", line + "\nDO-NOT-PRINT")
+            with self.subTest(line=line), patch("render.subprocess.run", return_value=result):
+                with self.assertRaises(Invalid) as error:
+                    helm(API, "tenant-api", API_NS, {}, [], False)
+                self.assertIn(expected, str(error.exception))
+                self.assertNotIn("DO-NOT-PRINT", str(error.exception))
+
     def test_refuse_unsafe_placements(self):
         fixture = load(FIXTURES / "inventory/staging.json")
         for field, value in [
@@ -222,6 +256,25 @@ class Contract(unittest.TestCase):
         }
         self.assertEqual(load(self.three / "clusters.tfvars.json"), {"clusters": expected})
 
+    def test_canary_changes_one_daemon_and_keeps_terraform_and_api_stable(self):
+        before = resources((self.root / "manifests.yaml").read_text())
+        data = load(self.inventory)
+        data["clusters"]["west"]["revision"] = "sha-7777777"
+        self.inventory.write_text(json.dumps(data))
+        self.assertEqual(
+            run(self.root, "tfvars", "staging").stdout, (self.root / "clusters.tfvars.json").read_text()
+        )
+        after = resources(run(self.root, "render", "staging").stdout)
+        self.assertEqual(before.keys(), after.keys())
+        changed = [key for key in before if before[key] != after[key]]
+        self.assertEqual(len(changed), 1)
+        (key,) = changed
+        self.assertEqual(key[0], "StatefulSet")
+        self.assertEqual(after[key]["metadata"]["labels"]["app.kubernetes.io/instance"], "beta")
+        pod = after[key]["spec"]["template"]["spec"]
+        for group in ("initContainers", "containers"):
+            self.assertIn("sha-7777777-pg", pod[group][0]["image"])
+
     def test_adding_tenant_changes_only_api(self):
         before = (self.root / "manifests.yaml").read_text()
         original = (self.root / "clusters.tfvars.json").read_text()
@@ -295,6 +348,11 @@ class Contract(unittest.TestCase):
         for field in ("environment", "prometheus_url", "tiers", "callers"):
             self.assertEqual(inv[field], source[field])
         self.assertEqual(inv["clusters"].keys(), source["clusters"].keys())
+        egress = docs["NetworkPolicy", API_NS, "tenant-api"]["spec"]["egress"]
+        expected = {cidr for cluster in source["clusters"].values() for cidr in cluster["source_cidrs"]}
+        self.assertEqual({peer["ipBlock"]["cidr"] for peer in egress[2]["to"]}, expected)
+        self.assertEqual(egress[4]["ports"], [{"protocol": "TCP", "port": 443}])
+        self.assertNotIn("networkPolicy", inv)
         credentials = docs["ExternalSecret", API_NS, "tenant-api-credentials"]["spec"]
         refs = {item["secretKey"]: item["remoteRef"]["key"] for item in credentials["data"]}
         irsa = "eks.amazonaws.com/role-arn"
@@ -422,6 +480,9 @@ class Contract(unittest.TestCase):
             ("api/shared", "DO-NOT-PRINT"),
             ("api/image", "DO-NOT-PRINT"),
             ("api/secretReaderRoleArn", None),
+            ("api/networkPolicy/httpsCIDRs", ["0.0.0.0/0"]),
+            ("api/networkPolicy/prometheusPort", 0),
+            ("api/networkPolicy/sourceCIDRs", ["192.0.2.32/32"]),
             ("daemon/env", [{"name": "PGPASSWORD", "value": "DO-NOT-PRINT"}]),
             ("daemon/node_selector", {"password": "DO-NOT-PRINT"}),
             (

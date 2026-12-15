@@ -17,6 +17,7 @@ LABEL = r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?"
 LABEL_VALUE = r"[a-zA-Z0-9](?:[-.a-zA-Z0-9_]{0,61}[a-zA-Z0-9])?"
 PLACEMENT_KEY = rf"{LABEL}(?:\.{LABEL})+/{LABEL_VALUE}"
 SEGMENT = r"[a-zA-Z0-9_-]+"
+REVISION = r"sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+"
 ACTIONS = {"read", "create", "update", "detach", "attach", "offboard"}
 
 
@@ -98,7 +99,9 @@ def fullname(release):
 
 
 def validate_source(cluster, environment):
-    fields(cluster, "cluster", f"{IDENTITY} {SOURCE} {API_CLUSTER}")
+    fields(cluster, "cluster", f"{IDENTITY} {SOURCE} {API_CLUSTER}", "revision")
+    if "revision" in cluster:
+        require(matches(REVISION, cluster["revision"]), "Invalid cluster image revision")
     require(cluster["environment"] == environment, "Cluster environment mismatch")
     release = cluster["release"]
     require(
@@ -247,11 +250,17 @@ def validate(inventory, environment):
     fields(
         api,
         "API",
-        "image roleArn secretReaderRoleArn storageClass tlsSecret tlsCaConfigMap monitoringNamespace",
-        "sourceCaConfigMap storageSize",
+        "image roleArn secretReaderRoleArn storageClass tlsSecret tlsCaConfigMap monitoringNamespace networkPolicy",
+        "sourceCaConfigMap prometheusCaConfigMap prometheusTokenSecret storageSize",
     )
+    policy = api["networkPolicy"]
+    fields(policy, "API egress", "apiServerCIDRs httpsCIDRs prometheusCIDRs", "prometheusPort")
+    for key in ("apiServerCIDRs", "httpsCIDRs", "prometheusCIDRs"):
+        cidrs(policy[key])
+    if "prometheusPort" in policy:
+        require(positive(policy["prometheusPort"], 65535), "Invalid Prometheus egress port")
     require(
-        all(isinstance(value, str) for value in api.values())
+        all(isinstance(value, str) for key, value in api.items() if key != "networkPolicy")
         and matches(
             rf"arn:aws:iam::[0-9]{{12}}:role/(?:{SEGMENT}/)*walshadow-{environment}-tenant-api",
             api["roleArn"],
@@ -266,7 +275,7 @@ def validate(inventory, environment):
         "repository revision storage_class node_selector tolerations https_cidrs monitor_release",
     )
     require(
-        matches(r"sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+", daemon["revision"])
+        matches(REVISION, daemon["revision"])
         and matches(LABEL, daemon["storage_class"])
         and matches(LABEL, daemon["monitor_release"]),
         "Supply an image revision, storage class and monitoring release",

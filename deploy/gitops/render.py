@@ -1,9 +1,11 @@
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 from inventory import (
@@ -38,10 +40,17 @@ def helm(chart, release, namespace, values, files, lint):
             capture_output=True,
             check=False,
         )
-        require(
-            result.returncode == 0,
-            f"Helm {command[0]} failed for {release}, check {chart}/values.schema.json and templates",
-        )
+        if result.returncode:
+            detail = f"check {chart}/values.schema.json and templates"
+            match = re.search(r"execution error at \([^\n]+\): ([^\n]+)", result.stderr)
+            if match:
+                message = match[1].strip()
+                literal = "fail " + json.dumps(message, ensure_ascii=False)
+                if any(
+                    literal in path.read_text() for path in (chart / "templates").rglob("*") if path.is_file()
+                ):
+                    detail = message
+            raise Invalid(f"Helm {command[0]} failed for {release}, {detail}")
     return list(yaml.safe_load_all(result.stdout))
 
 
@@ -50,7 +59,7 @@ def daemon_values(inventory, name, cluster):
     return {
         "image": {
             "repository": daemon["repository"],
-            "tag": f"{daemon['revision']}-pg{cluster['pg_major']}",
+            "tag": f"{cluster.get('revision', daemon['revision'])}-pg{cluster['pg_major']}",
         },
         "source": {
             "host": cluster["host"],
@@ -146,6 +155,11 @@ def render(inventory, generated, lint):
             **project(cluster, API_CLUSTER),
             "external_secret": fullname(release) + "-keys",
         }
+    egress = {
+        "prometheusPort": urlsplit(inventory["prometheus_url"]).port or 443,
+        **inventory["api"]["networkPolicy"],
+        "sourceCIDRs": sorted({cidr for cluster in clusters.values() for cidr in cluster["source_cidrs"]}),
+    }
     with tempfile.TemporaryDirectory() as tmp:
         file = Path(tmp) / "inventory.json"
         file.write_text(json.dumps(public, sort_keys=True))
@@ -154,7 +168,7 @@ def render(inventory, generated, lint):
                 API,
                 "tenant-api",
                 f"walshadow-tenant-api-{env}",
-                inventory["api"],
+                {**inventory["api"], "networkPolicy": egress},
                 ["--set-file", f"inventory={file}", "--set-file", f"shared={shared_file}"],
                 lint,
             )

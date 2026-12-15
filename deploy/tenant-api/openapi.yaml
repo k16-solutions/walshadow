@@ -10,6 +10,10 @@ info:
     cannot read, resume or redirect another client's saved work.
     Every caller needs read access because each operation returns the current tenant view.
     Every accepted write and its audit event commit together. Poll GET /tenants/{id} for progress.
+    The journal retains the latest 100,000 audit events. Read tenant_api_audit JSON events
+    on stdout after commit. Use the sequence number to correlate them with the journal.
+    Authentication failures increment walshadow_tenant_api_unauthenticated_total only.
+    Provider failures on stderr include safe error categories and omit SQL and response text.
     Reuse a request UUID only with the same principal, tenant and payload. Replays return the
     current view without scheduling more work. Use a new UUID for a new operation or explicit retry.
     Raw registry fragments, credential paths, destination names and cluster overrides are forbidden.

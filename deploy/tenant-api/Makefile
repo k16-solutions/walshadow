@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
-.PHONY: check fast test chart contract coverage tools
+.PHONY: check fast test chart contract coverage tools docs
 
 PYTHON ?= python3
 DAEMON_CHART ?= ../../charts/walshadow
@@ -8,7 +8,9 @@ CRD_SCHEMAS ?= https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.G
 HELM_ARGS := -n walshadow-tenant-api-staging -f fixtures/release.yaml --set-file shared=fixtures/tenant-api.json --set-file inventory=fixtures/inventory.json
 export WALSHADOW_REQUIRE_TOOLS := 1
 
-check: fast test chart
+check: fast test chart docs
+
+docs:
 	RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --bins
 
 fast:

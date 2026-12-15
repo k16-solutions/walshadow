@@ -99,7 +99,16 @@ spec:
               cp -L /etc/walshadow-chart/walshadow.toml {{ include "walshadow.configPath" . }}
               mkdir -p {{ include "walshadow.fragmentDir" . }}
               {{- if not .Values.trial.enabled }}
-              ln -sfn /etc/walshadow-live/40-live.toml {{ include "walshadow.fragmentDir" . }}/40-live.toml
+              mkdir -p {{ $data }}/live
+              accepted={{ $data }}/live/40-live.toml
+              fragment={{ include "walshadow.fragmentDir" . }}/40-live.toml
+              ln -sfn /etc/walshadow-live/40-live.toml /etc/walshadow/walshadow.live
+              if [ -f "$accepted" ]; then
+                ln -sfn "$accepted" "$fragment"
+              else
+                cp -L /etc/walshadow/walshadow.live "$accepted.tmp"
+                ln -sfn "$accepted.tmp" "$fragment"
+              fi
               {{- end }}
               for f in /etc/walshadow-chart/*.toml; do
                 [ "${f##*/}" = walshadow.toml ] && continue
@@ -117,11 +126,14 @@ spec:
                 printf 'tenant.%s.snowflake.user = "%s"\n' "$id" "$user" >> {{ include "walshadow.fragmentDir" . }}/65-users.toml
               done
               {{- end }}
-              {{- if .Values.source }}
               walshadow-stream validate --config {{ include "walshadow.configPath" . }}
-              {{- end }}
               {{- if .Values.trial.enabled }}
               walshadow-preflight --require-standby --config {{ include "walshadow.configPath" . }}
+              {{- else }}
+              if [ ! -f "$accepted" ]; then
+                mv "$accepted.tmp" "$accepted"
+                ln -sfn "$accepted" "$fragment"
+              fi
               {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}

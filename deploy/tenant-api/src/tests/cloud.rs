@@ -36,6 +36,7 @@ struct Cloud {
     creates: usize,
     scheduled: bool,
     prefix_keys: Vec<String>,
+    next_keys: Vec<String>,
     deletes: Vec<String>,
     delete_error: bool,
     truncate: bool,
@@ -48,6 +49,7 @@ struct Cloud {
     wrong_key_path: bool,
     flat_key_layout: bool,
     metrics: Vec<Value>,
+    metrics_authorization: Option<String>,
     sql: Vec<String>,
     foreign: Option<String>,
     dropped: Vec<String>,
@@ -172,7 +174,7 @@ impl Cloud {
         let response = if self.delete_error {
             "<Error><Key>refused</Key><Code>AccessDenied</Code></Error>"
         } else {
-            self.prefix_keys.clear();
+            self.prefix_keys = std::mem::take(&mut self.next_keys);
             ""
         };
         format!(
@@ -354,6 +356,10 @@ async fn endpoint(AppState(state): AppState<Remote>, request: HttpRequest<Body>)
         return cloud.statement(body());
     }
     if path == "/api/v1/query" {
+        cloud.metrics_authorization = parts
+            .headers
+            .get("authorization")
+            .map(|v| v.to_str().unwrap().to_owned());
         let url = reqwest::Url::parse(&format!("http://localhost{}", parts.uri)).unwrap();
         let query = url
             .query_pairs()
@@ -538,6 +544,21 @@ async fn http_auth_scope_confirmations_and_redaction() {
         assert_eq!(code, StatusCode::UNAUTHORIZED);
         assert_eq!(value, json!({"error":"unauthenticated"}));
     }
+    let metrics = router
+        .clone()
+        .oneshot(HttpRequest::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let body = to_bytes(metrics.into_body(), 4096).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&body).contains("walshadow_tenant_api_unauthenticated_total 3\n")
+    );
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM audit", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(db);
     let actor = "product-fixture";
     for (path, expected) in [
         ("/other", StatusCode::NOT_FOUND),
@@ -756,8 +777,8 @@ async fn http_auth_scope_confirmations_and_redaction() {
     let journal = String::from_utf8_lossy(&bytes);
     assert!(
         journal.contains(PRODUCT)
-            && journal.contains("unauthenticated")
-            && journal.contains("service_unavailable")
+            && !journal.contains("unauthenticated")
+            && !journal.contains("service_unavailable")
     );
     for secret in [
         "invalid-bearer",
@@ -953,6 +974,40 @@ async fn secret_lost_response_and_unrelated_objects_are_safe() {
     assert!(!api.stage_empty(&p, true).await.unwrap());
     assert!(api.stage_empty(&p, true).await.unwrap());
     assert_eq!(f.remote.lock().unwrap().deletes.len(), 2);
+}
+
+#[tokio::test]
+async fn metrics_tokens_rotate_without_restarting_or_changing_kubernetes_auth() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = config(dir.path());
+    let f = fixture(dir.path()).await;
+    cfg.inventory.prometheus_url = f.url.clone();
+    let p = cfg.place("finance").unwrap();
+    let token = dir.path().join("prometheus-token");
+    let client = crate::observe::prometheus_client(dir.path()).unwrap();
+    for value in [None, Some("first"), Some("rotated")] {
+        if let Some(value) = value {
+            fs::write(&token, format!("{value}\n")).unwrap();
+        }
+        crate::observe::observe(&client, &p, 1000, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            f.remote.lock().unwrap().metrics_authorization,
+            value.map(|v| format!("Bearer {v}"))
+        );
+    }
+    fs::write(&token, "do-not-log\nsecond-line").unwrap();
+    let error = crate::observe::observe(&client, &p, 1000, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "invalid Prometheus token");
+    assert_eq!(
+        fs::read_to_string(&f.services.kube.token).unwrap(),
+        "service-fixture"
+    );
+    fs::write(dir.path().join("prometheus-ca.crt"), "").unwrap();
+    assert!(crate::observe::prometheus_client(dir.path()).is_err());
 }
 
 #[tokio::test]
@@ -1496,9 +1551,9 @@ async fn interrupted_onboarding_to_offboarding() {
     );
     assert!(!remote.lock().unwrap().scheduled);
     remote.lock().unwrap().prefix_keys = vec!["walshadow/ws-east/acme/batch.parquet".into()];
-    h.step(EmptyStage, 1380).await;
-    h.step(EmptyStage, 1381).await;
-    assert_eq!(remote.lock().unwrap().deletes.len(), 1);
+    remote.lock().unwrap().next_keys = vec!["walshadow/ws-east/acme/second.parquet".into()];
+    assert_eq!(h.step(EmptyStage, 1380).await["step"], "delete_key");
+    assert_eq!(remote.lock().unwrap().deletes.len(), 2);
     h.interrupt(DeleteKey, 1382).await;
     assert!(remote.lock().unwrap().scheduled);
     assert_eq!(h.step(AwaitDeletion, 4982).await["state"], "offboarding");
@@ -1582,13 +1637,8 @@ async fn https_runs_audited_worker_without_a_pod_or_cloud() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    let ca = reqwest::Certificate::from_pem(&fs::read(cert).unwrap()).unwrap();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .add_root_certificate(ca)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    fs::copy(cert, dir.path().join("prometheus-ca.crt")).unwrap();
+    let client = crate::observe::prometheus_client(dir.path()).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("https://{}", listener.local_addr().unwrap());
     let path = dir.path().join("api.db");

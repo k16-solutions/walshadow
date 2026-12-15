@@ -9,3 +9,11 @@ tlsSecret: ""
 tlsCaConfigMap: ""
 sourceCaConfigMap: ""
 monitoringNamespace: monitoring
+prometheusCaConfigMap: ""
+prometheusTokenSecret: ""
+networkPolicy:
+  apiServerCIDRs: []
+  sourceCIDRs: []
+  httpsCIDRs: []
+  prometheusCIDRs: []
+  prometheusPort: 443

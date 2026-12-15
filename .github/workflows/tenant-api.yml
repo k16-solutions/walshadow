@@ -39,7 +39,8 @@ jobs:
           submodules: recursive
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest,cargo-llvm-cov
+      - run: rustup component add llvm-tools-preview
       - uses: azure/setup-helm@bf6a7d304bc2fdb57e0331155b7ebf2c504acf0a
         with:
           version: v3.17.3
@@ -62,4 +63,4 @@ jobs:
           cargo build --locked --bin walshadow-stream --bin walshadow-preflight
           echo "$CARGO_TARGET_DIR/debug" >> "$GITHUB_PATH"
       - name: Check the API, TLS service, OpenAPI document and both charts
-        run: make -C deploy/tenant-api check contract
+        run: make -C deploy/tenant-api fast chart contract coverage docs

@@ -57,6 +57,13 @@ async fn work(app: &App) -> Result<()> {
         let finished = Utc::now().timestamp();
         if let Err(failure) = result {
             job.fail(failure, finished);
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"tenant_step_failed", "tenant":job.id, "step":job.step,
+                    "attempt":job.attempts, "error":job.error
+                })
+            );
         }
         app.store
             .checkpoint(job, finished)
@@ -117,10 +124,8 @@ async fn main() -> Result<()> {
             secrets: aws_sdk_secretsmanager::Client::new(&sdk),
             s3: aws_sdk_s3::Client::new(&sdk),
         },
-        http: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()?,
+        http: observe::prometheus_client(&config.credentials)
+            .map_err(|_| anyhow::anyhow!("invalid Prometheus client configuration"))?,
     };
     let app = Arc::new(App {
         config,

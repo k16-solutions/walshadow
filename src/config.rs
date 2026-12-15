@@ -912,11 +912,19 @@ impl ConfigResolver {
     /// read errors surface to the caller and leave the last snapshot in effect.
     /// Reads under `inner` so concurrent reloads publish in read order.
     pub async fn reload(&self) -> Result<(), EmitterError> {
+        self.reload_with(None).await
+    }
+
+    pub(crate) async fn reload_with(
+        &self,
+        over: Option<(&std::path::Path, &toml::Table)>,
+    ) -> Result<(), EmitterError> {
         let Some(path) = &self.toml_path else {
             return Ok(());
         };
         let mut inner = self.inner.lock().await;
-        let mut merged = crate::emitter_config::load_effective(path, self.cli_base.clone()).await?;
+        let mut merged =
+            crate::emitter_config::load_effective_with(path, self.cli_base.clone(), over).await?;
         crate::tenant::reject_database_sections(&merged)
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         if merged.contains_key("tenants") || merged.contains_key("tenant") {

@@ -25,6 +25,7 @@ pub struct Session {
     provisioner_key: String,
     role: String,
     tag: String,
+    step: crate::model::Step,
 }
 
 #[derive(Deserialize)]
@@ -73,12 +74,67 @@ pub fn connect(p: &Placement<'_>, job: &Job) -> Result<Session> {
         token: encode(&Header::new(Algorithm::RS256), &claims, &key)?,
         provisioner_key: STANDARD.encode(der.as_ref()),
         role: sf.provisioner_role.clone(),
+        step: job.step,
         tag: json!({"tenant":job.id,"kind":"provision","operation":job.action}).to_string(),
     })
 }
 
+fn statement_failure(
+    step: crate::model::Step,
+    sql: &str,
+    status: StatusCode,
+    error: &serde_json::Value,
+) -> serde_json::Value {
+    let code = error["code"]
+        .as_str()
+        .filter(|s| s.len() == 6 && s.bytes().all(|v| v.is_ascii_digit()));
+    let reason = error["message"].as_str().unwrap_or_default();
+    let message = [
+        "SQL compilation error",
+        "SQL access control error",
+        "Insufficient privileges",
+        "JWT token is invalid",
+        "SQL execution error",
+    ]
+    .into_iter()
+    .find(|prefix| reason.starts_with(prefix))
+    .unwrap_or("statement failed");
+    let statement = [
+        "CREATE USER",
+        "CREATE DATABASE",
+        "CREATE ROLE",
+        "CREATE SCHEMA",
+        "CREATE STAGE",
+        "SHOW USERS",
+        "SHOW DATABASES",
+        "SHOW ROLES",
+        "SHOW STAGES",
+        "SHOW PARAMETERS",
+        "DESC USER",
+        "DESC STAGE",
+        "GRANT USAGE ON WAREHOUSE",
+        "GRANT USAGE ON STAGE",
+        "GRANT USAGE, CREATE SCHEMA",
+        "GRANT USAGE, CREATE TABLE",
+        "GRANT SELECT",
+        "GRANT ROLE",
+        "REVOKE USAGE",
+        "ALTER USER",
+        "DROP USER",
+        "DROP ROLE",
+        "DROP DATABASE",
+    ]
+    .into_iter()
+    .find(|prefix| sql.starts_with(prefix));
+    let query_id = error["statementHandle"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok());
+    json!({"event":"snowflake_request_failed","step":step,"statement":statement,
+        "status":status.as_u16(),"code":code,"message":message,"query_id":query_id})
+}
+
 impl Session {
-    async fn execute(&self, mut request: RequestBuilder) -> Result<SqlResult> {
+    async fn execute(&self, mut request: RequestBuilder, sql: &str) -> Result<SqlResult> {
         loop {
             let response = request
                 .bearer_auth(&self.token)
@@ -105,7 +161,11 @@ impl Session {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     request = self.http.get(format!("{}/{handle}", self.endpoint));
                 }
-                _ => anyhow::bail!("statement failed"),
+                status => {
+                    let body = response.json().await.unwrap_or_default();
+                    eprintln!("{}", statement_failure(self.step, sql, status, &body));
+                    anyhow::bail!("statement failed")
+                }
             }
         }
     }
@@ -119,7 +179,7 @@ impl Session {
                 "statement": sql, "timeout": 90, "role": self.role,
                 "parameters": {"query_tag": self.tag}
             }));
-        self.execute(request).await.map_err(|_| UNAVAILABLE)
+        self.execute(request, sql).await.map_err(|_| UNAVAILABLE)
     }
 }
 
@@ -376,4 +436,37 @@ pub async fn drop_objects(sql: &Session, p: &Placement<'_>, job: &Job) -> Result
         }
     }
     Ok(())
+}
+
+#[test]
+fn statement_diagnostics_exclude_sql_arguments_and_untrusted_error_text() {
+    let step = crate::model::Step::Provision;
+    let status = StatusCode::UNPROCESSABLE_ENTITY;
+    let value = statement_failure(
+        step,
+        "CREATE USER PRIVATE_CANARY",
+        status,
+        &json!({
+            "code":"001003", "message":"SQL compilation error:\nPRIVATE_CANARY",
+            "statementHandle":"85c69783-1462-45a2-a92a-ba34c998fb8c"
+        }),
+    );
+    assert_eq!(
+        value,
+        json!({
+            "event":"snowflake_request_failed","step":"provision","statement":"CREATE USER",
+            "status":422,"code":"001003","message":"SQL compilation error",
+            "query_id":"85c69783-1462-45a2-a92a-ba34c998fb8c"
+        })
+    );
+    let value = statement_failure(
+        step,
+        "PRIVATE_CANARY",
+        status,
+        &json!({
+            "code":"SECRET", "message":"PRIVATE_CANARY", "statementHandle":"PRIVATE_CANARY"
+        }),
+    );
+    assert!(value["statement"].is_null() && value["code"].is_null() && value["query_id"].is_null());
+    assert_eq!(value["message"], "statement failed");
 }

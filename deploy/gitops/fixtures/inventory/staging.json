@@ -9,6 +9,13 @@
     "tlsSecret": "tenant-api-tls",
     "tlsCaConfigMap": "tenant-api-ca",
     "sourceCaConfigMap": "postgres-roots",
+    "prometheusCaConfigMap": "metrics-roots",
+    "prometheusTokenSecret": "tenant-api-metrics-reader",
+    "networkPolicy": {
+      "apiServerCIDRs": ["192.0.2.1/32"],
+      "httpsCIDRs": ["198.51.100.0/24"],
+      "prometheusCIDRs": ["203.0.113.42/32"]
+    },
     "monitoringNamespace": "monitoring"
   },
   "daemon": {

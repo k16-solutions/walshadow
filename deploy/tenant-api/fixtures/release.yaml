@@ -5,3 +5,8 @@ storageClass: encrypted-gp3
 tlsSecret: tenant-api-tls
 tlsCaConfigMap: tenant-api-ca
 sourceCaConfigMap: postgres-roots
+networkPolicy:
+  apiServerCIDRs: ["192.0.2.1/32"]
+  sourceCIDRs: ["192.0.2.16/28"]
+  httpsCIDRs: ["198.51.100.0/24"]
+  prometheusCIDRs: ["203.0.113.42/32"]

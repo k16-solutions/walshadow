@@ -463,11 +463,8 @@ impl Services {
             }
             EmptyStage => {
                 registry::change(p, job, Change::VerifyAbsent, reservations).await?;
-                if self.aws.stage_empty(p, true).await? {
-                    DeleteKey
-                } else {
-                    EmptyStage
-                }
+                while !self.aws.stage_empty(p, true).await? {}
+                DeleteKey
             }
             DeleteKey | AwaitDeletion => {
                 registry::change(p, job, Change::VerifyAbsent, reservations).await?;

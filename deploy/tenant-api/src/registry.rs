@@ -80,7 +80,8 @@ impl Placement<'_> {
         pg.tls.rootcert.clone_from(&self.cfg.source_ca);
         let db = timeout(Duration::from_secs(5), open_sql_client(&pg)).await??;
         db.batch_execute(
-            "SET search_path = pg_catalog; SET lock_timeout = '3s'; SET statement_timeout = '5s'",
+            "SET search_path = pg_catalog; SET lock_timeout = '3s'; SET statement_timeout = '5s'; \
+             SET idle_in_transaction_session_timeout = '10s'",
         )
         .await?;
         let row = db.query_one(
@@ -216,15 +217,30 @@ pub enum Change {
 
 const REVISION: &str = "xmin::text || ':' || extract(epoch FROM updated_at)::text";
 
+fn source_failure(p: &Placement<'_>, operation: &str, error: &anyhow::Error) {
+    let state = error
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(|err| err.code());
+    let io = error
+        .downcast_ref::<std::io::Error>()
+        .map(|err| err.kind().to_string());
+    eprintln!(
+        "{}",
+        json!({"event":"tenant_source_failed", "tenant":p.id, "operation":operation,
+        "sqlstate":state.map(|s| s.code()), "io":io})
+    );
+}
+
 pub async fn check_source(
     p: &Placement<'_>,
     job: &Job,
     reservations: &[String],
 ) -> Result<Report, Failure> {
     change(p, job, Change::Check, reservations).await?;
-    preflight(p, candidate(p, job))
-        .await
-        .map_err(|_| Failure::Retry("preflight_unavailable"))
+    preflight(p, candidate(p, job)).await.map_err(|error| {
+        source_failure(p, "preflight", &error);
+        Failure::Retry("preflight_unavailable")
+    })
 }
 
 fn candidate(p: &Placement<'_>, job: &Job) -> Row {
@@ -272,10 +288,10 @@ pub async fn change(
     if !job.matches(p) {
         return Err(Failure::Stop("placement_changed"));
     }
-    let mut db = p
-        .connect()
-        .await
-        .map_err(|_| Failure::Retry("source_unavailable"))?;
+    let mut db = p.connect().await.map_err(|error| {
+        source_failure(p, "connect", &error);
+        Failure::Retry("source_unavailable")
+    })?;
     let tx = db.transaction().await?;
     let revision = match apply(&tx, p, job, change, reservations).await {
         Ok(revision) => revision,
@@ -296,7 +312,10 @@ async fn apply(
     reservations: &[String],
 ) -> Result<Option<String>, Failure> {
     let schema = quote_ident(&p.source.registry_schema);
-    if change != Change::Check {
+    if !matches!(
+        change,
+        Change::Check | Change::VerifyAbsent | Change::VerifyApplied
+    ) {
         tx.batch_execute(&format!(
             "LOCK TABLE {schema}.tenant IN SHARE ROW EXCLUSIVE MODE"
         ))
@@ -407,9 +426,10 @@ async fn apply(
             next.3 = "active".into();
         }
         rows.push(next.clone());
-        validate(p, &rows)
-            .await
-            .map_err(|_| Failure::Stop("invalid_registry_spec"))?;
+        validate(p, &rows).await.map_err(|error| {
+            source_failure(p, "validate", &error);
+            Failure::Stop("invalid_registry_spec")
+        })?;
         if change == Change::Check {
             return Ok(None);
         }

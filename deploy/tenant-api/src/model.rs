@@ -10,7 +10,13 @@ pub enum Failure {
 }
 
 impl From<tokio_postgres::Error> for Failure {
-    fn from(_: tokio_postgres::Error) -> Self {
+    fn from(error: tokio_postgres::Error) -> Self {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event":"tenant_registry_failed", "sqlstate":error.code().map(|state| state.code())
+            })
+        );
         Self::Retry("registry_unavailable")
     }
 }

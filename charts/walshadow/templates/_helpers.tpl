@@ -104,6 +104,9 @@ the helm upgrade instead of crash-looping the pod.
 {{- fail "secrets.external.enabled must be a boolean" }}
 {{- end }}
 {{- if .Values.trial.enabled }}
+{{- if ne (int (default 1 .Values.tenantRegistry.copyConcurrency)) 1 }}
+{{- fail "a trial requires tenantRegistry.copyConcurrency = 1" }}
+{{- end }}
 {{- if .Release.IsUpgrade }}
 {{- fail "install a trial as a fresh Helm release, never as an upgrade" }}
 {{- end }}
