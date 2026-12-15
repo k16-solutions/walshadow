@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
 use walshadow::config::{CliOverrides, ConfigResolver, ResolverBoot};
 use walshadow::control::{self, Reloader, SharedCtx};
@@ -57,7 +56,6 @@ async fn projected_config_keeps_last_valid_snapshot_and_redacts_rejection() -> R
             cli_base: toml::Table::new(),
             metrics: MetricsRegistry::new(),
             reloader: reloader.clone(),
-            frag_lock: Arc::new(Mutex::new(())),
         },
     )?;
     ensure!(fs::metadata(&socket)?.permissions().mode() & 0o777 == 0o600);
