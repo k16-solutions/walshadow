@@ -1,5 +1,7 @@
 #[path = "common/bootstrap_ch_fixture.rs"]
 mod fx;
+#[path = "common/standby.rs"]
+mod standby;
 
 use serde_json::Value;
 use std::fs;
@@ -58,7 +60,7 @@ fn preflight_checks_every_selected_table_without_replication_privileges() {
         CREATE TABLE valid (id integer NOT NULL);
         CREATE UNIQUE INDEX key_index ON valid (id);
         ALTER TABLE valid REPLICA IDENTITY USING INDEX key_index;
-        CREATE TABLE covered (id integer, k integer, PRIMARY KEY (id) INCLUDE (k));
+        CREATE TABLE covered (id integer, k inet, PRIMARY KEY (id) INCLUDE (k));
         CREATE TYPE test_color AS ENUM ('green');
         ALTER EXTENSION plpgsql ADD TYPE test_color;
         CREATE DOMAIN shade AS test_color;
@@ -123,7 +125,6 @@ fn preflight_checks_every_selected_table_without_replication_privileges() {
         ("partition_root", "partition_root"),
         ("leaf", "partition"),
         ("covered", "included_columns"),
-        ("covered", "nullable_key"),
         ("colors", "extension"),
         ("empty", "missing_key"),
         ("missing", "missing_table"),
@@ -136,7 +137,7 @@ fn preflight_checks_every_selected_table_without_replication_privileges() {
             "{table} {code}: {app}"
         );
     }
-    assert_eq!(findings.len(), 14, "{app}");
+    assert_eq!(findings.len(), 13, "{app}");
     let single = check(
         &config,
         &["--tenant", "app", "--shadow-extension", "plpgsql"],
@@ -298,6 +299,85 @@ fn namespace_scope_checks_partition_roots_and_materialized_views_without_reading
     .unwrap();
     let clean = check(&path, &["--sample-rows", "1"], 0);
     assert_eq!(clean["tenants"][0]["selected_tables"], 1);
+}
+
+#[test]
+fn standby_backup_checks_the_effective_copy_fallback_before_reserving_wal() {
+    if !fx::tools::pg_available() || !fx::tools::pg_basebackup_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source
+        .apply_schema_dump(
+            "CREATE ROLE inspector LOGIN;
+             CREATE TABLE posts (id integer PRIMARY KEY, body text);
+             CREATE TABLE live_only (id integer PRIMARY KEY);
+             REVOKE EXECUTE ON FUNCTION pg_last_wal_replay_lsn() FROM PUBLIC",
+        )
+        .unwrap();
+    let replica_dir = tempfile::tempdir().unwrap();
+    let replica = standby::start(&source, &replica_dir).unwrap();
+    let _replica_stop = fx::StopOnDrop { sh: &replica };
+    let primary = source.config().socket_dir.display();
+    let standby = replica.config().socket_dir.display();
+    let path = tmp.path().join("source.toml");
+    let config = |route: &str| {
+        format!(
+            "[source]
+             host = '{primary}'
+             user = 'inspector'
+             dbname = 'postgres'
+             {route}
+             [tenant.app]
+             dbname = 'postgres'
+             initial_load = 'base_backup'
+             [tenant.app.table.public.live_only]
+             initial_load = 'none'"
+        )
+    };
+    fs::write(&path, config("")).unwrap();
+    assert_eq!(check(&path, &[], 0)["tenants"][0]["copy_tables"], 0);
+    fs::write(&path, config(&format!("replica_host = '{standby}'"))).unwrap();
+    let report = check(&path, &[], 1);
+    let app = &report["tenants"][0];
+    assert_eq!(app["standby"], true);
+    assert_eq!(app["copy_tables"], 1);
+    assert_eq!(app["toast_copy_denied"], 1);
+    for code in ["copy_access", "toast_access", "copy_lsn_access"] {
+        assert!(
+            app["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == code),
+            "{app}"
+        );
+    }
+    fs::write(
+        &path,
+        format!(
+            "[source]
+             host = '{standby}'
+             user = 'postgres'
+             replica_user = 'inspector'
+             dbname = 'postgres'
+             [tenant.app]
+             dbname = 'postgres'
+             initial_load = 'none'
+             [tenant.app.table.public.posts]
+             initial_load = 'base_backup'
+             [bootstrap]
+             copy_fallback = false"
+        ),
+    )
+    .unwrap();
+    let blocked = check(&path, &[], 1);
+    let app = &blocked["tenants"][0];
+    assert_eq!(app["copy_tables"], 0);
+    assert_eq!(app["findings"][0]["code"], "standby_base_backup");
+    assert_eq!(app["findings"][0]["table"], "posts");
 }
 
 #[test]

@@ -61,6 +61,7 @@ pub async fn inspect(
     rows.sort_by_cached_key(|r| (r.get::<_, u32>(0), r.get::<_, Option<i16>>(1)));
     let mut targets = BTreeSet::new();
     let mut samples = Vec::new();
+    let replica_configured = cfg.source.replica_host.is_some() || cfg.source.replica_user.is_some();
     for group in rows.chunk_by(|a, b| a.get::<_, u32>("oid") == b.get::<_, u32>("oid")) {
         let table = &group[0];
         let name = RelName::new(table.get("nspname"), table.get("relname"));
@@ -86,6 +87,8 @@ pub async fn inspect(
             );
             continue;
         }
+        let load = rule.initial_load.as_deref().unwrap_or(initial_load);
+        let standby_backup = load == "base_backup" && replica_configured;
         if table.get("partitioned") {
             report.finding(
                 Warning,
@@ -94,7 +97,15 @@ pub async fn inspect(
                 None,
                 "Select each leaf partition for a separate destination",
             );
-        } else if on_attach && rule.initial_load.as_deref().unwrap_or(initial_load) == "copy" {
+        } else if on_attach && standby_backup && !cfg.bootstrap.copy_fallback.unwrap_or(true) {
+            report.finding(
+                Blocker,
+                "standby_base_backup",
+                Some(&name),
+                None,
+                "Use COPY for standby reads or enable bootstrap.copy_fallback",
+            );
+        } else if on_attach && (load == "copy" || standby_backup) {
             report.copy_tables += 1;
             if !table.get::<_, bool>("can_copy") {
                 report.finding(
