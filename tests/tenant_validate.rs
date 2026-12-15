@@ -53,6 +53,46 @@ fn collision_names_the_route_on_the_conflicting_endpoint() {
 }
 
 #[test]
+fn retry_errors_name_the_offending_fragment_alongside_capacity_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("walshadow.toml");
+    let confd = dir.path().join("walshadow.d");
+    std::fs::create_dir(&confd).unwrap();
+    std::fs::write(
+        &base,
+        "[source]\nhost='pg'\ndbname='postgres'\n[tenants]\ncapacity=1\n\
+         [tenant.a]\ndbname='a'\n[tenant.a.ch]\nhost='ch'\ndatabase='a'\n\
+         [tenant.b]\ndbname='b'\n[tenant.b.ch]\nhost='ch'\ndatabase='b'\n",
+    )
+    .unwrap();
+    let initial = confd.join("10-initial.toml");
+    let max = confd.join("20-max.toml");
+    std::fs::write(&max, "[tenants]\nretry_max_backoff_secs=30\n").unwrap();
+    for (delay, file, key) in [
+        (None, &max, "retry_max_backoff_secs"),
+        (Some(0), &initial, "retry_initial_backoff_secs"),
+        (Some(60), &max, "retry_max_backoff_secs"),
+    ] {
+        if let Some(delay) = delay {
+            std::fs::write(
+                &initial,
+                format!("[tenants]\nretry_initial_backoff_secs={delay}\n"),
+            )
+            .unwrap();
+        }
+        let out = validate(&base);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for expected in [
+            format!("{}: tenants.{key}:", file.display()),
+            format!("{}: tenants.capacity:", base.display()),
+        ] {
+            assert!(stderr.contains(&expected), "stderr was: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn validate_exits_zero_for_valid_config_and_nonzero_for_broken_fragment() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("walshadow.toml");

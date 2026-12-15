@@ -285,7 +285,11 @@ impl TenantsConfig {
             }
         }
         let retry_backoff =
-            EvictionBackoff::from_secs(d.retry_initial_backoff_secs, d.retry_max_backoff_secs)?;
+            EvictionBackoff::from_secs(d.retry_initial_backoff_secs, d.retry_max_backoff_secs)
+                .unwrap_or_else(|e| {
+                    errors.push(e);
+                    None
+                });
         let cfg = Self {
             decls,
             registry,

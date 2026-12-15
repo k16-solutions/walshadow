@@ -3,6 +3,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::snowflake::Keyed;
+
 pub const DEFAULT_MAX_BACKOFF_SECS: u64 = 3600;
 pub const DEFAULT_OPEN_ATTACH_BACKOFF_SECS: u64 = 60;
 
@@ -48,15 +50,22 @@ impl EvictionBackoff {
     pub fn from_secs(initial_secs: Option<u64>, max_secs: Option<u64>) -> Result<Option<Self>> {
         match (initial_secs, max_secs) {
             (None, None) => Ok(None),
-            (None, Some(_)) => {
-                bail!("[tenants] retry_max_backoff_secs requires retry_initial_backoff_secs")
-            }
-            (Some(0), _) => bail!("[tenants] retry_initial_backoff_secs must be greater than 0"),
+            (None, Some(_)) => bail!(Keyed::new(
+                "tenants.retry_max_backoff_secs",
+                "[tenants] retry_max_backoff_secs requires retry_initial_backoff_secs",
+            )),
+            (Some(0), _) => bail!(Keyed::new(
+                "tenants.retry_initial_backoff_secs",
+                "[tenants] retry_initial_backoff_secs must be greater than 0",
+            )),
             (Some(initial), max) => {
                 let max = max.unwrap_or_else(|| initial.max(DEFAULT_MAX_BACKOFF_SECS));
                 ensure!(
                     max >= initial,
-                    "[tenants] retry_max_backoff_secs ({max}) must be >= retry_initial_backoff_secs ({initial})"
+                    Keyed::new(
+                        "tenants.retry_max_backoff_secs",
+                        "[tenants] retry_max_backoff_secs must be >= retry_initial_backoff_secs",
+                    )
                 );
                 Ok(Some(Self {
                     initial: Duration::from_secs(initial),
