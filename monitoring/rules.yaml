@@ -86,21 +86,21 @@ groups:
     rules:
       - record: walshadow:pod_source:last_seen
         expr: |
-          max by (namespace, pod, cluster, walshadow_release) (
+          max by (kubernetes_cluster, namespace, pod, cluster, walshadow_release) (
             timestamp(up{job=~"walshadow|walshadow-reloader",cluster!="",namespace!="",pod!=""})
           )
       - record: walshadow:pod_source:info
         expr: |
-          (topk by (namespace, pod) (1, last_over_time(walshadow:pod_source:last_seen[30m])) * 0 + 1)
-          or on (namespace, pod)
-          label_join(max by (namespace, pod) (kube_pod_container_info{container="walshadow"}),
+          (topk by (kubernetes_cluster, namespace, pod) (1, last_over_time(walshadow:pod_source:last_seen[30m])) * 0 + 1)
+          or on (kubernetes_cluster, namespace, pod)
+          label_join(max by (kubernetes_cluster, namespace, pod) (kube_pod_container_info{container="walshadow"}),
                      "cluster", "/", "namespace", "pod")
       - alert: WalshadowDown
         expr: |
           (up{job="walshadow"} == 0)
-          or ((max by (namespace, pod, container) (kube_pod_container_info{container="walshadow"})
-               unless on (namespace, pod) up{job="walshadow"})
-              * on (namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info)
+          or ((max by (kubernetes_cluster, namespace, pod, container) (kube_pod_container_info{container="walshadow"})
+               unless on (kubernetes_cluster, namespace, pod) up{job="walshadow"})
+              * on (kubernetes_cluster, namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info)
         for: 2m
         labels: *page
         annotations:
@@ -108,8 +108,8 @@ groups:
           runbook_url: &restart https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#restart-safely
       - alert: WalshadowCrashLooping
         expr: |
-          max by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total{container="walshadow"}[15m]))
-          * on (namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info >= 3
+          max by (kubernetes_cluster, namespace, pod, container) (increase(kube_pod_container_status_restarts_total{container="walshadow"}[15m]))
+          * on (kubernetes_cluster, namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info >= 3
         labels: *page
         annotations:
           summary: Daemon restarted at least 3 times in 15m. Inspect the previous container log and exit reason.
@@ -123,8 +123,8 @@ groups:
           runbook_url: &shadow https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#managed-shadow
       - alert: NotReadyTooLong
         expr: |
-          min by (namespace, pod, container) (kube_pod_container_status_ready{container="walshadow"})
-          * on (namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info == 0
+          min by (kubernetes_cluster, namespace, pod, container) (kube_pod_container_status_ready{container="walshadow"})
+          * on (kubernetes_cluster, namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info == 0
         for: 15m
         labels: *ticket
         annotations:
@@ -351,14 +351,14 @@ groups:
     rules:
       - record: walshadow:volume_available:bytes
         expr: |
-          min by (namespace, persistentvolumeclaim) (kubelet_volume_stats_available_bytes)
-          * on (namespace, persistentvolumeclaim) group_left (cluster, walshadow_release)
+          min by (kubernetes_cluster, namespace, persistentvolumeclaim) (kubelet_volume_stats_available_bytes)
+          * on (kubernetes_cluster, namespace, persistentvolumeclaim) group_left (cluster, walshadow_release)
           label_replace(walshadow:pod_source:info, "persistentvolumeclaim", "data-$1", "pod", "(.+)")
       - record: walshadow:volume_used:ratio
         expr: |
           1 - walshadow:volume_available:bytes
-          / on (namespace, persistentvolumeclaim) group_left ()
-          (max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes) > 0)
+          / on (kubernetes_cluster, namespace, persistentvolumeclaim) group_left ()
+          (max by (kubernetes_cluster, namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes) > 0)
       - alert: VolumeFilling
         expr: (walshadow:volume_used:ratio >= 0.80) < 0.90
         for: 5m

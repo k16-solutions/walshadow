@@ -193,6 +193,63 @@ tests:
       - {alertname: NotReadyTooLong, eval_time: 5m, exp_alerts: []}
       - {alertname: WalshadowCrashLooping, eval_time: 5m, exp_alerts: []}
 
+  - name: Two Kubernetes clusters reuse a namespace, pod and data claim
+    interval: 1m
+    input_series:
+      - series: 'up{kubernetes_cluster="east",cluster="orders",job="walshadow",namespace="cdc",pod="cdc-0",walshadow_release="cdc"}'
+        values: '1x20'
+      - series: 'up{kubernetes_cluster="west",cluster="billing",job="walshadow",namespace="cdc",pod="cdc-0",walshadow_release="cdc"}'
+        values: '1x1 stale'
+      - series: 'kube_pod_container_info{kubernetes_cluster="west",cluster="eks-west",namespace="cdc",pod="cdc-0",container="walshadow"}'
+        values: '1x20'
+      - series: 'kube_pod_container_info{kubernetes_cluster="east",cluster="eks-east",namespace="cdc",pod="cdc-0",container="walshadow"}'
+        values: '1x20'
+      - series: 'kube_pod_container_status_restarts_total{kubernetes_cluster="west",namespace="cdc",pod="cdc-0",container="walshadow"}'
+        values: '0+1x20'
+      - series: 'kube_pod_container_status_restarts_total{kubernetes_cluster="east",namespace="cdc",pod="cdc-0",container="walshadow"}'
+        values: '0x20'
+      - series: 'kube_pod_container_status_ready{kubernetes_cluster="west",namespace="cdc",pod="cdc-0",container="walshadow"}'
+        values: '0x20'
+      - series: 'kube_pod_container_status_ready{kubernetes_cluster="east",namespace="cdc",pod="cdc-0",container="walshadow"}'
+        values: '1x20'
+      - series: 'kubelet_volume_stats_available_bytes{kubernetes_cluster="west",namespace="cdc",persistentvolumeclaim="data-cdc-0"}'
+        values: '100x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{kubernetes_cluster="west",namespace="cdc",persistentvolumeclaim="data-cdc-0"}'
+        values: '1000x20'
+      - series: 'kubelet_volume_stats_available_bytes{kubernetes_cluster="east",namespace="cdc",persistentvolumeclaim="data-cdc-0"}'
+        values: '50x20'
+      - series: 'kubelet_volume_stats_capacity_bytes{kubernetes_cluster="east",namespace="cdc",persistentvolumeclaim="data-cdc-0"}'
+        values: '100x20'
+    alert_rule_test:
+      - alertname: WalshadowDown
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: &billing_pod {kubernetes_cluster: "west", cluster: "billing", tenant: "*", severity: "page", container: "walshadow", namespace: "cdc", pod: "cdc-0", walshadow_release: "cdc"}
+            exp_annotations:
+              summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
+              runbook_url: *restart_safely
+      - alertname: WalshadowCrashLooping
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: *billing_pod
+            exp_annotations:
+              summary: Daemon restarted at least 3 times in 15m. Inspect the previous container log and exit reason.
+              runbook_url: *restart_safely
+      - alertname: NotReadyTooLong
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {kubernetes_cluster: "west", cluster: "billing", tenant: "*", severity: "ticket", container: "walshadow", namespace: "cdc", pod: "cdc-0", walshadow_release: "cdc"}
+            exp_annotations:
+              summary: Kubernetes reports Walshadow unready for 15m. Check the configured readiness probe and bootstrap.
+              runbook_url: *common_startup_failures
+      - alertname: VolumeFilling
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {kubernetes_cluster: "west", cluster: "billing", tenant: "*", severity: "page", namespace: "cdc", persistentvolumeclaim: "data-cdc-0", walshadow_release: "cdc"}
+            exp_annotations:
+              summary: Walshadow PVC reached 90% used. Restore headroom now and preserve all durable state.
+              runbook_url: *restart_safely
+
   - name: Burn requires both windows, enough observations and a currently reporting tenant
     interval: 30s
     input_series:

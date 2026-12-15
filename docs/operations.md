@@ -47,7 +47,10 @@ the source cluster ID. Repeat the target groups for other sources. For
 Kubernetes discovery, set `job`, `cluster` and `walshadow_release` with
 endpoint relabelings and keep `namespace` and `pod` on the daemon and
 reloader. Scrape each endpoint once. Remove the reloader target if disabled.
-Pod availability and restart rules also need kube-state-metrics.
+Set the same `kubernetes_cluster` label on the daemon, reloader,
+kube-state-metrics and kubelet volume scrapes for each Kubernetes cluster.
+Use distinct values across clusters, even when namespace and release names match.
+Keep `cluster` for the PostgreSQL source on Walshadow jobs.
 
 1. Run postgres_exporter 0.18.1 against the primary with
    `--extend.query-path=monitoring/postgres-exporter.yaml`. Use the read-only

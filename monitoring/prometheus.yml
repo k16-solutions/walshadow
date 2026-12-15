@@ -10,6 +10,7 @@ scrape_configs:
       - targets: ["cdc-0.cdc:9484"]
         labels: &daemon
           cluster: staging-pg-a
+          kubernetes_cluster: staging-eks
           namespace: cdc
           pod: cdc-0
           walshadow_release: cdc

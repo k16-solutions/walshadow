@@ -30,7 +30,7 @@ class DashboardTest(unittest.TestCase):
             {entry["cluster"] for entry in labels.values()}, {"staging-pg-a"}
         )
         self.assertEqual(labels["walshadow"], labels["walshadow-reloader"])
-        for key in ("namespace", "pod", "walshadow_release"):
+        for key in ("kubernetes_cluster", "namespace", "pod", "walshadow_release"):
             self.assertTrue(labels["walshadow"][key])
 
     def test_first_event_and_kubernetes_labels(self):
@@ -51,8 +51,10 @@ class DashboardTest(unittest.TestCase):
             'walshadow_log_events_total{cluster="other",level="ERROR",target="walshadow::snowflake"}': "_ 100x16",
             'walshadow_pg_expected_slot_present{cluster="fixture",slot_name="gone"}': "1 0x16",
             'walshadow_pg_slot_active{cluster="fixture",slot_name="live",wal_status="reserved"}': "1x17",
-            'up{job="walshadow-reloader",namespace="cdc",pod="cdc-0",cluster="fixture",walshadow_release="cdc"}': "1x17",
-            'kube_pod_container_status_restarts_total{namespace="cdc",pod="cdc-0",cluster="eks",container="walshadow"}': "0+1x17",
+            'up{job="walshadow-reloader",kubernetes_cluster="east",namespace="cdc",pod="cdc-0",cluster="fixture",walshadow_release="cdc"}': "1x17",
+            'kube_pod_container_status_restarts_total{kubernetes_cluster="east",namespace="cdc",pod="cdc-0",cluster="eks",container="walshadow"}': "0+1x17",
+            'up{job="walshadow-reloader",kubernetes_cluster="west",namespace="cdc",pod="cdc-0",cluster="other",walshadow_release="cdc"}': "1x17",
+            'kube_pod_container_status_restarts_total{kubernetes_cluster="west",namespace="cdc",pod="cdc-0",cluster="eks-west",container="walshadow"}': "0+7x17",
         }
         cases = [
             ("snowflake", 4, "1m", 1),
