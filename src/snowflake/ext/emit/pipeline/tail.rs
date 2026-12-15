@@ -554,7 +554,7 @@ async fn snowflake_start_delivery(
                     None => runtime.deliver(held.schema, held.rows).await,
                 };
                 stats.snowflake_delivery_nanos.fetch_add(
-                    started.elapsed().as_nanos() as u64,
+                    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 res?;
