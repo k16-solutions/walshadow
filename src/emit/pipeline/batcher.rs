@@ -352,7 +352,7 @@ pub(crate) fn spawn(
         let alloc = Allocator::global(&mimalloc::MiMalloc);
         let out = BatchOutput {
             sender: out,
-            batch_limit: (budget.admission_max() / cfg.inserters.max(1)).max(1),
+            batch_limit: (budget.batch_max() / cfg.inserters.max(1)).max(1),
             budget,
             partial_bytes: AtomicUsize::new(0),
             sent_nanos: AtomicU64::new(0),
@@ -651,7 +651,7 @@ async fn appended(
         emit_batch(t, ctx.out, ctx.stats).await?;
     }
     if ctx.out.partial_bytes.load(Ordering::Relaxed)
-        >= ctx.cfg.byte_budget.min(ctx.out.budget.admission_max())
+        >= ctx.cfg.byte_budget.min(ctx.out.budget.batch_max())
     {
         for table in &mut tables.open {
             emit_batch(table, ctx.out, ctx.stats).await?;

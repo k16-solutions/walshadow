@@ -40,13 +40,14 @@ use walshadow::record::WAL_SEG_SIZE;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
+use walshadow::tenant::limits::LoadLimits;
 use walshadow::tenant::reason::sanitized_detail;
 use walshadow::tenant::router::{Eviction, RoutedTenant};
 use walshadow::tenant::{DetachReason, LEGACY_TENANT, TenantDecl, TenantState, TenantsConfig};
 use walshadow::timeline::TimelineHistory;
 use walshadow::toastdb::ToastDb;
 use walshadow::wal_stream::WalStream;
-use walshadow::xact_buffer::{BufferingDecoderSink, SubxactTracker, XactBuffer, XactBufferConfig};
+use walshadow::xact_buffer::{BufferingDecoderSink, SubxactTracker, XactBuffer};
 
 use crate::args::{Args, TENANT_BRIDGES, build_emitter_config, positive_usize};
 use crate::housekeeping::spawn_desc_log_gc;
@@ -122,6 +123,7 @@ pub(crate) struct TenantBoot<'a> {
     /// Local TOAST store the session opened and the branch it resumed from,
     /// single-database layout only
     pub toastdb: Option<(ToastDb, SourceIdentity)>,
+    pub limits: LoadLimits,
 }
 
 /// Session parts every tenant shares, cloned into each [`TenantBoot`]
@@ -143,6 +145,7 @@ pub(crate) struct SessionShared {
     pub span_tracing: bool,
     pub io: tokio_util::task::TaskTracker,
     pub metrics: walshadow::metrics::MetricsRegistry,
+    pub limits: LoadLimits,
 }
 
 impl SessionShared {
@@ -200,6 +203,7 @@ impl SessionShared {
             io: self.io.clone(),
             metrics: self.metrics.clone(),
             toastdb: None,
+            limits: self.limits.clone(),
         }
     }
 
@@ -212,7 +216,7 @@ impl SessionShared {
         decl: &walshadow::tenant::TenantDecl,
     ) -> Result<BootDb> {
         let effective = decl.effective_table(merged);
-        let cfg = build_emitter_config(
+        let mut cfg = build_emitter_config(
             args,
             &effective,
             self.sysid_num,
@@ -224,7 +228,8 @@ impl SessionShared {
         )
         .await
         .with_context(|| format!("tenant {}: config", decl.id))?;
-        if let Some(cfg) = &cfg {
+        if let Some(cfg) = &mut cfg {
+            self.limits.configure_emitter(cfg);
             anyhow::ensure!(
                 !cfg.toast.mode.is_shadow(),
                 "tenant {}: [toast] mode = shadow is single-database only",
@@ -456,6 +461,7 @@ pub(crate) async fn open_tenant(
         io,
         metrics,
         toastdb,
+        limits,
     } = boot;
     let mut tasks = tasks;
     tokio::fs::create_dir_all(&dir)
@@ -564,14 +570,7 @@ pub(crate) async fn open_tenant(
     // pending transactions after clearing scratch at startup. Each tenant
     // clears only its own scratch, laid out like its durable dir
     let scratch = walshadow::tenant::tenant_dir(&args.scratch_dir(), &id);
-    let mut xact_buf_cfg = XactBufferConfig {
-        xact_buffer_max: args.xact_buffer_max,
-        ..XactBufferConfig::new(scratch)
-    };
-    if let Some(cfg) = db_conns[primary].emitter.as_ref() {
-        xact_buf_cfg.drain_batch_rows = cfg.drain_batch_rows;
-        xact_buf_cfg.drain_batch_bytes = cfg.drain_batch_bytes;
-    }
+    let xact_buf_cfg = limits.xact_config(scratch, db_conns[primary].emitter.as_ref());
     // Txn-span registry, shared by pump + decoder + buffer; `Some` only with OTLP on
     let span_registry = span_tracing.then(walshadow::trace::TxnSpanRegistry::new);
     let mut xact_buffer = XactBuffer::new(xact_buf_cfg)
@@ -588,7 +587,7 @@ pub(crate) async fn open_tenant(
         tenant = %id,
         spill_dir = %dir.display(),
         scratch_dir = %xact_buffer.scratch_dir().display(),
-        xact_buffer_max = args.xact_buffer_max,
+        xact_buffer_max = limits.xact_buffer_max,
         min_commit_lsn = %format_pg_lsn(min_commit_lsn),
         "spill and scratch directories ready",
     );
@@ -697,8 +696,7 @@ pub(crate) async fn open_tenant(
         // One validated resident-payload pool for the pipeline and every
         // concurrent backup pass
         let pipeline_budget =
-            walshadow::pipeline::build_budget(&emitter_cfg, emitter_cfg.decoder_pool_size)
-                .map_err(|e| anyhow::anyhow!("memory budget: {e}"))?;
+            limits.pipeline_budget(&emitter_cfg, emitter_cfg.decoder_pool_size)?;
         if let Some((store, resume_source)) = toastdb
             && emitter_cfg.toast.migrates_to_local()
         {
@@ -713,6 +711,7 @@ pub(crate) async fn open_tenant(
                             SeedDatabase {
                                 oid: conn.oid,
                                 source,
+                                copy_slots: limits.copy_slots.clone(),
                             }
                         })
                         .collect(),
@@ -769,6 +768,7 @@ pub(crate) async fn open_tenant(
                 tasks: tasks.as_deref_mut(),
                 tenant: (!legacy).then_some(id.as_str()),
                 activation: activation.clone(),
+                copy_slots: limits.copy_slots.clone(),
             })
             .await
             .with_context(|| format!("tenant {id}: wire source database {}", conn.name))?;
@@ -859,8 +859,11 @@ pub(crate) async fn open_tenant(
             .zip(&desc_logs)
             .map(|(conn, desc_log)| Arc::new(metrics_only_db(conn, desc_log)))
             .collect();
+        let mut emitter = EmitterConfig::default();
+        limits.configure_emitter(&mut emitter);
+        let budget = limits.pipeline_budget(&emitter, decoders)?;
         PipelineConfig {
-            emitter: EmitterConfig::default(),
+            emitter,
             decoder_pool_size: decoders,
             inserter_pool_size: inserters,
             dbs: Arc::new(SourceDbs::new(dbs, primary)),
@@ -875,7 +878,7 @@ pub(crate) async fn open_tenant(
             retires,
             pending_rows: walshadow::visibility_pending::PendingLedger::empty().shared(),
             resume_floor: resume_floor.clone(),
-            budget: None,
+            budget: Some(budget),
         }
     };
     let (booting_reorder, pipeline_handle) = pcfg
@@ -2196,7 +2199,7 @@ impl Supervisor {
 }
 
 pub(crate) async fn publish_metrics(
-    metrics: &walshadow::metrics::MetricsRegistry,
+    shared: &SessionShared,
     staged: Option<walshadow::metrics::MetricsRegistry>,
     tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
     tenants: &[Tenant],
@@ -2280,7 +2283,8 @@ pub(crate) async fn publish_metrics(
         view.next_retry_at = l.next_retry_at;
         view.evictions = l.evictions;
     }
-    metrics.set(snap).await;
+    snap.tenant_load = Some(shared.limits.metrics(snap.xact_bytes_in_memory));
+    shared.metrics.set(snap).await;
 }
 
 /// Mirror the SQL registry into its config fragment every poll, reloading

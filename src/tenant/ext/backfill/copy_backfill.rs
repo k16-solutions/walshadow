@@ -5,19 +5,21 @@
 
 use super::*;
 
-/// COPY initial loads in flight when `[bootstrap] copy_concurrency` is unset
-pub(super) const DEFAULT_COPY_CONCURRENCY: usize = 8;
-
 impl CopyBackfiller {
-    /// One COPY load under a `[bootstrap] copy_concurrency` slot
-    pub(super) async fn copy_in_slot(
+    pub(super) fn copy_queue_depth(&self) -> usize {
+        (self.copy_slots.input_bytes / COPY_SLAB_BYTES).clamp(1, BOOTSTRAP_TUPLE_CHANNEL_CAP)
+    }
+
+    pub fn with_copy_slots(mut self, slots: crate::tenant::limits::CopySlots) -> Self {
+        self.copy_slots = slots;
+        self
+    }
+
+    pub(super) async fn open_copy_in_slot(
         &self,
-        desc: &Arc<RelDescriptor>,
         s_lsn: Pos<Snapshot>,
-    ) -> anyhow::Result<CopyOutcome> {
-        match self.copy_slots.acquire().await {
-            Ok(_slot) => self.copy_retrying_conflicts(desc, s_lsn).await,
-            Err(e) => Err(anyhow::anyhow!("COPY slots closed: {e}")),
-        }
+    ) -> anyhow::Result<(tokio::sync::SemaphorePermit<'_>, standby::CopySession)> {
+        let slot = self.copy_slots.acquire().await;
+        Ok((slot, self.open_copy_client(s_lsn).await?))
     }
 }

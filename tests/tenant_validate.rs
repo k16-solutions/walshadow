@@ -53,7 +53,7 @@ fn collision_names_the_route_on_the_conflicting_endpoint() {
 }
 
 #[test]
-fn retry_errors_name_the_offending_fragment_alongside_capacity_errors() {
+fn retry_and_resource_errors_name_the_offending_fragments() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("walshadow.toml");
     let confd = dir.path().join("walshadow.d");
@@ -67,6 +67,8 @@ fn retry_errors_name_the_offending_fragment_alongside_capacity_errors() {
     .unwrap();
     let initial = confd.join("10-initial.toml");
     let max = confd.join("20-max.toml");
+    let memory = confd.join("30-memory.toml");
+    std::fs::write(&memory, "[tenants]\nmax_resident_bytes='bad-memory'\n").unwrap();
     for (start, limit, bad_initial, bad_max) in [
         (None, "30", false, true),
         (Some("0"), "30", true, false),
@@ -87,6 +89,7 @@ fn retry_errors_name_the_offending_fragment_alongside_capacity_errors() {
         assert!(!stderr.contains("bad-"), "{stderr}");
         for (file, key, invalid) in [
             (&base, "capacity", true),
+            (&memory, "max_resident_bytes", true),
             (&initial, "retry_initial_backoff_secs", bad_initial),
             (&max, "retry_max_backoff_secs", bad_max),
         ] {
@@ -129,4 +132,37 @@ fn validate_exits_zero_for_valid_config_and_nonzero_for_broken_fragment() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let expected = format!("{}: tenant.acme.ch.port:", bad_frag.display());
     assert!(stderr.contains(&expected), "stderr was: {stderr}");
+}
+
+#[test]
+fn validate_checks_resident_memory_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("walshadow.toml");
+    let confd = config.with_extension("d");
+    std::fs::create_dir(&confd).unwrap();
+    std::fs::write(
+        &config,
+        "[source]\nhost='pg'\ndbname='postgres'\n[tenants]\ncapacity=1\n\
+        [tenant.a]\ndbname='a'\n[tenant.a.ch]\nhost='ch'\ndatabase='a'\n",
+    )
+    .unwrap();
+    let memory = confd.join("20-memory.toml");
+    for bytes in [1 << 20, 80 << 20, 192 << 20] {
+        std::fs::write(&memory, format!("[tenants]\nmax_resident_bytes={bytes}\n")).unwrap();
+        let out = validate(&config);
+        if bytes == 192 << 20 {
+            assert!(out.status.success(), "{out:?}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                error.contains(&format!(
+                    "{}: tenants.max_resident_bytes:",
+                    memory.display()
+                )),
+                "{error}"
+            );
+            assert!(error.contains("TOAST"), "{error}");
+        }
+    }
 }

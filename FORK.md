@@ -88,8 +88,9 @@ with `use super::*;` and can hold:
 - **Inherent methods**: `impl DdlApplicator { ... }` works from the child and can
   read private fields. A method the parent calls needs `pub(super)`; a method
   that was already `pub` stays `pub`. `pub(super)` also reaches the other
-  features' children of the same module: `tenant::copy_in_slot` calls the
-  standby retry in `copy_backfill`'s `standby` child.
+  features' children of the same module. The standby retry in
+  `copy_backfill`'s `standby` child reaches `tenant`'s shared slots when
+  it opens each COPY session.
 - **Free functions and types**: the parent calls them as
   `snowflake::name(...)`. When code outside the module used the old path,
   re-export the item with `pub use snowflake::Name;` next to the `mod`

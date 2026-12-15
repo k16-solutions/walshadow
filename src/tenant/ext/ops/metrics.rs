@@ -4,6 +4,25 @@
 use super::*;
 use crate::tenant::reason::DetachReason;
 
+#[derive(Debug, Clone)]
+pub struct TenantLoadMetrics {
+    pub copy_limit: u64,
+    pub copy_active: u64,
+    pub copy_waits: u64,
+    pub memory: Option<TenantMemoryMetrics>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TenantMemoryMetrics {
+    pub max: u64,
+    pub resident: u64,
+    pub xact_per_tenant: u64,
+    pub payload_limit: u64,
+    pub output_limit: u64,
+    pub waits: u64,
+    pub overshoots: u64,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TenantMetrics {
     pub id: String,
@@ -153,9 +172,74 @@ const PIPELINE_COUNTERS: [(&str, &str, Pick); 6] = [
 ];
 
 pub(super) fn encode_tenants(
-    tenants: &[TenantMetrics],
+    snap: &MetricsSnapshot,
     enc: &mut DescriptorEncoder<'_>,
 ) -> fmt::Result {
+    if let Some(load) = &snap.tenant_load {
+        gauge(
+            enc,
+            "walshadow_tenants_copy_limit",
+            "Source COPY slots shared across tenants.",
+            load.copy_limit,
+        )?;
+        gauge(
+            enc,
+            "walshadow_tenants_copy_active",
+            "Source COPY slots in use, including TOAST seeds.",
+            load.copy_active,
+        )?;
+        counter(
+            enc,
+            "walshadow_tenants_copy_waits_total",
+            "Requests that waited for a shared COPY slot.",
+            load.copy_waits,
+        )?;
+        if let Some(m) = &load.memory {
+            gauge(
+                enc,
+                "walshadow_tenants_max_resident_bytes",
+                "Configured cluster limit for buffered transactions, payload and insert output.",
+                m.max,
+            )?;
+            gauge(
+                enc,
+                "walshadow_tenants_resident_bytes",
+                "Bytes held by tenant transaction buffers and shared payload and output permits.",
+                m.resident,
+            )?;
+            gauge(
+                enc,
+                "walshadow_tenants_xact_buffer_max_bytes",
+                "Per-tenant transaction spill threshold under the cluster limit.",
+                m.xact_per_tenant,
+            )?;
+            gauge(
+                enc,
+                "walshadow_tenants_payload_limit_bytes",
+                "Cluster limit for decoded payloads.",
+                m.payload_limit,
+            )?;
+            gauge(
+                enc,
+                "walshadow_tenants_output_limit_bytes",
+                "Cluster limit for insert output and seal workspace.",
+                m.output_limit,
+            )?;
+            counter(
+                enc,
+                "walshadow_tenants_memory_waits_total",
+                "Reservations that waited on a shared memory pool.",
+                m.waits,
+            )?;
+            counter(
+                enc,
+                "walshadow_tenants_memory_overshoots_total",
+                "Requests above a payload or output compartment or reservation.",
+                m.overshoots,
+            )?;
+        }
+    }
+    let tenants = &snap.tenants;
     if tenants.is_empty() {
         return Ok(());
     }

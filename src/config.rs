@@ -304,6 +304,7 @@ pub struct ConfigResolver {
     /// Scope a tenant attached mid-stream holds over what the file says
     activation: std::sync::Mutex<Activation>,
     reserved: std::sync::OnceLock<Arc<crate::tenant::ChScopes>>,
+    tenant_limits: std::sync::OnceLock<tenant::BootLimits>,
 }
 
 /// State fixed before the pump consumes WAL
@@ -356,6 +357,7 @@ impl ConfigResolver {
             tenant: std::sync::OnceLock::new(),
             activation: std::sync::Mutex::new(Activation::default()),
             reserved: std::sync::OnceLock::new(),
+            tenant_limits: std::sync::OnceLock::new(),
         });
         (this, rx)
     }
@@ -919,13 +921,13 @@ impl ConfigResolver {
         let mut merged = crate::emitter_config::load_effective(path, self.cli_base.clone()).await?;
         crate::tenant::reject_database_sections(&merged)
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
-        if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            crate::tenant::check::validate(&merged)
-                .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
-        }
+        let tenants = if merged.contains_key("tenants") || merged.contains_key("tenant") {
+            self.checked_tenants(&merged)?
+        } else {
+            None
+        };
         if let Some(id) = self.tenant.get() {
-            let tenants = crate::tenant::TenantsConfig::from_table(&merged)
-                .map_err(|e| EmitterError::Config(format!("{e:#}")))?
+            let tenants = tenants
                 .ok_or_else(|| EmitterError::Config("tenants are no longer configured".into()))?;
             // Removal and detach are the tenant supervisor's; this tenant's
             // snapshot stays until it tears the tenant down

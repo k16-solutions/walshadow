@@ -221,7 +221,9 @@ fn validate_merged(
     loaded_files: &[PathBuf],
     config_path: &Path,
 ) -> ValidationReport {
-    let (registry, check_errors) = crate::tenant::check::validate_all(merged);
+    let (tenants, check_errors) =
+        crate::tenant::check::validate_all(merged, crate::xact_buffer::DEFAULT_XACT_BUFFER_MAX);
+    let registry = tenants.map(|t| t.registry);
     let errors: Vec<ValidationError> = check_errors.iter().map(|e| sources.error_from(e)).collect();
     let mut notes = Vec::new();
 
@@ -371,11 +373,14 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         let report = validate_config(path).await;
         match crate::emitter_config::load_merged(path).await {
             Ok(merged) => {
-                let expected: Vec<String> = crate::tenant::check::validate_all(&merged)
-                    .1
-                    .iter()
-                    .map(|e| format!("{e:#}"))
-                    .collect();
+                let expected: Vec<String> = crate::tenant::check::validate_all(
+                    &merged,
+                    crate::xact_buffer::DEFAULT_XACT_BUFFER_MAX,
+                )
+                .1
+                .iter()
+                .map(|e| format!("{e:#}"))
+                .collect();
                 let actual: Vec<String> = report.errors.iter().map(|e| e.message.clone()).collect();
                 assert_eq!(
                     actual,

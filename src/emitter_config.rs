@@ -308,6 +308,7 @@ pub struct EmitterConfig {
     // k16 fork: Snowflake destination (see FORK.md)
     pub snowflake: crate::snowflake::slot::RuntimeSlot,
     pub snowflake_snapshots: Arc<HashMap<RelName, String>>,
+    pub tenant_output: Option<crate::budget::MemoryBudget>,
 }
 
 /// Choose bootstrap source for empty shadow data dir
@@ -1158,6 +1159,7 @@ impl EmitterConfig {
             toast: ToastSettings::default(),
             snowflake: Default::default(),
             snowflake_snapshots: Arc::new(HashMap::default()),
+            tenant_output: None,
         }
     }
 

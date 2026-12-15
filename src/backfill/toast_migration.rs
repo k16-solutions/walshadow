@@ -55,6 +55,7 @@ const HEAPS_SQL: &str = "SELECT t.oid, n.nspname::text, t.relname::text, \
 pub struct SeedDatabase {
     pub oid: u32,
     pub source: PgConfig,
+    pub copy_slots: crate::tenant::limits::CopySlots,
 }
 
 /// Where chunks predating the migration come from
@@ -170,6 +171,7 @@ impl Migration {
             .collect();
         let mut through = self.from.get();
         for db in databases {
+            let _slot = db.copy_slots.acquire().await;
             let client = open_sql_client(&db.source)
                 .await
                 .context("toast migration: source sql connect")?;
@@ -322,7 +324,11 @@ mod tests {
         let mut source = EmitterConfig::default().source.to_pg_config();
         source.host = "127.0.0.1".into();
         source.port = 1;
-        let seed = SeedDatabase { oid: 5, source };
+        let seed = SeedDatabase {
+            oid: 5,
+            source,
+            copy_slots: crate::tenant::limits::CopySlots::new(None).unwrap(),
+        };
         let task = tokio::spawn(migration(&store, &floor, vec![seed]).run_retrying());
         tokio::time::sleep(RETRY * 3).await;
         assert!(!task.is_finished());

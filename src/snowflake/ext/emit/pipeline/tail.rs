@@ -9,6 +9,7 @@
 
 use super::*;
 
+use crate::budget::MemoryBudget;
 use crate::emit::pipeline::batcher::LoadRow;
 use crate::emit::pipeline::encode::PendingSegment;
 use crate::emit::pipeline::plan_spool::PendingHeap;
@@ -105,7 +106,15 @@ struct SnowflakeRouter<'a> {
     oracle: Option<&'a Arc<Oracle>>,
     ack: &'a AckHandle,
     fatal: &'a Fatal,
-    budgets: (usize, usize, Duration),
+    budgets: BatchLimits,
+}
+
+#[derive(Clone)]
+struct BatchLimits {
+    rows: usize,
+    bytes: usize,
+    timeout: Duration,
+    output: Option<MemoryBudget>,
 }
 
 fn spawn_snowflake_tail(
@@ -120,11 +129,16 @@ fn spawn_snowflake_tail(
     let (msg_tx, mut rx) = mpsc::channel::<BatcherMsg>(256);
     let worker_ack = ack.clone();
     let snapshot_operations = emitter.snowflake_snapshots.clone();
-    let budgets = (
-        runtime.config.batch_rows,
-        runtime.config.batch_bytes,
-        Duration::from_millis(runtime.config.flush_interval_ms),
-    );
+    let mut budgets = BatchLimits {
+        rows: runtime.config.batch_rows,
+        bytes: runtime.config.batch_bytes,
+        timeout: Duration::from_millis(runtime.config.flush_interval_ms),
+        output: None,
+    };
+    if let Some(pool) = &emitter.tenant_output {
+        budgets.bytes = budgets.bytes.min(pool.batch_max());
+        budgets.output = Some(pool.tenant_output(stats.output_resident_bytes.clone()));
+    }
     let worker = tokio::spawn(async move {
         let mut router = SnowflakeRouter {
             senders: HashMap::new(),
@@ -289,7 +303,7 @@ impl SnowflakeRouter<'_> {
             self.ack.clone(),
             self.fatal.clone(),
             rx,
-            self.budgets,
+            self.budgets.clone(),
         ));
         self.senders.insert(key, tx.clone());
         tx
@@ -323,12 +337,13 @@ async fn snowflake_table_worker(
     ack: AckHandle,
     fatal: Fatal,
     mut rx: mpsc::Receiver<SnowflakeTableMsg>,
-    (row_budget, byte_budget, timeout): (usize, usize, Duration),
+    budgets: BatchLimits,
 ) {
     let mut batch: Option<SnowflakeBatch> = None;
     let mut lookup: Option<SnowflakeLookup> = None;
     let mut deliveries = tokio::task::JoinSet::new();
     let max_parallel = runtime.config.channels_per_table;
+    let output = budgets.output.as_ref();
     loop {
         let next = batch.as_ref().map(|b| b.deadline);
         tokio::select! {
@@ -342,11 +357,11 @@ async fn snowflake_table_worker(
                         };
                         // Cut between inputs, so a run never outgrows the budgets
                         for input in inputs {
-                            if let Err(e)=snowflake_append(&mut batch,snapshot.as_deref(),&schema,input,permit.as_ref(),timeout) {
+                            if let Err(e)=snowflake_append(&mut batch,snapshot.as_deref(),&schema,input,permit.as_ref(),budgets.timeout) {
                                 fatal.set(format!("snowflake table: {e}"));failed=true;break 'runs;
                             }
-                            if batch.as_ref().is_some_and(|b| b.rows.len() >= row_budget || b.bytes >= byte_budget)
-                                && let Err(e)=snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await {
+                            if batch.as_ref().is_some_and(|b| b.rows.len() >= budgets.rows || b.bytes >= budgets.bytes)
+                                && let Err(e)=snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel,output).await {
                                     fatal.set(format!("snowflake table delivery: {e}"));failed=true;break 'runs;
                                 }
                         }
@@ -355,7 +370,7 @@ async fn snowflake_table_worker(
                 }
                 Some(SnowflakeTableMsg::Flush(reply))=>{
                     let result=async {
-                        snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await?;
+                        snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel,output).await?;
                         snowflake_drain_deliveries(&mut deliveries).await
                     }.await;
                     if let Err(e)=result {fatal.set(format!("snowflake table flush: {e}"));break;}
@@ -363,7 +378,7 @@ async fn snowflake_table_worker(
                 }
                 None=>{
                     let result=async {
-                        snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await?;
+                        snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel,output).await?;
                         snowflake_drain_deliveries(&mut deliveries).await
                     }.await;
                     if let Err(e)=result {fatal.set(format!("snowflake table final flush: {e}"));}
@@ -371,7 +386,7 @@ async fn snowflake_table_worker(
                 }
             },
             _=async {if let Some(at)=next {tokio::time::sleep_until(at).await}},if next.is_some()=>{
-                if let Err(e)=snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel).await {fatal.set(format!("snowflake table deadline: {e}"));break;}
+                if let Err(e)=snowflake_start_delivery(&runtime,&stats,&ack,&mut batch,&mut deliveries,max_parallel,output).await {fatal.set(format!("snowflake table deadline: {e}"));break;}
             },
             result=deliveries.join_next(),if !deliveries.is_empty()=>{
                 if let Err(e)=snowflake_delivery_result(result) {fatal.set(format!("snowflake table delivery: {e}"));break;}
@@ -528,6 +543,7 @@ async fn snowflake_start_delivery(
     batch: &mut Option<SnowflakeBatch>,
     deliveries: &mut tokio::task::JoinSet<Result<(), String>>,
     max_parallel: usize,
+    output: Option<&MemoryBudget>,
 ) -> Result<(), String> {
     if batch.is_none() {
         return Ok(());
@@ -535,9 +551,14 @@ async fn snowflake_start_delivery(
     while deliveries.len() >= max_parallel {
         snowflake_delivery_result(deliveries.join_next().await)?;
     }
-    let Some(held) = batch.take() else {
+    let Some(mut held) = batch.take() else {
         return Ok(());
     };
+    if let Some(pool) = output {
+        let mut encoded = pool.admit(held.bytes.min(pool.admission_max())).await;
+        encoded.settle(held.bytes as u64);
+        held.permits.push(Arc::new(encoded));
+    }
     let runtime = runtime.clone();
     let ack = ack.clone();
     let stats = stats.clone();
@@ -775,8 +796,10 @@ mod tests {
         };
         let (runtime, outbox_rx) =
             crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), &schema).await;
+        let cluster = MemoryBudget::cluster(4096);
         let sf_cfg = EmitterConfig {
             snowflake: RuntimeSlot::of(runtime.clone()),
+            tenant_output: Some(cluster.clone()),
             ..EmitterConfig::default()
         };
         let sf_dest = DestEmitter::new(Arc::new(sf_cfg), None);
@@ -817,10 +840,22 @@ mod tests {
         };
         let mut batch = make_batch(0);
         let mut deliveries = tokio::task::JoinSet::new();
-        snowflake_start_delivery(&runtime, &sf_stats, &ack, &mut batch, &mut deliveries, 1)
-            .await
-            .unwrap();
+        let output = cluster.tenant_output(sf_stats.output_resident_bytes.clone());
+        snowflake_start_delivery(
+            &runtime,
+            &sf_stats,
+            &ack,
+            &mut batch,
+            &mut deliveries,
+            1,
+            Some(&output),
+        )
+        .await
+        .unwrap();
         snowflake_drain_deliveries(&mut deliveries).await.unwrap();
+        assert_eq!(cluster.peak_bytes(), 16);
+        assert_eq!(cluster.resident_bytes(), 0);
+        assert_eq!(sf_stats.output_resident_bytes.load(Ordering::Relaxed), 0);
         let after_ok_nanos = sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed);
         assert_eq!(sf_stats.rows_emitted.load(Ordering::Relaxed), 1);
         assert_eq!(sf_stats.blocks_sent.load(Ordering::Relaxed), 1);
@@ -839,10 +874,12 @@ mod tests {
             &mut failed_batch,
             &mut deliveries,
             1,
+            Some(&output),
         )
         .await
         .unwrap();
         assert!(snowflake_drain_deliveries(&mut deliveries).await.is_err());
+        assert_eq!(cluster.resident_bytes(), 0);
         assert!(sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed) > after_ok_nanos);
         assert_eq!(sf_stats.rows_emitted.load(Ordering::Relaxed), 1);
         assert_eq!(sf_stats.blocks_sent.load(Ordering::Relaxed), 1);

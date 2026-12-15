@@ -27,6 +27,7 @@
 pub mod check;
 pub mod ctl;
 pub mod lifecycle;
+pub mod limits;
 pub mod metrics;
 pub mod reason;
 pub mod router;
@@ -35,6 +36,7 @@ pub mod validate;
 pub use reason::{DetachReason, EvictionBackoff, format_utc_secs, now_unix_secs};
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,6 +47,13 @@ use crate::snowflake::{Keyed, serde_key};
 
 /// Tenant id of the single-database layout
 pub const LEGACY_TENANT: &str = "default";
+
+/// Matches WS_MAX_TENANTS in pgext/worker.c
+const MAX_TENANTS: usize = 256;
+
+pub(crate) fn copy_concurrency(configured: Option<NonZeroUsize>) -> usize {
+    configured.map_or(8, NonZeroUsize::get)
+}
 
 /// Top-level sections a tenant owns. Everything else (`[source]` endpoint
 /// and slot, `[memory]`, `[bootstrap]`, `[backup]`) stays cluster-wide
@@ -118,6 +127,7 @@ pub struct TenantsConfig {
     pub bridge_workers: usize,
     /// Tenant bridge pools shadow reserves worker slots for
     pub capacity: usize,
+    pub max_resident_bytes: Option<NonZeroUsize>,
     /// Optional exponential backoff for automatic re-attach of evicted tenants
     pub retry_backoff: Option<EvictionBackoff>,
 }
@@ -223,6 +233,7 @@ impl TenantsConfig {
             inserter_pool_size: Option<usize>,
             bridge_workers: Option<usize>,
             capacity: Option<usize>,
+            max_resident_bytes: Option<toml::Value>,
             retry_initial_backoff_secs: Option<toml::Value>,
             retry_max_backoff_secs: Option<toml::Value>,
         }
@@ -284,12 +295,12 @@ impl TenantsConfig {
                 )));
             }
         }
-        fn seconds(key: &str, value: Option<toml::Value>) -> Result<Option<u64>> {
+        fn positive<T: TryFrom<i64>>(key: &str, value: Option<toml::Value>) -> Result<Option<T>> {
             value
                 .map(|v| {
                     v.as_integer()
-                        .and_then(|secs| u64::try_from(secs).ok())
-                        .filter(|secs| *secs > 0)
+                        .filter(|n| *n > 0)
+                        .and_then(|n| T::try_from(n).ok())
                         .ok_or_else(|| {
                             anyhow::Error::new(Keyed::new(key, "expected a positive integer"))
                         })
@@ -297,11 +308,11 @@ impl TenantsConfig {
                 .transpose()
         }
         let retry_backoff = match (
-            seconds(
+            positive(
                 "tenants.retry_initial_backoff_secs",
                 d.retry_initial_backoff_secs,
             ),
-            seconds("tenants.retry_max_backoff_secs", d.retry_max_backoff_secs),
+            positive("tenants.retry_max_backoff_secs", d.retry_max_backoff_secs),
         ) {
             (Ok(initial), Ok(max)) => {
                 EvictionBackoff::from_secs(initial, max).unwrap_or_else(|e| {
@@ -326,6 +337,12 @@ impl TenantsConfig {
                 .unwrap_or(2)
                 .clamp(1, crate::ops::bridge::MAX_BRIDGE_WORKERS),
             capacity: d.capacity.unwrap_or(64).max(1),
+            max_resident_bytes: positive("tenants.max_resident_bytes", d.max_resident_bytes)
+                .unwrap_or_else(|e| {
+                    errors.push(e);
+                    None
+                })
+                .and_then(NonZeroUsize::new),
             retry_backoff,
         };
         cfg.validate_all(declared_count, &mut errors);
@@ -333,6 +350,15 @@ impl TenantsConfig {
     }
 
     fn validate_all(&self, declared_count: usize, errors: &mut Vec<anyhow::Error>) {
+        if self.capacity > MAX_TENANTS {
+            errors.push(anyhow::Error::new(Keyed::new(
+                "tenants.capacity",
+                format!(
+                    "[tenants] capacity {} exceeds the pgext limit of {MAX_TENANTS} tenants",
+                    self.capacity
+                ),
+            )));
+        }
         let mut dbs = BTreeMap::new();
         for decl in &self.decls {
             if let Some(other) = dbs.insert(decl.dbname.clone(), decl.id.clone()) {
@@ -799,6 +825,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&reparsed, acme);
+    }
+
+    #[test]
+    fn capacity_and_registry_cannot_exceed_the_bridge_launcher() {
+        let mut table = root("[tenants]\ncapacity = 256\n");
+        let mut tenants = toml::Table::new();
+        for i in 0..MAX_TENANTS {
+            tenants.insert(format!("t{i}"), root(&format!("dbname = 'd{i}'")).into());
+        }
+        table.insert("tenant".into(), tenants.into());
+        let cfg = TenantsConfig::from_table(&table).unwrap().unwrap();
+        assert_eq!(cfg.decls.len(), 256);
+        table["tenant"]
+            .as_table_mut()
+            .unwrap()
+            .insert("extra".into(), root("dbname = 'extra'").into());
+        let err = TenantsConfig::from_table(&table).unwrap_err();
+        assert!(err.to_string().contains("257 tenants exceed"), "{err}");
+        let err = TenantsConfig::from_table(&root("[tenants]\ncapacity = 257\n")).unwrap_err();
+        assert!(err.to_string().contains("pgext limit of 256"), "{err}");
     }
 
     #[test]

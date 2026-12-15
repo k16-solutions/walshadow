@@ -353,7 +353,8 @@ pub async fn spawn_with_config(
         width,
         oracle.is_some(),
         stats.output_resident_bytes.clone(),
-    );
+    )
+    .with_cluster(emitter.tenant_output.as_ref());
     let resolvers = resolver::spawn_pool(
         width,
         batches_rx,

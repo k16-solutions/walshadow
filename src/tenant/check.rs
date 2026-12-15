@@ -5,15 +5,20 @@ use anyhow::{Context, Result, anyhow};
 use toml::Table;
 
 use crate::snowflake::{Keyed, serde_key};
-use crate::tenant::{Registry, TenantDecl, TenantsConfig};
+use crate::tenant::{TenantDecl, TenantsConfig};
 
 /// Every tenant parses and every tenant's effective config parses: what
 /// the daemon checks at boot, so an accepted change stays restart-safe
 pub fn validate(root: &Table) -> Result<()> {
-    if let Some(err) = validate_all(root).1.into_iter().next() {
+    checked_tenants(root).map(drop)
+}
+
+pub fn checked_tenants(root: &Table) -> Result<Option<TenantsConfig>> {
+    let (tenants, errors) = validate_all(root, 0);
+    if let Some(err) = errors.into_iter().next() {
         return Err(err);
     }
-    Ok(())
+    Ok(tenants)
 }
 
 pub(crate) fn extract_error_key(err: &anyhow::Error) -> Option<String> {
@@ -40,7 +45,10 @@ fn prefix_tenant_error(id: &str, err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Keyed::wrap(key, format!("tenant {id}"), err))
 }
 
-pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error>) {
+pub(crate) fn validate_all(
+    root: &Table,
+    xact_buffer_max: usize,
+) -> (Option<TenantsConfig>, Vec<anyhow::Error>) {
     let mut errors = Vec::new();
     let clean_owned;
     let clean = if let Err(e) = crate::tenant::reject_database_sections(root) {
@@ -70,6 +78,16 @@ pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error
         return (None, errors);
     };
 
+    if tenants.max_resident_bytes.is_some()
+        && let Err(error) =
+            crate::tenant::limits::LoadLimits::new(Some(&tenants), None, xact_buffer_max)
+    {
+        errors.push(anyhow::Error::new(Keyed::new(
+            "tenants.max_resident_bytes",
+            error.to_string(),
+        )));
+    }
+
     let mut cluster = clean.clone();
     cluster.remove("tenant");
     cluster.remove("tenants");
@@ -80,10 +98,10 @@ pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error
         // Tenants inherit the cluster sections, so checking them against a
         // partial base reports errors that are not there and misses real ones
         errors.push(anyhow!("{e}"));
-        return (Some(tenants.registry), errors);
+        return (Some(tenants), errors);
     }
     if !policy_ok {
-        return (Some(tenants.registry), errors);
+        return (Some(tenants), errors);
     }
 
     for decl in &tenants.decls {
@@ -94,7 +112,7 @@ pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error
         }
     }
     check_distinct_destinations(&cluster, &tenants.decls, &mut errors);
-    (Some(tenants.registry), errors)
+    (Some(tenants), errors)
 }
 
 /// The destination section and table rules parse, and a Snowflake

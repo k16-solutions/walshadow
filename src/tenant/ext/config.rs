@@ -3,6 +3,23 @@
 
 use super::*;
 
+#[derive(PartialEq, Eq)]
+pub(super) struct BootLimits {
+    copy: usize,
+    memory: Option<(std::num::NonZeroUsize, usize)>,
+}
+
+impl BootLimits {
+    fn new(tenants: &crate::tenant::TenantsConfig, cluster: &EmitterConfig) -> Self {
+        Self {
+            copy: crate::tenant::copy_concurrency(cluster.bootstrap.copy_concurrency),
+            memory: tenants
+                .max_resident_bytes
+                .map(|max| (max, tenants.capacity)),
+        }
+    }
+}
+
 /// While priming, nothing is in scope whatever the config says; once primed,
 /// the tables in scope at the tenant's start carry their initial load as
 /// opt-ins, persisted by the tenant so a restart resumes unfinished loads
@@ -37,6 +54,30 @@ impl Activation {
 }
 
 impl ConfigResolver {
+    pub fn bind_load_limits(
+        &self,
+        tenants: &crate::tenant::TenantsConfig,
+        cluster: &EmitterConfig,
+    ) {
+        let _ = self.tenant_limits.set(BootLimits::new(tenants, cluster));
+    }
+
+    pub fn checked_tenants(
+        &self,
+        root: &toml::Table,
+    ) -> Result<Option<crate::tenant::TenantsConfig>, EmitterError> {
+        let tenants = crate::tenant::check::checked_tenants(root)
+            .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
+        if let (Some(boot), Some(next)) = (self.tenant_limits.get(), &tenants)
+            && *boot != BootLimits::new(next, &EmitterConfig::from_table(root)?)
+        {
+            return Err(EmitterError::Config(
+                "changing copy_concurrency, max_resident_bytes or capacity under a memory limit requires a daemon restart".into()
+            ));
+        }
+        Ok(tenants)
+    }
+
     /// Replace the activation layer; the next [`reload`](Self::reload)
     /// publishes it
     pub fn set_activation(&self, activation: Activation) {

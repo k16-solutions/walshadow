@@ -848,7 +848,7 @@ pub struct CopyBackfiller {
     pending_by_mode: [AtomicU64; 3],
     coalesce_window: Duration,
     /// COPY initial loads in flight, bounded by `[bootstrap] copy_concurrency`
-    copy_slots: tokio::sync::Semaphore,
+    copy_slots: crate::tenant::limits::CopySlots,
     /// Pending visibility ledger live apply folds commits into; backup passes
     /// add their tables to this same instance
     pending_rows: SharedPendingLedger,
@@ -873,7 +873,8 @@ impl CopyBackfiller {
         pending_rows: SharedPendingLedger,
     ) -> std::io::Result<Self> {
         let ledger = Ledger::load(spill_dir, system_id).await?;
-        let emitter_copy_concurrency = dest.base().bootstrap.copy_concurrency.map(|n| n.get());
+        let copy_slots =
+            crate::tenant::limits::CopySlots::new(dest.base().bootstrap.copy_concurrency)?;
         {
             let mut rows = pending_rows.lock().await;
             let swapped = |r: &RelName| {
@@ -918,9 +919,7 @@ impl CopyBackfiller {
             pending,
             pending_by_mode,
             coalesce_window: BACKUP_COALESCE_WINDOW,
-            copy_slots: tokio::sync::Semaphore::new(
-                emitter_copy_concurrency.unwrap_or(tenant::DEFAULT_COPY_CONCURRENCY),
-            ),
+            copy_slots,
             pending_rows,
         })
     }
@@ -1814,7 +1813,7 @@ impl CopyBackfiller {
     }
 
     async fn run(self: Arc<Self>, desc: Arc<RelDescriptor>, s_lsn: Pos<Snapshot>) {
-        let res = self.copy_in_slot(&desc, s_lsn).await;
+        let res = self.copy_retrying_conflicts(&desc, s_lsn).await;
         let dropped = res.is_err() && self.source_dropped(desc.oid).await;
         let mut inner = self.inner.lock().await;
         inner.active.remove(&desc.rel_name);
@@ -1868,6 +1867,7 @@ impl CopyBackfiller {
     /// Probe failure reads as present, so entry stays pending
     async fn source_dropped(&self, oid: u32) -> bool {
         // The primary, so a standby's replay lag can't hide the drop
+        let _slot = self.copy_slots.acquire().await;
         let Ok(client) = open_sql_client(&self.pg).await else {
             return false;
         };
@@ -1891,7 +1891,7 @@ impl CopyBackfiller {
             quote_ident(&desc.rel_name.name)
         );
         self.seed_toast(desc, s_lsn).await?;
-        let session = self.open_copy_client(s_lsn).await?;
+        let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
 
         if let Some(runtime) = self.dest.current().snowflake.get() {
             return self
@@ -2012,7 +2012,7 @@ impl CopyBackfiller {
 
         let mut catalog = CatalogMap::new();
         catalog.insert(desc.clone());
-        let (tup_tx, tup_rx) = mpsc::channel::<Vec<BackfillTuple>>(BOOTSTRAP_TUPLE_CHANNEL_CAP);
+        let (tup_tx, tup_rx) = mpsc::channel::<Vec<BackfillTuple>>(self.copy_queue_depth());
         let drain = tokio::spawn(bootstrap::drain(
             tup_rx,
             catalog,
@@ -2079,7 +2079,7 @@ impl CopyBackfiller {
         }
         let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
             .map_err(anyhow::Error::msg)?;
-        let session = self.open_copy_client(s_lsn).await?;
+        let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
         let chunks =
             copy_toast_into(session.checked().await?, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(

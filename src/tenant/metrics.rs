@@ -1958,6 +1958,7 @@ mod tests {
     #[test]
     fn aggregator_accounts_for_every_metrics_snapshot_field() {
         let mut snap = MetricsSnapshot {
+            tenant_load: None,
             tenants: vec![TenantMetrics {
                 id: "stale".into(),
                 ..Default::default()
