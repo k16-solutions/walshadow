@@ -1,9 +1,48 @@
 //! Destination-specific configuration. Credentials are referenced, never embedded.
-use super::http::{AuthConfig, HttpConfig};
-use anyhow::{Context, Result, ensure};
+use super::http::{
+    AuthConfig, HttpConfig, match_allowed_host_suffix, resolve_credential_dir_lexical,
+    validate_credential_path_lexical,
+};
+use super::{Keyed, serde_key};
+use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SnowflakePolicy {
+    #[serde(default)]
+    pub allowed_host_suffixes: Vec<String>,
+    #[serde(default)]
+    pub credential_dir: Option<PathBuf>,
+}
+
+impl SnowflakePolicy {
+    pub fn from_table(root: &toml::Table) -> Result<Self> {
+        let Some(value) = root.get("snowflake_policy") else {
+            return Ok(Self::default());
+        };
+        let policy: Self = value.clone().try_into().map_err(|e: toml::de::Error| {
+            let msg = crate::toml_de::message(e);
+            let key = serde_key(&msg).map_or_else(
+                || "snowflake_policy".into(),
+                |k| format!("snowflake_policy.{k}"),
+            );
+            Keyed::wrap(key, "[snowflake_policy]", anyhow::Error::msg(msg))
+        })?;
+        for suffix in &policy.allowed_host_suffixes {
+            validate_host_suffix(suffix).map_err(|e| {
+                Keyed::new("snowflake_policy.allowed_host_suffixes", format!("{e:#}"))
+            })?;
+        }
+        if let Some(dir) = &policy.credential_dir {
+            resolve_credential_dir_lexical(dir)
+                .map_err(|e| Keyed::new("snowflake_policy.credential_dir", format!("{e:#}")))?;
+        }
+        Ok(policy)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,9 +109,13 @@ pub struct SnowflakeConfig {
     /// drops a request held that long
     #[serde(default)]
     pub sql_async: bool,
+    #[serde(default)]
+    pub primary_role_only: bool,
     /// Table type of landing tables created from now on
     #[serde(default)]
     pub landing_tables: LandingTables,
+    #[serde(skip)]
+    pub policy: SnowflakePolicy,
 }
 
 /// Landing tables hold each batch between ingestion and its MERGE, then are
@@ -134,6 +177,7 @@ pub struct StateConfig {
 pub struct StageConfig {
     pub bucket: String,
     pub prefix: String,
+    pub run_prefix: Option<String>,
     pub region: String,
     pub name: String,
 }
@@ -174,32 +218,60 @@ fn statement_timeout() -> u64 {
 /// instances, tees, partition `route`) has no Snowflake meaning, so refuse it
 /// rather than ignore it. Partitions replicate each to its own table
 pub fn check_snowflake_routing(cfg: &crate::emitter_config::EmitterConfig) -> Result<()> {
-    ensure!(
-        cfg.column_entries.is_empty() && cfg.tables.is_empty(),
-        "Snowflake explicit column mappings are not supported; use source-shaped tables"
-    );
+    if let Some(rel) = cfg
+        .tables
+        .keys()
+        .chain(cfg.column_entries.iter().map(|e| &e.rel))
+        .min_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)))
+    {
+        bail!(Keyed::new(
+            format!("table.{}.{}.columns", rel.namespace, rel.name),
+            "Snowflake explicit column mappings are not supported; use source-shaped tables",
+        ));
+    }
     ensure!(
         cfg.instances.is_empty(),
-        "`[ch.instances]` needs a ClickHouse destination"
+        Keyed::new(
+            "ch.instances",
+            "`[ch.instances]` needs a ClickHouse destination"
+        )
     );
-    ensure!(
-        !cfg.toast.uses_local(),
-        "`[toast]` local store needs a ClickHouse destination; Snowflake keeps TOAST \
-         history in its state directory"
-    );
+    if cfg.toast.uses_local() {
+        let key = if cfg.toast.mode == crate::emitter_config::ToastMode::Local {
+            "toast.mode"
+        } else {
+            "toast.new_mode"
+        };
+        bail!(Keyed::new(
+            key,
+            "`[toast]` local store needs a ClickHouse destination; Snowflake keeps TOAST \
+             history in its state directory",
+        ));
+    }
     for (rel, _, rule) in &cfg.table_entries {
         ensure!(
             rule.target_instance.is_none(),
-            "{rel}: `target_instance` needs a ClickHouse destination"
+            Keyed::new(
+                format!("table.{}.{}.target_instance", rel.namespace, rel.name),
+                format!("{rel}: `target_instance` needs a ClickHouse destination"),
+            )
         );
         ensure!(
             rule.tee.is_none(),
-            "{rel}: `tee` needs a ClickHouse destination"
+            Keyed::new(
+                format!("table.{}.{}.tee", rel.namespace, rel.name),
+                format!("{rel}: `tee` needs a ClickHouse destination"),
+            )
         );
         ensure!(
             rule.route.is_none(),
-            "{rel}: Snowflake replicates every partition to its own table; `route` is not \
-             supported"
+            Keyed::new(
+                format!("table.{}.{}.route", rel.namespace, rel.name),
+                format!(
+                    "{rel}: Snowflake replicates every partition to its own table; `route` is not \
+                     supported"
+                ),
+            )
         );
     }
     Ok(())
@@ -211,6 +283,22 @@ impl DestinationConfig {
     }
 
     pub fn from_table(root: &toml::Table) -> Result<Self> {
+        let policy = SnowflakePolicy::from_table(root)?;
+        let mut dest = Self::parse_table(root)?;
+        if let Some(config) = &mut dest.snowflake {
+            config.policy = policy;
+            config.validate()?;
+        }
+        Ok(dest)
+    }
+
+    pub fn snowflake_fingerprint(root: &toml::Table) -> Result<Option<String>> {
+        Ok(Self::parse_table(root)?
+            .snowflake
+            .map(|config| config.fingerprint()))
+    }
+
+    fn parse_table(root: &toml::Table) -> Result<Self> {
         #[derive(Default, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Selection {
@@ -222,13 +310,21 @@ impl DestinationConfig {
             .cloned()
             .map(|v| v.try_into())
             .transpose()
-            .context("[destination]")?
+            .map_err(|e: toml::de::Error| {
+                let msg = crate::toml_de::message(e);
+                let key = serde_key(&msg)
+                    .map_or_else(|| "destination".into(), |k| format!("destination.{k}"));
+                Keyed::wrap(key, "[destination]", anyhow::Error::msg(msg))
+            })?
             .unwrap_or_default();
         match selection.kind {
             DestinationKind::ClickHouse => {
                 ensure!(
                     !root.contains_key("snowflake"),
-                    "[snowflake] requires explicit destination.kind = 'snowflake'"
+                    Keyed::new(
+                        "snowflake",
+                        "[snowflake] requires explicit destination.kind = 'snowflake'",
+                    )
                 );
                 Ok(Self {
                     kind: selection.kind,
@@ -238,14 +334,27 @@ impl DestinationConfig {
             DestinationKind::Snowflake => {
                 ensure!(
                     !root.contains_key("ch"),
-                    "[ch] cannot be combined with the Snowflake destination"
+                    Keyed::new(
+                        "ch",
+                        "[ch] cannot be combined with the Snowflake destination"
+                    )
                 );
                 let config: SnowflakeConfig = root
                     .get("snowflake")
-                    .context("Snowflake destination requires [snowflake]")?
+                    .ok_or_else(|| {
+                        Keyed::new(
+                            "destination.kind",
+                            "Snowflake destination requires [snowflake]",
+                        )
+                    })?
                     .clone()
-                    .try_into()?;
-                config.validate()?;
+                    .try_into()
+                    .map_err(|e: toml::de::Error| {
+                        let msg = crate::toml_de::message(e);
+                        let key = serde_key(&msg)
+                            .map_or_else(|| "snowflake".into(), |k| format!("snowflake.{k}"));
+                        Keyed::new(key, msg)
+                    })?;
                 Ok(Self {
                     kind: selection.kind,
                     snowflake: Some(config),
@@ -257,17 +366,28 @@ impl DestinationConfig {
 
 impl SnowflakeConfig {
     pub fn validate(&self) -> Result<()> {
-        let url = url::Url::parse(&self.account_url)?;
+        let url = url::Url::parse(&self.account_url)
+            .map_err(|e| Keyed::new("snowflake.account_url", e.to_string()))?;
+        let Some(host) = url.host() else {
+            bail!(Keyed::new(
+                "snowflake.account_url",
+                "account_url must be a credential-free HTTPS origin",
+            ));
+        };
         ensure!(
             url.scheme() == "https"
-                && url.host_str().is_some()
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none()
                 && (url.path().is_empty() || url.path() == "/"),
-            "account_url must be a credential-free HTTPS origin"
+            Keyed::new(
+                "snowflake.account_url",
+                "account_url must be a credential-free HTTPS origin",
+            )
         );
+        validate_account_host(host, &self.policy.allowed_host_suffixes)
+            .map_err(|e| Keyed::new("snowflake.account_url", format!("{e:#}")))?;
         for (label, value) in [
             ("user", &self.user),
             ("role", &self.role),
@@ -277,53 +397,96 @@ impl SnowflakeConfig {
         ] {
             ensure!(
                 !value.trim().is_empty() && !value.contains('\0') && value.len() <= 255,
-                "invalid Snowflake {label}"
+                Keyed::new(
+                    format!("snowflake.{label}"),
+                    format!("invalid Snowflake {label}")
+                )
             );
         }
         ensure!(
-            !self.state.directory.as_os_str().is_empty() && self.state.max_bytes > 0,
-            "Snowflake state directory and positive max_bytes required"
+            !self.state.directory.as_os_str().is_empty(),
+            Keyed::new(
+                "snowflake.state.directory",
+                "Snowflake state directory and positive max_bytes required",
+            )
+        );
+        ensure!(
+            self.state.max_bytes > 0,
+            Keyed::new(
+                "snowflake.state.max_bytes",
+                "Snowflake state directory and positive max_bytes required",
+            )
         );
         ensure!(
             self.channels_per_table > 0 && self.channels_per_table <= 2000,
-            "channels_per_table must be 1..=2000"
+            Keyed::new(
+                "snowflake.channels_per_table",
+                "channels_per_table must be 1..=2000",
+            )
         );
         ensure!(
             (1..=256).contains(&self.metadata_concurrency),
-            "metadata_concurrency must be 1..=256"
+            Keyed::new(
+                "snowflake.metadata_concurrency",
+                "metadata_concurrency must be 1..=256",
+            )
         );
         ensure!(
             (1..=64).contains(&self.merge_concurrency),
-            "merge_concurrency must be 1..=64"
+            Keyed::new(
+                "snowflake.merge_concurrency",
+                "merge_concurrency must be 1..=64",
+            )
         );
         ensure!(
             self.statement_timeout_secs >= 60,
-            "statement_timeout_secs must be at least 60"
+            Keyed::new(
+                "snowflake.statement_timeout_secs",
+                "statement_timeout_secs must be at least 60",
+            )
         );
-        ensure!(
-            self.max_in_flight > 0
-                && self.batch_rows > 0
-                && self.batch_bytes > 0
-                && self.flush_interval_ms > 0
-                && self.merge_interval_ms > 0,
-            "Snowflake budgets and intervals must be positive"
-        );
-        ensure!(
-            !self.stage.bucket.is_empty()
-                && !self.stage.region.is_empty()
-                && !self.stage.name.is_empty(),
-            "S3 stage bucket, region and name required"
-        );
-        super::sql::quote_qualified_ident(&self.stage.name).map_err(anyhow::Error::msg)?;
+        for (key, value) in [
+            ("max_in_flight", self.max_in_flight as u64),
+            ("batch_rows", self.batch_rows as u64),
+            ("batch_bytes", self.batch_bytes as u64),
+            ("flush_interval_ms", self.flush_interval_ms),
+            ("merge_interval_ms", self.merge_interval_ms),
+        ] {
+            ensure!(
+                value > 0,
+                Keyed::new(
+                    format!("snowflake.{key}"),
+                    "Snowflake budgets and intervals must be positive",
+                )
+            );
+        }
+        for (key, value) in [
+            ("stage.bucket", &self.stage.bucket),
+            ("stage.region", &self.stage.region),
+            ("stage.name", &self.stage.name),
+        ] {
+            ensure!(
+                !value.is_empty(),
+                Keyed::new(
+                    format!("snowflake.{key}"),
+                    "S3 stage bucket, region and name required",
+                )
+            );
+        }
+        super::sql::quote_qualified_ident(&self.stage.name)
+            .map_err(|e| Keyed::new("snowflake.stage.name", e))?;
         ensure!(
             !self.stage.prefix.starts_with('/')
                 && !self.stage.prefix.split('/').any(|v| v == ".." || v == ".")
                 && !self.stage.prefix.contains(['\0', '\\']),
-            "invalid S3 stage prefix"
+            Keyed::new("snowflake.stage.prefix", "invalid S3 stage prefix")
         );
         ensure!(
             !self.stage.prefix.is_empty(),
-            "dedicated S3 stage prefix required"
+            Keyed::new(
+                "snowflake.stage.prefix",
+                "dedicated S3 stage prefix required"
+            )
         );
         // The stage writer and the streaming endpoints apply these rules on
         // first use; a configuration they would refuse must not start
@@ -336,41 +499,72 @@ impl SnowflakeConfig {
                 value
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                "Snowflake {label} must be ASCII letters, digits and underscores: Snowpipe \
-                 Streaming addresses it by name"
+                Keyed::new(
+                    format!("snowflake.{label}"),
+                    format!(
+                        "Snowflake {label} must be ASCII letters, digits and underscores: Snowpipe \
+                         Streaming addresses it by name"
+                    ),
+                )
             );
         }
         for (source, target) in &self.schema_mapping {
+            let key = if source.is_empty() {
+                "snowflake.schema_mapping".into()
+            } else {
+                format!("snowflake.schema_mapping.{source}")
+            };
             ensure!(
                 !source.is_empty()
                     && !target.is_empty()
                     && target != &self.internal_schema
                     && !source.contains('\0')
                     && !target.contains('\0'),
-                "invalid schema mapping"
+                Keyed::new(key, "invalid schema mapping")
             );
         }
-        match &self.auth {
+        let (cred_key, cred_path) = match &self.auth {
             Authentication::Jwt {
                 account,
                 private_key_file,
                 public_key_fingerprint,
             } => {
                 ensure!(
-                    !account.is_empty() && !private_key_file.as_os_str().is_empty(),
-                    "JWT account and key file required"
+                    !account.is_empty(),
+                    Keyed::new(
+                        "snowflake.auth.account",
+                        "JWT account and key file required"
+                    )
+                );
+                ensure!(
+                    !private_key_file.as_os_str().is_empty(),
+                    Keyed::new(
+                        "snowflake.auth.private_key_file",
+                        "JWT account and key file required",
+                    )
                 );
                 if let Some(fingerprint) = public_key_fingerprint {
                     ensure!(
                         fingerprint.starts_with("SHA256:"),
-                        "JWT public_key_fingerprint must start with SHA256:"
+                        Keyed::new(
+                            "snowflake.auth.public_key_fingerprint",
+                            "JWT public_key_fingerprint must start with SHA256:",
+                        )
                     );
                 }
+                ("snowflake.auth.private_key_file", private_key_file)
             }
-            Authentication::Oauth { token_file } => ensure!(
-                !token_file.as_os_str().is_empty(),
-                "OAuth token_file required"
-            ),
+            Authentication::Oauth { token_file } => {
+                ensure!(
+                    !token_file.as_os_str().is_empty(),
+                    Keyed::new("snowflake.auth.token_file", "OAuth token_file required")
+                );
+                ("snowflake.auth.token_file", token_file)
+            }
+        };
+        if let Some(dir) = &self.policy.credential_dir {
+            validate_credential_path_lexical(cred_path, dir)
+                .map_err(|e| Keyed::new(cred_key, format!("{e:#}")))?;
         }
         Ok(())
     }
@@ -387,9 +581,12 @@ impl SnowflakeConfig {
             &self.stage.name,
         ];
         let mut hash = Sha256::new();
-        for field in fields {
+        for field in fields.into_iter().chain(&self.stage.run_prefix) {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field);
+        }
+        if self.primary_role_only {
+            hash.update(b"primary_role_only");
         }
         hex::encode(hash.finalize())
     }
@@ -399,6 +596,7 @@ impl SnowflakeConfig {
         super::stage::StageConfig {
             bucket: self.stage.bucket.clone(),
             prefix: self.stage.prefix.trim_end_matches('/').to_owned(),
+            run_prefix: self.stage.run_prefix.clone(),
             region: self.stage.region.clone(),
             stage_name: self.stage.name.clone(),
             max_file_bytes: 128 << 20,
@@ -431,8 +629,50 @@ impl SnowflakeConfig {
             role: Some(self.role.clone()),
             statement_timeout: std::time::Duration::from_secs(self.statement_timeout_secs),
             sql_async: self.sql_async,
+            primary_role_only: self.primary_role_only,
+            run_prefix: self.stage.run_prefix.clone(),
+            credential_dir: self.policy.credential_dir.clone(),
+            allowed_host_suffixes: self.policy.allowed_host_suffixes.clone(),
         })
     }
+}
+
+fn validate_host_suffix(suffix: &str) -> Result<()> {
+    let lower = suffix.to_ascii_lowercase();
+    ensure!(
+        lower.contains('.')
+            && lower.parse::<std::net::IpAddr>().is_err()
+            && lower.split('.').all(is_valid_dns_label),
+        "[snowflake_policy] invalid allowed_host_suffixes entry {suffix:?}"
+    );
+    Ok(())
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn validate_account_host(host: url::Host<&str>, allowed_suffixes: &[String]) -> Result<()> {
+    let domain = match host {
+        url::Host::Domain(domain) => domain,
+        url::Host::Ipv4(ip) => {
+            bail!("Snowflake account_url host {ip} is an IP address; use an allowed hostname")
+        }
+        url::Host::Ipv6(ip) => {
+            bail!("Snowflake account_url host [{ip}] is an IP address; use an allowed hostname")
+        }
+    };
+    ensure!(
+        match_allowed_host_suffix(domain, allowed_suffixes).is_some(),
+        "Snowflake account_url host {domain:?} is not under an allowed host suffix"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -460,6 +700,31 @@ prefix = "walshadow/"
 region = "us-east-1"
 name = "REPLICA.INTERNAL.LOAD_STAGE"
 "#;
+
+    #[test]
+    fn stage_run_prefix_binds_state_without_moving_the_external_stage() {
+        let parsed = |input: &str| DestinationConfig::parse(input).unwrap().snowflake.unwrap();
+        let default = parsed(SNOWFLAKE);
+        assert_eq!(
+            default.fingerprint(),
+            "8974f7fd7d81e263263cb1dd5fa0fbf13b219a46c77fa19014fc1a24cabdb094"
+        );
+        let run = parsed(&format!(r#"{SNOWFLAKE}run_prefix = "trial_a""#));
+        let next = parsed(&format!(r#"{SNOWFLAKE}run_prefix = "trial_b""#));
+        assert_ne!(default.fingerprint(), run.fingerprint());
+        assert_ne!(run.fingerprint(), next.fingerprint());
+        assert_eq!(
+            run.http_config().unwrap().run_prefix.as_deref(),
+            Some("trial_a")
+        );
+        let writer = run.stage_writer_config();
+        assert_eq!(writer.prefix, "walshadow");
+        assert_eq!(writer.run_prefix.as_deref(), Some("trial_a"));
+        for prefix in ["", ".", "..", "run/path", "/absolute", "a%2fb", "a b", "a'"] {
+            let input = format!(r#"{SNOWFLAKE}run_prefix = "{prefix}""#);
+            assert!(DestinationConfig::parse(&input).is_err(), "{prefix:?}");
+        }
+    }
 
     /// Each of these used to load, pass preflight, and stop delivery at the
     /// first staged batch or the first streaming append
@@ -512,6 +777,58 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
     }
 
     #[test]
+    fn primary_role_only_is_opt_in_and_bound_to_durable_state() {
+        let parse = |extra: &str| {
+            DestinationConfig::parse(
+                &SNOWFLAKE.replace("[snowflake]", &format!("[snowflake]\n{extra}")),
+            )
+            .unwrap()
+            .snowflake
+            .unwrap()
+        };
+        let default = parse("");
+        assert!(!default.http_config().unwrap().primary_role_only);
+        assert_eq!(default, parse("primary_role_only = false"));
+        let restricted = parse("primary_role_only = true");
+        assert!(restricted.http_config().unwrap().primary_role_only);
+        assert_ne!(default.fingerprint(), restricted.fingerprint());
+    }
+
+    #[test]
+    fn primary_role_only_rejects_a_pending_batch_from_the_other_mode() {
+        use crate::snowflake::state::{DurableBatch, StateIdentity, StateStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DestinationConfig::parse(SNOWFLAKE)
+            .unwrap()
+            .snowflake
+            .unwrap();
+        let open = |config: &SnowflakeConfig| {
+            StateStore::open(
+                dir.path(),
+                StateIdentity {
+                    source_system_id: 42,
+                    destination_fingerprint: config.fingerprint(),
+                },
+                config.state.max_bytes,
+            )
+        };
+        let batch = DurableBatch {
+            id: "batch1".into(),
+            channel: "wal".into(),
+            sequence: 1,
+            expected_rows: 1,
+            payload: vec![42],
+        };
+        open(&config).unwrap().enqueue(&batch).unwrap();
+        config.primary_role_only = true;
+        let error = open(&config).err().unwrap();
+        assert!(error.to_string().contains("ownership identity mismatch"));
+        config.primary_role_only = false;
+        assert_eq!(open(&config).unwrap().pending().unwrap(), vec![batch]);
+    }
+
+    #[test]
     fn transport_and_landing_settings_default_to_the_safe_choice() {
         let defaults = DestinationConfig::parse(SNOWFLAKE)
             .unwrap()
@@ -538,6 +855,242 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn account_url_host_allowlist_enforces_dns_labels_and_rejects_ips() {
+        let with_url = |url: &str, policy: &str| {
+            format!(
+                "{policy}\n{}",
+                SNOWFLAKE.replace("https://acme-test.snowflakecomputing.com", url)
+            )
+        };
+
+        for ok_url in [
+            "https://acme-test.snowflakecomputing.com",
+            "https://acme.privatelink.snowflakecomputing.com",
+            "https://acme.cn-northwest-1.snowflakecomputing.cn",
+            "https://ACME-TEST.SNOWFLAKECOMPUTING.COM",
+            "https://acme-test.snowflakecomputing.com:443/",
+        ] {
+            assert!(
+                DestinationConfig::parse(&with_url(ok_url, "")).is_ok(),
+                "rejected valid url {ok_url}"
+            );
+        }
+
+        assert!(DestinationConfig::parse(&with_url("mailto:user@example.com", "")).is_err());
+
+        for (bad_url, expected_host) in [
+            ("https://snowflakecomputing.com", "snowflakecomputing.com"),
+            ("https://snowflakecomputing.cn", "snowflakecomputing.cn"),
+            ("https://evil.example.com", "evil.example.com"),
+            (
+                "https://snowflakecomputing.com.evil.net",
+                "snowflakecomputing.com.evil.net",
+            ),
+            (
+                "https://x.snowflakecomputing.com.example.net",
+                "x.snowflakecomputing.com.example.net",
+            ),
+            (
+                "https://evilsnowflakecomputing.com",
+                "evilsnowflakecomputing.com",
+            ),
+            (
+                "https://acme.snowflakecomputing.com.",
+                "acme.snowflakecomputing.com.",
+            ),
+            ("https://127.0.0.1", "127.0.0.1"),
+            ("https://[::1]", "[::1]"),
+            ("https://[2001:db8::1]", "[2001:db8::1]"),
+        ] {
+            let err = format!(
+                "{:#}",
+                DestinationConfig::parse(&with_url(bad_url, "")).unwrap_err()
+            );
+            assert!(err.contains(expected_host), "{bad_url}: {err}");
+        }
+
+        let policy = "[snowflake_policy]\nallowed_host_suffixes = [\"snowflake-proxy.example.internal\", \"CUSTOM.CORP\"]\n";
+        for ok_url in [
+            "https://acct.snowflake-proxy.example.internal",
+            "https://ACCT.CUSTOM.CORP",
+            "https://acme-test.snowflakecomputing.com",
+            "https://acme.cn-northwest-1.snowflakecomputing.cn",
+        ] {
+            assert!(
+                DestinationConfig::parse(&with_url(ok_url, policy)).is_ok(),
+                "rejected allowed suffix url {ok_url}"
+            );
+        }
+        for bad_url in [
+            "https://snowflake-proxy.example.internal",
+            "https://CUSTOM.CORP",
+            "https://snowflake-proxy.example.internal.evil.net",
+            "https://evilsnowflake-proxy.example.internal",
+            "https://10.0.0.1",
+        ] {
+            assert!(
+                DestinationConfig::parse(&with_url(bad_url, policy)).is_err(),
+                "accepted disallowed url {bad_url}"
+            );
+        }
+
+        for bad_suffix in [
+            "",
+            ".snowflake-proxy.example.internal",
+            "snowflake-proxy.example.internal.",
+            "com",
+            "*.snowflake-proxy.example.internal",
+            "127.0.0.1",
+            "a..b",
+            "-bad.internal",
+        ] {
+            let cfg = with_url(
+                "https://acme-test.snowflakecomputing.com",
+                &format!("[snowflake_policy]\nallowed_host_suffixes = [\"{bad_suffix}\"]\n"),
+            );
+            assert!(
+                DestinationConfig::parse(&cfg).is_err(),
+                "accepted bad suffix {bad_suffix:?}"
+            );
+        }
+
+        for misplaced in [
+            "allowed_host_suffixes = [\"snowflake-proxy.example.internal\"]",
+            "credential_dir = \"/run/secrets\"",
+        ] {
+            let cfg = SNOWFLAKE.replace(
+                "database = \"REPLICA\"",
+                &format!("database = \"REPLICA\"\n{misplaced}"),
+            );
+            assert!(
+                DestinationConfig::parse(&cfg).is_err(),
+                "accepted misplaced {misplaced}"
+            );
+        }
+        assert!(
+            DestinationConfig::parse(&format!(
+                "[snowflake_policy]\nunknown_key = true\n{SNOWFLAKE}"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn credential_dir_enforces_lexical_containment_without_requiring_files() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("secrets");
+        let nested = allowed.join("nested");
+        let sibling = root.path().join("secrets-evil");
+        let outside = root.path().join("outside");
+        for dir in [&allowed, &nested, &sibling, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let inside_tok = allowed.join("oauth.tok");
+        let nested_key = nested.join("key.p8");
+        let missing_inside = allowed.join("late-mounted.tok");
+        let curdir_inside = allowed.join(".").join("late-mounted.tok");
+        let sibling_tok = sibling.join("tok");
+        let outside_secret = outside.join("secret");
+        std::fs::write(&inside_tok, "tok\n").unwrap();
+        std::fs::write(&nested_key, "key\n").unwrap();
+        std::fs::write(&sibling_tok, "SIBLING_SECRET_CONTENT\n").unwrap();
+        std::fs::write(&outside_secret, "OUTSIDE_SECRET_CONTENT\n").unwrap();
+
+        let policy = format!(
+            "[snowflake_policy]\ncredential_dir = {:?}\n",
+            allowed.to_str().unwrap()
+        );
+        let oauth_cfg = |path: &std::path::Path| {
+            format!(
+                "{policy}{}",
+                SNOWFLAKE.replace("/run/secrets/snowflake", path.to_str().unwrap())
+            )
+        };
+        let jwt_cfg = |path: &std::path::Path| {
+            format!(
+                "{policy}{}",
+                SNOWFLAKE.replace(
+                    "method = \"oauth\"\ntoken_file = \"/run/secrets/snowflake\"",
+                    &format!(
+                        "method = \"jwt\"\naccount = \"ACME\"\nprivate_key_file = {:?}\npublic_key_fingerprint = \"SHA256:abc\"",
+                        path.to_str().unwrap()
+                    )
+                )
+            )
+        };
+
+        let parsed = DestinationConfig::parse(&oauth_cfg(&inside_tok))
+            .unwrap()
+            .snowflake
+            .unwrap();
+        let http = parsed.http_config().unwrap();
+        assert_eq!(http.credential_dir, Some(allowed.clone()));
+        assert!(http.allowed_host_suffixes.is_empty());
+        assert!(DestinationConfig::parse(&oauth_cfg(&missing_inside)).is_ok());
+        assert!(DestinationConfig::parse(&oauth_cfg(&curdir_inside)).is_ok());
+        assert!(DestinationConfig::parse(&jwt_cfg(&nested_key)).is_ok());
+        assert!(DestinationConfig::parse(&jwt_cfg(&missing_inside)).is_ok());
+
+        let missing_dir = root.path().join("not-yet-mounted").join("secrets");
+        let missing_dir_cfg = format!(
+            "[snowflake_policy]\ncredential_dir = {:?}\n{}",
+            missing_dir.to_str().unwrap(),
+            SNOWFLAKE.replace(
+                "/run/secrets/snowflake",
+                missing_dir.join("acme.tok").to_str().unwrap()
+            )
+        );
+        assert!(DestinationConfig::parse(&missing_dir_cfg).is_ok());
+        let missing_dir_escape = format!(
+            "[snowflake_policy]\ncredential_dir = {:?}\n{}",
+            missing_dir.to_str().unwrap(),
+            SNOWFLAKE.replace(
+                "/run/secrets/snowflake",
+                missing_dir.join("..").join("other.tok").to_str().unwrap()
+            )
+        );
+        assert!(DestinationConfig::parse(&missing_dir_escape).is_err());
+
+        let traversal = allowed.join("..").join("outside").join("secret");
+        let deep_traversal = allowed
+            .join("nested")
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("secret");
+
+        for bad in [
+            outside_secret.as_path(),
+            sibling_tok.as_path(),
+            traversal.as_path(),
+            deep_traversal.as_path(),
+            std::path::Path::new("relative/token"),
+            allowed.as_path(),
+            &allowed.join("."),
+        ] {
+            for cfg in [oauth_cfg(bad), jwt_cfg(bad)] {
+                let err = format!("{:#}", DestinationConfig::parse(&cfg).unwrap_err());
+                assert!(err.contains(&bad.display().to_string()), "{err}");
+                assert!(!err.contains("OUTSIDE_SECRET_CONTENT"), "{err}");
+                assert!(!err.contains("SIBLING_SECRET_CONTENT"), "{err}");
+            }
+        }
+
+        for bad_dir in [
+            "relative/secrets".to_string(),
+            inside_tok.display().to_string(),
+            inside_tok.join("sub").display().to_string(),
+        ] {
+            let cfg = format!("[snowflake_policy]\ncredential_dir = {bad_dir:?}\n{SNOWFLAKE}");
+            assert!(
+                DestinationConfig::parse(&cfg).is_err(),
+                "accepted bad credential_dir {bad_dir:?}"
+            );
+        }
     }
 
     #[test]

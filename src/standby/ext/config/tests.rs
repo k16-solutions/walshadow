@@ -7,7 +7,7 @@
 fn source_conn_replica_overrides_host_and_user() {
     let root: toml::Table = toml::from_str(
         "[source]\nhost = \"primary\"\nuser = \"repl\"\npassword = \"pw\"\n\
-         dbname = \"app\"\nreplica_user = \"repl|replica\"\n",
+         dbname = \"app\"\nreplica_user = \"repl|replica\"\nsslmode = \"verify-full\"\n",
     )
     .unwrap();
     let conn = SourceConn::from_table(&root).unwrap();
@@ -18,6 +18,10 @@ fn source_conn_replica_overrides_host_and_user() {
     );
     assert_eq!(replica.password.as_deref(), Some("pw"));
     assert_eq!(replica.database, "app");
+    assert_eq!(
+        replica.sslmode,
+        walrus::pg::replication::tls::SslMode::VerifyFull
+    );
     assert_eq!(conn.to_pg_config().user, "repl");
 
     let moved: toml::Table =

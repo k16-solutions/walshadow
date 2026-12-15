@@ -8,11 +8,22 @@ use walshadow::schema::{
 };
 use walshadow::snowflake::{
     config::DestinationConfig,
-    http::SnowflakeHttp,
+    http::{QueryTag, SnowflakeHttp, StatementKind},
     runtime::SnowflakeRuntime,
     sql::{TableSqlPlan, quote_ident},
     types::{SnowflakeColumn, SnowflakeRow, SnowflakeType, SnowflakeValue, TableSchema},
 };
+
+const LIVE_TENANT: &str = "live_fixture";
+
+fn live_tag<'a>(table: Option<(&'a str, &'a str)>, kind: StatementKind) -> QueryTag<'a> {
+    QueryTag {
+        tenant: LIVE_TENANT,
+        schema: table.map(|(schema, _)| schema),
+        table: table.map(|(_, table)| table),
+        kind,
+    }
+}
 
 #[test]
 fn example_configuration_parses() {
@@ -38,13 +49,18 @@ async fn typed_current_state_version_order_and_receipt() -> Result<()> {
     let db = quote_ident(&config.database).map_err(anyhow::Error::msg)?;
     let schema_name = quote_ident(&isolated).map_err(anyhow::Error::msg)?;
     let qualified_schema = format!("{db}.{schema_name}");
-    http.execute_sql(&format!("CREATE SCHEMA {qualified_schema}"), Uuid::new_v4())
-        .await?;
+    http.execute_sql(
+        &format!("CREATE SCHEMA {qualified_schema}"),
+        Uuid::new_v4(),
+        live_tag(None, StatementKind::Ddl),
+    )
+    .await?;
     let result = run_case(&http, &isolated).await;
     let cleanup = http
         .execute_sql(
             &format!("DROP SCHEMA {qualified_schema} CASCADE"),
             Uuid::new_v4(),
+            live_tag(None, StatementKind::Cleanup),
         )
         .await;
     cleanup.context("drop isolated live-test schema")?;
@@ -80,14 +96,21 @@ async fn run_case(http: &SnowflakeHttp, isolated: &str) -> Result<()> {
         key_indexes: vec![0],
     };
     let plan = TableSqlPlan::new(&schema, isolated).map_err(anyhow::Error::msg)?;
+    let table = Some((plan.target_schema.as_str(), plan.target_table.as_str()));
     for ddl in [
         &plan.create_landing_sql,
         &plan.create_state_sql,
-        &plan.create_receipts_sql,
         &plan.view_sql,
     ] {
-        http.execute_sql(ddl, Uuid::new_v4()).await?;
+        http.execute_sql(ddl, Uuid::new_v4(), live_tag(table, StatementKind::Ddl))
+            .await?;
     }
+    http.execute_sql(
+        &plan.create_receipts_sql,
+        Uuid::new_v4(),
+        live_tag(None, StatementKind::Ddl),
+    )
+    .await?;
     apply(&plan, http, "b10", "first", 10, false).await?;
     assert_value(&plan, http, Some("first")).await?;
     apply(&plan, http, "b20", "new", 20, false).await?;
@@ -114,9 +137,19 @@ async fn apply(
         "INSERT INTO {} (\"ID\",\"VALUE\",_WS_KEY,_WS_SOURCE_IDENTITY,_WS_RELATION_INCARNATION,_WS_LOAD_GENERATION,_WS_COMMIT_LSN,_WS_RECORD_LSN,_WS_ROW_ORDINAL,_WS_EVENT_ID,_WS_DELETED,_WS_BATCH_ID) VALUES (1,'{value}','[\"ID:d:1\"]','live-test',1,0,{lsn},{lsn},0,'event-{lsn}',{deleted},'{batch}')",
         plan.landing_table
     );
-    http.execute_sql(&insert, Uuid::new_v4()).await?;
+    let table = Some((plan.target_schema.as_str(), plan.target_table.as_str()));
+    http.execute_sql(
+        &insert,
+        Uuid::new_v4(),
+        live_tag(table, StatementKind::Copy),
+    )
+    .await?;
     let completeness = http
-        .execute_sql(&plan.batch_completeness_sql(batch, 1), Uuid::new_v4())
+        .execute_sql(
+            &plan.batch_completeness_sql(batch, 1),
+            Uuid::new_v4(),
+            live_tag(table, StatementKind::Verify),
+        )
         .await?;
     ensure!(
         completeness.rows == vec![vec![serde_json::Value::String("1".into())]],
@@ -130,10 +163,15 @@ async fn apply(
             "COMMIT".into(),
         ],
         Uuid::new_v4(),
+        live_tag(table, StatementKind::Merge),
     )
     .await?;
     let receipt = http
-        .execute_sql(&plan.receipt_sql(batch), Uuid::new_v4())
+        .execute_sql(
+            &plan.receipt_sql(batch),
+            Uuid::new_v4(),
+            live_tag(table, StatementKind::Receipt),
+        )
         .await?;
     ensure!(
         receipt.rows == vec![vec![serde_json::Value::String("1".into())]],
@@ -147,6 +185,7 @@ async fn assert_value(
     http: &SnowflakeHttp,
     expected: Option<&str>,
 ) -> Result<()> {
+    let table = Some((plan.target_schema.as_str(), plan.target_table.as_str()));
     let result = http
         .execute_sql(
             &format!(
@@ -154,6 +193,7 @@ async fn assert_value(
                 plan.public_view
             ),
             Uuid::new_v4(),
+            live_tag(table, StatementKind::Verify),
         )
         .await?;
     match expected {
@@ -194,18 +234,27 @@ async fn runtime_stream_copy_restart_snapshot_and_truncate() -> Result<()> {
         "{db}.{}",
         quote_ident(&internal_schema).map_err(anyhow::Error::msg)?
     );
-    http.execute_sql(&format!("CREATE SCHEMA {public}"), Uuid::new_v4())
-        .await?;
+    http.execute_sql(
+        &format!("CREATE SCHEMA {public}"),
+        Uuid::new_v4(),
+        live_tag(None, StatementKind::Ddl),
+    )
+    .await?;
     let result = run_runtime_case(config, &http, &public_schema).await;
     // Only schemas created by this test are removed. The provisioned stage and
     // checksum-addressed S3 files remain for normal retention management.
     let public_cleanup = http
-        .execute_sql(&format!("DROP SCHEMA {public} CASCADE"), Uuid::new_v4())
+        .execute_sql(
+            &format!("DROP SCHEMA {public} CASCADE"),
+            Uuid::new_v4(),
+            live_tag(None, StatementKind::Cleanup),
+        )
         .await;
     let internal_cleanup = http
         .execute_sql(
             &format!("DROP SCHEMA IF EXISTS {internal} CASCADE"),
             Uuid::new_v4(),
+            live_tag(None, StatementKind::Cleanup),
         )
         .await;
     public_cleanup.context("drop isolated public live-test schema")?;
@@ -221,7 +270,8 @@ async fn run_runtime_case(
     let desc = runtime_descriptor();
     let schema = TableSchema::from_descriptor(&desc, public_schema, "ROWS", &[])
         .map_err(anyhow::Error::msg)?;
-    let runtime = SnowflakeRuntime::open(config.clone(), 0x5F11, "live_fixture").await?;
+    let runtime =
+        SnowflakeRuntime::open(config.clone(), 0x5F11, "live_fixture", LIVE_TENANT).await?;
     // Bootstrap prepares independent relations concurrently, including shared
     // schema/receipt DDL. Prove that each resulting generation stays isolated.
     futures::stream::iter(0..8_u32)
@@ -281,7 +331,14 @@ async fn run_runtime_case(
                     quote_ident(&parallel.rel_name.name).map_err(anyhow::Error::msg)?
                 );
                 let result = http
-                    .execute_sql(&format!("SELECT COUNT(*) FROM {table}"), Uuid::new_v4())
+                    .execute_sql(
+                        &format!("SELECT COUNT(*) FROM {table}"),
+                        Uuid::new_v4(),
+                        live_tag(
+                            Some((public_schema, &parallel.rel_name.name)),
+                            StatementKind::Verify,
+                        ),
+                    )
                     .await?;
                 ensure!(
                     result
@@ -308,6 +365,7 @@ async fn run_runtime_case(
                 quote_ident(&reader).map_err(anyhow::Error::msg)?,
             ),
             Uuid::new_v4(),
+            live_tag(Some((public_schema, "ROWS")), StatementKind::Ddl),
         )
         .await?;
     }
@@ -403,13 +461,15 @@ async fn run_runtime_case(
     assert_runtime_value(http, &config.database, public_schema, Some("reinserted")).await?;
     drop(runtime);
 
-    let runtime = SnowflakeRuntime::open(config.clone(), 0x5F11, "live_fixture").await?;
+    let runtime =
+        SnowflakeRuntime::open(config.clone(), 0x5F11, "live_fixture", LIVE_TENANT).await?;
     assert_runtime_value(http, &config.database, public_schema, Some("reinserted")).await?;
     runtime.truncate_at(&desc, 400).await?;
     assert_runtime_value(http, &config.database, public_schema, None).await?;
     // A replayed truncate is idempotent after durable reopen.
     drop(runtime);
-    let runtime = SnowflakeRuntime::open(config.clone(), 0x5F11, "live_fixture").await?;
+    let runtime =
+        SnowflakeRuntime::open(config.clone(), 0x5F11, "live_fixture", LIVE_TENANT).await?;
     runtime.truncate_at(&desc, 400).await?;
     assert_runtime_value(http, &config.database, public_schema, None).await?;
     Ok(())
@@ -513,6 +573,7 @@ async fn assert_runtime_value(
                 quote_ident(public_schema).map_err(anyhow::Error::msg)?,
             ),
             Uuid::new_v4(),
+            live_tag(Some((public_schema, "ROWS")), StatementKind::Verify),
         )
         .await?;
     let tracking = views
@@ -530,7 +591,11 @@ async fn assert_runtime_value(
     );
     if let Ok(reader) = std::env::var("WALSHADOW_SNOWFLAKE_TEST_READER_ROLE") {
         let grants = http
-            .execute_sql(&format!("SHOW GRANTS ON VIEW {table}"), Uuid::new_v4())
+            .execute_sql(
+                &format!("SHOW GRANTS ON VIEW {table}"),
+                Uuid::new_v4(),
+                live_tag(Some((public_schema, "ROWS")), StatementKind::Verify),
+            )
             .await?;
         let columns = grants
             .row_type
@@ -556,6 +621,7 @@ async fn assert_runtime_value(
         .execute_sql(
             &format!("SELECT \"VALUE\" FROM {table} WHERE \"ID\" = 1"),
             Uuid::new_v4(),
+            live_tag(Some((public_schema, "ROWS")), StatementKind::Verify),
         )
         .await?;
     match expected {
@@ -568,6 +634,7 @@ async fn assert_runtime_value(
             let types = http.execute_sql(
                 &format!("SELECT IFF(\"CREATED_AT\" = TO_TIMESTAMP_TZ('2026-09-21 12:34:56.123456 +00:00'), 'match', 'mismatch'), PARSE_JSON(\"JSON_DATA\"):settings_default_due_time::TIME::VARCHAR, PARSE_JSON(\"JSON_DATA\"):label::VARCHAR FROM {table} WHERE \"ID\" = 1"),
                 Uuid::new_v4(),
+                live_tag(Some((public_schema, "ROWS")), StatementKind::Verify),
             ).await?;
             ensure!(
                 types.rows

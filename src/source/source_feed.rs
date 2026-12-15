@@ -257,6 +257,7 @@ fn build_start_replication_cmd(slot: Option<&str>, start_lsn: u64, timeline: u32
     let lsn = format_pg_lsn(start_lsn);
     match slot {
         Some(slot) => {
+            let slot = crate::pg::quote_ident(slot);
             format!("START_REPLICATION SLOT {slot} PHYSICAL {lsn} TIMELINE {timeline}")
         }
         None => format!("START_REPLICATION {lsn} TIMELINE {timeline}"),
@@ -384,7 +385,7 @@ impl SourceFeed {
     }
 
     pub fn with_status_interval(mut self, interval: Duration) -> Self {
-        self.status_interval = interval;
+        self.status_interval = interval.clamp(Duration::from_millis(50), RECEIVE_TIMEOUT / 2);
         self
     }
 
@@ -412,7 +413,7 @@ impl SourceFeed {
     }
 
     /// `START_REPLICATION PHYSICAL <slot>? <start_lsn> TIMELINE <tli>`.
-    /// `Some(slot)` references a permanent physical slot (PG ≥ 9.4).
+    /// `Some(slot)` references a physical slot.
     /// Connection enters CopyBoth mode.
     pub async fn start_physical_replication(
         &mut self,
@@ -455,9 +456,12 @@ impl SourceFeed {
                 "source replication receive timeout"
             );
             self.report(status, false).await;
-            let wake = self
-                .status_due()
-                .max(Instant::now() + Duration::from_millis(50));
+            let wake = if self.parked_status_error.is_some() {
+                self.status_due()
+                    .max(Instant::now() + Duration::from_millis(50))
+            } else {
+                self.status_due()
+            };
             let Ok(msg) =
                 tokio::time::timeout_at(deadline.min(wake), self.conn.recv_message()).await
             else {
@@ -541,10 +545,7 @@ impl SourceFeed {
     }
 
     fn status_due(&self) -> Instant {
-        self.last_status
-            + self
-                .status_interval
-                .clamp(Duration::from_millis(50), RECEIVE_TIMEOUT / 2)
+        self.last_status + self.status_interval
     }
 
     pub fn parked_status_due(&self) -> Option<Instant> {
@@ -916,6 +917,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feedback_deadline_does_not_move_after_a_recent_read() {
+        let (mut feed, _server) = mock_feed().await;
+        tokio::time::pause();
+        feed.status_interval = Duration::from_millis(33);
+        let previous = Instant::now();
+        feed.last_status = previous;
+        tokio::time::advance(Duration::from_millis(30)).await;
+        let mut buf = Vec::new();
+        let read = feed.next_event(StandbyStatus::default(), &mut buf);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), read)
+                .await
+                .is_err()
+        );
+        assert!(feed.last_status > previous);
+    }
+
+    #[tokio::test]
     async fn parked_status_keeps_copy_alive_without_advancing_flush() {
         let (mut feed, mut server) = mock_feed().await;
         let status = StandbyStatus {
@@ -1174,7 +1193,7 @@ mod tests {
 
         let with_slot = build_start_replication_cmd(Some("phys"), lsn, 1);
         assert_eq!(
-            with_slot, "START_REPLICATION SLOT phys PHYSICAL B/4C000000 TIMELINE 1",
+            with_slot, "START_REPLICATION SLOT \"phys\" PHYSICAL B/4C000000 TIMELINE 1",
             "high word must be hex (B), not decimal (11)"
         );
 
@@ -1322,3 +1341,6 @@ mod tests {
         );
     }
 }
+
+#[path = "../temporary_slot/ext/source/source_feed.rs"]
+mod temporary_slot;

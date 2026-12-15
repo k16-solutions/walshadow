@@ -134,6 +134,12 @@ pub(crate) struct Args {
     /// for this process. Unset in both = slotless.
     #[arg(long)]
     pub(crate) slot: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["skip_preflight", "ignore_cursor", "start_lsn", "bootstrap_wal_from_archive", "keep_shadow_running"],
+        help = "Create the named slot for one fresh direct tenant bootstrap and stream. Disconnect ends the run and releases the slot"
+    )]
+    pub(crate) temporary_slot: bool,
     /// Start LSN in `X/Y` hex form. Defaults to source's current
     /// `pg_current_wal_lsn` (per `IDENTIFY_SYSTEM`), aligned down to a
     /// segment boundary.
@@ -516,13 +522,13 @@ pub(crate) static TENANT_BRIDGES: std::sync::OnceLock<(usize, usize)> = std::syn
 /// Parse one database's scope of a single-database-shaped config (the whole
 /// file, or one tenant's effective view) and open its destination. `None`
 /// without `[ch]` or a Snowflake destination: the metrics-only null tail.
-/// `pools` supplies tenant defaults for pool sizes the config leaves unset
+/// `tenant` carries the tenant id and default pool sizes for multi-tenant runs
 pub(crate) async fn build_emitter_config(
     args: &Args,
     merged: &toml::Table,
     sysid: u64,
     dbname: &str,
-    pools: Option<(usize, usize)>,
+    tenant: Option<(&str, (usize, usize))>,
 ) -> Result<Option<EmitterConfig>> {
     use anyhow::Context;
     let destination = walshadow::snowflake::config::DestinationConfig::from_table(merged)
@@ -532,7 +538,7 @@ pub(crate) async fn build_emitter_config(
     }
     let mut cfg = EmitterConfig::for_database(merged, dbname)
         .with_context(|| format!("parse ch config for database {dbname}"))?;
-    if let Some((decoders, inserters)) = pools {
+    if let Some((_, (decoders, inserters))) = tenant {
         let set = |key: &str| merged.get("ch").and_then(|c| c.get(key)).is_some();
         if !set("decoder_pool_size") {
             cfg.decoder_pool_size = decoders;
@@ -542,12 +548,16 @@ pub(crate) async fn build_emitter_config(
         }
     }
     if let Some(snowflake) = destination.snowflake {
+        let tenant_id = tenant.map_or(walshadow::tenant::LEGACY_TENANT, |(id, _)| id);
         walshadow::snowflake::config::check_snowflake_routing(&cfg)?;
         cfg.row_budget = snowflake.batch_rows;
         cfg.byte_budget = snowflake.batch_bytes;
         cfg.flush_timeout = std::time::Duration::from_millis(snowflake.flush_interval_ms);
         cfg.snowflake = walshadow::snowflake::slot::RuntimeSlot::of(
-            walshadow::snowflake::runtime::SnowflakeRuntime::open(snowflake, sysid, dbname).await?,
+            walshadow::snowflake::runtime::SnowflakeRuntime::open(
+                snowflake, sysid, dbname, tenant_id,
+            )
+            .await?,
         );
     }
     Ok(Some(finish_ch_config(cfg, args)?))

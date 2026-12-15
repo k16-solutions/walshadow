@@ -1,7 +1,7 @@
 //! Durable delivery coordinator. A source row is acknowledged only after a
 //! verified, transactional current-state apply receipt exists in Snowflake.
 use super::{
-    http::{ChannelRef, SnowflakeHttp},
+    http::{ChannelRef, QueryTag, SnowflakeHttp, StatementKind},
     slot::RuntimeSlot,
     sql::{TableSqlPlan, quote_ident, quote_qualified_ident},
     stage::{self, StageWriter},
@@ -40,6 +40,7 @@ pub struct SnowflakeRuntime {
     pub config: SnowflakeConfig,
     pub state: Arc<StateStore>,
     pub source_identity: String,
+    tenant: String,
     http: SnowflakeHttp,
     stage: OnceCell<StageWriter>,
     tables: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -60,8 +61,8 @@ pub struct SnowflakeRuntime {
     applied: Notify,
     /// First non-transient apply failure; delivery stops on it
     apply_failed: std::sync::OnceLock<String>,
-    /// (landing, receipts) tables applied into since the last cleanup
-    landed: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// (landing, receipts, schema, table) applied into since the last cleanup
+    landed: std::sync::Mutex<std::collections::HashSet<(String, String, String, String)>>,
     last_cleanup: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
@@ -69,6 +70,7 @@ impl std::fmt::Debug for SnowflakeRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SnowflakeRuntime")
             .field("source_identity", &self.source_identity)
+            .field("tenant", &self.tenant)
             .finish_non_exhaustive()
     }
 }
@@ -93,6 +95,7 @@ impl SnowflakeRuntime {
         config: SnowflakeConfig,
         source_system_id: u64,
         source_database: &str,
+        tenant: &str,
     ) -> Result<Arc<Self>> {
         config.validate()?;
         ensure!(
@@ -116,6 +119,7 @@ impl SnowflakeRuntime {
             config,
             state,
             source_identity: format!("{source_system_id}:{source_database}"),
+            tenant: tenant.to_owned(),
             http,
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
@@ -147,7 +151,8 @@ impl SnowflakeRuntime {
         next.validate()?;
         ensure!(
             next.fingerprint() == self.config.fingerprint(),
-            "Snowflake account, database, internal schema, stage and schema mapping are              bound to durable state; detach and re-attach the tenant to change them"
+            "Snowflake account, database, internal schema, stage (including run_prefix), schema mapping and \
+             primary_role_only are bound to durable state. Detach and re-attach the tenant to change them"
         );
         let current = &self.config;
         ensure!(
@@ -165,21 +170,49 @@ impl SnowflakeRuntime {
         self.http.update_config(next.http_config()?)
     }
 
+    pub(super) fn tag(&self, kind: StatementKind) -> QueryTag<'_> {
+        QueryTag {
+            tenant: &self.tenant,
+            schema: None,
+            table: None,
+            kind,
+        }
+    }
+
+    pub(super) fn plan_tag<'a>(
+        &'a self,
+        plan: &'a TableSqlPlan,
+        kind: StatementKind,
+    ) -> QueryTag<'a> {
+        QueryTag {
+            tenant: &self.tenant,
+            schema: Some(&plan.target_schema),
+            table: Some(&plan.target_table),
+            kind,
+        }
+    }
+
     pub async fn preflight(&self) -> Result<()> {
         self.http
-            .execute_sql_once(&format!(
-                "CREATE SCHEMA IF NOT EXISTS {}",
-                ident(&self.config.internal_schema)?
-            ))
+            .execute_sql_once(
+                &format!(
+                    "CREATE SCHEMA IF NOT EXISTS {}",
+                    ident(&self.config.internal_schema)?
+                ),
+                self.tag(StatementKind::Ddl),
+            )
             .await?;
         // The external stage is provisioned with a Snowflake storage integration;
         // daemon credentials never appear in SQL or generated configuration.
         let result = self
             .http
-            .execute_sql_once(&format!(
-                "DESC STAGE {}",
-                quote_qualified_ident(&self.config.stage.name).map_err(anyhow::Error::msg)?
-            ))
+            .execute_sql_once(
+                &format!(
+                    "DESC STAGE {}",
+                    quote_qualified_ident(&self.config.stage.name).map_err(anyhow::Error::msg)?
+                ),
+                self.tag(StatementKind::Verify),
+            )
             .await?;
         let expected = format!(
             "s3://{}/{}/",
@@ -310,16 +343,18 @@ impl SnowflakeRuntime {
         self.shared_ddl(plan.create_receipts_sql.clone()).await?;
         // Storage chain and the view listing are independent round trips
         let storage = async {
+            let ddl_tag = self.plan_tag(&plan, StatementKind::Ddl);
             tokio::try_join!(
                 self.http
-                    .execute_sql_once(landing_ddl(self.config.landing_tables, &plan)),
-                self.http.execute_sql_once(&plan.create_state_sql),
+                    .execute_sql_once(landing_ddl(self.config.landing_tables, &plan), ddl_tag),
+                self.http.execute_sql_once(&plan.create_state_sql, ddl_tag),
             )?;
             self.http
                 .execute_sql_once(
                     &plan
                         .create_streaming_pipe_sql(schema, &pipe_name(schema))
                         .map_err(anyhow::Error::msg)?,
+                    ddl_tag,
                 )
                 .await?;
             // The ownership scan reads the whole state table; once proven for
@@ -327,11 +362,14 @@ impl SnowflakeRuntime {
             if !storage_verified {
                 let foreign = self
                     .http
-                    .execute_sql_once(&format!(
-                        "SELECT COUNT(*) FROM {} WHERE _WS_SOURCE_IDENTITY <> {}",
-                        plan.state_table,
-                        super::sql::quote_literal(&self.source_identity)
-                    ))
+                    .execute_sql_once(
+                        &format!(
+                            "SELECT COUNT(*) FROM {} WHERE _WS_SOURCE_IDENTITY <> {}",
+                            plan.state_table,
+                            super::sql::quote_literal(&self.source_identity)
+                        ),
+                        self.plan_tag(&plan, StatementKind::Verify),
+                    )
                     .await?;
                 ensure!(
                     receipt_exists(&foreign.rows, 0)?,
@@ -342,11 +380,14 @@ impl SnowflakeRuntime {
         };
         let views = async {
             self.http
-                .execute_sql_once(&format!(
-                    "SHOW VIEWS LIKE {} IN SCHEMA {}",
-                    super::sql::quote_literal(&schema.table),
-                    ident(&schema.database)?
-                ))
+                .execute_sql_once(
+                    &format!(
+                        "SHOW VIEWS LIKE {} IN SCHEMA {}",
+                        super::sql::quote_literal(&schema.table),
+                        ident(&schema.database)?
+                    ),
+                    self.plan_tag(&plan, StatementKind::Verify),
+                )
                 .await
         };
         let ((), views) = tokio::try_join!(storage, views)?;
@@ -395,7 +436,9 @@ impl SnowflakeRuntime {
                     .as_deref()
                     != Some(&digest[..])
             {
-                self.http.execute_sql_once(&view).await?;
+                self.http
+                    .execute_sql_once(&view, self.plan_tag(&plan, StatementKind::Ddl))
+                    .await?;
                 self.record_published_view(schema, &view)?;
             }
         }
@@ -420,7 +463,9 @@ impl SnowflakeRuntime {
             return Ok(());
         }
         // Concurrent first callers may both run it; the DDL is idempotent
-        self.http.execute_sql_once(&sql).await?;
+        self.http
+            .execute_sql_once(&sql, self.tag(StatementKind::Ddl))
+            .await?;
         self.shared_ddl.lock().await.insert(sql);
         Ok(())
     }
@@ -502,6 +547,16 @@ impl SnowflakeRuntime {
             .map(|_| ())
     }
 
+    fn batch_id(&self, sequence: u64, payload: &[u8]) -> String {
+        let hash = Sha256::new()
+            .chain_update(sequence.to_be_bytes())
+            .chain_update(payload);
+        hex::encode(super::scoped_digest(
+            hash,
+            self.config.stage.run_prefix.as_deref(),
+        ))
+    }
+
     /// Durable enqueue, then hand the id to the applier pool. Returns once
     /// the batch is fsynced: the source may acknowledge it
     async fn enqueue_for_appliers(
@@ -523,10 +578,7 @@ impl SnowflakeRuntime {
         };
         let bytes = serde_json::to_vec(&payload)?;
         drop(payload);
-        let mut hash = Sha256::new();
-        hash.update(sequence.to_be_bytes());
-        hash.update(&bytes);
-        let id = hex::encode(hash.finalize());
+        let id = self.batch_id(sequence, &bytes);
         let batch = DurableBatch {
             id: id.clone(),
             channel,
@@ -670,10 +722,7 @@ impl SnowflakeRuntime {
             pending_generation,
         };
         let bytes = serde_json::to_vec(&payload)?;
-        let mut hash = Sha256::new();
-        hash.update(sequence.to_be_bytes());
-        hash.update(&bytes);
-        let id = hex::encode(hash.finalize());
+        let id = self.batch_id(sequence, &bytes);
         let batch = DurableBatch {
             id,
             channel,
@@ -770,24 +819,36 @@ impl SnowflakeRuntime {
         }
         let tables: Vec<_> = self.landed.lock().unwrap().drain().collect();
         let receipts: std::collections::BTreeSet<_> =
-            tables.iter().map(|(_, r)| r.clone()).collect();
-        for (landing, receipts_table) in &tables {
+            tables.iter().map(|(_, r, _, _)| r.clone()).collect();
+        for (landing, receipts_table, schema, table) in &tables {
             let sql = format!(
                 "DELETE FROM {landing} l USING {receipts_table} r WHERE l._WS_BATCH_ID = r.BATCH_ID"
             );
-            if let Err(e) = self.http.execute_sql_once(&sql).await {
+            let tag = QueryTag {
+                tenant: &self.tenant,
+                schema: Some(schema),
+                table: Some(table),
+                kind: StatementKind::Cleanup,
+            };
+            if let Err(e) = self.http.execute_sql_once(&sql, tag).await {
                 tracing::warn!(target: "walshadow::snowflake", table = %landing, error = %format!("{e:#}"), "landing cleanup failed; retried next hour");
-                self.landed
-                    .lock()
-                    .unwrap()
-                    .insert((landing.clone(), receipts_table.clone()));
+                self.landed.lock().unwrap().insert((
+                    landing.clone(),
+                    receipts_table.clone(),
+                    schema.clone(),
+                    table.clone(),
+                ));
             }
         }
         for receipts_table in receipts {
             let sql = format!(
                 "DELETE FROM {receipts_table} WHERE APPLIED_AT < DATEADD(day, -7, CURRENT_TIMESTAMP())"
             );
-            if let Err(e) = self.http.execute_sql_once(&sql).await {
+            if let Err(e) = self
+                .http
+                .execute_sql_once(&sql, self.tag(StatementKind::Cleanup))
+                .await
+            {
                 tracing::warn!(target: "walshadow::snowflake", error = %format!("{e:#}"), "receipt pruning failed");
             }
         }
@@ -811,10 +872,12 @@ impl SnowflakeRuntime {
             if outcome.is_ok()
                 && let Ok(plan) = TableSqlPlan::new(&payload.schema, &self.config.internal_schema)
             {
-                self.landed
-                    .lock()
-                    .unwrap()
-                    .insert((plan.landing_table, plan.receipts_table));
+                self.landed.lock().unwrap().insert((
+                    plan.landing_table,
+                    plan.receipts_table,
+                    plan.target_schema,
+                    plan.target_table,
+                ));
             }
             match outcome {
                 Err(e) if attempt < APPLY_RETRIES && transient(&e) => {
@@ -851,7 +914,10 @@ impl SnowflakeRuntime {
         if !fresh {
             let receipt = self
                 .http
-                .execute_sql_once(&plan.receipt_sql(&batch.id))
+                .execute_sql_once(
+                    &plan.receipt_sql(&batch.id),
+                    self.plan_tag(&plan, StatementKind::Receipt),
+                )
                 .await?;
             if receipt_exists(&receipt.rows, batch.expected_rows)? {
                 self.mark_verified_or_applied(&batch.id)?;
@@ -885,8 +951,9 @@ impl SnowflakeRuntime {
                     &[file.relative_path],
                 )
                 .map_err(anyhow::Error::msg)?;
+            let tag = self.plan_tag(&plan, StatementKind::Copy);
             self.http
-                .execute_sql(&sql, request_id(&batch.id, "copy"))
+                .execute_sql(&sql, request_id(&batch.id, "copy"), tag)
                 .await?;
             drop(_permit);
             return self.materialize_landed(batch, payload).await;
@@ -1035,11 +1102,15 @@ impl SnowflakeRuntime {
                     "COMMIT".into(),
                 ],
                 request_id(&batch.id, &format!("apply:{}", plan.state_table)),
+                self.plan_tag(plan, StatementKind::Merge),
             )
             .await?;
         let receipt = self
             .http
-            .execute_sql_once(&plan.receipt_sql(&batch.id))
+            .execute_sql_once(
+                &plan.receipt_sql(&batch.id),
+                self.plan_tag(plan, StatementKind::Receipt),
+            )
             .await?;
         ensure!(
             receipt_exists(&receipt.rows, batch.expected_rows)?,
@@ -1052,7 +1123,10 @@ impl SnowflakeRuntime {
     async fn verify_batch(&self, batch: &DurableBatch, plan: &TableSqlPlan) -> Result<()> {
         let complete = self
             .http
-            .execute_sql_once(&plan.batch_completeness_sql(&batch.id, batch.expected_rows))
+            .execute_sql_once(
+                &plan.batch_completeness_sql(&batch.id, batch.expected_rows),
+                self.plan_tag(plan, StatementKind::Verify),
+            )
             .await?;
         ensure!(
             receipt_exists(&complete.rows, batch.expected_rows)?,
@@ -1087,7 +1161,10 @@ impl SnowflakeRuntime {
         let plan = self.active_plan(schema).await?;
         let receipt = self
             .http
-            .execute_sql_once(&plan.receipt_sql(&first.id))
+            .execute_sql_once(
+                &plan.receipt_sql(&first.id),
+                self.plan_tag(&plan, StatementKind::Receipt),
+            )
             .await?;
         if receipt_exists(&receipt.rows, first.expected_rows)? {
             self.state.mark_applied(&first.id)?;
@@ -1133,6 +1210,7 @@ impl SnowflakeRuntime {
                     "COMMIT".into(),
                 ],
                 merge_queue::request_id(&plan.state_table, &selected),
+                self.plan_tag(&plan, StatementKind::Merge),
             )
             .await?;
         self.read_back_group(&plan, &selected).await
@@ -1167,6 +1245,7 @@ impl SnowflakeRuntime {
                     "COMMIT".into(),
                 ],
                 merge_queue::request_id(&plan.state_table, &selected),
+                self.plan_tag(plan, StatementKind::Merge),
             )
             .await?;
         self.read_back_group(plan, &selected).await
@@ -1194,7 +1273,10 @@ impl SnowflakeRuntime {
         let ids = selected.iter().map(|b| b.id.clone()).collect::<Vec<_>>();
         let result = self
             .http
-            .execute_sql_once(&plan.receipts_sql_group(&ids).map_err(anyhow::Error::msg)?)
+            .execute_sql_once(
+                &plan.receipts_sql_group(&ids).map_err(anyhow::Error::msg)?,
+                self.plan_tag(plan, StatementKind::Receipt),
+            )
             .await?;
         let counts = group_receipts(&result.rows)?;
         for batch in selected {
@@ -1357,6 +1439,61 @@ fn receipt_exists(rows: &[Vec<serde_json::Value>], expected: u64) -> Result<bool
 }
 
 #[cfg(test)]
+impl SnowflakeRuntime {
+    pub(crate) async fn for_test(
+        dir: &std::path::Path,
+        responses: Vec<(u16, &'static str)>,
+    ) -> (Self, tokio::task::JoinHandle<Vec<String>>) {
+        let (url, requests) = super::http::tests::server(responses).await;
+        let http = super::http::tests::client(url).await;
+        let config: SnowflakeConfig = serde_json::from_value(serde_json::json!({
+            "account_url": "https://test.snowflakecomputing.com",
+            "user": "USER",
+            "role": "ROLE",
+            "warehouse": "WH",
+            "database": "DB",
+            "auth": {"method": "oauth", "token_file": "unused"},
+            "state": {"directory": dir, "max_bytes": 1_000_000},
+            "stage": {"bucket": "test", "region": "us-east-1", "prefix": "test/", "name": "DB.INTERNAL.STAGE"}
+        }))
+        .unwrap();
+        let state = Arc::new(
+            StateStore::open(
+                dir,
+                StateIdentity {
+                    source_system_id: 1,
+                    destination_fingerprint: "test".into(),
+                },
+                1_000_000,
+            )
+            .unwrap(),
+        );
+        let runtime = Self {
+            config,
+            state,
+            source_identity: "1".into(),
+            tenant: "acme".into(),
+            http,
+            stage: OnceCell::new(),
+            tables: Mutex::new(HashMap::new()),
+            channels: Mutex::new(HashMap::new()),
+            ready: Mutex::new(HashMap::new()),
+            shared_ddl: Mutex::new(std::collections::HashSet::new()),
+            in_flight: Semaphore::new(1),
+            merge_in_flight: Semaphore::new(4),
+            merge_notifies: Mutex::new(HashMap::new()),
+            appliers: std::sync::OnceLock::new(),
+            outstanding: std::sync::atomic::AtomicU64::new(0),
+            applied: Notify::new(),
+            apply_failed: std::sync::OnceLock::new(),
+            landed: Default::default(),
+            last_cleanup: Default::default(),
+        };
+        (runtime, requests)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -1455,49 +1592,12 @@ mod tests {
         tempfile::TempDir,
         SnowflakeRuntime,
         DurableBatch,
+        TableSchema,
         TableSqlPlan,
         tokio::task::JoinHandle<Vec<String>>,
     ) {
         let dir = tempfile::tempdir().unwrap();
-        let (url, requests) = super::super::http::tests::server(responses).await;
-        let http = super::super::http::tests::client(url).await;
-        let config: SnowflakeConfig = serde_json::from_value(json!({
-            "account_url":"https://test.snowflakecomputing.com", "user":"USER", "role":"ROLE", "warehouse":"WH", "database":"DB",
-            "auth":{"method":"oauth","token_file":"unused"},
-            "state":{"directory":dir.path(),"max_bytes":1_000_000},
-            "stage":{"bucket":"test","region":"us-east-1","prefix":"test/","name":"DB.INTERNAL.STAGE"}
-        })).unwrap();
-        let state = Arc::new(
-            StateStore::open(
-                dir.path(),
-                StateIdentity {
-                    source_system_id: 1,
-                    destination_fingerprint: "test".into(),
-                },
-                1_000_000,
-            )
-            .unwrap(),
-        );
-        let runtime = SnowflakeRuntime {
-            config,
-            state,
-            source_identity: "1".into(),
-            http,
-            stage: OnceCell::new(),
-            tables: Mutex::new(HashMap::new()),
-            channels: Mutex::new(HashMap::new()),
-            ready: Mutex::new(HashMap::new()),
-            shared_ddl: Mutex::new(std::collections::HashSet::new()),
-            in_flight: Semaphore::new(1),
-            merge_in_flight: Semaphore::new(4),
-            merge_notifies: Mutex::new(HashMap::new()),
-            appliers: std::sync::OnceLock::new(),
-            outstanding: std::sync::atomic::AtomicU64::new(0),
-            applied: Notify::new(),
-            apply_failed: std::sync::OnceLock::new(),
-            landed: Default::default(),
-            last_cleanup: Default::default(),
-        };
+        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), responses).await;
         let batch = DurableBatch {
             id: "batch1".into(),
             channel: "c".into(),
@@ -1524,33 +1624,60 @@ mod tests {
             relation_oid: 1,
         };
         let plan = TableSqlPlan::new(&schema, "INTERNAL").unwrap();
-        (dir, runtime, batch, plan, requests)
+        (dir, runtime, batch, schema, plan, requests)
     }
 
     /// Answers every table-setup statement: a zero count for the ownership
     /// scan, and a view listing that names no view of ours
     const SETUP: &str = r#"{"statementHandle":"00000000-0000-0000-0000-000000000001","resultSetMetaData":{"rowType":[{"name":"name"},{"name":"comment"}],"partitionInfo":[{}]},"data":[["0"]]}"#;
 
+    #[tokio::test]
+    async fn run_prefix_separates_batch_ids_across_fresh_outboxes() {
+        async fn first_batch(prefix: Option<&str>) -> DurableBatch {
+            let (_dir, mut runtime, _, schema, _, requests) = fixture(vec![(200, SETUP); 8]).await;
+            runtime.config.stage.run_prefix = prefix.map(str::to_owned);
+            let row = SnowflakeRow {
+                values: vec![crate::snowflake::types::SnowflakeValue::Number("1".into())],
+                key: "key".into(),
+                source_identity: "1".into(),
+                relation_incarnation: 1,
+                load_generation: 0,
+                commit_lsn: 100,
+                record_lsn: 100,
+                row_ordinal: 1,
+                event_id: "first".into(),
+                deleted: false,
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            runtime
+                .enqueue_for_appliers(schema, vec![row], &tx)
+                .await
+                .unwrap();
+            let id = rx.try_recv().unwrap();
+            let batch = runtime.state.get_batch(&id).unwrap().unwrap();
+            assert_eq!(batch.sequence, 1);
+            requests.await.unwrap();
+            batch
+        }
+
+        let legacy = first_batch(None).await;
+        let expected = Sha256::new()
+            .chain_update(1u64.to_be_bytes())
+            .chain_update(&legacy.payload);
+        assert_eq!(legacy.id, hex::encode(expected.finalize()));
+        let first = first_batch(Some("trial_a")).await;
+        let restarted = first_batch(Some("trial_a")).await;
+        let next = first_batch(Some("trial_b")).await;
+        assert_eq!(legacy.payload, first.payload);
+        assert_eq!(first.payload, next.payload);
+        assert_ne!(legacy.id, first.id);
+        assert_eq!(first.id, restarted.id);
+        assert_ne!(first.id, next.id);
+    }
+
     async fn table_setup_statements(kind: LandingTables) -> Vec<String> {
-        let (_dir, mut runtime, _, _, requests) = fixture(vec![(200, SETUP); 8]).await;
+        let (_dir, mut runtime, _, schema, _, requests) = fixture(vec![(200, SETUP); 8]).await;
         runtime.config.landing_tables = kind;
-        let schema = TableSchema {
-            database: "PUBLIC".into(),
-            table: "T".into(),
-            columns: vec![super::super::types::SnowflakeColumn {
-                attnum: 1,
-                source_name: "id".into(),
-                name: "id".into(),
-                type_oid: 23,
-                data_type: super::super::types::SnowflakeType::Number {
-                    precision: 10,
-                    scale: 0,
-                },
-                not_null: true,
-            }],
-            key_indexes: vec![0],
-            relation_oid: 1,
-        };
         runtime.ensure_schema(&schema).await.unwrap();
         // A second caller finds the table ready and sends nothing
         runtime.ensure_schema(&schema).await.unwrap();
@@ -1585,6 +1712,27 @@ mod tests {
         let requests = table_setup_statements(LandingTables::Permanent).await;
         assert!(requests.iter().all(|r| !r.contains("TRANSIENT")));
         assert!(requests.iter().all(|r| !r.contains("DATA_RETENTION")));
+        for request in &requests {
+            let tag = super::super::http::tests::request_query_tag(request);
+            assert_eq!(tag["tenant"], "acme");
+            let sql = super::super::http::tests::request_json(request)["statement"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            if sql.starts_with("CREATE SCHEMA") || sql.contains("_RECEIPTS") {
+                assert_eq!(tag, json!({"tenant": "acme", "kind": "ddl"}));
+            } else if sql.starts_with("SELECT ") || sql.starts_with("SHOW ") {
+                assert_eq!(
+                    tag,
+                    json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "verify"})
+                );
+            } else {
+                assert_eq!(
+                    tag,
+                    json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "ddl"})
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1607,7 +1755,7 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_ingestion_never_submits_merge_or_retires_payload() {
-        let (_dir, runtime, batch, plan, requests) =
+        let (_dir, runtime, batch, _, plan, requests) =
             fixture(vec![(200, sql_result(json!([])))]).await;
         assert!(runtime.materialize(&batch, &plan).await.is_err());
         assert_eq!(
@@ -1622,7 +1770,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_apply_keeps_verified_batch_for_recovery() {
-        let (_dir, runtime, batch, plan, requests) = fixture(vec![
+        let (_dir, runtime, batch, _, plan, requests) = fixture(vec![
             (200, sql_result(json!([["2"]]))),
             (422, r#"{"code":"1001","message":"MERGE failed"}"#),
         ])
@@ -1645,7 +1793,7 @@ mod tests {
         let parent = r#"{"statementHandle":"00000000-0000-0000-0000-000000000001","statementHandles":["00000000-0000-0000-0000-000000000002","00000000-0000-0000-0000-000000000003","00000000-0000-0000-0000-000000000004","00000000-0000-0000-0000-000000000005"]}"#;
         for receipt in [json!([]), json!([["2"]])] {
             let success = !receipt.as_array().unwrap().is_empty();
-            let (_dir, runtime, batch, plan, requests) = fixture(vec![
+            let (_dir, runtime, batch, _, plan, requests) = fixture(vec![
                 (200, sql_result(json!([["2"]]))),
                 (200, parent),
                 (200, child_result(2)),
@@ -1697,25 +1845,8 @@ mod tests {
             (200, child_result(5)),
             (200, sql_result(json!([["first", "1"], ["second", "1"]]))),
         ];
-        let (_dir, mut runtime, _, _plan, requests) = fixture(responses).await;
+        let (_dir, mut runtime, _, schema, _plan, requests) = fixture(responses).await;
         runtime.config.merge_interval_ms = 1;
-        let schema = TableSchema {
-            database: "PUBLIC".into(),
-            table: "T".into(),
-            relation_oid: 1,
-            columns: vec![super::super::types::SnowflakeColumn {
-                attnum: 1,
-                source_name: "id".into(),
-                name: "id".into(),
-                type_oid: 23,
-                data_type: super::super::types::SnowflakeType::Number {
-                    precision: 10,
-                    scale: 0,
-                },
-                not_null: true,
-            }],
-            key_indexes: vec![0],
-        };
         let first = live_batch(&runtime, &schema, "first", 2);
         let second = live_batch(&runtime, &schema, "second", 3);
         let notify = Notify::new();
@@ -1746,12 +1877,24 @@ mod tests {
         // One grouped read-back; the follower issued no SQL of its own
         assert_eq!(requests.len(), 7);
         assert!(requests[6].contains("BATCH_ID IN ('first', 'second')"));
+        assert_eq!(
+            super::super::http::tests::request_query_tag(&requests[0]),
+            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "receipt"})
+        );
+        assert_eq!(
+            super::super::http::tests::request_query_tag(&requests[1]),
+            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "merge"})
+        );
+        assert_eq!(
+            super::super::http::tests::request_query_tag(&requests[6]),
+            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "receipt"})
+        );
     }
 
     #[tokio::test]
     async fn grouped_read_back_refuses_a_missing_receipt() {
         let parent = r#"{"statementHandle":"00000000-0000-0000-0000-000000000001","statementHandles":["00000000-0000-0000-0000-000000000002","00000000-0000-0000-0000-000000000003","00000000-0000-0000-0000-000000000004","00000000-0000-0000-0000-000000000005"]}"#;
-        let (_dir, mut runtime, _, _plan, _requests) = fixture(vec![
+        let (_dir, mut runtime, _, _, _plan, _requests) = fixture(vec![
             (200, sql_result(json!([]))),
             (200, parent),
             (200, child_result(2)),
@@ -1816,7 +1959,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_group_merges_only_its_generation_including_earlier_sequences() {
         let parent = r#"{"statementHandle":"00000000-0000-0000-0000-000000000001","statementHandles":["00000000-0000-0000-0000-000000000002","00000000-0000-0000-0000-000000000003","00000000-0000-0000-0000-000000000004","00000000-0000-0000-0000-000000000005"]}"#;
-        let (_dir, runtime, _, plan, requests) = fixture(vec![
+        let (_dir, runtime, _, _, plan, requests) = fixture(vec![
             (200, parent),
             (200, child_result(2)),
             (200, child_result(3)),
@@ -1876,7 +2019,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_live_group_keeps_every_batch_verified() {
-        let (_dir, mut runtime, _, _plan, _requests) = fixture(vec![
+        let (_dir, mut runtime, _, _, _plan, _requests) = fixture(vec![
             (200, sql_result(json!([]))),
             (422, r#"{"code":"1001","message":"MERGE failed"}"#),
         ])
@@ -1910,7 +2053,7 @@ mod tests {
     #[tokio::test]
     async fn single_live_batch_waits_merge_interval_then_applies() {
         let parent = r#"{"statementHandle":"00000000-0000-0000-0000-000000000001","statementHandles":["00000000-0000-0000-0000-000000000002","00000000-0000-0000-0000-000000000003","00000000-0000-0000-0000-000000000004","00000000-0000-0000-0000-000000000005"]}"#;
-        let (_dir, mut runtime, _, _plan, _requests) = fixture(vec![
+        let (_dir, mut runtime, _, _, _plan, _requests) = fixture(vec![
             (200, sql_result(json!([]))),
             (200, parent),
             (200, child_result(2)),
@@ -1938,8 +2081,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preflight_and_cleanup_tag_statements_without_row_data() {
+        let stage_desc: &'static str = Box::leak(
+            json!({
+                "statementHandle": "00000000-0000-0000-0000-000000000001",
+                "resultSetMetaData": {
+                    "rowType": [
+                        {"name": "parent_property"},
+                        {"name": "property"},
+                        {"name": "property_value"}
+                    ],
+                    "partitionInfo": [{}]
+                },
+                "data": [["STAGE_LOCATION", "URL", "[\"s3://test/test/\"]"]]
+            })
+            .to_string()
+            .into_boxed_str(),
+        );
+        let (_dir, runtime, batch, schema, _, requests) = fixture(vec![
+            (200, sql_result(json!([]))),
+            (200, stage_desc),
+            (200, sql_result(json!([["2"]]))),
+            (200, sql_result(json!([]))),
+            (200, sql_result(json!([]))),
+        ])
+        .await;
+        runtime.preflight().await.unwrap();
+        let payload = Payload {
+            schema,
+            rows: vec![],
+            snapshot: None,
+            pending_generation: None,
+        };
+        runtime.apply(&batch, &payload).await.unwrap();
+        *runtime.last_cleanup.lock().unwrap() =
+            Some(std::time::Instant::now() - Duration::from_secs(7200));
+        runtime.clean_landing().await;
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            super::super::http::tests::request_query_tag(&requests[0]),
+            json!({"tenant": "acme", "kind": "ddl"})
+        );
+        assert_eq!(
+            super::super::http::tests::request_query_tag(&requests[1]),
+            json!({"tenant": "acme", "kind": "verify"})
+        );
+        assert_eq!(
+            super::super::http::tests::request_query_tag(&requests[2]),
+            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "receipt"})
+        );
+        assert_eq!(
+            super::super::http::tests::request_query_tag(&requests[3]),
+            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "cleanup"})
+        );
+        assert_eq!(
+            super::super::http::tests::request_query_tag(&requests[4]),
+            json!({"tenant": "acme", "kind": "cleanup"})
+        );
+    }
+
+    #[tokio::test]
     async fn malformed_batch_payload_decode_omits_stored_values() {
-        let (_dir, runtime, batch, _, _) = fixture(vec![]).await;
+        let (_dir, runtime, batch, _, _, _) = fixture(vec![]).await;
         runtime.state.mark_verified(&batch.id).unwrap();
         runtime.state.mark_applied(&batch.id).unwrap();
         let secret = "secret-sentinel";

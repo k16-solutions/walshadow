@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
+use walshadow::atomic_stats::HistogramSnapshot;
 use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
@@ -214,7 +215,10 @@ impl SessionShared {
             &effective,
             self.sysid_num,
             &decl.dbname,
-            Some((tenants.decoder_pool_size, tenants.inserter_pool_size)),
+            Some((
+                decl.id.as_str(),
+                (tenants.decoder_pool_size, tenants.inserter_pool_size),
+            )),
         )
         .await
         .with_context(|| format!("tenant {}: config", decl.id))?;
@@ -1663,12 +1667,17 @@ pub(crate) async fn metrics_view(
             let safe = b.resume_safe_lsn(t.emitter_ack.get()).get();
             (b.stats().xacts_active, safe)
         };
-        let emitted = t.emitter_stats.as_ref().map_or((0, 0), |s| {
-            (
-                s.rows_emitted.load(Ordering::Relaxed),
-                s.backfill_copy_rows.load(Ordering::Relaxed),
-            )
-        });
+        let ack_commit_ts = t.ack_probe.borrow().ack_commit_ts;
+        let (rows_emitted, backfill_copy_rows, replication_latency) = t
+            .emitter_stats
+            .as_ref()
+            .map_or((0, 0, HistogramSnapshot::default()), |s| {
+                (
+                    s.rows_emitted.load(Ordering::Relaxed),
+                    s.backfill_copy_rows.load(Ordering::Relaxed),
+                    s.replication_latency.snapshot(1e6),
+                )
+            });
         let queue_depth = router
             .tenants()
             .iter()
@@ -1687,8 +1696,10 @@ pub(crate) async fn metrics_view(
             lag_bytes: head.saturating_sub(resume_safe),
             queue_depth,
             xacts_active,
-            rows_emitted: emitted.0,
-            backfill_copy_rows: emitted.1,
+            rows_emitted,
+            backfill_copy_rows,
+            ack_commit_ts,
+            replication_latency,
         });
     }
     out
@@ -1705,13 +1716,7 @@ pub(crate) fn spawn_registry_poller(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let pass = async {
-                let root = walshadow::emitter_config::load_effective(&config, cli_base.clone())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                walshadow::tenant::ctl::mirror_registry(&config, &root, &schema).await
-            };
-            match pass.await {
+            match walshadow::tenant::ctl::mirror_registry(&config, &cli_base, &schema).await {
                 Ok(true) => {
                     if let Err(e) = reloader.reload().await {
                         tracing::warn!(target: "walshadow::tenant", error = %format!("{e:#}"), "reload after registry change failed");

@@ -49,6 +49,7 @@ separate validation.
 cargo build --release --bin walshadow-stream
 cp config/snowflake.toml /etc/walshadow/snowflake.toml
 # Edit PostgreSQL/Snowflake identifiers, paths, stage location, and selected tables.
+walshadow-stream validate --config /etc/walshadow/snowflake.toml
 ```
 
 The example is [config/snowflake.toml](../config/snowflake.toml). Select exactly
@@ -56,6 +57,15 @@ one destination with `[destination] kind = "snowflake"`; do not include `[ch]`.
 `walshadow-stream init` currently writes ClickHouse configuration, so edit the
 Snowflake TOML directly. Use `--config` (the existing `--ch-config` spelling is
 an alias) to supply the file.
+
+`walshadow-stream validate --config <path>` loads root config, sibling `.d`
+fragments in lexical order and tenant declarations, running the config-parsing
+and destination checks boot and reload run without connecting to PostgreSQL or
+Snowflake. Checks needing CLI arguments, files or connections (key and state
+files, the TOAST dir, the bridge database seat limit, bootstrap resolution) run
+only at startup. It prints errors with file and key to stderr and exits
+non-zero on failure, including when neither the path nor its `.d` fragments
+exist.
 
 `database` and `internal_schema` take ASCII letters, digits and underscores
 only, because Snowpipe Streaming addresses them by name. The stage bucket,
@@ -119,6 +129,30 @@ Keep Snowflake credentials out of TOML. Choose one of:
   re-signing when the key file changes or Snowflake rejects the token. Set
   `public_key_fingerprint` only to pin an expected `SHA256:` fingerprint;
   omitting it lets the key file rotate without changing config.
+
+`account_url` accepts only HTTPS hosts with at least one DNS label under
+`snowflakecomputing.com` or `snowflakecomputing.cn` by default, rejecting bare
+suffixes and IP literals. Standard PrivateLink hosts
+(`<account>.<region>.privatelink.snowflakecomputing.com`) are already allowed by
+default; add `allowed_host_suffixes` only for custom DNS or proxies; Snowpipe
+Streaming ingest-host discovery requires the ingest host to sit under the same
+suffix that `account_url` matched.
+`[snowflake_policy]` can be set only from operator config files and the control
+socket (which is operator-trusted, like the files), never from tenant specs
+(`[tenant.<id>]`, `ctl tenant`) or SQL registry rows:
+
+```toml
+[snowflake_policy]
+allowed_host_suffixes = ["snowflake-proxy.example.internal"] # extra DNS suffixes for custom DNS or proxies
+credential_dir = "/run/secrets/walshadow"                    # confine token_file and private_key_file
+```
+
+When `credential_dir` is set, both `credential_dir` and each `token_file` or
+`private_key_file` must be absolute paths. Config load checks path shape
+lexically after resolving `.` and `..` without requiring credential files to
+exist yet; each credential read canonicalizes the target and requires a regular
+file inside the canonical `credential_dir`. Leaving `credential_dir` unset is
+opt-in and allows any path; production deployments set it.
 
 Use the AWS SDK's renewable credential chain (instance/task role, web identity,
 or configured profile) for S3; no AWS access key belongs in the Snowflake
@@ -228,6 +262,14 @@ state together across restarts. A new daemon must use the same source identity,
 configuration fingerprint, and state directory; do not delete a staged object
 while its batch may still be retried.
 
+In the single-database Snowflake layout, `walshadow_replication_latency_seconds`
+and `walshadow_commit_timestamp_seconds{at="ack"}` measure commit-to-acknowledgment
+latency and freshness as on ClickHouse. With `ack_after = "outbox"`, acknowledgment
+happens on local outbox fsync, so those metrics measure commit to outbox durability
+rather than commit to Snowflake apply; they can keep advancing during a Snowflake
+outage while the outbox accepts batches, and acknowledgments stall once the outbox
+reaches `state.max_bytes`.
+
 Snowflake plans each committed transaction in memory before it ships. Its WAL
 records and resolved TOAST values must fit the memory budget's admission share:
 `[memory] resident_payload_max` less its value reserve, or `[ch] plan_disk_max`
@@ -236,6 +278,27 @@ ClickHouse spills larger plans to disk as ClickHouse column chunks, which
 Snowflake can't read, so a larger transaction stops the daemon with an error
 naming `resident_payload_max`. Raise it, with memory to match, if your source
 commits transactions that large.
+
+### Query tags
+
+Every SQL API request sets `parameters.query_tag` to a compact JSON object for
+`QUERY_HISTORY` cost attribution:
+
+```json
+{"tenant":"acme","schema":"public","table":"orders","kind":"merge"}
+```
+
+- `tenant` is the configured tenant id (`default` in the single-database layout).
+- `schema` and `table` are the unquoted target schema and table names, omitted
+  on statements not tied to one table (preflight, shared schema and receipts
+  DDL, receipts pruning).
+- `kind` classifies the SQL API request: `merge`, `copy`, `ddl`, `receipt`,
+  `verify` or `cleanup`. A MERGE transaction's receipt write carries `merge`,
+  and the separate receipt readback carries `receipt`. Row values never appear
+  in the tag.
+
+Snowpipe Streaming ingest is not a SQL statement, so its cost shows in Snowpipe
+Streaming usage rather than `QUERY_HISTORY`.
 
 ## Verification and qualification
 
