@@ -1512,9 +1512,13 @@ impl DurableToastStore {
                 break;
             }
             let lsn = u64::from_le_bytes(value.as_ref().try_into().map_err(toast_error)?);
-            let relid = std::str::from_utf8(&key[15..23])
-                .ok()
+            let relid = key
+                .get(15..23)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .filter(|relid| {
+                    key.as_ref() == format!("toast-truncate/{relid:08x}/{lsn:016x}").as_bytes()
+                })
                 .ok_or_else(|| toast_error("corrupt TOAST truncate key"))?;
             if lsn <= floor
                 && let Some(prev) = truncate_floor.insert(relid, lsn)

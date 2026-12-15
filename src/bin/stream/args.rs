@@ -28,7 +28,7 @@ pub(crate) fn positive_usize(name: &str, cli: Option<usize>, toml: usize) -> usi
 
 /// `walshadow-stream init`: write a config from two connection URLs, so a
 /// first run needs no TOML. Detected before daemon-arg parsing, same as `ctl`.
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "walshadow-stream init",
     version = walshadow::VERSION,
@@ -84,7 +84,7 @@ impl InitArgs {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "walshadow-stream",
     version = walshadow::VERSION,
@@ -670,7 +670,9 @@ mod tests {
             Some(0x1_0000_00A0)
         );
         let argv = ["walshadow-stream", "--out-dir", "o", "--spill-dir", "s"];
-        let err = Args::try_parse_from(argv.iter().chain(&["--start-lsn", "nope"])).unwrap_err();
+        let err = Args::try_parse_from(argv.iter().chain(&["--start-lsn", "nope"]))
+            .err()
+            .expect("invalid LSN");
         assert!(err.to_string().contains("--start-lsn"), "{err}");
     }
 
