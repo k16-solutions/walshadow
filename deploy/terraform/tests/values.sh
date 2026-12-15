@@ -9,6 +9,9 @@ terraform test -filter=tests/shared.tftest.hcl -json -verbose |
           .test_plan.output_changes.shared.after' > "$tmp/outputs.jsonl"
 
 target=$tmp/generated
+mkdir -p "$target"/{staging,production}
+touch "$target"/{staging,production}/.unconfigured
+WALSHADOW_SHARED_STAGING='' WALSHADOW_SHARED_PRODUCTION='' ./check-values.sh "$target"
 for environment in production staging; do
   jq -es --arg env "$environment" 'map(select(.environment == $env)) | .[0]' "$tmp/outputs.jsonl" > "$tmp/$environment.json"
   ./values.sh "$environment" "$target" < "$tmp/$environment.json"
@@ -27,6 +30,30 @@ expect_failure() {
   fi
 }
 
+WALSHADOW_SHARED_STAGING=$(<"$tmp/staging.json")
+WALSHADOW_SHARED_PRODUCTION=$(<"$tmp/production.json")
+export WALSHADOW_SHARED_STAGING WALSHADOW_SHARED_PRODUCTION
+./check-values.sh tests/values
+WALSHADOW_SHARED_STAGING=$WALSHADOW_SHARED_PRODUCTION expect_failure ./check-values.sh tests/values
+WALSHADOW_SHARED_PRODUCTION='' expect_failure ./check-values.sh tests/values
+
+committed=$tmp/committed
+cp -R tests/values "$committed"
+cp tests/values/staging/helm/beta.json "$committed/staging/helm/alpha.json"
+expect_failure ./check-values.sh "$committed"
+cp tests/values/staging/helm/alpha.json "$committed/staging/helm/"
+cp tests/values/staging/tenant-api.json "$committed/production/tenant-api.json"
+expect_failure ./check-values.sh "$committed"
+rm "$committed/production/tenant-api.json"
+ln -s "$PWD/tests/values/production/tenant-api.json" "$committed/production/tenant-api.json"
+expect_failure ./check-values.sh "$committed"
+rm -r "$committed/production"
+WALSHADOW_SHARED_PRODUCTION='' expect_failure ./check-values.sh "$committed"
+mkdir "$committed/production"
+touch "$committed/production/.unconfigured"
+WALSHADOW_SHARED_PRODUCTION='' ./check-values.sh "$committed"
+expect_failure ./check-values.sh "$committed"
+
 chart=../../charts/walshadow
 for release in alpha beta; do
   render=(helm template "$release" "$chart" --namespace walshadow
@@ -41,6 +68,8 @@ done
 
 expect_failure ./values.sh production "$target" < "$tmp/staging.json"
 jq '.helm_values.alpha.secrets.external.enabled = false' "$tmp/staging.json" | expect_failure ./values.sh staging "$target"
+jq '.helm_values.alpha.secrets.external.roleArn = {token: "invalid"}' "$tmp/staging.json" | expect_failure ./values.sh staging "$target"
+jq '.tenant_api.stage.bucket = {password: "invalid"}' "$tmp/staging.json" | expect_failure ./values.sh staging "$target"
 jq '.tenant_api.snowflake.password = "invalid"' "$tmp/staging.json" | expect_failure ./values.sh staging "$target"
 jq '.helm_values["../escape"] = .helm_values.alpha | del(.helm_values.alpha) |
     .tenant_api.clusters.east.release = "../escape"' "$tmp/staging.json" | expect_failure ./values.sh staging "$target"

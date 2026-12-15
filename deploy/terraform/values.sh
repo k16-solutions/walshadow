@@ -18,26 +18,29 @@ mkdir -p "$tmp/values/helm"
 
 jq -es --arg env "$1" '
   def fields($names): keys == ($names | split(" ") | sort);
+  def text: type == "string" and length > 0;
+  def string_map: type == "object" and length > 0 and all(.[]; text);
   if length == 1 and (.[0] |
     fields("environment helm_values tenant_api") and .environment == $env and
     (.helm_values | length > 0) and
     (.helm_values | keys) == ([.tenant_api.clusters[].release] | sort) and
     all(.helm_values | to_entries[];
       (.key | test("^[a-z0-9][a-z0-9-]{0,49}\\z")) and
-      (.value | fields("automountServiceAccountToken secrets serviceAccount")) and
+      (.value | fields("automountServiceAccountToken secrets serviceAccount") and .automountServiceAccountToken == false) and
       (.value.secrets | fields("external")) and
-      (.value.secrets.external | fields("enabled environment region roleArn") and .enabled == true and .environment == $env) and
-      (.value.serviceAccount | fields("annotations create name")) and
-      (.value.serviceAccount.annotations | fields("eks.amazonaws.com/role-arn"))) and
+      (.value.secrets.external | fields("enabled environment region roleArn") and
+        .enabled == true and .environment == $env and (.region | text) and (.roleArn | text)) and
+      (.value.serviceAccount | fields("annotations create name") and .create == true and (.name | text)) and
+      (.value.serviceAccount.annotations | fields("eks.amazonaws.com/role-arn") and string_map)) and
     (.tenant_api |
       fields("environment clusters stage snowflake tenant_key_arn") and .environment == $env and
-      (.tenant_key_arn != .stage.kms_key_arn) and
-      (.stage | fields("bucket root_prefix region kms_key_arn")) and
-      all(.clusters[]; fields("namespace prefix release")) and
+      (.tenant_key_arn | text) and .tenant_key_arn != .stage.kms_key_arn and
+      (.stage | fields("bucket root_prefix region kms_key_arn") and string_map) and
+      (.clusters | type == "object" and all(.[]; fields("namespace prefix release") and string_map)) and
       (.snowflake |
         fields("account organization network_policy provisioner_role provisioner_secret_name storage_integration warehouses") and
-        (.provisioner_secret_name | startswith("walshadow/" + $env + "/")) and
-        all(.warehouses[]; type == "string"))))
+        (del(.warehouses) | string_map) and (.warehouses | string_map) and
+        (.provisioner_secret_name | startswith("walshadow/" + $env + "/")))))
   then .[0] else error("expected the named shared output for " + $env) end
 ' > "$tmp/shared.json"
 
@@ -62,6 +65,7 @@ if ! "$check"; then
   fi
   mv -f -- "$tmp/values/helm/"*.json "$target/helm/"
   mv -f -- "$tmp/values/tenant-api.json" "$target/"
+  rm -f -- "$target/.unconfigured"
 else
   diff -qr -- "$target" "$tmp/values"
 fi
