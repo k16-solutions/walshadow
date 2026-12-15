@@ -11,9 +11,9 @@ pub(super) struct ActiveCredentials {
     snowflake: BTreeMap<String, Weak<JwtSource>>,
 }
 
-impl fmt::Debug for ActiveCredentials {
+impl fmt::Debug for MetricsRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ActiveCredentials").finish_non_exhaustive()
+        f.debug_struct("MetricsRegistry").finish_non_exhaustive()
     }
 }
 
@@ -226,13 +226,12 @@ mod tests {
     use crate::emit::stats::{EmitterStats, ReplicationLatency};
     use crate::pos::Monotone;
 
-    #[test]
-    fn registry_debug_omits_the_active_login() {
+    #[tokio::test]
+    async fn registry_debug_omits_the_active_login() {
         let registry = MetricsRegistry::new();
         registry.observe_source("replication-role-canary".into());
-        let rendered = format!("{registry:?}");
-        assert!(rendered.contains("ActiveCredentials"));
-        assert!(!rendered.contains("replication-role-canary"));
+        registry.set(registry.snapshot().await).await;
+        assert_eq!(format!("{registry:?}"), "MetricsRegistry { .. }");
     }
 
     #[test]
