@@ -18,6 +18,16 @@ pub(super) async fn reload(ctx: &SharedCtx) -> Result<String> {
     let table = text
         .parse::<Table>()
         .map_err(|_| anyhow::anyhow!("invalid live TOML"))?;
+    let startup = ctx.ch_config.with_file_name("startup.toml");
+    let startup_dir = startup.with_extension("d");
+    tokio::fs::metadata(&startup).await?;
+    tokio::fs::metadata(&startup_dir).await?;
+    let restart = crate::emitter_config::load_merged_with(
+        &startup,
+        Some((&startup_dir.join("40-live.toml"), &table)),
+    )
+    .await?;
+    crate::tenant::check::validate(&restart).context("rejected: invalid startup config")?;
     validate(ctx, &fragment, &table).await?;
     let result = async {
         let dbs = reloader

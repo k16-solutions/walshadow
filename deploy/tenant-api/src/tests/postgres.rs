@@ -144,6 +144,45 @@ impl Source {
 }
 
 #[tokio::test]
+async fn admission_rejects_failed_validation_and_inconsistent_preflight_output() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    let invalid = toml::toml! { [tenants] registry = "unknown" };
+    let error = registry::validate(&invalid).await.unwrap_err();
+    assert_eq!(error.to_string(), "daemon validation failed");
+    let dir = TempDir::new_in("/dev/shm").unwrap();
+    let cfg = config(dir.path());
+    let p = cfg.place("finance").unwrap();
+    let report = |status, tenant: &str, major, count| Output {
+        status: ExitStatus::from_raw(status << 8),
+        stdout: serde_json::to_vec(&json!({
+            "ok":true,
+            "tenants":[{"tenant":tenant,"database":"finance","server_version_num":major*10000,
+                "selected_tables":count,"copy_tables":1,"sampled_tables":1,"sampled_rows":1,
+                "toast_copy_tables":0,"toast_copy_denied":0,"findings":[]}]
+        }))
+        .unwrap(),
+        stderr: vec![],
+    };
+    let major = p.source.pg_major;
+    let valid = report(0, "acme", major, 1);
+    assert_eq!(
+        registry::parse_report(&p, &valid).unwrap().selected_tables,
+        1
+    );
+    for output in [
+        report(1, "acme", major, 1),
+        report(0, "other", major, 1),
+        report(0, "acme", major + 1, 1),
+        report(0, "acme", major, 0),
+        report(0, "acme", major, p.source.max_tables + 1),
+    ] {
+        assert!(registry::parse_report(&p, &output).is_err());
+    }
+}
+
+#[tokio::test]
 async fn registry_writer_uses_the_approved_quoted_schema() {
     let dir = TempDir::new_in("/dev/shm").unwrap();
     let mut cfg = config(dir.path());
@@ -206,8 +245,35 @@ async fn daemon_validation_preflight_and_conditional_writes() {
     let dir = TempDir::new_in("/dev/shm").unwrap();
     let mut cfg = config(dir.path());
     let source = Source::start(&mut cfg);
+    let actual_major = cfg.inventory.clusters["east"].pg_major;
+    cfg.inventory.clusters.get_mut("east").unwrap().pg_major = actual_major + 1;
+    assert_eq!(
+        registry::change(
+            &cfg.place("finance").unwrap(),
+            &new_job(&cfg),
+            Change::Check,
+            &[]
+        )
+        .await,
+        Err(Failure::Retry("source_unavailable"))
+    );
+    cfg.inventory.clusters.get_mut("east").unwrap().pg_major = actual_major;
     let mut job = new_job(&cfg);
     let p = cfg.place("finance").unwrap();
+    source.sql("ALTER ROLE registry_writer NOLOGIN");
+    assert_eq!(
+        registry::change(&p, &job, Change::Check, &[]).await,
+        Err(Failure::Retry("source_unavailable"))
+    );
+    source.sql("ALTER ROLE registry_writer LOGIN");
+    let creds = dir.path().join("east-preflight.json");
+    let data = fs::read(&creds).unwrap();
+    fs::remove_file(&creds).unwrap();
+    assert!(matches!(
+        registry::check_source(&p, &job, &[]).await,
+        Err(Failure::Retry("preflight_unavailable"))
+    ));
+    fs::write(&creds, data).unwrap();
     assert!(
         !source
             .run("registry_writer", "postgres", "DELETE FROM forbidden")
@@ -423,6 +489,15 @@ async fn daemon_validation_preflight_and_conditional_writes() {
     ))
     };
     insert(&candidate.plan.spec);
+    let pending = new_job(&cfg);
+    assert_eq!(
+        registry::change(&p, &pending, Change::Check, &["other".into()]).await,
+        Err(Failure::Stop("capacity_exceeded"))
+    );
+    assert_eq!(
+        registry::change(&p, &pending, Change::Check, &["acme-2".into()]).await,
+        Ok(None)
+    );
     registry::change(&p, &job, Change::VerifyAbsent, &[])
         .await
         .unwrap();
@@ -523,6 +598,14 @@ async fn concurrent_changes_skips_and_writer_denials_never_report_success() {
     assert_eq!(
         registry::change(&p, &job, Change::Register, &[]).await,
         conflict
+    );
+    source.sql(
+        "ALTER TABLE walshadow.tenant ALTER COLUMN spec DROP NOT NULL;
+                UPDATE walshadow.tenant SET spec = NULL",
+    );
+    assert_eq!(
+        registry::change(&p, &job, Change::Check, &[]).await,
+        Err(Failure::Retry("registry_unavailable"))
     );
     source.sql("REVOKE SELECT ON walshadow.tenant FROM registry_writer");
     assert_eq!(

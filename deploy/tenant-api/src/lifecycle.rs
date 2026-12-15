@@ -123,14 +123,9 @@ impl Job {
                 let plan = p
                     .plan(next, self.public_key.as_deref())
                     .map_err(|_| "invalid_selection")?;
-                let mut live = applied
-                    .spec
-                    .parse::<toml::Table>()
-                    .map_err(|_| "invalid_spec")?;
-                let mut new = plan
-                    .spec
-                    .parse::<toml::Table>()
-                    .map_err(|_| "invalid_spec")?;
+                let parse = |spec: &str| spec.parse::<toml::Table>().map_err(|_| "invalid_spec");
+                let mut live = parse(&applied.spec)?;
+                let mut new = parse(&plan.spec)?;
                 live["snowflake"]["warehouse"] = plan.warehouse.clone().into();
                 live["stream"]["replicate_all"] = plan.selection.tables.is_none().into();
                 live.remove("table");
@@ -325,10 +320,11 @@ impl Services {
                 WriteKey
             }
             WriteKey => {
-                job.public_key = Some(self.aws.create_key(p, job.owner).await?);
+                let key = self.aws.create_key(p, job.owner).await?;
                 job.plan = p
-                    .plan(job.plan.selection.clone(), job.public_key.as_deref())
-                    .map_err(|_| Failure::Stop("invalid_registry_spec"))?;
+                    .plan(job.plan.selection.clone(), Some(&key))
+                    .or(Err(Failure::Stop("invalid_registry_spec")))?;
+                job.public_key = Some(key);
                 Provision
             }
             Provision => {

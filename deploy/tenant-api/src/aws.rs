@@ -122,8 +122,9 @@ impl Aws {
         }
         let (public, private) = tokio::task::spawn_blocking(key_pair)
             .await
-            .map_err(|_| SECRET_ERROR)?
-            .map_err(|_| SECRET_ERROR)?;
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(SECRET_ERROR)?;
         let tags = tags(p, &id)
             .into_iter()
             .map(|(key, value)| Tag::builder().key(key).value(value).build())
@@ -210,7 +211,7 @@ impl Aws {
         let batch = Delete::builder()
             .set_objects(Some(objects))
             .build()
-            .map_err(|_| STAGE_ERROR)?;
+            .or(Err(STAGE_ERROR))?;
         let response = self
             .s3
             .delete_objects()

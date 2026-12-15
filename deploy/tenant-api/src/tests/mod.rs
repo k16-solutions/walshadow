@@ -199,6 +199,13 @@ fn ambiguous_inventory_and_untrusted_names_fail_closed() {
     let dir = TempDir::new_in("/dev/shm").unwrap();
     let cases: Vec<fn(&mut Config)> = vec![
         |c| c.shared.environment = "production".into(),
+        |c| c.inventory.tiers.clear(),
+        |c| c.inventory.prometheus_url.push_str("#fragment"),
+        |c| c.inventory.tiers.get_mut("standard").unwrap().max_bytes = 0,
+        |c| {
+            let grant = c.inventory.callers.remove(OPS).unwrap();
+            c.inventory.callers.insert("operations".into(), grant);
+        },
         |c| c.shared.clusters.get_mut("east").unwrap().prefix = "walshadow/ws-west".into(),
         |c| c.shared.stage.root_prefix = "../".into(),
         |c| c.shared.snowflake.account = "valid.bad-host.net".into(),
@@ -611,6 +618,75 @@ fn journal_conflicts_and_corrupt_records_fail_closed() {
 }
 
 #[test]
+fn invalid_selections_and_corrupt_applied_plans_never_reach_preflight() {
+    let dir = TempDir::new_in("/dev/shm").unwrap();
+    let cfg = config(dir.path());
+    let db = Store::open(&dir.path().join("jobs.db"), "staging").unwrap();
+    let key = Uuid::new_v4();
+    let bad = Command::Create(Create {
+        dbname: "finance".into(),
+        tier: "standard".into(),
+        tables: Some(vec![]),
+    });
+    assert_eq!(
+        call(&db, &cfg, OPS, "acme", Request::Write(key, bad)),
+        Err(Error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_selection"))
+    );
+    assert!(db.take(1000).unwrap().is_none());
+    call(&db, &cfg, OPS, "acme", create(key, "finance", "standard")).unwrap();
+    let (mut job, _) = db.take(1000).unwrap().unwrap();
+    job.step = Step::Monitor;
+    job.state = State::Active;
+    job.applied = Some(job.plan.clone());
+    let p = cfg.place("finance").unwrap();
+    let update = |tables| {
+        Command::Update(Update {
+            tier: None,
+            tables: Some(tables),
+        })
+    };
+    assert_eq!(
+        job.request(&p, OPS, &update(vec![]), 1001),
+        Err("invalid_selection")
+    );
+    job.applied.as_mut().unwrap().spec = "[invalid".into();
+    assert_eq!(
+        job.request(&p, OPS, &update(selection().tables.unwrap()), 1001),
+        Err("invalid_spec")
+    );
+    assert_eq!(job.step, Step::Monitor);
+}
+
+#[test]
+fn journal_read_failures_cannot_bypass_capacity_or_idempotency() {
+    use crate::store::UNAVAILABLE;
+
+    let dir = TempDir::new_in("/dev/shm").unwrap();
+    let cfg = config(dir.path());
+    let path = dir.path().join("jobs.db");
+    let db = Store::open(&path, "staging").unwrap();
+    let con = rusqlite::Connection::open(&path).unwrap();
+    let key = Uuid::new_v4();
+    let submit = || call(&db, &cfg, OPS, "acme", create(key, "finance", "standard"));
+    submit().unwrap();
+    con.execute_batch(
+        "ALTER TABLE jobs RENAME TO saved_jobs;
+         CREATE VIEW jobs AS SELECT CAST(id AS BLOB) AS id,body,busy,cluster,dbname,state,due FROM saved_jobs;"
+    ).unwrap();
+    assert!(matches!(db.take(1000), Err(UNAVAILABLE)));
+    con.execute_batch(
+        "DROP VIEW jobs;
+         ALTER TABLE saved_jobs RENAME TO jobs;
+         DROP TABLE requests;",
+    )
+    .unwrap();
+    assert_eq!(submit(), Err(UNAVAILABLE));
+    assert_eq!(db.take(1000).unwrap().unwrap().0.revision, 1);
+    con.execute_batch("DROP TABLE jobs").unwrap();
+    assert_eq!(call(&db, &cfg, OPS, "acme", Request::Get), Err(UNAVAILABLE));
+}
+
+#[test]
 fn reject_unapproved_table_rules() {
     let dir = TempDir::new_in("/dev/shm").unwrap();
     let cfg = config(dir.path());
@@ -992,6 +1068,24 @@ fn journal_reserves_installed_keys_even_when_inventory_forgets_their_owner() {
             create(Uuid::new_v4(), "support", "standard")
         ),
         Err(crate::store::UNAVAILABLE)
+    );
+}
+
+#[test]
+fn only_canonical_subject_public_key_info_is_accepted() {
+    use aws_lc_rs::rsa::PublicKey;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (public, _) = crate::key::key_pair().unwrap();
+    crate::key::validate_public_key(&public).unwrap();
+    let key = PublicKey::from_der(&STANDARD.decode(&public).unwrap()).unwrap();
+    let pkcs1 = STANDARD.encode(key.as_ref());
+    assert_ne!(pkcs1, public);
+    assert_eq!(
+        crate::key::validate_public_key(&pkcs1)
+            .unwrap_err()
+            .to_string(),
+        "invalid RSA public key"
     );
 }
 

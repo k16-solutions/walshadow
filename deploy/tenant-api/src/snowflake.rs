@@ -12,7 +12,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::config::{Placement, identifier};
-use crate::key::{fingerprint, public_fingerprint, validate_public_key};
+use crate::key::{fingerprint, validate_public_key};
 use crate::model::{Failure, Job};
 
 const CONFLICT: Failure = Failure::Stop("snowflake_ownership_or_config_conflict");
@@ -254,7 +254,7 @@ pub async fn provision(
     let user = p.object("USER");
     let warehouse = &job.plan.warehouse;
     let marker = format!("COMMENT = 'walshadow:{}'", job.owner);
-    validate_public_key(public).map_err(|_| CONFLICT)?;
+    let primary = validate_public_key(public).map_err(|_| CONFLICT)?;
     if public == sql.provisioner_key
         || p.client.secondary_fingerprint() != job.secondary_fingerprint
     {
@@ -293,22 +293,15 @@ pub async fn provision(
             c.name.eq_ignore_ascii_case("value") || c.name.eq_ignore_ascii_case("property_value")
         })
         .ok_or(CONFLICT)?;
-    for (property, key) in [
-        ("RSA_PUBLIC_KEY_FP", Some(public)),
-        (
-            "RSA_PUBLIC_KEY_2_FP",
-            p.client.secondary_public_key.as_deref(),
-        ),
+    for (property, expected) in [
+        ("RSA_PUBLIC_KEY_FP", Some(primary.as_str())),
+        ("RSA_PUBLIC_KEY_2_FP", job.secondary_fingerprint.as_deref()),
     ] {
         let row = (0..desc.rows.len())
             .find(|&i| field(&desc, i, "property") == Ok(property))
             .ok_or(CONFLICT)?;
         let value = desc.rows[row].get(value_column).ok_or(CONFLICT)?.as_deref();
-        let expected = key
-            .map(public_fingerprint)
-            .transpose()
-            .map_err(|_| CONFLICT)?;
-        if value != expected.as_deref() {
+        if value != expected {
             return Err(CONFLICT);
         }
     }

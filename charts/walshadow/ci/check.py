@@ -325,6 +325,13 @@ class Chart(unittest.TestCase):
             self.assertEqual(loaded.read_text(), initial)
             self.assertTrue(loaded.resolve().is_relative_to(root / "data"))
             self.assertEqual((work / "walshadow.live").resolve(), projected)
+            self.assertEqual((work / "startup.toml").read_bytes(), (chart / "walshadow.toml").read_bytes())
+            scope = "20-scope.toml"
+            (work / "walshadow.d" / scope).write_text("[ch]\nport = 9000\n")
+            (work / "walshadow.d/50-api.toml").write_text("[stream]\npaused = false\n")
+            startup = work / "startup.d"
+            self.assertEqual(list(startup.iterdir()), [startup / scope])
+            self.assertEqual((startup / scope).read_bytes(), (chart / scope).read_bytes())
             projected.write_text("invalid = [")
             loaded.unlink()
             subprocess.run([*command[:-1], script], check=True)
