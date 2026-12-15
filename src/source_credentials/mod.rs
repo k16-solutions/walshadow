@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use walrus::pg::replication::conn::PgConfig;
+use walrus::pg::replication::conn::{PgConfig, ReplicationConn};
 
 /// Starts the username of a [`PgConfig`] whose login is read from the file
 /// named after it. Reserved: `[source]` refuses a `user` or `replica_user`
@@ -100,6 +100,43 @@ pub async fn resolve(cfg: &PgConfig) -> Result<Cow<'_, PgConfig>> {
         password: Some(creds.password),
         ..cfg.clone()
     }))
+}
+
+pub(crate) async fn connect_replication(cfg: &PgConfig) -> Result<ReplicationConn> {
+    let login = resolve(cfg).await?;
+    ReplicationConn::connect(&login)
+        .await
+        .map_err(|err| connect_error(cfg, err))
+}
+
+pub(crate) fn connect_error(cfg: &PgConfig, err: anyhow::Error) -> anyhow::Error {
+    let Some(path) = deferred(cfg) else {
+        return err;
+    };
+    let code = err
+        .downcast_ref::<tokio_postgres::Error>()
+        .and_then(tokio_postgres::Error::code)
+        .map(|state| state.code())
+        .or_else(|| {
+            // wal-rus src/pg/replication/conn.rs flattens ErrorResponse to
+            // "stage: severity SQLSTATE: message".
+            let (stage, response) = err.downcast_ref::<String>()?.split_once(": ")?;
+            if !matches!(stage, "auth" | "scram" | "startup") {
+                return None;
+            }
+            let (status, _) = response.split_once(':')?;
+            status.rsplit_once(' ').map(|(_, code)| code)
+        });
+    let path = path.display();
+    if let Some(code) = code
+        && code.len() == 5
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return anyhow!("source connection with credentials file {path} failed (SQLSTATE {code})");
+    }
+    anyhow!("source connection with credentials file {path} failed")
 }
 
 #[cfg(test)]
@@ -198,6 +235,81 @@ mod tests {
         let cfg = defer(pg("", None), Some(&path));
         let err = format!("{:#}", resolve(&cfg).await.unwrap_err());
         assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rejected_file_logins_keep_only_the_path_and_sqlstate() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::backfill::backup_sink::DiskLanderSink;
+        use crate::backfill::backup_source::BackupSource;
+        use crate::backfill::backup_source_direct::DirectSource;
+        use crate::source::source_feed::{SourceFeed, open_sql_client};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.json");
+        std::fs::write(
+            &path,
+            r#"{"username":"rotating_role","password":"secret_pw"}"#,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = pg("fixed_role", None);
+        cfg.host = "127.0.0.1".into();
+        cfg.port = listener.local_addr().unwrap().port();
+        let reject = async || {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let len = socket.read_u32().await.unwrap() as usize;
+            socket.read_exact(&mut vec![0; len - 4]).await.unwrap();
+            let fields = b"SFATAL\0C28P01\0Mrejected rotating_role\0Dsecret_pw\0\0";
+            socket.write_u8(b'E').await.unwrap();
+            socket.write_u32(fields.len() as u32 + 4).await.unwrap();
+            socket.write_all(fields).await.unwrap();
+        };
+
+        let (fixed, ()) = tokio::join!(open_sql_client(&cfg), reject());
+        let fixed = fixed.unwrap_err();
+        assert!(fixed.is::<tokio_postgres::Error>());
+
+        let cfg = defer(cfg, Some(&path));
+        let (sql, ()) = tokio::join!(open_sql_client(&cfg), reject());
+        let (feed, ()) = tokio::join!(SourceFeed::connect(&cfg), reject());
+        let source = Box::new(DirectSource::new(cfg, Default::default()));
+        let backup = source.run(
+            dir.path().to_owned(),
+            Arc::new(DiskLanderSink::new(Default::default())),
+            Arc::default(),
+        );
+        let (backup, ()) = tokio::join!(backup, reject());
+        for err in [sql.unwrap_err(), feed.err().unwrap(), backup.unwrap_err()] {
+            let chain = format!("{err:#}");
+            assert!(!chain.contains("rotating_role") && !chain.contains("secret_pw"));
+            assert!(chain.contains(path.to_str().unwrap()) && chain.contains("SQLSTATE 28P01"));
+            assert!(!err.is::<tokio_postgres::Error>());
+        }
+    }
+
+    #[test]
+    fn replication_errors_never_use_message_text_as_sqlstate() {
+        let cfg = defer(pg("", None), Some(Path::new("source.json")));
+        for (message, code) in [
+            ("scram: FATAL 28P01: bad login", Some("28P01")),
+            ("startup: FATAL 3D000: missing database", Some("3D000")),
+            ("startup: FATAL secret: login", None),
+            ("auth: FATAL 28p01: login", None),
+            ("auth: FATAL : secret 28P01: login", None),
+            ("other: FATAL 28P01: login", None),
+            ("connection closed", None),
+        ] {
+            let err = connect_error(&cfg, anyhow!(message.to_owned()));
+            let suffix = code.map(|c| format!(" (SQLSTATE {c})")).unwrap_or_default();
+            assert_eq!(
+                format!("{err:#}"),
+                format!("source connection with credentials file source.json failed{suffix}")
+            );
+        }
     }
 
     #[tokio::test]

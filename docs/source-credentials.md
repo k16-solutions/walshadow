@@ -1,10 +1,13 @@
 # Source credentials file
 
-Keep the source PostgreSQL username and password in a file walshadow reads for
-every new connection, so a rotated secret takes effect without a reload or
-restart. This is the production path. `WALSHADOW_PG_URL` and `[source] password`
-stay for development: an environment variable is visible in the process
-environment and the pod spec, and neither can change without a restart.
+In production, keep the source PostgreSQL username and password in a file.
+walshadow reads it for every new connection. Rotating the file needs no reload
+or restart and leaves the replication feed open.
+
+Keep `WALSHADOW_PG_URL` and `[source] password` for development. The URL is
+visible in the process environment and can appear in the pod spec. Changing it
+requires a restart. To change `[source] password`, reload the config or use
+`ctl apply`. Either way, walshadow swaps the replication feed.
 
 ## Configure
 
@@ -65,6 +68,7 @@ the replication feed. Pointing `credentials_file` at another file is a
   a physical standby replays the primary's roles and passwords. A fixed
   `replica_user` is refused because a rotation may change the username.
 - walshadow never logs the file's contents. A missing or malformed file fails
-  the connection like a wrong password, and the error names only the path.
+  the connection. Login errors name the file and include the PostgreSQL error
+  code when available.
 - `ctl show` prints the path, never the contents.
 - Log lines that name the source user show `credentials_file:<path>`.
