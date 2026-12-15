@@ -120,6 +120,8 @@ fn check_destination_all(
     crate::snowflake::config::DestinationConfig,
     crate::emitter_config::EmitterConfig,
 )> {
+    #[cfg(test)]
+    tests::VALIDATIONS.set(tests::VALIDATIONS.get() + 1);
     let dest = match validator.destination(root).context("destination") {
         Ok(dest) => Some(dest),
         Err(e) => {
@@ -202,6 +204,22 @@ impl Destinations {
                     .filter_map(|k| self.snowflake.get(k)),
             )
             .chain(claims.state.keys().filter_map(|k| self.state.get(k)))
+    }
+
+    pub(super) fn reserve(&mut self, claims: &Self) -> bool {
+        if self.owners(claims).next().is_some()
+            || claims.clickhouse.iter().any(|(key, id)| {
+                self.attached_clickhouse
+                    .get(key)
+                    .is_some_and(|owner| owner != id)
+            })
+        {
+            return false;
+        }
+        self.snowflake.extend(claims.snowflake.clone());
+        self.state.extend(claims.state.clone());
+        self.clickhouse.extend(claims.clickhouse.clone());
+        true
     }
 
     pub(super) fn release(&mut self, id: &str) {
@@ -382,6 +400,85 @@ name = "{database}.INTERNAL.LOAD_STAGE"
     }
 
     const CLUSTER: &str = "[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\n";
+
+    thread_local! {
+        pub(super) static VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn group_moves_respect_attached_clickhouse_owners() {
+        let key = ("host".to_owned(), "orders".to_owned());
+        let mut live = Destinations::default();
+        live.attached_clickhouse.insert(key.clone(), "a".to_owned());
+        let mut claims = Destinations::default();
+        claims.clickhouse.insert(key.clone(), "b".to_owned());
+        assert!(!live.reserve(&claims));
+        assert!(live.clickhouse.is_empty());
+        claims.clickhouse.insert(key, "a".to_owned());
+        assert!(live.reserve(&claims));
+        assert_eq!(live.clickhouse, claims.clickhouse);
+    }
+
+    #[test]
+    fn failed_swaps_do_not_repeat_destination_checks_for_every_owner() {
+        const N: usize = 50;
+        let cluster = format!("{CLUSTER}registry = 'sql'\ncapacity = {}\n", N + 2);
+        let tenants = |rotate: bool| {
+            let mut text = cluster.clone();
+            for i in 0..N {
+                let dest = if rotate { (i + 1) % N } else { i };
+                text.push_str(&snowflake_tenant(
+                    &format!("t{i}"),
+                    &format!("DB_{dest}"),
+                    "INTERNAL",
+                    "",
+                ));
+            }
+            if rotate {
+                text = text.replace("/snowflake/t0", "/snowflake/fixed");
+            }
+            text.push_str(&snowflake_tenant("fixed", "FIXED", "INTERNAL", ""));
+            let independent = if rotate { "NEW_DB" } else { "OLD_DB" };
+            text.push_str(&snowflake_tenant("other", independent, "INTERNAL", ""));
+            root(&text)
+        };
+        let old = tenants(false);
+        let next = tenants(true);
+        let declarations = next["tenant"]
+            .as_table()
+            .unwrap()
+            .iter()
+            .map(|(id, body)| (id.clone(), TenantDecl::parse(id, body.as_table().unwrap())))
+            .collect();
+        VALIDATIONS.set(0);
+        let (mirror, rejected) = crate::tenant::registry::select_rows(
+            next,
+            old.clone(),
+            old.clone(),
+            root(&cluster),
+            declarations,
+            Destinations::default(),
+        )
+        .unwrap();
+        let checks = VALIDATIONS.get();
+        assert_eq!(rejected.len(), N);
+        assert_eq!(
+            mirror["tenant"]["other"]["snowflake"]["database"].as_str(),
+            Some("NEW_DB")
+        );
+        for i in 0..N {
+            let id = format!("t{i}");
+            assert_eq!(
+                mirror["tenant"][&id]["snowflake"],
+                old["tenant"][&id]["snowflake"]
+            );
+        }
+        assert!(
+            checks <= 3 * (N + 2) + 1,
+            "{checks} validations for {} tenants",
+            N + 2
+        );
+    }
 
     #[test]
     fn database_sections_are_refused_in_either_layout() {

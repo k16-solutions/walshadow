@@ -266,22 +266,26 @@ struct Selection {
     destinations: Destinations,
 }
 
+struct Replacement<'a> {
+    raw: &'a TenantDecl,
+    dbname: String,
+    claims: Destinations,
+}
+
 impl Selection {
     fn replacement_group(
         &self,
         id: &str,
-        changes: &BTreeMap<&str, (&TenantDecl, TenantDecl)>,
+        changes: &BTreeMap<&str, Replacement<'_>>,
     ) -> BTreeSet<String> {
         let mut group = BTreeSet::new();
         let mut pending = vec![id.to_owned()];
         while let Some(owner) = pending.pop() {
-            if let Some((_, decl)) = changes.get(owner.as_str())
+            if let Some(edit) = changes.get(owner.as_str())
                 && group.insert(owner)
             {
-                let mut claims = Destinations::default();
-                claims.check(&self.validator, &self.cluster, decl, false, &mut Vec::new());
-                pending.extend(self.databases.get(&decl.dbname).cloned());
-                pending.extend(self.destinations.owners(&claims).cloned());
+                pending.extend(self.databases.get(&edit.dbname).cloned());
+                pending.extend(self.destinations.owners(&edit.claims).cloned());
             }
         }
         group
@@ -299,6 +303,17 @@ impl Selection {
         Some(old)
     }
 
+    fn check_override(&self, raw: &TenantDecl, decl: &TenantDecl) -> Result<()> {
+        let mut errors = Vec::new();
+        if raw != decl {
+            Destinations::default().check(&self.validator, &self.cluster, raw, false, &mut errors);
+            if let Some(error) = errors.pop() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn admit(&mut self, raw: &TenantDecl, decl: &TenantDecl, replacing: bool) -> Result<()> {
         ensure!(
             replacing || self.databases.len() < self.capacity,
@@ -310,13 +325,8 @@ impl Selection {
                 .is_none_or(|id| id == &decl.id),
             Keyed::new("dbname", "duplicate source database")
         );
+        self.check_override(raw, decl)?;
         let mut errors = Vec::new();
-        if raw != decl {
-            Destinations::default().check(&self.validator, &self.cluster, raw, false, &mut errors);
-            if let Some(error) = errors.pop() {
-                return Err(error);
-            }
-        }
         self.destinations
             .check(&self.validator, &self.cluster, decl, replacing, &mut errors);
         if let Some(error) = errors.into_iter().next() {
@@ -330,7 +340,7 @@ impl Selection {
     }
 }
 
-fn select_rows(
+pub(super) fn select_rows(
     merged: Table,
     root: Table,
     prior: Table,
@@ -422,7 +432,25 @@ fn select_rows(
             if old.as_ref() == Some(raw) {
                 return None;
             }
-            Some((id.as_str(), (raw, declaration(&merged, id).ok()?)))
+            let decl = declaration(&merged, id).ok()?;
+            selection.check_override(raw, &decl).ok()?;
+            let mut claims = Destinations::default();
+            let mut errors = Vec::new();
+            claims.check(
+                &selection.validator,
+                &selection.cluster,
+                &decl,
+                false,
+                &mut errors,
+            );
+            errors.is_empty().then_some((
+                id.as_str(),
+                Replacement {
+                    raw,
+                    dbname: decl.dbname,
+                    claims,
+                },
+            ))
         })
         .collect();
     for (id, _) in edits {
@@ -438,12 +466,16 @@ fn select_rows(
             selection.release(owner);
         }
         if group.iter().all(|owner| {
-            let (raw, effective) = &changes[owner.as_str()];
-            selection.admit(raw, effective, false).is_ok()
+            let edit = &changes[owner.as_str()];
+            selection
+                .databases
+                .insert(edit.dbname.clone(), owner.clone())
+                .is_none()
+                && selection.destinations.reserve(&edit.claims)
         }) {
             for owner in group {
-                let (raw, _) = changes.remove(owner.as_str()).unwrap();
-                reserved.insert(owner, Some(raw.clone()));
+                let edit = changes.remove(owner.as_str()).unwrap();
+                reserved.insert(owner, Some(edit.raw.clone()));
             }
         } else {
             (selection.databases, selection.destinations) = previous;
