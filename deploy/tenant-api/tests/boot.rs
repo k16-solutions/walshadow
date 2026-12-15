@@ -1,3 +1,4 @@
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -29,48 +30,47 @@ fn isolated_binary_uses_tls_and_persists_denials() -> Result<()> {
         .arg(&ca)
         .output()?;
     ensure!(cert.status.success(), "generate local certificate");
-    let mut cmd = Command::new("bwrap");
+    let owner = dir.path().metadata()?;
+    let mut cmd = Command::new("docker");
     cmd.args([
-        "--unshare-all",
-        "--new-session",
-        "--die-with-parent",
-        "--clearenv",
-        "--setenv",
-        "PATH",
-        "/usr/bin:/bin",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
+        "run",
+        "--rm",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user",
+        &format!("{}:{}", owner.uid(), owner.gid()),
         "--tmpfs",
-        "/dev/shm",
+        &format!(
+            "/etc/tenant-api:mode=0700,uid={},gid={}",
+            owner.uid(),
+            owner.gid()
+        ),
+        "-v",
+        "/usr:/usr:ro",
     ]);
-    for path in ["/usr", "/bin", "/lib", "/lib64"] {
-        if Path::new(path).exists() {
-            cmd.args(["--ro-bind", path, path]);
-        }
-    }
-    cmd.arg("--ro-bind")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures"))
-        .arg("/fixtures");
-    cmd.args(["--tmpfs", "/etc/tenant-api"]);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    cmd.arg("-v")
+        .arg(format!("{}:/fixtures:ro", fixtures.display()));
     for file in [
         "/etc/ssl/certs/ca-certificates.crt",
         "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
         "/run/secrets/tenant-api/tls.crt",
     ] {
-        cmd.arg("--ro-bind").arg(&ca).arg(file);
+        cmd.arg("-v").arg(format!("{}:{file}:ro", ca.display()));
     }
-    cmd.arg("--ro-bind")
-        .arg(&key)
-        .arg("/run/secrets/tenant-api/tls.key");
-    cmd.arg("--bind").arg(dir.path()).arg("/var/lib/tenant-api");
+    cmd.arg("-v").arg(format!(
+        "{}:/run/secrets/tenant-api/tls.key:ro",
+        key.display()
+    ));
+    cmd.arg("-v")
+        .arg(format!("{}:/var/lib/tenant-api", dir.path().display()));
     let profile = std::env::var_os("LLVM_PROFILE_FILE");
     if profile.is_some() {
         cmd.args([
-            "--setenv",
-            "LLVM_PROFILE_FILE",
-            "/var/lib/tenant-api/boot-%p-%m.profraw",
+            "--env",
+            "LLVM_PROFILE_FILE=/var/lib/tenant-api/boot-%p-%m.profraw",
         ]);
     }
     let script = r#"
@@ -92,12 +92,18 @@ kill -TERM "$pid"
 wait "$pid"
 "#;
     let result = cmd
+        .arg("-v")
+        .arg(format!(
+            "{}:/api:ro",
+            env!("CARGO_BIN_EXE_walshadow-tenant-api")
+        ))
         .args([
-            "--ro-bind",
-            env!("CARGO_BIN_EXE_walshadow-tenant-api"),
-            "/api",
+            "ubuntu@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8",
+            "/bin/sh",
+            "-eu",
+            "-c",
+            script,
         ])
-        .args(["--", "/bin/sh", "-eu", "-c", script])
         .output()?;
     ensure!(
         result.status.success(),

@@ -18,7 +18,7 @@ fast:
 tools:
 	walshadow-stream validate --help | grep -q 'validate --config'
 	walshadow-preflight --help >/dev/null
-	for tool in initdb pg_ctl psql bwrap openssl curl; do command -v "$$tool"; done
+	for tool in initdb pg_ctl psql docker openssl curl; do command -v "$$tool"; done
 
 test: tools
 	cargo nextest run --workspace --all-targets --locked
