@@ -317,10 +317,12 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
         ensure!(run.stderr().lines().any(|line| line.contains("BASE_BACKUP reads a standby") && !line.contains("user=")));
         let replica_log = replica.config().data_dir.join("startup.log");
         verify_standby_reads(&fs::read_to_string(&replica_log)?)?;
-        replica.psql_one("SELECT pg_wal_replay_pause()")?;
-        wait_until(&source, "paused replay", || {
-            replica.psql_one("SELECT pg_get_wal_replay_pause_state()").is_ok_and(|s| s == "paused")
+        replica.psql_one("ALTER SYSTEM SET primary_conninfo = ''")?;
+        ensure!(replica.psql_one("SELECT pg_reload_conf()")? == "t");
+        wait_until(&source, "WAL receiver to disconnect", || {
+            replica.psql_one("SELECT count(*) FROM pg_stat_wal_receiver").is_ok_and(|n| n == "0")
         })?;
+        source.psql_one("SELECT pg_logical_emit_message(false, 'test', 'after disconnect')")?;
         let before = fs::metadata(&replica_log)?.len() as usize;
         let d = tenant("d", ports.ch_tcp);
         fs::write(&file, format!("{}{a}{d}", config(&replica)))?;
