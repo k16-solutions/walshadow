@@ -65,10 +65,27 @@ pub async fn inspect(
         let table = &group[0];
         let name = RelName::new(table.get("nspname"), table.get("relname"));
         let rule = rules.settings(&name);
-        if !rule.replicate.unwrap_or(cfg.replicate_all) {
+        let on_attach = rule.replicate.unwrap_or(cfg.replicate_all);
+        let auto_create = rule.replicate.is_none()
+            && cfg
+                .namespaces
+                .get(name.namespace.as_ref())
+                .is_some_and(|ns| ns.auto_create);
+        if !on_attach && !auto_create {
             continue;
         }
         missing.remove(&name);
+        report.selected_tables += 1;
+        if table.get("materialized_view") {
+            report.finding(
+                Blocker,
+                "materialized_view",
+                Some(&name),
+                None,
+                "Exclude the materialized view and replicate its source tables",
+            );
+            continue;
+        }
         if table.get("partitioned") {
             report.finding(
                 Warning,
@@ -77,10 +94,7 @@ pub async fn inspect(
                 None,
                 "Select each leaf partition for a separate destination",
             );
-            continue;
-        }
-        report.selected_tables += 1;
-        if rule.initial_load.as_deref().unwrap_or(initial_load) == "copy" {
+        } else if on_attach && rule.initial_load.as_deref().unwrap_or(initial_load) == "copy" {
             report.copy_tables += 1;
             if !table.get::<_, bool>("can_copy") {
                 report.finding(
@@ -289,6 +303,7 @@ fn inspect_table<'a>(
                 "Use a stored column so WAL contains its values",
             );
         } else if args.sample_rows > 0
+            && !table.get::<_, bool>("partitioned")
             && !unlogged
             && let Some(check) = sample::Column::new(column, oid, row.get("typmod"))
         {

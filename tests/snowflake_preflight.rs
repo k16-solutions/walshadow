@@ -97,7 +97,7 @@ fn preflight_checks_every_selected_table_without_replication_privileges() {
     let reports = all["tenants"].as_array().unwrap();
     assert_eq!(reports.len(), 2);
     let app = reports.iter().find(|r| r["tenant"] == "app").unwrap();
-    assert_eq!(app["selected_tables"], 10, "{app}");
+    assert_eq!(app["selected_tables"], 11, "{app}");
     assert_eq!(app["sampled_rows"], 0);
     let findings = app["findings"].as_array().unwrap();
     for (table, code) in [
@@ -151,6 +151,94 @@ fn preflight_checks_every_selected_table_without_replication_privileges() {
             .unwrap(),
         "0"
     );
+}
+
+#[test]
+fn namespace_scope_checks_partition_roots_and_materialized_views_without_reading_them() {
+    if !fx::tools::pg_available() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source
+        .apply_schema_dump(
+            r#"
+            CREATE ROLE inspector LOGIN;
+            CREATE SCHEMA app;
+            CREATE TABLE app.events (id integer, value float) PARTITION BY RANGE (id);
+            CREATE TABLE app.events_leaf PARTITION OF app.events DEFAULT;
+            ALTER TABLE app.events_leaf ADD PRIMARY KEY (id);
+            INSERT INTO app.events VALUES (1, 1.5);
+            CREATE MATERIALIZED VIEW app.totals AS SELECT sum(value) FROM app.events;
+            CREATE MATERIALIZED VIEW app.excluded_view AS SELECT 1;
+            CREATE TABLE app.auto_created (id integer);
+            CREATE TABLE app.excluded (id integer);
+            CREATE TABLE public.unselected (id integer);
+            GRANT USAGE ON SCHEMA app TO inspector;
+            GRANT SELECT ON app.events_leaf TO inspector;
+            "#,
+        )
+        .unwrap();
+    let path = tmp.path().join("source.toml");
+    let host = source.config().socket_dir.display();
+    let config = format!(
+        r#"
+        [source]
+        host = '{host}'
+        user = 'inspector'
+        dbname = 'postgres'
+        [tenant.app]
+        dbname = 'postgres'
+        [tenant.app.stream]
+        replicate_all = false
+        [tenant.app.namespace.app]
+        auto_create = true
+        [tenant.app.table.app.events]
+        replicate = true
+        target_table = 'wrong'
+        [tenant.app.table.app.events_leaf]
+        replicate = true
+        [tenant.app.table.app.excluded]
+        replicate = false
+        [tenant.app.table.app.excluded_view]
+        replicate = false
+        "#
+    );
+    fs::write(&path, &config).unwrap();
+    let report = check(&path, &["--sample-rows", "1"], 1);
+    let app = &report["tenants"][0];
+    assert_eq!(app["selected_tables"], 4, "{app}");
+    assert_eq!(app["copy_tables"], 1, "{app}");
+    assert_eq!(app["sampled_tables"], 1, "{app}");
+    assert_eq!(app["sampled_rows"], 1, "{app}");
+    let blocked: Vec<_> = app["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["severity"] == "blocker")
+        .map(|f| (f["table"].as_str().unwrap(), f["code"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        blocked,
+        [
+            ("events", "target_override"),
+            ("events", "missing_key"),
+            ("totals", "materialized_view"),
+            ("auto_created", "missing_key"),
+        ]
+    );
+    let dir = path.with_extension("d");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("exclusions.toml"),
+        "[tenant.app.table.app.events]\nreplicate = false\n\
+         [tenant.app.table.app.totals]\nreplicate = false\n\
+         [tenant.app.table.app.auto_created]\nreplicate = false",
+    )
+    .unwrap();
+    let clean = check(&path, &["--sample-rows", "1"], 0);
+    assert_eq!(clean["tenants"][0]["selected_tables"], 1);
 }
 
 #[test]

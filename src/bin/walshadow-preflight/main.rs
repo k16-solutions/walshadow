@@ -98,6 +98,8 @@ impl Report {
 }
 
 type Check<T> = Result<T, &'static str>;
+const INVALID_CONFIG: &str = "Check config, tenant capacity, unique destinations and table rules";
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
 async fn connect(source: &SourceConn, require_standby: bool) -> Check<(Client, bool)> {
     let replica = source.replica_pg_config();
@@ -140,19 +142,18 @@ async fn connect(source: &SourceConn, require_standby: bool) -> Check<(Client, b
     Ok((client, in_recovery))
 }
 
-async fn run(args: &Args) -> Check<Vec<Report>> {
+async fn load_config(args: &Args) -> Check<toml::Table> {
     let path = &args.config;
-    if !path.is_file() {
+    if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()) {
         return Err("Provide an existing config file");
     }
-    let invalid = "Check config, tenant capacity, unique destinations and table rules";
     let mut root = emitter_config::load_merged(path)
         .await
-        .map_err(|_| invalid)?;
-    if let Some(tenants) = TenantsConfig::from_table(&root).map_err(|_| invalid)?
+        .map_err(|_| INVALID_CONFIG)?;
+    if let Some(tenants) = TenantsConfig::from_table(&root).map_err(|_| INVALID_CONFIG)?
         && let Registry::Sql { schema, .. } = tenants.registry
     {
-        let source = SourceConn::from_table(&root).map_err(|_| invalid)?;
+        let source = SourceConn::from_table(&root).map_err(|_| INVALID_CONFIG)?;
         let (db, _) = connect(&source, args.require_standby).await?;
         let registry = quote_ident(&schema);
         let rows = db
@@ -173,16 +174,23 @@ async fn run(args: &Args) -> Check<Vec<Report>> {
             .collect::<Result<Vec<_>, tokio_postgres::Error>>()
             .map_err(|_| "Check SQL registry column types and nulls")?;
         let mut mirror = toml::Table::new();
-        for decl in tenant::decls_from_rows(&rows).map_err(|_| invalid)? {
+        for decl in tenant::decls_from_rows(&rows).map_err(|_| INVALID_CONFIG)? {
             emitter_config::merge_tables(&mut mirror, decl.to_fragment());
         }
         let file = tenant::ctl::registry_mirror_path(path);
         root = emitter_config::load_merged_with(path, Some((&file, &mirror)))
             .await
-            .map_err(|_| invalid)?;
+            .map_err(|_| INVALID_CONFIG)?;
     }
-    tenant::check::validate(&root).map_err(|_| invalid)?;
-    let tenants = TenantsConfig::from_table(&root).map_err(|_| invalid)?;
+    tenant::check::validate(&root).map_err(|_| INVALID_CONFIG)?;
+    Ok(root)
+}
+
+async fn run(args: &Args) -> Check<Vec<Report>> {
+    let root = timeout(CHECK_TIMEOUT, load_config(args))
+        .await
+        .map_err(|_| "Config and SQL registry check exceeded 60 seconds")??;
+    let tenants = TenantsConfig::from_table(&root).map_err(|_| INVALID_CONFIG)?;
     let candidates = tenants.as_ref().map_or_else(
         || vec![(LEGACY_TENANT, None)],
         |t| t.decls.iter().map(|d| (d.id.as_str(), Some(d))).collect(),
@@ -194,17 +202,17 @@ async fn run(args: &Args) -> Check<Vec<Report>> {
         }
         let effective = decl.map(|d| d.effective_table(&root));
         let config = effective.as_ref().unwrap_or(&root);
-        let emitter = EmitterConfig::from_table(config).map_err(|_| invalid)?;
+        let emitter = EmitterConfig::from_table(config).map_err(|_| INVALID_CONFIG)?;
         if decl.is_some() && emitter.toast.mode.is_shadow() {
             return Err("Shadow TOAST mode requires a single-database configuration");
         }
-        let destination = DestinationConfig::from_table(config).map_err(|_| invalid)?;
+        let destination = DestinationConfig::from_table(config).map_err(|_| INVALID_CONFIG)?;
         if destination.snowflake.is_none()
             && (config.contains_key("ch") || config.contains_key("destination"))
         {
             return Err("Choose Snowflake or supply only the source and table rules");
         }
-        check_snowflake_routing(&emitter).map_err(|_| invalid)?;
+        check_snowflake_routing(&emitter).map_err(|_| INVALID_CONFIG)?;
         let mut report = Report {
             tenant: id.into(),
             database: emitter.source.dbname.clone(),
@@ -217,7 +225,7 @@ async fn run(args: &Args) -> Check<Vec<Report>> {
             decl.map_or("none", |d| d.initial_load.as_str()),
             &mut report,
         );
-        if let Err(fix) = timeout(Duration::from_secs(60), check).await.unwrap_or(Err(
+        if let Err(fix) = timeout(CHECK_TIMEOUT, check).await.unwrap_or(Err(
             "Database check exceeded 60 seconds, narrow the selected tables",
         )) {
             report.finding(Severity::Blocker, "incomplete", None, None, fix);
@@ -249,4 +257,52 @@ async fn main() -> ExitCode {
         json!({"ok": !blocked, "sample_rows_per_table": args.sample_rows, "tenants": reports})
     );
     ExitCode::from(u8::from(blocked))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn registry_deadline_covers_a_stalled_session_after_authentication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(tmp.path().join(".s.PGSQL.5432")).unwrap();
+        let path = tmp.path().join("source.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[source]\nhost = '{}'\ndbname = 'postgres'\nuser = 'inspector'\n[tenants]\nregistry = 'sql'",
+                tmp.path().display(),
+            ),
+        )
+        .unwrap();
+        let args = Args::parse_from(["walshadow-preflight", "--config", path.to_str().unwrap()]);
+        let check = tokio::spawn(async move { run(&args).await.map(|_| ()) });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let len = socket.read_u32().await.unwrap() as usize;
+        socket.read_exact(&mut vec![0; len - 4]).await.unwrap();
+        socket
+            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+            .await
+            .unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+        let len = socket.read_u32().await.unwrap() as usize;
+        socket.read_exact(&mut vec![0; len - 4]).await.unwrap();
+        socket
+            .write_all(b"C\0\0\0\x08SET\0Z\0\0\0\x05I")
+            .await
+            .unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), b'P');
+        tokio::time::pause();
+        let result = timeout(CHECK_TIMEOUT + Duration::from_secs(1), check)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result,
+            Err("Config and SQL registry check exceeded 60 seconds")
+        );
+    }
 }

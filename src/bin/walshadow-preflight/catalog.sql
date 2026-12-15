@@ -13,7 +13,8 @@ WITH RECURSIVE domains AS (
       AND d.deptype = 'e'
 )
 SELECT c.oid, a.attnum, n.nspname, c.relname, c.relispartition,
-       c.relkind = 'p' AS partitioned, c.relpersistence = 'u' AS unlogged,
+       c.relkind = 'p' AS partitioned, c.relkind = 'm' AS materialized_view,
+       c.relpersistence = 'u' AS unlogged,
        i.indexrelid IS NOT NULL AS has_key, i.indnatts > i.indnkeyatts AS covering,
        has_schema_privilege(c.relnamespace, 'USAGE') AND has_table_privilege(c.oid, 'SELECT')
            AND NOT row_security_active(c.oid) AS can_copy,
@@ -36,5 +37,5 @@ LEFT JOIN pg_type b ON b.oid = coalesce(d.base_oid, a.atttypid)
 LEFT JOIN domains element ON element.oid = b.typelem
 LEFT JOIN extensions ext ON ext.objid = b.oid
 LEFT JOIN extensions elem ON elem.objid = coalesce(element.base_oid, b.typelem)
-WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't'
+WHERE c.relkind IN ('r', 'p', 'm') AND c.relpersistence <> 't'
   AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
