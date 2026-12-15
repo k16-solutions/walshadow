@@ -1,0 +1,52 @@
+{
+  "environment": "staging",
+  "prometheus_url": "https://metrics.example.invalid",
+  "clusters": {
+    "east": {
+      "host": "east.example.invalid",
+      "port": 5432,
+      "admin_database": "postgres",
+      "pg_major": 18,
+      "registry_secret_name": "walshadow/staging/ws-east/api/registry",
+      "preflight_secret_name": "walshadow/staging/ws-east/api/preflight",
+      "external_secret": "ws-east-walshadow-keys",
+      "capacity": 2,
+      "tenant_limit": 2,
+      "max_tables": 500,
+      "clients": {
+        "finance": { "tenant": "acme" },
+        "billing": { "tenant": "acme-2" },
+        "analytics": { "tenant": "acme_2" }
+      }
+    },
+    "west": {
+      "host": "west.example.invalid",
+      "port": 5432,
+      "admin_database": "postgres",
+      "pg_major": 17,
+      "registry_secret_name": "walshadow/staging/ws-west/api/registry",
+      "preflight_secret_name": "walshadow/staging/ws-west/api/preflight",
+      "external_secret": "ws-west-walshadow-keys",
+      "capacity": 64,
+      "tenant_limit": 32,
+      "max_tables": 500,
+      "clients": { "support": { "tenant": "west" } }
+    }
+  },
+  "tiers": {
+    "standard": { "ack_after": "apply", "max_bytes": 10737418240 },
+    "large": { "ack_after": "apply", "max_bytes": 10737418240 }
+  },
+  "callers": {
+    "system:serviceaccount:product:backend": {
+      "actions": ["read", "create", "update", "detach", "attach"],
+      "tenants": ["acme"],
+      "tiers": ["standard"]
+    },
+    "system:serviceaccount:data:operations": {
+      "actions": ["read", "create", "update", "detach", "attach", "offboard"],
+      "tenants": ["acme", "acme-2", "acme_2", "west"],
+      "tiers": ["standard", "large"]
+    }
+  }
+}

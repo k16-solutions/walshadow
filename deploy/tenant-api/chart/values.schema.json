@@ -1,0 +1,22 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "image": { "type": "string", "pattern": "^[a-zA-Z0-9.:/_-]+@sha256:[0-9a-f]{64}$" },
+    "shared": { "type": "string", "minLength": 2 },
+    "inventory": { "type": "string", "minLength": 2 },
+    "roleArn": { "$ref": "#/definitions/role" },
+    "secretReaderRoleArn": { "$ref": "#/definitions/role" },
+    "storageClass": { "$ref": "#/definitions/name" },
+    "storageSize": { "type": "string", "pattern": "^[1-9][0-9]*Gi$" },
+    "tlsSecret": { "$ref": "#/definitions/name" },
+    "tlsCaConfigMap": { "$ref": "#/definitions/name" },
+    "sourceCaConfigMap": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/name" }] },
+    "monitoringNamespace": { "$ref": "#/definitions/name" }
+  },
+  "definitions": {
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*[a-z0-9]$", "maxLength": 63 },
+    "role": { "type": "string", "pattern": "^arn:aws:iam::[0-9]{12}:role/[a-zA-Z0-9+=,.@_/-]+$" }
+  }
+}

@@ -1,0 +1,143 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "fixtures"
+NAMESPACE = "walshadow-tenant-api-staging"
+
+
+def render(shared, inventory, *extra):
+    with tempfile.TemporaryDirectory() as directory:
+        inputs = Path(directory)
+        args = ["helm", "template", "tenant-api", "chart", "-n", NAMESPACE, "-f", "fixtures/release.yaml"]
+        for name, data in [("shared", shared), ("inventory", inventory)]:
+            file = inputs / name
+            file.write_text(json.dumps(data))
+            args.extend(["--set-file", f"{name}={file}"])
+        return subprocess.run([*args, *extra], cwd=ROOT, text=True, capture_output=True)
+
+
+class Deployment(unittest.TestCase):
+    def setUp(self):
+        self.shared = json.loads((FIXTURES / "tenant-api.json").read_text())
+        self.inventory = json.loads((FIXTURES / "inventory.json").read_text())
+
+    def test_scope_and_secret_delivery(self):
+        result = render(self.shared, self.inventory)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        docs = list(yaml.safe_load_all(result.stdout))
+        resources = {(d["kind"], d["metadata"].get("namespace"), d["metadata"]["name"]): d for d in docs}
+        self.assertEqual(len(resources), len(docs))
+        settings = resources["ConfigMap", NAMESPACE, "tenant-api"]["data"]
+        self.assertEqual(json.loads(settings["tenant-api.json"]), self.shared)
+        self.assertEqual(json.loads(settings["inventory.json"]), self.inventory)
+        self.assertEqual([d["rules"] for d in docs if d["kind"] == "ClusterRole"], [
+            [{"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}]
+        ])
+        expected = {}
+        refs = {self.shared["snowflake"]["provisioner_secret_name"]}
+        for key, release in self.shared["clusters"].items():
+            cluster = self.inventory["clusters"][key]
+            expected[release["namespace"]] = [{
+                "apiGroups": ["external-secrets.io"],
+                "resources": ["externalsecrets"],
+                "resourceNames": [cluster["external_secret"]],
+                "verbs": ["get", "patch"],
+            }]
+            refs.update((cluster["registry_secret_name"], cluster["preflight_secret_name"]))
+        self.assertEqual({d["metadata"]["namespace"]: d["rules"] for d in docs if d["kind"] == "Role"}, expected)
+        for doc in docs:
+            if doc["kind"] in ("RoleBinding", "ClusterRoleBinding"):
+                self.assertEqual(doc["subjects"], [{"kind": "ServiceAccount", "name": "tenant-api", "namespace": NAMESPACE}])
+                ref = doc["roleRef"]
+                self.assertIn((ref["kind"], doc["metadata"].get("namespace"), ref["name"]), resources)
+        policy = resources["ValidatingAdmissionPolicy", None, NAMESPACE]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertIn("object.spec == oldObject.spec", [v["expression"] for v in policy["validations"]])
+        self.assertEqual(resources["ValidatingAdmissionPolicyBinding", None, NAMESPACE]["spec"]["validationActions"], ["Deny"])
+        store = resources["SecretStore", NAMESPACE, "tenant-api"]["spec"]["provider"]["aws"]
+        self.assertEqual(store["auth"]["jwt"]["serviceAccountRef"]["name"], "tenant-api-reader")
+        provision = resources["ExternalSecret", NAMESPACE, "tenant-api-credentials"]["spec"]
+        self.assertNotIn("dataFrom", provision)
+        self.assertEqual({entry["remoteRef"]["key"] for entry in provision["data"]}, refs)
+        self.assertTrue(all("/tenant/" not in ref for ref in refs))
+        self.assertNotIn("Secret", [d["kind"] for d in docs])
+        deployment = resources["Deployment", NAMESPACE, "tenant-api"]["spec"]
+        self.assertEqual(deployment["replicas"], 1)
+        self.assertEqual(deployment["strategy"]["type"], "Recreate")
+        pod = deployment["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "tenant-api")
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        container, = pod["containers"]
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
+        self.assertTrue(all("subPath" not in m for m in container["volumeMounts"]))
+        credentials = next(v for v in pod["volumes"] if v["name"] == "credentials")
+        self.assertIn({"configMap": {
+            "name": "postgres-roots", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}],
+        }}, credentials["projected"]["sources"])
+        self.assertEqual(resources["PersistentVolumeClaim", NAMESPACE, "tenant-api-journal"]["spec"]["accessModes"], ["ReadWriteOncePod"])
+        self.assertEqual(resources["Service", NAMESPACE, "tenant-api"]["spec"]["type"], "ClusterIP")
+
+    def test_reject_unsafe_inputs(self):
+        for extra in [
+            ["-n", "default"],
+            ["--set", "roleArn=arn:aws:iam::123456789012:role/ws-api-secrets-staging"],
+            ["--set", "roleArn=arn:aws:iam::999999999999:role/other"],
+            ["--set", "image=example.invalid/api:latest"],
+        ]:
+            with self.subTest(extra=extra):
+                self.assertNotEqual(render(self.shared, self.inventory, *extra).returncode, 0)
+        for key, field, value in [
+            ("", "environment", "production"),
+            ("", "clusters", {}),
+            ("", "tiers", {}),
+            ("", "prometheus_url", "https://user:DO-NOT-RENDER@example.invalid"),
+            ("east", "host", "-----BEGIN PRIVATE KEY-----DO-NOT-RENDER"),
+            ("east", "password", "DO-NOT-RENDER"),
+            ("east", "external_secret", "ws-east-walshadow-source"),
+            ("east", "registry_schema", "public.tenant"),
+            ("east", "registry_schema", "MixedCase"),
+            ("east", "registry_schema", "pg_registry"),
+            ("east", "registry_schema", "1schema"),
+            ("east", "registry_schema", "a" * 64),
+            ("east", "registry_secret_name", "walshadow/staging/ws-east/tenant/acme"),
+            ("east", "registry_secret_name", "walshadow/staging/ws-west/api/registry-east"),
+            ("east", "preflight_secret_name", "walshadow/staging/ws-east/source/postgres"),
+            ("east", "preflight_secret_name", "walshadow/production/ws-east/api/preflight"),
+        ]:
+            with self.subTest(field=field):
+                inv = json.loads(json.dumps(self.inventory))
+                target = inv["clusters"][key] if key else inv
+                target[field] = value
+                result = render(self.shared, inv)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("DO-NOT-RENDER", result.stdout + result.stderr)
+        self.shared["clusters"]["west"]["namespace"] = "ws-east"
+        self.inventory["clusters"]["west"]["external_secret"] = "ws-east-walshadow-keys"
+        self.assertNotEqual(render(self.shared, self.inventory).returncode, 0)
+
+    def test_tenant_key_must_be_dedicated_and_local(self):
+        arn = self.shared.pop("tenant_key_arn")
+        self.assertNotEqual(render(self.shared, self.inventory).returncode, 0)
+        for key in [
+            None, 42, "", self.shared["stage"]["kms_key_arn"],
+            arn.replace("us-east-2", "us-east-1"),
+            arn.replace("123456789012", "999999999999"),
+            arn.replace("key/", "alias/"), arn + "/extra",
+        ]:
+            with self.subTest(key=key):
+                self.shared["tenant_key_arn"] = key
+                self.assertNotEqual(render(self.shared, self.inventory).returncode, 0)
+        self.shared["tenant_key_arn"] = arn.split("/")[0] + "/mrk-" + "a" * 32
+        self.assertEqual(render(self.shared, self.inventory).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

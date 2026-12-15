@@ -1,0 +1,7 @@
+image: example.invalid/walshadow-tenant-api@sha256:1111111111111111111111111111111111111111111111111111111111111111
+roleArn: arn:aws:iam::123456789012:role/ws-tenant-api-staging
+secretReaderRoleArn: arn:aws:iam::123456789012:role/ws-api-secrets-staging
+storageClass: encrypted-gp3
+tlsSecret: tenant-api-tls
+tlsCaConfigMap: tenant-api-ca
+sourceCaConfigMap: postgres-roots

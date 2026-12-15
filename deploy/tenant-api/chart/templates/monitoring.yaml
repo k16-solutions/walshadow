@@ -1,0 +1,49 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    matchLabels: {{ include "api.labels" . | nindent 6 }}
+  endpoints:
+    - port: https
+      scheme: https
+      path: /metrics
+      interval: 30s
+      tlsConfig:
+        ca:
+          configMap:
+            name: {{ .Values.tlsCaConfigMap | quote }}
+            key: ca.crt
+        serverName: {{ printf "%s.%s.svc" .Release.Name .Release.Namespace | quote }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  groups:
+    - name: walshadow-tenant-api
+      rules:
+        - alert: WalshadowTenantOperationFailed
+          expr: walshadow_tenant_api_failed{namespace="{{ .Release.Namespace }}",service="{{ .Release.Name }}"} > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: A tenant operation failed. Check the tenant status and audit log
+        - alert: WalshadowTenantOperationStuck
+          expr: walshadow_tenant_api_oldest_operation_seconds{namespace="{{ .Release.Namespace }}",service="{{ .Release.Name }}"} > 900
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: A tenant operation has been open for more than 15 minutes
+        - alert: WalshadowTenantApiUnavailable
+          expr: absent_over_time(walshadow_tenant_api_failed{namespace="{{ .Release.Namespace }}",service="{{ .Release.Name }}"}[5m])
+          labels:
+            severity: warning
+          annotations:
+            summary: The tenant API is unavailable or its metrics are missing

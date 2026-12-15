@@ -1,0 +1,11 @@
+image: ""
+shared: ""
+inventory: ""
+roleArn: ""
+secretReaderRoleArn: ""
+storageClass: ""
+storageSize: 10Gi
+tlsSecret: ""
+tlsCaConfigMap: ""
+sourceCaConfigMap: ""
+monitoringNamespace: monitoring
