@@ -23,9 +23,9 @@ rules:
                 (?: \b(?:from|join|into|using|update|table|schema|database|role|view|column|pipe|stage|copy|use|to)\s+
                     (?: (?:if\s+(?:not\s+)?exists|only) \s+ )? @?
                   | \. | ' | \x60 | \\?" | \blike\s+
-                  | (?:\b(?:select|order\s+by|group\s+by)\s+|,\s*) (?= \{ (?:\w+_)?(?:name|column|col|field|identifier|ident|key|sort|raw|untrusted|input|expr)\} )
+                  | \b(?:select|order\s+by|group\s+by)\s+ (?= \{ (?:\w+_)?(?:name|column|col|field|identifier|ident|key|sort|raw|untrusted|input|expr)\} )
                   | \b(?:where|and|or|set)\s+(?:\w+\.)?\w+\s*=\s*
-                  | \bvalues\s*\(\s* | ,\s*(?=\{\w+\} [^()";]* \))
+                  | \bvalues\s*\(\s* | ,\s*
                 )
                 \K \{ (?P<RAW>[a-z_]\w*) \}
             - regex: |

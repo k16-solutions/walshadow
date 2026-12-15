@@ -7,6 +7,11 @@ fn queries() {
     format!("INSERT INTO records VALUES ($1, {value})");
     format!(
         // ruleid: walshadow-sql-interpolation
+        "INSERT INTO t VALUES ({safe}, {v}, now())",
+        safe = quote_literal(x)
+    );
+    format!(
+        // ruleid: walshadow-sql-interpolation
         "INSERT INTO t VALUES ({raw}, {safe})",
         safe = quote_literal(x)
     );
