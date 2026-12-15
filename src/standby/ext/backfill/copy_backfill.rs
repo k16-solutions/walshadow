@@ -5,24 +5,98 @@
 use super::*;
 
 use crate::pg::is_recovery_conflict;
+use tokio_postgres::Client;
 
 /// A standby this far behind `S` is not one to load from
 pub(super) const REPLICA_REPLAY_WAIT: Duration = Duration::from_secs(600);
 /// Loads a standby's recovery conflicts cancel, re-run in place
 const RECOVERY_CONFLICT_ATTEMPTS: u32 = 5;
 
-impl CopyBackfiller {
-    /// Endpoint COPY reads from: the live `[source]` replica when one is set,
-    /// else the boot replica, else [`Self::source_pg`]
-    pub(super) fn copy_pg(&self) -> PgConfig {
-        let live = self.config_rx.as_ref().map(|rx| rx.borrow().source.clone());
-        match live {
-            Some(conn) if !conn.host.is_empty() => conn
-                .replica_pg_config()
-                .or_else(|| self.replica_pg.clone())
-                .unwrap_or_else(|| conn.to_pg_config()),
-            _ => self.replica_pg.clone().unwrap_or_else(|| self.pg.clone()),
+pub(super) struct CopySession {
+    pub(super) client: Client,
+    standby: bool,
+}
+
+impl CopySession {
+    pub(super) async fn checked(&self) -> anyhow::Result<&Client> {
+        if self.standby {
+            let row = self
+                .client
+                .query_one("SELECT pg_catalog.pg_is_in_recovery()", &[])
+                .await?;
+            anyhow::ensure!(
+                row.get::<_, bool>(0),
+                "COPY replica is no longer a hot standby"
+            );
         }
+        Ok(&self.client)
+    }
+}
+
+impl CopyBackfiller {
+    pub(super) fn replica_configured(&self) -> bool {
+        self.replica_pg.is_some()
+            || self.config_rx.as_ref().is_some_and(|rx| {
+                let cfg = rx.borrow();
+                cfg.source.replica_host.is_some() || cfg.source.replica_user.is_some()
+            })
+    }
+
+    fn copy_pg(&self) -> anyhow::Result<(PgConfig, bool)> {
+        if let Some(rx) = &self.config_rx {
+            let cfg = rx.borrow();
+            if let Some(replica) = cfg.source.replica_pg_config() {
+                return Ok((replica, true));
+            }
+            if !cfg.source.host.is_empty() {
+                anyhow::ensure!(
+                    self.replica_pg.is_none(),
+                    "configured COPY standby was removed, refusing to read the primary"
+                );
+                return Ok((cfg.source.to_pg_config(), false));
+            }
+        }
+        Ok(self
+            .replica_pg
+            .as_ref()
+            .map_or_else(|| (self.pg.clone(), false), |pg| (pg.clone(), true)))
+    }
+
+    pub(super) async fn open_copy_client(
+        &self,
+        s_lsn: Pos<Snapshot>,
+    ) -> anyhow::Result<CopySession> {
+        let (pg, standby) = self.copy_pg()?;
+        let client = open_sql_client(&pg)
+            .await
+            .context("backfill: source sql connect")?;
+        client
+            .batch_execute(COPY_SESSION_SETUP)
+            .await
+            .context("backfill: source session setup")?;
+        if standby {
+            let row = client
+                .query_one(
+                    "SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_database(), \
+                 (pg_catalog.pg_control_system()).system_identifier",
+                    &[],
+                )
+                .await
+                .context("verify COPY standby identity")?;
+            anyhow::ensure!(
+                row.get::<_, bool>(0),
+                "configured COPY replica is not a hot standby"
+            );
+            anyhow::ensure!(
+                row.get::<_, &str>(1) == self.pg.database
+                    && row.get::<_, i64>(2) as u64 == self.inner.lock().await.ledger.system_id,
+                "COPY standby database or system ID differs from the source"
+            );
+        }
+        await_replay(&client, s_lsn.get(), REPLICA_REPLAY_WAIT)
+            .await
+            .context("backfill: standby replay")?;
+        Ok(CopySession { client, standby })
     }
 
     /// COPY reads this standby instead of the primary: `[source]

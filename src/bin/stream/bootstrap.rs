@@ -163,6 +163,7 @@ pub(crate) async fn run_bootstrap(
         metrics,
         emitter_stats,
         uptime_from,
+        source_identity,
     } = observers;
     let timing = walshadow::ops::stages::BOOTSTRAP.start();
     let bridge_workers = bridge_pool_size(ch_config.as_ref());
@@ -174,19 +175,31 @@ pub(crate) async fn run_bootstrap(
     // seed COMMIT and BASE_BACKUP's checkpoint window is operator-quiesced
     // per the bootstrap out-of-scope contract.
     let source_cfg = feed.pg_config().clone();
-    let sql_client = feed
-        .sql_client()
+    let (sql_client, identify) = feed
+        .bootstrap_clients()
         .await
         .context("bootstrap: source sidecar sql client")?;
-    let catalog_map = seed_in_snapshot(sql_client)
-        .await
-        .context("bootstrap: seed_in_snapshot")?;
     // The landing and `filter_landed_wal` must agree on what counts as
     // catalog, or redo re-creates a file the landing skipped
     let mut landing_tracker = walshadow::catalog_tracker::CatalogTracker::new();
-    walshadow::source_feed::seed_all_databases(&mut landing_tracker, sql_client, &source_cfg)
-        .await
-        .context("bootstrap: seed catalog filenodes")?;
+    let catalog_map = temporary_slot::during(
+        args.temporary_slot.then_some(source_identity),
+        identify,
+        async {
+            let map = seed_in_snapshot(sql_client)
+                .await
+                .context("bootstrap: seed_in_snapshot")?;
+            walshadow::source_feed::seed_all_databases(
+                &mut landing_tracker,
+                sql_client,
+                &source_cfg,
+            )
+            .await
+            .context("bootstrap: seed catalog filenodes")?;
+            Ok::<_, anyhow::Error>(map)
+        },
+    )
+    .await??;
     let catalog_filenodes: Vec<_> = landing_tracker.nodes().collect();
     tracing::info!(
         target: "walshadow::bootstrap",
@@ -218,40 +231,35 @@ pub(crate) async fn run_bootstrap(
             // A standby serves the data files only where nothing reads the
             // window off the feed: a greenfield load's window leg starts at
             // the primary's position, above a standby's backup start
-            let replica = match replica_cfg {
-                Some(_) if ch_config.is_some() => {
-                    tracing::warn!(
-                        target: "walshadow::bootstrap",
-                        "[source] replica ignored: a greenfield bootstrap reads the primary",
-                    );
-                    None
-                }
-                r => r,
-            };
+            anyhow::ensure!(
+                replica_cfg.is_none() || ch_config.is_none(),
+                "greenfield bootstrap cannot use a configured standby, use the tenant layout"
+            );
             // Without an archive, the window's WAL streams from the primary
             // beside a standby's backup: the standby recycles it mid-copy
-            let wal_leg = replica.is_some() && hydrate.is_none();
+            let wal_leg = replica_cfg.is_some() && hydrate.is_none();
             let opts = BaseBackupOpts {
                 // `basic()` stamp lets `pg_stat_progress_basebackup` and
                 // `backup_label` read the label as a wall-clock instant
                 label: format!("walshadow-bootstrap-{}", Timestamp::now().basic()),
                 // A standby otherwise starts at its last restartpoint, which
                 // can sit below what the primary's slot still retains
-                fast_checkpoint: args.bootstrap_fast_checkpoint || replica.is_some(),
+                fast_checkpoint: args.bootstrap_fast_checkpoint || replica_cfg.is_some(),
                 no_verify_checksums: false,
                 max_rate_kib: args.bootstrap_max_rate_kib,
                 wal: hydrate.is_none() && !wal_leg,
             };
-            let mut direct = DirectSource::new(replica.unwrap_or(src_cfg).clone(), opts);
-            if let Some(replica) = replica {
+            let mut direct = if let Some(replica) = replica_cfg {
                 tracing::info!(
                     target: "walshadow::bootstrap",
                     host = %replica.host,
-                    user = %replica.user,
                     wal_leg,
                     "BASE_BACKUP reads a standby",
                 );
-            }
+                DirectSource::new(replica.clone(), opts).require_standby(source_identity)
+            } else {
+                DirectSource::new(src_cfg.clone(), opts)
+            };
             if wal_leg {
                 direct = direct.with_wal_leg(WalLeg {
                     source: src_cfg.clone(),
@@ -490,6 +498,10 @@ pub(crate) async fn run_bootstrap(
         .identify_system()
         .await
         .context("bootstrap: sample source write head for the window leg")?;
+    if args.temporary_slot || replica_cfg.is_some() {
+        same_source(&source_identity, &source_ident)?;
+        feed.drop_sql_client();
+    }
     let source_major = (feed.server_version_num() / 10000) as u32;
 
     let snowflake_greenfield = snowflake::prepare_snowflake_greenfield(
@@ -1143,7 +1155,12 @@ pub(crate) async fn run_bootstrap(
             }
             shipped
         };
-        let (shipped, pump_res) = tokio::join!(count, pump);
+        let (shipped, pump_res) = temporary_slot::during(
+            args.temporary_slot.then_some(source_ident),
+            async || feed.identify_system().await,
+            async { tokio::join!(count, pump) },
+        )
+        .await?;
         let outcome: BootstrapOutcome = pump_res
             .context("bootstrap pump join")?
             .context("bootstrap pump")?;
@@ -1209,14 +1226,18 @@ pub(crate) async fn run_bootstrap(
 
     // Non-shadow toast modes rewrite landed WAL after backup processing reads it
     if let Some(tracker) = landing_tracker {
-        let landed = walshadow::backfill::wal_landing::filter_landed_wal(
-            &shadow_data_dir.join("pg_wal"),
-            outcome.start.timeline,
-            outcome.end.end_lsn,
-            tracker,
-            None,
+        let landed = temporary_slot::during(
+            args.temporary_slot.then_some(source_ident),
+            async || feed.identify_system().await,
+            walshadow::backfill::wal_landing::filter_landed_wal(
+                &shadow_data_dir.join("pg_wal"),
+                outcome.start.timeline,
+                outcome.end.end_lsn,
+                tracker,
+                None,
+            ),
         )
-        .await
+        .await?
         .context("bootstrap: filter landed WAL")?;
         tracing::info!(
             target: "walshadow::bootstrap",
@@ -1368,6 +1389,7 @@ pub(crate) struct BootstrapObservers<'a> {
     pub(crate) metrics: &'a MetricsRegistry,
     pub(crate) emitter_stats: Arc<EmitterStats>,
     pub(crate) uptime_from: Instant,
+    pub(crate) source_identity: SystemIdentity,
 }
 
 /// What bootstrap leaves behind for the status loop to keep publishing. The
@@ -1942,3 +1964,5 @@ mod tests {
 // k16 fork: Snowflake greenfield bootstrap and initial-load skips (see FORK.md)
 #[path = "../../snowflake/ext/bin/stream/bootstrap.rs"]
 mod snowflake;
+#[path = "../../temporary_slot/ext/bin/stream/bootstrap.rs"]
+pub(crate) mod temporary_slot;

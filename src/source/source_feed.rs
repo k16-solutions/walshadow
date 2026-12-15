@@ -257,6 +257,7 @@ fn build_start_replication_cmd(slot: Option<&str>, start_lsn: u64, timeline: u32
     let lsn = format_pg_lsn(start_lsn);
     match slot {
         Some(slot) => {
+            let slot = crate::pg::quote_ident(slot);
             format!("START_REPLICATION SLOT {slot} PHYSICAL {lsn} TIMELINE {timeline}")
         }
         None => format!("START_REPLICATION {lsn} TIMELINE {timeline}"),
@@ -411,7 +412,7 @@ impl SourceFeed {
     }
 
     /// `START_REPLICATION PHYSICAL <slot>? <start_lsn> TIMELINE <tli>`.
-    /// `Some(slot)` references a permanent physical slot (PG ≥ 9.4).
+    /// `Some(slot)` references a physical slot.
     /// Connection enters CopyBoth mode.
     pub async fn start_physical_replication(
         &mut self,
@@ -1168,7 +1169,7 @@ mod tests {
 
         let with_slot = build_start_replication_cmd(Some("phys"), lsn, 1);
         assert_eq!(
-            with_slot, "START_REPLICATION SLOT phys PHYSICAL B/4C000000 TIMELINE 1",
+            with_slot, "START_REPLICATION SLOT \"phys\" PHYSICAL B/4C000000 TIMELINE 1",
             "high word must be hex (B), not decimal (11)"
         );
 
@@ -1316,3 +1317,6 @@ mod tests {
         );
     }
 }
+
+#[path = "../temporary_slot/ext/source/source_feed.rs"]
+mod temporary_slot;

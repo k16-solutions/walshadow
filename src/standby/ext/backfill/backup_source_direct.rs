@@ -24,10 +24,44 @@ pub struct WalLeg {
 }
 
 impl DirectSource {
+    pub fn require_standby(mut self, primary: SystemIdentity) -> Self {
+        self.standby = Some(primary);
+        self
+    }
+
     pub fn with_wal_leg(mut self, leg: WalLeg) -> Self {
         self.wal_leg = Some(leg);
         self
     }
+}
+
+fn verify_branch(primary: SystemIdentity, actual: SystemIdentity) -> Result<()> {
+    ensure!(
+        actual.system_id == primary.system_id && actual.timeline == primary.timeline,
+        "backup source system ID or timeline differs from the primary"
+    );
+    Ok(())
+}
+
+pub(super) async fn verify_standby(
+    conn: &mut ReplicationConn,
+    primary: SystemIdentity,
+) -> Result<()> {
+    verify_branch(primary, conn.identify_system().await?)?;
+    let rows = conn.query_rows("SHOW in_hot_standby").await?;
+    ensure!(
+        matches!(rows.as_slice(), [row] if row.first().and_then(Option::as_deref) == Some("on")),
+        "configured BASE_BACKUP replica is not a hot standby"
+    );
+    Ok(())
+}
+
+pub(super) fn verify_timeline(primary: Option<SystemIdentity>, timeline: u32) -> Result<()> {
+    ensure!(
+        primary.is_none_or(|id| id.timeline == timeline),
+        "standby BASE_BACKUP changed timeline"
+    );
+    Ok(())
 }
 
 /// Stream `[start_lsn, end)` from `source` into segment files under `pg_wal`,
@@ -36,6 +70,7 @@ impl DirectSource {
 /// Returns the position written through
 pub(super) async fn stream_window(
     source: PgConfig,
+    primary: Option<SystemIdentity>,
     timeline: u32,
     start_lsn: u64,
     pg_wal: PathBuf,
@@ -47,6 +82,9 @@ pub(super) async fn stream_window(
     let mut feed = SourceFeed::connect(&source)
         .await
         .context("connect WAL source")?;
+    if let Some(primary) = primary {
+        verify_branch(primary, feed.identify_system().await?)?;
+    }
     // The tar would have carried it; recovery on a promoted branch needs it
     if timeline > 1
         && let Some(history) = feed.timeline_history(timeline).await?
