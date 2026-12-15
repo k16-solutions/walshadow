@@ -1703,6 +1703,30 @@ async fn jwt_accepts_matching_fingerprint_and_rejects_mismatch_with_identity_and
 }
 
 #[tokio::test]
+async fn concurrent_requests_share_one_signature_per_key() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("key.p8");
+    let client = jwt_client(Url::parse("http://127.0.0.1:1/")?, path.clone(), None);
+    let observer = client.jwt_source("acme");
+    for (key, fingerprint) in [(KEY_1_PKCS8, KEY_1_FP), (KEY_2_PKCS8, KEY_2_FP)] {
+        let next = dir.path().join("next.p8");
+        std::fs::write(&next, key)?;
+        std::fs::rename(next, &path)?;
+        let issued = futures::future::try_join_all((0..8).map(|_| async {
+            client.token().await?;
+            Ok::<_, anyhow::Error>(client.cache.jwt().current.as_ref().unwrap().minted)
+        }))
+        .await?;
+        assert!(
+            issued.windows(2).all(|pair| pair[0] == pair[1]),
+            "{issued:?}"
+        );
+        assert_eq!(observer.current().unwrap().fingerprint, fingerprint);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn signing_under_superseded_settings_cannot_publish_a_stale_identity() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("key.p8");

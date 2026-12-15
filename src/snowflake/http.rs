@@ -190,6 +190,20 @@ impl CredentialCache {
     fn jwt(&self) -> MutexGuard<'_, JwtCache> {
         self.jwt.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    async fn cached_jwt(&self, config: &Arc<HttpConfig>, path: &Path) -> Result<Option<String>> {
+        let stamp = KeyFileStamp::read(path).await?;
+        Ok(self
+            .jwt()
+            .current
+            .as_ref()
+            .filter(|entry| {
+                Arc::ptr_eq(&entry.config, config)
+                    && entry.stamp == stamp
+                    && entry.minted.elapsed() < CREDENTIAL_LIFETIME
+            })
+            .map(|entry| entry.token.clone()))
+    }
 }
 
 struct IngestCredentials {
@@ -357,19 +371,17 @@ impl SnowflakeHttp {
                 private_key_path,
                 public_key_fingerprint,
             } => {
-                let stamp = KeyFileStamp::read(private_key_path).await?;
-                if let Some(entry) = self.cache.jwt().current.as_ref()
-                    && entry.minted.elapsed() < CREDENTIAL_LIFETIME
-                    && std::sync::Arc::ptr_eq(&entry.config, &config)
-                    && entry.stamp == stamp
-                {
-                    return Ok((entry.token.clone(), "KEYPAIR_JWT"));
+                if let Some(token) = self.cache.cached_jwt(&config, private_key_path).await? {
+                    return Ok((token, "KEYPAIR_JWT"));
                 }
                 ensure!(
                     !account.is_empty() && !user.is_empty(),
                     "invalid Snowflake JWT identity"
                 );
                 let _signing = self.cache.signing.lock().await;
+                if let Some(token) = self.cache.cached_jwt(&config, private_key_path).await? {
+                    return Ok((token, "KEYPAIR_JWT"));
+                }
                 let read_path =
                     resolve_credential_path(private_key_path, config.credential_dir.as_deref())
                         .await?;
