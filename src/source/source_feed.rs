@@ -455,8 +455,12 @@ impl SourceFeed {
                 "source replication receive timeout"
             );
             self.report(status, false).await;
-            let delay = self.status_interval.min(Duration::from_millis(50));
-            let wake = self.status_due().max(Instant::now() + delay);
+            let wake = if self.parked_status_error.is_some() {
+                self.status_due()
+                    .max(Instant::now() + Duration::from_millis(50))
+            } else {
+                self.status_due()
+            };
             let Ok(msg) =
                 tokio::time::timeout_at(deadline.min(wake), self.conn.recv_message()).await
             else {
@@ -904,6 +908,24 @@ mod tests {
         let (started, ()) = tokio::join!(feed.start_physical_replication(None, 0, 1), server);
         started.unwrap();
         (feed, socket)
+    }
+
+    #[tokio::test]
+    async fn feedback_deadline_does_not_move_after_a_recent_read() {
+        let (mut feed, _server) = mock_feed().await;
+        tokio::time::pause();
+        feed.status_interval = Duration::from_millis(33);
+        let previous = Instant::now();
+        feed.last_status = previous;
+        tokio::time::advance(Duration::from_millis(30)).await;
+        let mut buf = Vec::new();
+        let read = feed.next_event(StandbyStatus::default(), &mut buf);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), read)
+                .await
+                .is_err()
+        );
+        assert!(feed.last_status > previous);
     }
 
     #[tokio::test]
