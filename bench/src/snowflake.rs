@@ -3,7 +3,9 @@ use crate::Destination;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use walshadow::snowflake::{
-    config::DestinationConfig, http::SnowflakeHttp, sql::quote_qualified_ident,
+    config::DestinationConfig,
+    http::{QueryTag, SnowflakeHttp, StatementKind},
+    sql::quote_qualified_ident,
 };
 
 pub struct SnowflakeDest {
@@ -24,9 +26,18 @@ impl SnowflakeDest {
     }
 
     async fn count(&self, predicate: &str) -> Result<u64> {
+        let tag = QueryTag {
+            tenant: walshadow::tenant::LEGACY_TENANT,
+            schema: None,
+            table: None,
+            kind: StatementKind::Verify,
+        };
         let result = self
             .http
-            .execute_sql_once(&format!("SELECT COUNT(*) FROM {}{predicate}", self.view))
+            .execute_sql_once(
+                &format!("SELECT COUNT(*) FROM {}{predicate}", self.view),
+                tag,
+            )
             .await?;
         parse_count(&result.rows)
     }

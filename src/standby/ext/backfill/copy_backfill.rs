@@ -41,7 +41,11 @@ impl CopyBackfiller {
         let mut attempt = 1;
         loop {
             match self.copy_once(desc, s_lsn).await {
-                Err(e) if attempt < RECOVERY_CONFLICT_ATTEMPTS && is_recovery_conflict(&e) => {
+                Err(e)
+                    if attempt < RECOVERY_CONFLICT_ATTEMPTS
+                        && (is_recovery_conflict(&e)
+                            || snowflake::is_redacted_recovery_conflict(&e)) =>
+                {
                     tracing::warn!(
                         target: "walshadow::backfill",
                         qname = %desc.rel_name,

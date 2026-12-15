@@ -129,11 +129,28 @@ fn stage_rejects_oversized_rows_and_unsafe_paths() {
 
 #[test]
 fn row_type_mismatch_fails_closed() {
+    let secret = "secret-ssn-123-45-6789";
     let mut invalid = row();
-    invalid.values[0] = SnowflakeValue::Text("123".into());
-    assert!(to_json(&schema(), &invalid, "batch").is_err());
-    invalid.values[0] = SnowflakeValue::Number("123456789012345678901234567890.1234567890".into());
-    assert!(to_json(&schema(), &invalid, "batch").is_err());
+    invalid.values[0] = SnowflakeValue::Text(secret.into());
+    let err = to_json(&schema(), &invalid, "batch")
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(secret), "{err}");
+    assert_eq!(
+        err,
+        "DB.T at 0x8: column id (OID 1700) Text(len=22) does not match NUMBER(38,10)"
+    );
+
+    let big = "987654321098765432109876543210.1234567890";
+    invalid.values[0] = SnowflakeValue::Number(big.into());
+    let err = to_json(&schema(), &invalid, "batch")
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains(big), "{err}");
+    assert_eq!(
+        err,
+        "DB.T at 0x8: column id (OID 1700) numeric(len=41) exceeds NUMBER(38,10)"
+    );
 }
 
 #[test]

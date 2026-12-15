@@ -28,6 +28,8 @@ fn qualified(db: &str, name: &str) -> Result<String, String> {
 }
 #[derive(Debug, Clone)]
 pub struct TableSqlPlan {
+    pub target_schema: String,
+    pub target_table: String,
     pub min_commit_lsn: Option<u64>,
     pub min_record_lsn: Option<u64>,
     pub internal_schema: String,
@@ -92,6 +94,8 @@ impl TableSqlPlan {
             data_columns.join(", ")
         );
         Ok(Self {
+            target_schema: schema.database.clone(),
+            target_table: schema.table.clone(),
             min_commit_lsn: None,
             min_record_lsn: None,
             internal_schema: internal_schema.into(),
