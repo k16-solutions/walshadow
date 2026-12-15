@@ -15,7 +15,7 @@ use crate::shadow_proc::{SUPERVISE_PACE, ShadowLifecycle};
 
 /// Serve `/status` on the metrics port when `--metrics-status` asks for it,
 /// off its own context over the config, metrics and reloader the control
-/// socket's uses. Status only reads, so it needs no shared fragment lock
+/// socket's uses
 pub(crate) fn serve_status(
     args: &Args,
     metrics: &MetricsRegistry,
@@ -33,7 +33,6 @@ pub(crate) fn serve_status(
         cli_base: cli_base(args),
         metrics: metrics.clone(),
         reloader: reloader.clone(),
-        frag_lock: Arc::default(),
     };
     metrics.health().serve_status(Arc::new(ctx));
     tracing::info!(target: "walshadow::metrics", "serving /status on the metrics port");

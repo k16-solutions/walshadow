@@ -596,9 +596,21 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
         .psql_one("UPDATE walshadow.tenant SET state = 'active' WHERE id = 'a'")
         .unwrap();
     h.wait_rows("a", "app_a", 52, t).await.unwrap();
-    assert!(
-        h.frag_dir.join("70-registry.toml").exists(),
-        "registry mirrored into config"
+    h.ctl(&["tenant", "detach", "c"], "").unwrap();
+    let mirror = h.frag_dir.join("70-registry.toml");
+    let read_mirror = || {
+        fs::read_to_string(&mirror)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap()
+    };
+    assert_eq!(
+        read_mirror()["tenant"]["c"]["state"].as_str(),
+        Some("detached")
     );
+    h.ctl(&["tenant", "remove", "c"], "").unwrap();
+    let current = read_mirror();
+    assert!(current["tenant"].get("c").is_none());
+    assert_eq!(current["tenant"]["a"]["dbname"].as_str(), Some("app_a"));
     h.stop().unwrap();
 }
