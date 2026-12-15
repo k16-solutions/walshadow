@@ -364,7 +364,7 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standby_copy_rereads_credentials_while_the_temporary_slot_keeps_its_login() -> Result<()> {
     if !fx::tools::requirements_available() || !fx::tools::on_path("psql", "--version") {
         return Ok(());
@@ -383,7 +383,7 @@ async fn standby_copy_rereads_credentials_while_the_temporary_slot_keeps_its_log
         fs::rename(next, &credentials)?;
         Ok(())
     };
-    for id in ["a", "b"] {
+    for id in ["a", "b", "c"] {
         for route in ["", "|replica"] {
             source.psql_one(&format!(
                 r#"CREATE ROLE "login_{id}{route}" LOGIN SUPERUSER REPLICATION PASSWORD 'fixture-{id}'"#
@@ -437,6 +437,34 @@ async fn standby_copy_rereads_credentials_while_the_temporary_slot_keeps_its_log
         ] {
             ensure!(log.lines().any(|line| line.contains(&format!("|{user}|")) && line.contains(command)), "missing {command} by {user}");
         }
+        let socket = format!(".s.PGSQL.{}", replica.config().port);
+        let endpoint = tmp.path().join(&socket);
+        let listener = UnixListener::bind(&endpoint)?;
+        let next = doc.replace(
+            &format!("{:?}", replica.config().socket_dir),
+            &format!("{:?}", tmp.path()),
+        );
+        fs::write(&file, format!("{next}{}{}", tenant("a", ports.ch_tcp), tenant("b", ports.ch_tcp)))?;
+        reload(&guard)?;
+        let accept = tokio::spawn(async move { listener.accept().await });
+        wait_until(&source, "standby history probe", || accept.is_finished())?;
+        let (mut front, _) = accept.await??;
+        rotate("c")?;
+        let upstream = replica.config().socket_dir.join(socket);
+        fs::remove_file(&endpoint)?;
+        std::os::unix::fs::symlink(&upstream, &endpoint)?;
+        let mut back = UnixStream::connect(upstream).await?;
+        let relay = tokio::spawn(async move { tokio::io::copy_bidirectional(&mut front, &mut back).await });
+        wait_until(&source, "rotation between standby probe and SQL", || ch.query(
+            "SELECT count() FROM tenant_b.app_orders FINAL WHERE _is_deleted=0"
+        ).is_ok_and(|n| n == "20"))?;
+        relay.await??;
+        let after = fs::read_to_string(replica.config().data_dir.join("startup.log"))?;
+        let attempts = &after[log.len()..];
+        for (role, query) in [("login_b|replica", "IDENTIFY_SYSTEM"), ("login_c|replica", "IDENTIFY_SYSTEM"), ("login_c|replica", "COPY (SELECT")] {
+            ensure!(attempts.lines().any(|line| line.contains(role) && line.contains(query)), "missing {query} by {role}");
+        }
+        ensure!(!run.stderr().contains("login_c"));
         ensure!(source.psql_one(sender)? == owner.to_string());
         ensure!(source.psql_one(&streaming)? == "1");
         ensure!(!run.stderr().contains("fixture-") && !run.stderr().contains("login_b"));

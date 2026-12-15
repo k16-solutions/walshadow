@@ -319,7 +319,14 @@ async fn mirror_registry(
     let sql = async {
         let (mut client, connection) = crate::source_feed::sql_connection(&source.to_pg_config())
             .await
-            .map_err(|_| anyhow!("connect to tenant registry failed"))?;
+            .map_err(|error| {
+                let message = "connect to tenant registry failed";
+                if source.credentials_file.is_some() {
+                    error.context(message)
+                } else {
+                    anyhow!(message)
+                }
+            })?;
         let transaction = async move {
             let tx = client.transaction().await?;
             tx.batch_execute(&format!(
@@ -372,9 +379,12 @@ async fn write_registry_mirror(
         crate::emitter_config::merge_tables(&mut mirror, decl.to_fragment());
     }
     let path = registry_mirror_path(config);
-    let mut preview = cli_base.clone();
-    let on_disk = crate::emitter_config::load_merged_with(config, Some((&path, &mirror))).await?;
-    crate::emitter_config::merge_tables(&mut preview, on_disk);
+    let preview = crate::emitter_config::load_effective_with(
+        config,
+        cli_base.clone(),
+        Some((&path, &mirror)),
+    )
+    .await?;
     crate::tenant::check::validate(&preview)?;
     let text = format!(
         "# Mirror of {schema}.tenant, rewritten by walshadow; edit the table, not this file\n{}",
@@ -593,6 +603,65 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
                 .poll_registry(&config, &ctx.cli_base, "walshadow"),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn registry_mirror_uses_the_file_login_over_cli_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("walshadow.toml");
+        std::fs::write(
+            &config,
+            "[source]\nhost='pg'\ncredentials_file='login.json'\n[tenants]\nregistry='sql'\n",
+        )
+        .unwrap();
+        let cli = "[source]\nuser='postgres'\npassword='cli-default'"
+            .parse()
+            .unwrap();
+        let rows = [(
+            "acme".into(),
+            "app".into(),
+            "[ch]\nhost='localhost'\ndatabase='acme'".into(),
+            "active".into(),
+        )];
+        assert!(
+            write_registry_mirror(&config, &cli, "walshadow", &rows)
+                .await
+                .unwrap()
+        );
+        let published = std::fs::read_to_string(registry_mirror_path(&config)).unwrap();
+        assert!(published.contains("[tenant.acme]"));
+        assert!(!published.contains("cli-default"));
+    }
+
+    #[tokio::test]
+    async fn registry_reports_the_credential_file_error_without_its_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("walshadow.toml");
+        let file = dir.path().join("login.json");
+        std::fs::write(
+            &file,
+            r#"{"username":"role-canary","password":["key-canary"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            format!("[source]\nhost='pg'\ncredentials_file={file:?}\n[tenants]\nregistry='sql'\n"),
+        )
+        .unwrap();
+        let error = Reloader::default()
+            .poll_registry(&config, &Table::new(), "walshadow")
+            .await
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("connect to tenant registry failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("login.json") && message.contains("not a string"),
+            "{message}"
+        );
+        assert!(!message.contains("canary"));
     }
 
     #[tokio::test]

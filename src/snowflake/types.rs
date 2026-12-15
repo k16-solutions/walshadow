@@ -195,22 +195,23 @@ impl TableSchema {
             if !key_seen.insert(*attnum) {
                 return Err("duplicate replica identity attribute".into());
             }
-            let idx = columns
+            let (idx, column) = columns
                 .iter()
-                .position(|c| c.attnum == *attnum)
+                .enumerate()
+                .find(|(_, c)| c.attnum == *attnum)
                 .ok_or_else(|| {
                     format!("replica identity attribute {attnum} is dropped or missing")
                 })?;
-            if !columns[idx].not_null {
+            if !column.not_null {
                 return Err(format!(
                     "replica identity column {} must be NOT NULL",
-                    columns[idx].source_name
+                    column.source_name
                 ));
             }
-            if !supported_key_type(columns[idx].type_oid) {
+            if !supported_key_type(column.type_oid) {
                 return Err(format!(
                     "replica identity column {} has no supported canonical key encoding",
-                    columns[idx].source_name
+                    column.source_name
                 ));
             }
             key_indexes.push(idx);

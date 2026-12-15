@@ -62,7 +62,7 @@ pub struct SnowflakeRuntime {
     /// First non-transient apply failure; delivery stops on it
     apply_failed: std::sync::OnceLock<String>,
     /// (landing, receipts, schema, table) applied into since the last cleanup
-    landed: std::sync::Mutex<std::collections::HashSet<(String, String, String, String)>>,
+    landed: Mutex<std::collections::HashSet<(String, String, String, String)>>,
     last_cleanup: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
@@ -825,7 +825,7 @@ impl SnowflakeRuntime {
                 _ => *last = Some(std::time::Instant::now()),
             }
         }
-        let tables: Vec<_> = self.landed.lock().unwrap().drain().collect();
+        let tables: Vec<_> = self.landed.lock().await.drain().collect();
         let receipts: std::collections::BTreeSet<_> =
             tables.iter().map(|(_, r, _, _)| r.clone()).collect();
         for (landing, receipts_table, schema, table) in &tables {
@@ -840,7 +840,7 @@ impl SnowflakeRuntime {
             };
             if let Err(e) = self.http.execute_sql_once(&sql, tag).await {
                 tracing::warn!(target: "walshadow::snowflake", table = %landing, error = %format!("{e:#}"), "landing cleanup failed; retried next hour");
-                self.landed.lock().unwrap().insert((
+                self.landed.lock().await.insert((
                     landing.clone(),
                     receipts_table.clone(),
                     schema.clone(),
@@ -880,7 +880,7 @@ impl SnowflakeRuntime {
             if outcome.is_ok()
                 && let Ok(plan) = TableSqlPlan::new(&payload.schema, &self.config.internal_schema)
             {
-                self.landed.lock().unwrap().insert((
+                self.landed.lock().await.insert((
                     plan.landing_table,
                     plan.receipts_table,
                     plan.target_schema,
