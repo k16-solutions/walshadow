@@ -23,6 +23,7 @@ use crate::introspect;
 use crate::metrics::MetricsRegistry;
 use crate::schema::RelName;
 use crate::source_feed::open_sql_client;
+use crate::tenant::audit;
 
 /// Holds the running session's resolvers so the control socket + SIGHUP can
 /// trigger a live `reload()`. The daemon streams one session; there is no
@@ -266,7 +267,7 @@ async fn handle_conn(mut stream: UnixStream, ctx: &SharedCtx) -> std::io::Result
     // EOF framing allows newlines in TOML values
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await?;
-    let resp = dispatch(&buf, ctx).await;
+    let resp = audit::control(&stream, &buf, dispatch(&buf, ctx)).await;
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
@@ -278,6 +279,7 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx) -> String {
         Ok(r) => r,
         Err(e) => return err(format!("{e:#}")),
     };
+    audit::target(req.verb, &req.config);
     let res: Result<String> = match req.verb {
         "apply" => apply(ctx, &req).await,
         "unset" => unset(ctx, &req).await,
@@ -306,7 +308,9 @@ async fn apply(ctx: &SharedCtx, req: &Request<'_>) -> Result<String> {
     }
     let _guard = ctx.reloader.fragment_lock.lock().await;
     let mut root = load(&ctx.fragment.path()).await?;
-    crate::emitter_config::merge_tables(&mut root, req.config.clone());
+    audit::edit(&mut root, |root| {
+        crate::emitter_config::merge_tables(root, req.config.clone())
+    });
     commit(ctx, &ctx.fragment, &root).await
 }
 
@@ -314,7 +318,7 @@ async fn apply(ctx: &SharedCtx, req: &Request<'_>) -> Result<String> {
 async fn unset(ctx: &SharedCtx, req: &Request<'_>) -> Result<String> {
     let _guard = ctx.reloader.fragment_lock.lock().await;
     let mut root = load(&ctx.fragment.path()).await?;
-    apply_mask(&mut root, &req.config);
+    audit::edit(&mut root, |root| apply_mask(root, &req.config));
     commit(ctx, &ctx.fragment, &root).await
 }
 
@@ -337,6 +341,7 @@ async fn commit(ctx: &SharedCtx, frag: &Fragment, root: &Table) -> Result<String
         .await
         .context("rejected: merged config invalid")?;
     save(frag, root).await?;
+    audit::saved();
     let unfollowed = ctx.reloader.reload().await?;
     Ok(ok_note(&unfollowed))
 }
@@ -835,7 +840,7 @@ pub(crate) fn masked(mut root: Table) -> Table {
 
 // ---- TOML file + postgres helpers -----------------------------------------
 
-async fn load(path: &Path) -> Result<Table> {
+pub(crate) async fn load(path: &Path) -> Result<Table> {
     match tokio::fs::read_to_string(path).await {
         Ok(s) => s
             .parse::<Table>()

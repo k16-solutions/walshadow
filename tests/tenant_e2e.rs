@@ -30,7 +30,7 @@ const TENANT_DBS: [&str; 3] = ["app_a", "app_b", "app_c"];
 #[derive(Clone, Copy)]
 enum Registry {
     Config,
-    Sql,
+    Sql { poll_secs: u64 },
 }
 
 struct Harness {
@@ -94,19 +94,20 @@ impl Harness {
             match registry {
                 Registry::Config => {
                     "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 8\n"
+                        .to_owned()
                 }
-                Registry::Sql => {
+                Registry::Sql { poll_secs } => format!(
                     "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 8\n\
-                     registry = \"sql\"\nregistry_schema = \"walshadow\"\nregistry_poll_secs = 1\n\
+                     registry = \"sql\"\nregistry_schema = \"walshadow\"\nregistry_poll_secs = {poll_secs}\n\
                      [snowflake_policy]\ncredential_dir = '/run/secrets/walshadow'\n"
-                }
+                ),
             },
         )?;
         let frag_dir = config_path.with_extension("d");
         fs::create_dir_all(&frag_dir)?;
         let initial: &[(&str, &str)] = match registry {
             Registry::Config => &[("a", "app_a"), ("b", "app_b")],
-            Registry::Sql => &[],
+            Registry::Sql { .. } => &[],
         };
         for &(id, db) in initial {
             fs::write(
@@ -656,7 +657,7 @@ async fn registry_validation_can_outlast_a_statement_but_not_the_transaction() -
 
     if fx::tools::requirements_available() {
         let ports = fx::Ports::alloc();
-        let mut h = Harness::up_with(&ports, Registry::Sql).await?;
+        let mut h = Harness::up_with(&ports, Registry::Sql { poll_secs: 1 }).await?;
         let mirror = h.wait_registry().await?;
         let result = async {
             let tick = Duration::from_millis(25);
@@ -736,7 +737,7 @@ async fn locked_registry_releases_control_and_recovers() -> Result<()> {
 
     if fx::tools::requirements_available() {
         let ports = fx::Ports::alloc();
-        let mut h = Harness::up_with(&ports, Registry::Sql).await?;
+        let mut h = Harness::up_with(&ports, Registry::Sql { poll_secs: 1 }).await?;
         let mirror = h.wait_registry().await?;
         let tick = Duration::from_millis(25);
         let result = async {
@@ -867,6 +868,17 @@ async fn locked_registry_releases_control_and_recovers() -> Result<()> {
         ensure!(
             log.contains("tenant registry SQL timed out") && !log.contains("PRIVATE_ROW_DETAIL")
         );
+        let removals = log
+            .lines()
+            .filter(|l| l.contains(r#"command="tenant-remove" tenant="a""#))
+            .collect::<Vec<_>>();
+        ensure!(removals.len() == 4, "{removals:?}");
+        ensure!(
+            removals[..3]
+                .iter()
+                .all(|line| line.contains(r#"outcome="rejected" diff="none""#))
+        );
+        ensure!(removals[3].contains(r#"outcome="ok" diff="remove""#));
     }
     Ok(())
 }
@@ -877,7 +889,7 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
         return;
     }
     let ports = fx::Ports::alloc();
-    let mut h = Harness::up_with(&ports, Registry::Sql)
+    let mut h = Harness::up_with(&ports, Registry::Sql { poll_secs: 1 })
         .await
         .expect("harness");
     let t = Duration::from_secs(120);
@@ -1047,7 +1059,7 @@ async fn registry_keeps_live_clickhouse_reservations_after_a_rejected_move() {
         return;
     }
     let ports = fx::Ports::alloc();
-    let mut h = Harness::up_with(&ports, Registry::Sql)
+    let mut h = Harness::up_with(&ports, Registry::Sql { poll_secs: 1 })
         .await
         .expect("harness");
     let t = Duration::from_secs(120);
@@ -1115,7 +1127,7 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
         return;
     }
     let ports = fx::Ports::alloc();
-    let mut h = Harness::up_with(&ports, Registry::Sql)
+    let mut h = Harness::up_with(&ports, Registry::Sql { poll_secs: 1 })
         .await
         .expect("harness");
     let t = Duration::from_secs(120);
@@ -1257,6 +1269,327 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
         wait_rejections(&h, 0).await?;
         anyhow::ensure!(!h.ctl(&["tenant", "list"], "")?.contains("REGISTRY_ERROR"));
         h.stop()?;
+        let log = h.stderr();
+        let events = log
+            .lines()
+            .filter(|l| l.contains("walshadow::audit:"))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(events.len() == 10, "{events:#?}");
+        let sql = events
+            .iter()
+            .filter(|l| l.contains("command=\"registry-sync\""))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(sql.len() == 3, "{sql:#?}");
+        for (event, id, diff) in [
+            (sql[0], "b", "remove"),
+            (sql[1], "bad_host", "create"),
+            (sql[2], "bad_host", "remove"),
+        ] {
+            anyhow::ensure!(
+                event.contains(&format!(r#"tenant="{id}" outcome="ok" diff="{diff}""#))
+            );
+            anyhow::ensure!(!event.contains("uid="));
+        }
+        anyhow::ensure!(
+            events
+                .iter()
+                .filter(|l| l.contains(r#"outcome="rejected""#))
+                .count()
+                == 2
+        );
+        anyhow::ensure!(
+            events
+                .iter()
+                .any(|l| l.contains(r#"tenant="b" outcome="saved_error" diff="remove""#))
+        );
+        anyhow::ensure!(!events.iter().any(|l| l.contains("/run/secrets")
+            || l.contains("proxy.example")
+            || l.contains("DO_NOT_LOG")));
+        Ok(())
+    }
+    .await;
+    result.unwrap_or_else(|e| panic!("{e:#}\n{}", tail(&h.stderr())));
+}
+
+async fn ctl_behind_writer(
+    h: &Harness,
+    writer: tokio_postgres::Client,
+    words: &[&str],
+    spec: &str,
+) -> Result<tokio_postgres::Client> {
+    let commit = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let waiting = writer
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted \
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    &[],
+                )
+                .await?;
+            if waiting.get::<_, bool>(0) {
+                break;
+            }
+            anyhow::ensure!(Instant::now() < deadline, "ctl never waited for writer");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        writer.batch_execute("COMMIT").await?;
+        Ok::<_, anyhow::Error>(writer)
+    });
+    let reply = tokio::task::block_in_place(|| h.ctl(words, spec));
+    let writer = commit.await??;
+    reply?;
+    Ok(writer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn audit_separates_committed_sql_edits_from_the_command_that_publishes_them() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ports = fx::Ports::alloc();
+    let mut h = Harness::up_with(&ports, Registry::Sql { poll_secs: 3600 })
+        .await
+        .expect("harness");
+    let result: Result<()> = async {
+        let admin = connect(&h.source, "postgres").await?;
+        let spec = spec_of("a", "app_a", h.ch_tcp);
+        let secret = spec.replace("[ch]", "[ch]\npassword='CANARY_SQL'");
+        let put = ["tenant", "add", "a", "--dbname", "app_a", "--spec", "-"];
+        let detach = ["tenant", "detach", "a"];
+        h.ctl(&put, &spec)?;
+        h.wait_rows("a", "app_a", 50, Duration::from_secs(120))
+            .await?;
+        admin.batch_execute("BEGIN").await?;
+        admin
+            .execute(
+                "UPDATE walshadow.tenant SET spec = $1 WHERE id = 'a'",
+                &[&secret],
+            )
+            .await?;
+        let admin = ctl_behind_writer(&h, admin, &detach, "").await?;
+
+        let b = spec_of("b", "app_b", h.ch_tcp);
+        admin.batch_execute("BEGIN").await?;
+        admin
+            .execute(
+                "INSERT INTO walshadow.tenant (id, dbname, spec, state) \
+                 VALUES ('b', 'app_b', $1, 'detached')",
+                &[&b],
+            )
+            .await?;
+        let admin = ctl_behind_writer(
+            &h,
+            admin,
+            &["tenant", "add", "b", "--dbname", "app_b", "--spec", "-"],
+            &format!("state='detached'\n{b}"),
+        )
+        .await?;
+
+        admin
+            .execute(
+                "UPDATE walshadow.tenant SET spec = $1 WHERE id = 'a'",
+                &[&spec],
+            )
+            .await?;
+        h.ctl(
+            &put,
+            &format!("state='detached'\nmax_lag_bytes=1000\n{spec}"),
+        )?;
+        admin
+            .execute(
+                "UPDATE walshadow.tenant SET spec = $1, state = 'active' WHERE id = 'a'",
+                &[&format!("max_lag_bytes=1000\n{secret}")],
+            )
+            .await?;
+        let blocked = h.frag_dir.join("70-registry.toml.tmp");
+        fs::create_dir(&blocked)?;
+        let failed = h.ctl(&detach, "").err().context("mirror write succeeded")?;
+        anyhow::ensure!(failed.to_string().contains("saved in SQL"), "{failed}");
+        anyhow::ensure!(h.stderr().matches(r#"command="registry-sync""#).count() == 3);
+        fs::remove_dir(blocked)?;
+        h.ctl(&detach, "")?;
+        h.ctl(&detach, "")?;
+        for state in ["active", "detached"] {
+            admin
+                .execute(
+                    "UPDATE walshadow.tenant SET state = $1, spec = 'invalid = [CANARY' WHERE id = 'b'",
+                    &[&state],
+                )
+                .await?;
+            h.ctl(
+                &["tenant", "add", "b", "--dbname", "app_b", "--spec", "-"],
+                &format!("state='{state}'\n{b}"),
+            )?;
+        }
+        admin
+            .batch_execute(
+                "CREATE FUNCTION refuse_attach() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'CANARY_COMMIT'; END $$; \
+                 CREATE CONSTRAINT TRIGGER refuse_attach AFTER UPDATE ON walshadow.tenant \
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.state = 'active') \
+                 EXECUTE FUNCTION refuse_attach()",
+            )
+            .await?;
+        let refused = h
+            .ctl(&["tenant", "attach", "a"], "")
+            .err()
+            .context("commit succeeded")?;
+        anyhow::ensure!(
+            refused.to_string().contains("SQLSTATE P0001")
+                && !refused.to_string().contains("CANARY_COMMIT")
+                && !refused.to_string().contains("saved in SQL"),
+            "{refused}"
+        );
+        anyhow::ensure!(
+            h.source
+                .psql_one("SELECT state FROM walshadow.tenant WHERE id = 'a'")?
+                == "detached"
+        );
+        admin
+            .batch_execute("UPDATE walshadow.tenant SET spec = 'invalid = [CANARY' WHERE id = 'b'")
+            .await?;
+        anyhow::ensure!(h.ctl(&["tenant", "detach", "b"], "").is_err());
+        h.ctl(&["tenant", "remove", "b"], "")?;
+        anyhow::ensure!(h.ctl(&["tenant", "remove", "b"], "").is_err());
+        h.stop()?;
+
+        let log = h.stderr();
+        let events = log
+            .lines()
+            .filter(|l| l.contains("walshadow::audit:"))
+            .collect::<Vec<_>>();
+        let expected = [
+            ("tenant-put", "a", "ok", "create"),
+            ("registry-sync", "a", "ok", "~ch"),
+            ("tenant-state", "a", "ok", "+state"),
+            ("registry-sync", "b", "ok", "create"),
+            ("tenant-put", "b", "ok", "none"),
+            ("registry-sync", "a", "ok", "~ch"),
+            ("tenant-put", "a", "ok", "+max_lag_bytes"),
+            ("tenant-state", "a", "saved_error", "+state"),
+            ("registry-sync", "a", "ok", "~ch"),
+            ("tenant-state", "a", "ok", "none"),
+            ("tenant-state", "a", "ok", "none"),
+            ("registry-sync", "b", "ok", "-state"),
+            ("tenant-put", "b", "ok", "~other"),
+            ("registry-sync", "b", "ok", "+state"),
+            ("tenant-put", "b", "ok", "~other"),
+            ("tenant-state", "a", "rejected", "none"),
+            ("tenant-state", "b", "rejected", "none"),
+            ("tenant-remove", "b", "ok", "remove"),
+            ("tenant-remove", "b", "rejected", "none"),
+        ];
+        anyhow::ensure!(events.len() == expected.len(), "{events:#?}");
+        for (event, (cmd, id, outcome, diff)) in events.iter().zip(expected) {
+            let fields =
+                format!(r#"command="{cmd}" tenant="{id}" outcome="{outcome}" diff="{diff}""#);
+            anyhow::ensure!(event.contains(&fields), "{event}");
+            anyhow::ensure!(!event.contains("CANARY") && !event.contains("password"));
+            for field in ["uid=", "gid=", "pid="] {
+                anyhow::ensure!(event.contains(field) == (cmd != "registry-sync"), "{event}");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    result.unwrap_or_else(|e| panic!("{e:#}\n{}", tail(&h.stderr())));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn audit_records_each_control_mutation_once_without_request_data() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ports = fx::Ports::alloc();
+    let mut h = Harness::up(&ports).await.expect("harness");
+    let result: Result<()> = async {
+        h.ctl(&["tenant", "list"], "")?;
+        h.ctl(&["tenant", "show", "a"], "")?;
+        h.ctl(&["reload"], "")?;
+        let body = "[tenants]\nstall_timeout_secs=121";
+        h.ctl(&["apply"], body)?;
+        h.ctl(&["apply"], body)?;
+        h.ctl(&["unset"], "tenants = ''")?;
+        h.ctl(&["--tenant", "a", "add", "app", "orders"], "")?;
+        let detached = format!(
+            "state='detached'\n{}",
+            spec_of("c", "app_c", h.ch_tcp).replace(
+                "[ch]",
+                "[ch]\npassword='postgresql://test:CANARY@invalid/db'"
+            )
+        );
+        let add = ["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"];
+        h.ctl(&add, &detached)?;
+        h.ctl(&["tenant", "detach", "c"], "")?;
+        let path = h.frag_dir.join("60-tenant-c.toml");
+        let before = fs::read(&path)?;
+        let permissions = h.frag_dir.metadata()?.permissions();
+        fs::set_permissions(&h.frag_dir, fs::Permissions::from_mode(0o555))?;
+        let refused = h.ctl(&["tenant", "remove", "c"], "");
+        fs::set_permissions(&h.frag_dir, permissions)?;
+        anyhow::ensure!(fs::read(&path)? == before);
+        let refused = refused
+            .err()
+            .context("reported removal of a readable fragment")?;
+        anyhow::ensure!(
+            refused
+                .to_string()
+                .contains(&format!("remove {}", path.display()))
+        );
+        h.ctl(&["tenant", "remove", "c"], "")?;
+        anyhow::ensure!(!path.exists());
+        anyhow::ensure!(h.ctl(&add, "CANARY_KEY='CANARY_VALUE'").is_err());
+        let mut socket = tokio::net::UnixStream::connect(&h.control_socket).await?;
+        socket.write_all(b"apply\ninvalid = [CANARY_ERROR").await?;
+        socket.shutdown().await?;
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).await?;
+        anyhow::ensure!(reply.starts_with("ERR"));
+        h.stop()?;
+
+        let log = h.stderr();
+        let events = log
+            .lines()
+            .filter(|l| l.contains("walshadow::audit:"))
+            .collect::<Vec<_>>();
+        let expected = [
+            r#"command="reload" outcome="ok" diff="none""#,
+            r#"command="apply" outcome="ok" diff="+tenants""#,
+            r#"command="apply" outcome="ok" diff="none""#,
+            r#"command="unset" outcome="ok" diff="-tenants""#,
+            r#"command="apply" tenant="a" outcome="ok" diff="+tenant""#,
+            r#"command="tenant-put" tenant="c" outcome="ok" diff="create""#,
+            r#"command="tenant-state" tenant="c" outcome="ok" diff="none""#,
+            r#"command="tenant-remove" tenant="c" outcome="rejected" diff="none""#,
+            r#"command="tenant-remove" tenant="c" outcome="ok" diff="remove""#,
+            r#"command="tenant-put" tenant="c" outcome="rejected" diff="none""#,
+            r#"command="apply" outcome="rejected" diff="none""#,
+        ];
+        anyhow::ensure!(events.len() == expected.len(), "{events:#?}");
+        for (event, expected) in events.iter().zip(expected) {
+            anyhow::ensure!(event.contains(expected), "{event}");
+            anyhow::ensure!(
+                event.contains("timestamp_ms=")
+                    && event.contains("uid=")
+                    && event.contains("gid=")
+                    && event.contains("pid=")
+            );
+            anyhow::ensure!(
+                !event.contains("CANARY")
+                    && !event.contains("postgresql://")
+                    && !event.contains("orders")
+            );
+        }
+        anyhow::ensure!(
+            events
+                .last()
+                .unwrap()
+                .contains(&format!("pid={}", std::process::id()))
+        );
         Ok(())
     }
     .await;

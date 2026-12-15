@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use toml::{Table, Value};
 
+use super::audit;
 use crate::control::{Reloader, SharedCtx, ok, ok_toml};
 use crate::metrics::MetricsRegistry;
 use crate::tenant::registry::{self, Change};
@@ -211,6 +212,7 @@ async fn write_validated(ctx: &SharedCtx, path: &Path, fragment: Option<Table>) 
     crate::control::validate(ctx, path, fragment.as_ref().unwrap_or(&Table::new()))
         .await
         .context("rejected: merged config invalid")?;
+    let previous = crate::control::load(path).await?;
     match &fragment {
         Some(f) => {
             if let Some(dir) = path.parent() {
@@ -218,8 +220,15 @@ async fn write_validated(ctx: &SharedCtx, path: &Path, fragment: Option<Table>) 
             }
             tokio::fs::write(path, toml::to_string(f)?).await?;
         }
-        None => tokio::fs::remove_file(path).await?,
+        None => tokio::fs::remove_file(path)
+            .await
+            .with_context(|| format!("remove {}", path.display()))?,
     }
+    audit::tenant_saved(|id| {
+        audit::registry_changes(&previous, &fragment.unwrap_or_default())
+            .remove(id)
+            .unwrap_or_default()
+    });
     Ok(())
 }
 
@@ -482,6 +491,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             merged(ctx).await?,
             rows,
             ctx.reloader.tenant_destinations().await,
+            None,
         )
         .await?
         .publish(&ctx.ch_config, &ctx.metrics)
@@ -513,6 +523,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             root,
             Vec::new(),
             Default::default(),
+            None,
         )
         .await;
         let error = result.err().unwrap();

@@ -215,6 +215,22 @@ The `ctl` commands validate changes in the SQL transaction. If publishing the
 mirror or reloading fails after commit, the error says the change was saved
 in SQL. Check the row before retrying.
 
+### Audit changes
+
+Route the daemon's INFO target `walshadow::audit` to separate retention.
+Keep `walshadow::audit=info` in `RUST_LOG` when filtering other logs.
+Each mutating socket request records its wire command, Unix time in
+milliseconds, tenant IDs where applicable and peer UID, GID and PID when
+available. Check `outcome` for `ok`, `rejected` or `saved_error` (saved but a
+later step failed). The diff reports `create`, `remove`, or sections added
+(`+`), changed (`~`) or removed (`-`). Reloads and unchanged or rejected
+requests report `none`. Values and error text stay out of the event.
+
+A successful SQL mirror write records one `registry-sync` per changed tenant
+outside the command's own change. Unchanged declarations and rejected edits
+that keep the last declaration produce no sync event. Use PostgreSQL auditing
+to identify direct SQL writers.
+
 ## How attaching works
 
 A tenant added while the daemon streams gets no special slot or snapshot:
