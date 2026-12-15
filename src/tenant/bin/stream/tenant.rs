@@ -1632,7 +1632,15 @@ pub(crate) async fn detach(
     if graceful {
         let drain = async {
             let snowflake = t.snowflake.clone();
+            let loads: Vec<_> = t
+                .metrics_dbs
+                .iter()
+                .filter_map(|db| db.backfiller.as_ref().map(|b| b.drain()))
+                .collect();
             t.shutdown(sink).await?;
+            for load in loads {
+                load.await?;
+            }
             if let Some(runtime) = snowflake {
                 runtime.quiesce().await?;
             }

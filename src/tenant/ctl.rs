@@ -534,6 +534,57 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
     }
 
     #[tokio::test]
+    async fn failed_registry_write_preserves_command_credit_until_publication() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg = dir.path().join("walshadow.toml");
+        let ctx = sql_config(&cfg, "").await;
+        let before = row("a", "[ch]\nhost = 'db'\ndatabase = 'a'");
+        assert!(mirror(&ctx, vec![before.clone()]).await?);
+        let mut detached = before.clone();
+        detached.3 = "detached".into();
+        let blocked = registry_mirror_path(&cfg).with_extension("toml.tmp");
+        tokio::fs::create_dir(&blocked).await?;
+        {
+            let mut guard = ctx.reloader.fragment_lock.lock().await;
+            let edit = audit::SqlEdit {
+                id: "a".into(),
+                before: Some(before),
+            };
+            let candidate = registry::Mirror::prepare(
+                &cfg,
+                &ctx.cli_base,
+                "walshadow",
+                merged(&ctx).await?,
+                vec![(detached.clone(), "42:1700000001.000000".into())],
+                Default::default(),
+                Some(edit),
+            )
+            .await?;
+            assert!(
+                candidate
+                    .publish(&cfg, &ctx.metrics, &mut guard)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(mirror(&ctx, vec![detached.clone()]).await.is_err());
+        let fragment = crate::tenant::decl_from_row(&detached)?.to_fragment();
+        {
+            let guard = ctx.reloader.fragment_lock.lock().await;
+            let pending = guard.as_ref().unwrap();
+            assert!(pending.changes(&fragment).is_empty());
+            let mut independent = fragment.clone();
+            independent["tenant"]["a"]["ch"]["host"] = "new".into();
+            assert_eq!(pending.changes(&independent)["a"], "~ch");
+        }
+        tokio::fs::remove_dir(blocked).await?;
+        assert!(mirror(&ctx, vec![detached.clone()]).await?);
+        assert!(ctx.reloader.fragment_lock.lock().await.is_none());
+        assert!(!mirror(&ctx, vec![detached]).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn registry_prepare_reports_a_mirror_that_became_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("walshadow.toml");

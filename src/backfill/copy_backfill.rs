@@ -806,6 +806,18 @@ struct Inner {
     preflight_backoff: HashMap<InitialLoadMode, Duration>,
 }
 
+impl Inner {
+    fn new(ledger: Ledger) -> Self {
+        Self {
+            ledger,
+            active: HashSet::new(),
+            queued: HashMap::new(),
+            preflight_retry: (PREFLIGHT_RETRY_FIRST, PREFLIGHT_RETRY_MAX),
+            preflight_backoff: HashMap::new(),
+        }
+    }
+}
+
 /// Owns the resume ledger and dispatches per-mode backfills: `'copy'` spawns
 /// one detached COPY task per table, backup modes coalesce into one
 /// [`crate::backfill::backup_backfill`] pass per mode. Shared by the reorder
@@ -841,7 +853,8 @@ pub struct CopyBackfiller {
     backup_loads: bool,
     /// Fixed scratch paths require one cluster backup pass at a time
     backup_pass_lock: Mutex<()>,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
+    tasks: tokio_util::task::TaskTracker,
     /// Ledger entries not yet `done` (gauge; mirrors the ledger under the lock).
     pending: AtomicU64,
     /// Per-mode split of `pending`: copy / base_backup / object_store.
@@ -908,13 +921,8 @@ impl CopyBackfiller {
             source_major,
             backup_loads: true,
             backup_pass_lock: Mutex::new(()),
-            inner: Mutex::new(Inner {
-                ledger,
-                active: HashSet::new(),
-                queued: HashMap::new(),
-                preflight_retry: (PREFLIGHT_RETRY_FIRST, PREFLIGHT_RETRY_MAX),
-                preflight_backoff: HashMap::new(),
-            }),
+            tasks: tokio_util::task::TaskTracker::new(),
+            inner: Arc::new(Mutex::new(Inner::new(ledger))),
             pending,
             pending_by_mode,
             coalesce_window: BACKUP_COALESCE_WINDOW,
@@ -1089,7 +1097,7 @@ impl CopyBackfiller {
         };
         if let Some((s_lsn, staging_uuid, staging_target)) = resume {
             let this = self.clone();
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 this.resume_swap(rel, s_lsn, staging_uuid, staging_target)
                     .await
             });
@@ -1097,7 +1105,8 @@ impl CopyBackfiller {
         }
         if spawn_pass {
             let this = self.clone();
-            tokio::spawn(async move { this.run_backup_pass(mode).await });
+            self.tasks
+                .spawn(async move { this.run_backup_pass(mode).await });
         } else if mode == InitialLoadMode::Copy {
             // Caller releases live apply past `S` once this returns
             if let Err(e) = self.seed_toast(desc, s_lsn).await {
@@ -1114,7 +1123,7 @@ impl CopyBackfiller {
             }
             let this = self.clone();
             let desc = desc.clone();
-            tokio::spawn(async move { this.run(desc, s_lsn).await });
+            self.tasks.spawn(async move { this.run(desc, s_lsn).await });
         }
     }
 
@@ -1221,7 +1230,7 @@ impl CopyBackfiller {
                     }
                 }
                 let this = self.clone();
-                tokio::spawn(async move {
+                self.tasks.spawn(async move {
                     tokio::time::sleep(delay).await;
                     this.run_backup_pass(mode).await
                 });

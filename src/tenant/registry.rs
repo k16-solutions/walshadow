@@ -278,17 +278,17 @@ impl Mirror {
     }
 
     pub(super) async fn publish(
-        mut self,
+        self,
         config: &Path,
         metrics: &MetricsRegistry,
         pending: &mut Option<audit::Pending>,
     ) -> Result<bool> {
+        let changed = self.text.is_some() || pending.is_some();
+        let publication = pending.get_or_insert(self.prior);
         if let Some(edit) = self.edit {
-            let publication = pending.as_mut().unwrap_or(&mut self.prior);
             let diff = publication.account(&edit, &self.fragment);
             audit::tenant_saved(|_| diff);
         }
-        let changed = self.text.is_some() || pending.is_some();
         if changed {
             let mut last = metrics.registry.write().await;
             let same_schema = last.schema == self.schema;
@@ -300,11 +300,10 @@ impl Mirror {
                 tokio::fs::create_dir_all(&dir).await?;
                 crate::fs::write_and_rename(&dir, MIRROR, text.as_bytes()).await?;
             }
-            let publication = pending.get_or_insert(self.prior);
             crate::fs::fsync_dir(&dir).await?;
             publication.published(&self.fragment);
-            *pending = None;
         }
+        *pending = None;
         let mut last = metrics.registry.write().await;
         for (id, reason) in &self.rejected {
             if last.rejected.get(id) != Some(reason) {
