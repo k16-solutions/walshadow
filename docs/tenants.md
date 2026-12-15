@@ -20,7 +20,7 @@ the top level: `[destination]`, `[snowflake]` or `[ch]`, `[stream]`,
 `[table.*]`, `[namespace.*]`, `[runtime_config]`, `[system_columns]`,
 `[toast]`. Cluster-wide sections stay at the top: `[source]` (endpoint,
 credentials, slot and the **admin database** in `dbname`), `[memory]`,
-`[bootstrap]`, `[backup]`.
+`[bootstrap]`, `[backup]`, `[snowflake_policy]`.
 
 ```toml
 [source]
@@ -65,7 +65,7 @@ ack_after = "apply"          # or "outbox", see below
 method = "jwt"
 account = "ORG-ACCT"
 private_key_file = "/run/secrets/walshadow/acme.p8"
-public_key_fingerprint = "SHA256:…"
+# public_key_fingerprint = "SHA256:…" # optional; derived from the key
 [tenant.acme.snowflake.state]
 directory = "/var/lib/walshadow/snowflake/acme"
 max_bytes = 10737418240
@@ -259,7 +259,11 @@ aggregate across tenants:
   drain position across attached tenants.
 - `walshadow_commit_timestamp_seconds{at="ack"}` reports the commit timestamp
   of the attached tenant with the lowest ack LSN (taking the maximum timestamp
-  when several share that LSN).
+  when several share that LSN), skipping tenants without an acknowledged commit
+  and idle tenants whose ack moved past their last commit on heartbeats while
+  any active or lagging tenant has a timestamp. When every attached tenant with
+  a timestamp is idle on heartbeats, it reports the newest acknowledged commit
+  timestamp among them.
 
 Every declared tenant (`priming`, `active`, `pending`, `detached` or `unreadable`) exports:
 
