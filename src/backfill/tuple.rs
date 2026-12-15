@@ -411,7 +411,14 @@ fn numeric_from_send(raw: &[u8]) -> Result<Vec<u8>, String> {
                 .iter()
                 .map(|&b| i16::from_be_bytes(b))
                 .collect();
-            Ok(numeric_body(sign == 0x4000, weight, dscale, &digits))
+            let (weight, digits) = crate::hardening::numeric_parts(weight, &digits)
+                .ok_or("numeric: weight out of range after trimming leading zeros")?;
+            Ok(numeric_body(
+                sign == 0x4000,
+                i32::from(weight),
+                dscale,
+                digits,
+            ))
         }
         other => Err(format!("numeric: sign word {other:#06x}")),
     }
@@ -452,6 +459,8 @@ pub(crate) fn missing_from_send(type_oid: u32, send: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    include!("../hardening/ext/backfill/tuple_tests.rs");
+
     use super::*;
 
     #[test]
