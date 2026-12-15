@@ -57,7 +57,7 @@ impl Report<'_> {
 async fn scan(
     args: &Args,
     client: &mut tokio_postgres::Client,
-    session: &Session<'_>,
+    session: &mut Session<'_>,
     table: &Table,
 ) -> Result<(schema::Schema, Scan)> {
     let (schema, source) = postgres::scan(client, args, table).await?;
@@ -67,19 +67,19 @@ async fn scan(
 
 async fn run(args: &Args) -> Result<Vec<Report<'_>>> {
     let config = args.load()?;
-    let session = Session::new(args, &config)?;
+    let mut session = Session::new(args, &config)?;
     let before = session.check(None).await?;
     let mut client = postgres::connect(&config.postgres, args).await?;
     postgres::standby(&client, &config.postgres, args, before).await?;
     let mut reports = Vec::new();
     for table in &args.table {
         let started = Instant::now();
-        let (schema, first) = scan(args, &mut client, &session, table).await?;
+        let (schema, first) = scan(args, &mut client, &mut session, table).await?;
         let comparison = if args.oracle || first.equal() {
             first.report(None)
         } else {
             sleep(Duration::from_secs(args.settle_secs)).await;
-            let (current, second) = scan(args, &mut client, &session, table).await?;
+            let (current, second) = scan(args, &mut client, &mut session, table).await?;
             if current != schema {
                 return Err("PostgreSQL schema changed during settle window");
             }

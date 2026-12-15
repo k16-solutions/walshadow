@@ -17,8 +17,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+struct SignedJwt {
+    issued: u64,
+    token: String,
+}
+
+const JWT_TTL: u64 = 900;
+const JWT_REFRESH_MARGIN: u64 = 60;
+
 impl Auth {
-    fn bearer(&self) -> Result<(String, &'static str)> {
+    fn bearer(
+        &self,
+        cached: &mut Option<SignedJwt>,
+        time: SystemTime,
+    ) -> Result<(String, &'static str)> {
         let invalid = "invalid Snowflake credential file";
         match self {
             Self::Oauth { token_file } => {
@@ -34,6 +46,17 @@ impl Auth {
                 user,
                 private_key_file,
             } => {
+                let now = time
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| "invalid system clock")?
+                    .as_secs();
+                if let Some(jwt) = cached
+                    && now
+                        .checked_sub(jwt.issued)
+                        .is_some_and(|age| age < JWT_TTL - JWT_REFRESH_MARGIN)
+                {
+                    return Ok((jwt.token.clone(), "KEYPAIR_JWT"));
+                }
                 let bytes = std::fs::read(private_key_file).map_err(|_| invalid)?;
                 let key = EncodingKey::from_rsa_pem(&bytes).map_err(|_| invalid)?;
                 let pair = RsaKeyPair::from_der(key.inner()).map_err(|_| invalid)?;
@@ -41,13 +64,13 @@ impl Auth {
                     pair.public_key().as_der().map_err(|_| invalid)?;
                 let hash = STANDARD.encode(Sha256::digest(der.as_ref()));
                 let identity = format!("{}.{}", account.to_uppercase(), user.to_uppercase());
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| "invalid system clock")?
-                    .as_secs();
-                let claims = json!({"iss": format!("{identity}.SHA256:{hash}"), "sub": identity, "iat": now, "exp": now + 900});
+                let claims = json!({"iss": format!("{identity}.SHA256:{hash}"), "sub": identity, "iat": now, "exp": now + JWT_TTL});
                 let token =
                     encode(&Header::new(Algorithm::RS256), &claims, &key).map_err(|_| invalid)?;
+                *cached = Some(SignedJwt {
+                    issued: now,
+                    token: token.clone(),
+                });
                 Ok((token, "KEYPAIR_JWT"))
             }
         }
@@ -81,6 +104,7 @@ pub struct Session<'a> {
     args: &'a Args,
     config: &'a Config,
     client: Client,
+    jwt: Option<SignedJwt>,
 }
 
 async fn read_bounded(mut response: Response, remaining: &mut usize) -> Result<Vec<u8>> {
@@ -112,6 +136,7 @@ impl<'a> Session<'a> {
             args,
             config,
             client,
+            jwt: None,
         })
     }
 
@@ -160,12 +185,12 @@ impl<'a> Session<'a> {
     }
 
     async fn request(
-        &self,
+        &mut self,
         request: RequestBuilder,
         remaining: &mut usize,
     ) -> Result<(StatusCode, Page)> {
         let sf = &self.config.snowflake;
-        let (token, method) = sf.auth.bearer()?;
+        let (token, method) = sf.auth.bearer(&mut self.jwt, SystemTime::now())?;
         let response = request
             .bearer_auth(token)
             .header("X-Snowflake-Authorization-Token-Type", method)
@@ -184,7 +209,7 @@ impl<'a> Session<'a> {
     }
 
     async fn select(
-        &self,
+        &mut self,
         sql: &str,
         limit: usize,
         mut visit: impl FnMut(Record) -> Result<()>,
@@ -250,7 +275,7 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    pub async fn scan(&self, table: &Table, schema: &Schema) -> Result<Rows> {
+    pub async fn scan(&mut self, table: &Table, schema: &Schema) -> Result<Rows> {
         let args = self.args;
         let db = quote(&self.config.snowflake.database);
         let namespace = &self.config.snowflake.schema;
@@ -305,5 +330,59 @@ impl<'a> Session<'a> {
             .await
             .map_err(|_| "Snowflake read timeout")??;
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_polls_reuse_jwt_until_one_minute_before_expiry() {
+        use aws_lc_rs::{encoding::Pkcs8V1Der, rsa::KeySize};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("reader.pem");
+        let pair = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let der: Pkcs8V1Der<'static> = pair.as_der().unwrap();
+        let key = STANDARD.encode(der.as_ref());
+        let pem = format!("-----BEGIN PRIVATE KEY-----\n{key}\n-----END PRIVATE KEY-----\n");
+        std::fs::write(&file, &pem).unwrap();
+        let auth = Auth::Jwt {
+            account: "EXAMPLE".into(),
+            user: "READER".into(),
+            private_key_file: file.clone(),
+        };
+        let mut jwt = None;
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        let (first, kind) = auth.bearer(&mut jwt, now).unwrap();
+        assert_eq!(kind, "KEYPAIR_JWT");
+        std::fs::remove_file(&file).unwrap();
+        let poll = auth
+            .bearer(&mut jwt, now + Duration::from_secs(839))
+            .unwrap();
+        assert!(poll.0 == first);
+        assert!(auth.bearer(&mut jwt, now - Duration::from_secs(1)).is_err());
+        let refresh = now + Duration::from_secs(840);
+        assert!(auth.bearer(&mut jwt, refresh).is_err());
+        std::fs::write(file, pem).unwrap();
+        let (renewed, _) = auth.bearer(&mut jwt, refresh).unwrap();
+        assert!(first != renewed);
+    }
+
+    #[test]
+    fn result_polls_observe_oauth_file_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oauth");
+        let auth = Auth::Oauth {
+            token_file: file.clone(),
+        };
+        let mut jwt = None;
+        for token in ["first", "second"] {
+            std::fs::write(&file, token).unwrap();
+            let (read, kind) = auth.bearer(&mut jwt, SystemTime::now()).unwrap();
+            assert_eq!(kind, "OAUTH");
+            assert_eq!(read, token);
+        }
+        assert!(jwt.is_none());
     }
 }

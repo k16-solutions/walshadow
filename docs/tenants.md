@@ -246,6 +246,9 @@ a `tenant` label. Daemon-wide pipeline metrics aggregate across tenants.
 Each scrape shows up to 20 source tables by inserted rows and 20 by unmapped
 rows. Decoder skips retain up to 20 series per reason. A table can leave
 the list as rankings change. Use aggregate counters for totals.
+The status log reports the attached count and up to three tenants with the
+largest resume lag. Queue depth breaks ties, then tenant ID. Use the
+per-tenant metrics for the full list.
 
 - Counters, histograms and `walshadow_worker_seconds_total` sum attached
   tenants plus a session baseline folded in on detach, so detaching or
@@ -340,8 +343,10 @@ case to the tenant's actual PostgreSQL database and Snowflake public views.
    covered by the standby certificate.
 2. Give the Snowflake role `USAGE` on the database, public-view schema and
    a small reader warehouse, plus `SELECT` on just the views being checked.
-   Set `snowflake.auth.private_key_file` for the configured JWT user. For
-   OAuth replace that section with `method = "oauth"` and `token_file`.
+   Set `snowflake.auth.private_key_file` for the configured JWT user.
+   The reader reuses a signed token for up to 14 minutes per run, then
+   rereads the key and signs a new token. For OAuth replace that section
+   with `method = "oauth"` and `token_file`. Each request reads the token file.
    Restrict all credential files to the reader.
 3. Put a trusted HTTPS reverse proxy in front of the daemon's plain HTTP
    `/metrics` endpoint. Restrict access to the reader and serve the raw

@@ -48,3 +48,11 @@ jobs:
       - name: cargo deny
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: cargo deny --workspace --locked check
+
+      - name: Audit the reconciliation lockfile
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: python3 ci/audit.py tools/reconcile/Cargo.lock
+
+      - name: Check reconciliation dependencies
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo deny --manifest-path tools/reconcile/Cargo.toml --workspace --locked check

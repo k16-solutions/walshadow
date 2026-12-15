@@ -2324,13 +2324,6 @@ async fn session_body(
         let oracle = primary.and_then(|t| t.oracle.as_ref());
         let oracle_line = oracle.map(|o| o.stats.summary()).unwrap_or_default();
         let oracle_stats = oracle.map(|o| o.stats.as_ref());
-        // Per database, since each dials its own sockets and one can be down
-        // while the rest answer
-        let bridge_line = tenants
-            .iter()
-            .map(|t| t.bridge_line())
-            .collect::<Vec<_>>()
-            .join(" ");
         let decoder_stats_default = walshadow::decoder_sink::DecoderStats::default();
         let decoder_stats: &walshadow::decoder_sink::DecoderStats =
             primary.map_or(&decoder_stats_default, |t| &*t.decoder_stats);
@@ -2362,7 +2355,11 @@ async fn session_body(
             }
         }
         if tenants_cfg.is_none() || supervisor.metrics_due(Instant::now()) {
-            let staged_metrics = tenant::stage_metrics(tenants_cfg.as_ref(), &metrics).await;
+            let staged_metrics = if tenants_cfg.is_some() {
+                Some(supervisor.stage_metrics(&metrics).await)
+            } else {
+                None
+            };
             populate_metrics(
                 staged_metrics.as_ref().unwrap_or(&metrics),
                 received,
@@ -2442,14 +2439,16 @@ async fn session_body(
             let filter = stream.filter();
             let filter_stats = filter.stats();
             let tracker_stats = filter.tracker().stats();
-            let (decoder_line, xact_line, oracle_line) = tenant::status_lines(
-                tenants_cfg.as_ref(),
-                &tenants,
-                decoder_stats,
-                xact_line,
-                oracle_line,
-            )
-            .await;
+            let lines = if let Some(t) = primary {
+                tenant::StatusLines {
+                    decoder: decoder_stats.summary(),
+                    xact: xact_line,
+                    oracle: oracle_line,
+                    bridge: t.bridge_line(),
+                }
+            } else {
+                supervisor.status.clone()
+            };
             tracing::info!(
                 target: "walshadow",
                 segments_shipped,
@@ -2462,10 +2461,10 @@ async fn session_body(
                 relmap_updates = tracker_stats.relmap_updates,
                 pg_class_undecoded = tracker_stats.pg_class_writes_undecoded,
                 pg_class_oid_in_prefix = tracker_stats.pg_class_writes_oid_in_prefix,
-                decoder = %decoder_line,
-                xact_buffer = %xact_line,
-                oracle = %oracle_line,
-                bridge = %bridge_line,
+                decoder = %lines.decoder,
+                xact_buffer = %lines.xact,
+                oracle = %lines.oracle,
+                bridge = %lines.bridge,
                 "status",
             );
             if args.max_segments != 0 && segments_shipped >= args.max_segments {

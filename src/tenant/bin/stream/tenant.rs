@@ -1055,6 +1055,8 @@ pub(crate) struct Supervisor {
     retry_at: std::collections::HashMap<String, Instant>,
     metrics: walshadow::tenant::metrics::TenantAggregator,
     last_metrics: Option<Instant>,
+    staged: Option<walshadow::metrics::MetricsRegistry>,
+    pub status: StatusLines,
 }
 
 impl Supervisor {
@@ -1713,36 +1715,56 @@ pub(crate) fn single_primary<'a>(
     tenants.first()
 }
 
-pub(crate) async fn status_lines(
-    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
-    tenants: &[Tenant],
-    decoder_stats: &walshadow::decoder_sink::DecoderStats,
-    xact_line: String,
-    oracle_line: String,
-) -> (String, String, String) {
-    if tenants_cfg.is_none() {
-        return (decoder_stats.summary(), xact_line, oracle_line);
+#[derive(Clone, Default)]
+pub(crate) struct StatusLines {
+    pub decoder: String,
+    pub xact: String,
+    pub oracle: String,
+    pub bridge: String,
+}
+
+impl StatusLines {
+    fn capture(
+        entries: &[walshadow::tenant::metrics::TenantMetricsEntry<'_>],
+        bridge: impl Fn(&str) -> String,
+    ) -> Self {
+        use std::cmp::Reverse;
+        use walshadow::tenant::metrics::TenantMetricsEntry;
+
+        let mut active: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| {
+                let TenantMetricsEntry::Attached(t) = entry else {
+                    return None;
+                };
+                Some(((Reverse(t.lag_bytes), Reverse(t.queue_depth), t.id), t))
+            })
+            .collect();
+        let count = active.len();
+        if count > 3 {
+            active.select_nth_unstable_by_key(3, |(key, _)| *key);
+            active.truncate(3);
+        }
+        active.sort_unstable_by_key(|(key, _)| *key);
+        let mut decoder = vec![format!("tenants={count}")];
+        let mut xact = Vec::new();
+        let mut oracle = Vec::new();
+        let mut bridges = Vec::new();
+        for (_, t) in active {
+            decoder.push(format!("{}={}", t.id, t.decoder.summary()));
+            xact.push(format!("{}={}", t.id, t.xact_stats.summary()));
+            if let Some(stats) = t.oracle {
+                oracle.push(format!("{}={}", t.id, stats.summary()));
+            }
+            bridges.push(bridge(t.id));
+        }
+        Self {
+            decoder: decoder.join(" "),
+            xact: xact.join(" "),
+            oracle: oracle.join(" "),
+            bridge: bridges.join(" "),
+        }
     }
-    let decoder = tenants
-        .iter()
-        .map(|t| format!("{}={}", t.id, t.decoder_stats.summary()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut xacts = Vec::with_capacity(tenants.len());
-    for t in tenants {
-        let summary = t.xact_buffer.lock().await.stats().summary();
-        xacts.push(format!("{}={summary}", t.id));
-    }
-    let oracle = tenants
-        .iter()
-        .filter_map(|t| {
-            t.oracle
-                .as_ref()
-                .map(|o| format!("{}={}", t.id, o.stats.summary()))
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    (decoder, xacts.join(" "), oracle)
 }
 
 fn database_names(tenants: &[Tenant]) -> HashMap<u32, Arc<str>> {
@@ -1755,14 +1777,15 @@ fn database_names(tenants: &[Tenant]) -> HashMap<u32, Arc<str>> {
         .collect()
 }
 
-pub(crate) async fn stage_metrics(
-    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
-    metrics: &walshadow::metrics::MetricsRegistry,
-) -> Option<walshadow::metrics::MetricsRegistry> {
-    tenants_cfg?;
-    let staged = walshadow::metrics::MetricsRegistry::new();
-    staged.set(metrics.snapshot().await).await;
-    Some(staged)
+impl Supervisor {
+    pub(crate) async fn stage_metrics(
+        &mut self,
+        metrics: &walshadow::metrics::MetricsRegistry,
+    ) -> walshadow::metrics::MetricsRegistry {
+        let staged = self.staged.get_or_insert_default();
+        staged.set(metrics.snapshot().await).await;
+        staged.clone()
+    }
 }
 
 pub(crate) async fn publish_metrics(
@@ -1829,6 +1852,7 @@ pub(crate) async fn publish_metrics(
             }),
         ));
     }
+    supervisor.status = StatusLines::capture(&entries, |id| by_id[id].bridge_line());
     let db_names = database_names(tenants);
     let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
     supervisor
@@ -1962,6 +1986,59 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    #[test]
+    fn tenant_status_reports_the_three_largest_lags_from_one_sample() {
+        use walshadow::tenant::metrics::{AttachedTenantMetrics, TenantMetricsEntry};
+        let decoder = walshadow::decoder_sink::DecoderStats::default();
+        let boundary = walshadow::boundary_hold::BoundaryHoldStats::default();
+        let entries = [
+            ("first", 11),
+            ("z", 15),
+            ("a", 15),
+            ("third", 13),
+            ("last", 10),
+        ]
+        .map(|(id, lag_bytes)| {
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                id,
+                dbname: id,
+                phase: "active",
+                destination: walshadow::snowflake::config::DestinationKind::ClickHouse,
+                ack: Default::default(),
+                resume_safe_lsn: 0,
+                lag_bytes,
+                queue_depth: 0,
+                xact_stats: Default::default(),
+                drain_resident: Default::default(),
+                budget: None,
+                oracle: None,
+                decoder: &decoder,
+                emitter: None,
+                boundary_hold: &boundary,
+            }))
+        });
+        let status = StatusLines::capture(&entries, |id| id.to_string());
+        assert_eq!(status.bridge, "a z third");
+        assert!(status.decoder.starts_with("tenants=5 a="));
+        assert!(status.xact.contains("third="));
+        assert!(!status.xact.contains("first="));
+        assert!(!status.decoder.contains("last="));
+        assert!(status.oracle.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tenant_staging_reuses_the_registry_without_publishing_partial_snapshots() {
+        let metrics = walshadow::metrics::MetricsRegistry::new();
+        let mut supervisor = Supervisor::default();
+        let first = supervisor.stage_metrics(&metrics).await;
+        first.update(|s| s.emitter_rows_total = 99).await;
+        assert_eq!(metrics.snapshot().await.emitter_rows_total, 0);
+        metrics.update(|s| s.emitter_rows_total = 42).await;
+        let second = supervisor.stage_metrics(&metrics).await;
+        assert_eq!(second.snapshot().await.emitter_rows_total, 42);
+        assert_eq!(first.snapshot().await.emitter_rows_total, 42);
+    }
 
     #[test]
     fn tenant_metrics_publish_immediately_then_once_per_second() {
