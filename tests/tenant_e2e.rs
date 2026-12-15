@@ -1168,6 +1168,9 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
             )
             .await?;
         anyhow::ensure!(!privileges.get::<_, bool>(0) && privileges.get::<_, bool>(1));
+        let catalog_version =
+            "SELECT xmin::text FROM pg_catalog.pg_class WHERE oid = 'walshadow.tenant'::regclass";
+        let before_detach: String = admin.query_one(catalog_version, &[]).await?.get(0);
         let listed = h.ctl(&["tenant", "list"], "")?;
         for diagnostic in ["invalid TOML", "invalid account_url", "invalid token_file"] {
             anyhow::ensure!(listed.contains(diagnostic), "{listed}");
@@ -1202,6 +1205,11 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
         anyhow::ensure!(state == "active");
         h.ctl(&["tenant", "detach", "b"], "")?;
         h.wait_phase("b", "detached", t).await?;
+        let after_detach: String = admin.query_one(catalog_version, &[]).await?.get(0);
+        anyhow::ensure!(
+            before_detach == after_detach,
+            "unchanged registry ACL rewrote pg_class"
+        );
         let blocked = h.frag_dir.join("70-registry.toml.tmp");
         fs::create_dir(&blocked)?;
         let failed = h
@@ -1257,6 +1265,34 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
         wait_rejections(&h, 0).await?;
         anyhow::ensure!(!h.ctl(&["tenant", "list"], "")?.contains("REGISTRY_ERROR"));
         h.stop()?;
+        admin
+            .batch_execute("GRANT SELECT (spec) ON walshadow.tenant TO PUBLIC")
+            .await?;
+        let config = h.tmp.path().join("invalid-policy.toml");
+        fs::write(
+            &config,
+            format!(
+                "[source]\nhost = '{}'\nport = {}\nuser = 'postgres'\ndbname = 'postgres'\n\
+                 sslmode = 'disable'\n[tenants]\nregistry = 'sql'\n\
+                 [snowflake_policy]\ncredential_dir = 'relative'\n",
+                h.source.config().socket_dir.display(),
+                h.source.config().port
+            ),
+        )?;
+        let error = walshadow::control::Reloader::default()
+            .poll_registry(&config, &toml::Table::new(), "walshadow")
+            .await
+            .err()
+            .context("invalid credential policy accepted")?;
+        anyhow::ensure!(format!("{error:#}").contains("absolute path"), "{error:#}");
+        let public_spec: bool = admin
+            .query_one(
+                "SELECT has_column_privilege('public', 'walshadow.tenant', 'spec', 'SELECT')",
+                &[],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(!public_spec, "poll rolled back SQL after validation failed");
         Ok(())
     }
     .await;

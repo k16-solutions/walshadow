@@ -76,14 +76,6 @@ impl Reloader {
         }
     }
 
-    pub(crate) async fn tenant_destinations(&self) -> crate::tenant::check::Destinations {
-        let mut destinations = crate::tenant::check::Destinations::default();
-        for resolver in self.tenants.lock().await.values() {
-            resolver.collect_reservations(&mut destinations);
-        }
-        destinations
-    }
-
     /// Whether a reload happened since the last call
     pub fn take_reconcile(&self) -> bool {
         self.reconcile
@@ -351,12 +343,7 @@ pub(crate) async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Resu
     crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    ctx.reloader
-        .tenant_destinations()
-        .await
-        .validate_async(&merged)
-        .await
-        .map(drop)
+    ctx.reloader.validate_destinations(&merged).await
 }
 
 /// A request naming `tenant = "<id>"` reads through that tenant's view:
@@ -1577,3 +1564,6 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
     }
 }
+
+#[path = "../tenant/ext/ops/control.rs"]
+mod tenant;

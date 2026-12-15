@@ -766,7 +766,7 @@ impl MetricsRegistry {
 
     pub async fn snapshot(&self) -> MetricsSnapshot {
         let mut snapshot = self.inner.read().await.clone();
-        snapshot.tenant_registry_rejected_rows = self.registry_rejections.read().await.len() as u64;
+        self.fill_registry_metrics(&mut snapshot).await;
         snapshot
     }
 }

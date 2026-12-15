@@ -7,12 +7,11 @@ use tokio_postgres::Transaction;
 use tokio_postgres::error::SqlState;
 use toml::{Table, Value};
 
-use super::check::{Destinations, extract_error_key};
+use super::check::{DestinationValidator, Destinations, extract_error_key};
 use super::{RegistryRow, TenantDecl, TenantsConfig, decl_from_row, registry_ddl};
 use crate::emitter_config::{load_merged_with, merge_tables};
 use crate::metrics::MetricsRegistry;
 use crate::snowflake::Keyed;
-use crate::snowflake::config::DestinationValidator;
 
 const SQL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const MIRROR: &str = "70-registry.toml";
@@ -74,6 +73,11 @@ impl<'a> Change<'a> {
     }
 }
 
+enum Committed<'a, P> {
+    Poll(P),
+    Edit(&'a str, Mirror),
+}
+
 pub(super) async fn sync(
     config: &Path,
     cli_base: &Table,
@@ -92,11 +96,22 @@ pub(super) async fn sync(
             let tx = client.transaction().await?;
             tx.batch_execute(&format!(
                 "SET LOCAL statement_timeout = '2s'; \
-                 SET LOCAL idle_in_transaction_session_timeout = '{}s';\n{}",
+                 SET LOCAL idle_in_transaction_session_timeout = '{}s';",
                 SQL_TIMEOUT.as_secs(),
-                registry_ddl(schema)
             ))
             .await?;
+            let s = crate::pg::quote_ident(schema);
+            let privileges = tx.query_opt(
+                "SELECT EXISTS (SELECT FROM pg_catalog.aclexplode(c.relacl) a WHERE a.grantee = 0) \
+                     OR EXISTS (SELECT FROM pg_catalog.pg_attribute col, \
+                                pg_catalog.aclexplode(col.attacl) a \
+                                WHERE col.attrelid = c.oid AND a.grantee = 0) \
+                 FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1)",
+                &[&format!("{s}.tenant")],
+            ).await?;
+            if privileges.is_none_or(|row| row.get::<_, bool>(0)) {
+                tx.batch_execute(&registry_ddl(schema)).await?;
+            }
             let changed = if let Some(change) = change {
                 let id = change.apply(&tx, schema).await?;
                 tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
@@ -104,7 +119,6 @@ pub(super) async fn sync(
             } else {
                 None
             };
-            let s = crate::pg::quote_ident(schema);
             let rows = tx
                 .query(
                     &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
@@ -115,15 +129,17 @@ pub(super) async fn sync(
                 .into_iter()
                 .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
                 .collect();
-            let mirror =
-                Mirror::prepare(config, cli_base, schema, root, rows, destinations).await?;
-            if let Some(id) = changed
-                && let Some(reason) = mirror.rejected.get(id)
-            {
+            let prepare = Mirror::prepare(config, cli_base, schema, root, rows, destinations);
+            let Some(id) = changed else {
+                tx.commit().await?;
+                return Ok(Committed::Poll(prepare));
+            };
+            let mirror = prepare.await?;
+            if let Some(reason) = mirror.rejected.get(id) {
                 anyhow::bail!("rejected registry tenant {id}: {reason}");
             }
             tx.commit().await?;
-            Ok((mirror, changed))
+            Ok(Committed::Edit(id, mirror))
         };
         tokio::try_join!(transaction, async {
             connection.await.map_err(anyhow::Error::from)
@@ -140,9 +156,13 @@ pub(super) async fn sync(
             }
         })
     };
-    let (mirror, changed) = tokio::time::timeout(SQL_TIMEOUT, sql)
+    let committed = tokio::time::timeout(SQL_TIMEOUT, sql)
         .await
         .context("tenant registry SQL timed out")??;
+    let (mirror, changed) = match committed {
+        Committed::Poll(prepare) => (prepare.await?, None),
+        Committed::Edit(id, mirror) => (mirror, Some(id)),
+    };
     let published = mirror.publish(config, metrics).await;
     if let Some(id) = changed {
         return published

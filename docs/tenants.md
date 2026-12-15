@@ -194,10 +194,15 @@ the table directly or use `ctl tenant`. The daemon owns the generated
 and set the operator's [Snowflake policy](snowflake.md).
 
 Treat registry writers as trusted operators. The daemon creates the table
-and revokes table privileges from `PUBLIC`. Audit existing grants and role
+and revokes table privileges from `PUBLIC` on creation and whenever a later
+sync observes a public grant. Audit existing grants and role
 memberships separately. If another role provisions tenants, grant only that
 role `USAGE` on the schema and the required `SELECT`, `INSERT`, `UPDATE` and
 `DELETE` privileges on the table.
+
+A poll commits its SQL snapshot before checking files or publishing the
+mirror. A control command keeps validation inside its five-second transaction
+budget so invalid changes roll back. Statements have a two-second timeout.
 
 Each poll checks the rows against the current policy, tenant limits, other
 destinations and operator fragments before replacing the mirror. An invalid
