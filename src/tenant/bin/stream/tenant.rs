@@ -1026,6 +1026,7 @@ struct Priming {
 pub(crate) struct Supervisor {
     attach_queue: std::collections::VecDeque<String>,
     drained: std::collections::BTreeSet<String>,
+    pending_drains: std::collections::BTreeSet<String>,
     priming: std::collections::HashMap<String, Priming>,
     /// Attaches waiting on shadow replay, not retried before their instant
     retry_at: std::collections::HashMap<String, Instant>,
@@ -1042,6 +1043,9 @@ fn snowflake_dir(decl: &TenantDecl) -> Option<&Path> {
 
 async fn prior_state(dir: &Path, decl: &TenantDecl) -> Result<TenantState> {
     let mut state = if let Some(state) = TenantState::load(dir).await? {
+        if state.phase == Phase::Detached && state.drained {
+            walshadow::fs::fsync_dir(dir).await?;
+        }
         state
     } else {
         let mut empty = TenantState::new(&decl.id, &decl.dbname, 0);
@@ -1137,6 +1141,7 @@ impl Supervisor {
 
     pub fn forget(&mut self, id: &str) {
         self.drained.remove(id);
+        self.pending_drains.remove(id);
         self.attach_queue.retain(|q| q != id);
         self.retry_at.remove(id);
         self.priming.remove(id);
@@ -1149,6 +1154,7 @@ impl Supervisor {
     ) {
         use walshadow::tenant::{Desired, Registry};
         self.drained.clear();
+        self.pending_drains.clear();
         if !matches!(config.registry, Registry::Sql { .. }) {
             return;
         }
@@ -1157,12 +1163,31 @@ impl Supervisor {
                 continue;
             }
             self.forget(&decl.id);
-            let dir = tenant_dir(spill_dir, &decl.id);
-            if prior_state(&dir, decl)
-                .await
-                .is_ok_and(|state| state.drained && matches_binding(&state, decl))
-            {
+            self.check_drain(spill_dir, decl).await;
+        }
+    }
+
+    async fn check_drain(&mut self, spill_dir: &Path, decl: &TenantDecl) {
+        let dir = tenant_dir(spill_dir, &decl.id);
+        match prior_state(&dir, decl).await {
+            Ok(state) if state.drained && matches_binding(&state, decl) => {
                 self.drained.insert(decl.id.clone());
+            }
+            Err(e) if e.is::<std::io::Error>() => {
+                self.pending_drains.insert(decl.id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn retry_drains(
+        &mut self,
+        spill_dir: &Path,
+        config: &walshadow::tenant::TenantsConfig,
+    ) {
+        for id in std::mem::take(&mut self.pending_drains) {
+            if let Some(decl) = config.get(&id) {
+                self.check_drain(spill_dir, decl).await;
             }
         }
     }
@@ -1751,9 +1776,10 @@ pub(crate) async fn metrics_view(
     for decl in &config.decls {
         let attached = tenants.iter().find(|t| t.id == decl.id);
         let routed = router.tenants().iter().find(|r| r.id == decl.id);
+        let priming = supervisor.is_priming(&decl.id);
         let effective = match (decl.desired, attached, routed) {
             (Desired::Detached, None, None) => supervisor.drained.contains(&decl.id),
-            (Desired::Active, Some(t), Some(r)) if r.evicted().is_none() => t
+            (Desired::Active, Some(t), Some(r)) if !priming && r.evicted().is_none() => t
                 .config_resolver
                 .as_ref()
                 .is_some_and(|resolver| resolver.tenant_applied(decl)),
@@ -1798,11 +1824,7 @@ pub(crate) async fn metrics_view(
             id: t.id.clone(),
             dbname: t.dbname.clone(),
             registry_applied,
-            phase: if supervisor.is_priming(&t.id) {
-                "priming"
-            } else {
-                "active"
-            },
+            phase: if priming { "priming" } else { "active" },
             ack_lsn: t.emitter_ack.get().get(),
             resume_safe_lsn: resume_safe,
             lag_bytes: head.saturating_sub(resume_safe),
@@ -2174,6 +2196,8 @@ mod tests {
 
     #[tokio::test]
     async fn failed_or_incomplete_drains_stay_unacknowledged_after_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
         let root = toml::toml! {
             [tenants]
             registry = "sql"
@@ -2211,7 +2235,22 @@ mod tests {
             .record_detached(spill, decl, "operator".into(), Some(true))
             .await;
         let mut drained = Supervisor::default();
+        let permissions = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
         drained.reconcile_detached(spill, &config).await;
+        for _ in 0..2 {
+            drained.retry_drains(spill, &config).await;
+            assert!(drained.drained.is_empty());
+            assert!(drained.pending_drains.contains(&decl.id));
+        }
+        let mut removed = config.clone();
+        removed.decls.clear();
+        drained.retry_drains(spill, &removed).await;
+        assert!(drained.pending_drains.is_empty());
+        drained.reconcile_detached(spill, &config).await;
+        std::fs::set_permissions(&dir, permissions).unwrap();
+        drained.retry_drains(spill, &config).await;
+        assert!(drained.pending_drains.is_empty());
         assert!(drained.drained.contains(&decl.id));
         tokio::fs::create_dir(dir.join("tenant.toml.tmp"))
             .await

@@ -785,6 +785,81 @@ async fn with_sql_registry(run: impl AsyncFnOnce(&mut Harness) -> Result<()>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_waits_for_transactions_older_than_the_attachment() {
+    with_sql_registry(async |h| {
+        let t = Duration::from_secs(30);
+        let spec = spec_of("a", "app_a", h.ch_tcp);
+        h.put_spec("add", "a", &format!("state='detached'\n{spec}"))?;
+        let detached = h.registry_ack("a")?;
+        h.wait_metrics(|m| m.contains(&detached), "initial detach", t)
+            .await?;
+        let db = connect(&h.source, "app_a").await?;
+        db.batch_execute("BEGIN; INSERT INTO app.orders VALUES (51, 'app_a-before')")
+            .await?;
+        h.ctl(&["tenant", "attach", "a"], "")?;
+        let active = h.registry_ack("a")?;
+        let priming = h
+            .wait_metrics(
+                |m| m.contains(r#"tenant="a",dbname="app_a",phase="priming""#),
+                "waiting for the open transaction",
+                t,
+            )
+            .await?;
+        anyhow::ensure!(
+            !priming.contains(&active) && !priming.contains(&detached),
+            "acknowledged while priming"
+        );
+        db.batch_execute("COMMIT").await?;
+        h.advance_after_priming("a", t).await?;
+        let applied = h
+            .wait_metrics(|m| m.contains(&active), "published start scope", t)
+            .await?;
+        anyhow::ensure!(applied.contains(r#"tenant="a",dbname="app_a",phase="active""#));
+        h.wait_rows("a", "app_a", 51, t).await?;
+        h.stop()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_waits_for_durable_detach_across_restart() {
+    with_sql_registry(async |h| {
+        let t = Duration::from_secs(30);
+        h.put_spec("add", "a", &spec_of("a", "app_a", h.ch_tcp))?;
+        h.wait_rows("a", "app_a", 50, t).await?;
+        let dir = walshadow::tenant::tenant_dir(&h.spill_dir, "a");
+        let permissions = fs::metadata(&dir)?.permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
+        h.ctl(&["tenant", "detach", "a"], "")?;
+        let ack = h.registry_ack("a")?;
+        let detached = r#"tenant="a",dbname="app_a",phase="detached""#;
+        let blocked = h
+            .wait_metrics(|m| m.contains(detached), "renamed marker", t)
+            .await?;
+        anyhow::ensure!(h.state("a")?["drained"].as_bool() == Some(true));
+        anyhow::ensure!(h.stderr().contains("could not persist detached state"));
+        h.stop()?;
+        h.start()?;
+        let restarted = h
+            .wait_metrics(|m| m.contains(detached), "unsynced marker on restart", t)
+            .await?;
+        fs::set_permissions(&dir, permissions)?;
+        anyhow::ensure!(
+            !blocked.contains(&ack),
+            "acknowledged before directory sync"
+        );
+        anyhow::ensure!(
+            !restarted.contains(&ack),
+            "trusted unsynced marker after restart"
+        );
+        h.wait_metrics(|m| m.contains(&ack), "directory sync retry", t)
+            .await?;
+        h.stop()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blocked_registry_polls_keep_unchanged_acknowledgments() {
     with_sql_registry(async |h| {
         let t = Duration::from_secs(30);

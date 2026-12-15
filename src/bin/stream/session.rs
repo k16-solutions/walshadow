@@ -1790,6 +1790,9 @@ async fn session_body(
             horizon_saved,
         );
         if last_cursor_write.is_none_or(|t| t.elapsed() >= cursor_write_interval) {
+            if let Some(tcfg) = &tenants_cfg {
+                supervisor.retry_drains(&args.spill_dir, tcfg).await;
+            }
             for t in &tenants {
                 t.mirror_resolver.flush_mirror().await.with_context(|| {
                     format!(
