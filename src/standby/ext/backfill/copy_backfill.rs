@@ -47,6 +47,21 @@ fn verify_identity(
     Ok(())
 }
 
+enum Pairing {
+    Ready,
+    RetrySql,
+    Redial,
+}
+
+fn pair_standby(same_role: Option<bool>, rotating: bool) -> anyhow::Result<Pairing> {
+    match same_role {
+        Some(true) => Ok(Pairing::Ready),
+        None => Ok(Pairing::RetrySql),
+        Some(false) if rotating => Ok(Pairing::Redial),
+        Some(false) => anyhow::bail!("COPY standby history probe has a different role"),
+    }
+}
+
 impl CopySession {
     async fn standby(
         pg: &PgConfig,
@@ -93,16 +108,13 @@ impl CopySession {
                 row.get::<_, &str>(1) == database,
                 "COPY standby database differs from the source"
             );
-            let same_role = row.get::<_, Option<bool>>(2);
-            if same_role != Some(true) {
-                if !rotating {
-                    anyhow::ensure!(
-                        same_role.is_none(),
-                        "COPY standby history probe has a different role"
-                    );
+            match pair_standby(row.get(2), rotating)? {
+                Pairing::Ready => {}
+                Pairing::RetrySql => {
                     retry_probe = Some((application, probe));
+                    continue;
                 }
-                continue;
+                Pairing::Redial => continue,
             }
             if timeline > 1 {
                 let raw = probe
@@ -257,6 +269,25 @@ impl CopyBackfiller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmatched_standby_reuses_the_history_probe_even_with_a_rotating_login() {
+        for rotating in [false, true] {
+            assert!(matches!(
+                pair_standby(None, rotating),
+                Ok(Pairing::RetrySql)
+            ));
+            assert!(matches!(
+                pair_standby(Some(true), rotating),
+                Ok(Pairing::Ready)
+            ));
+        }
+        assert!(matches!(
+            pair_standby(Some(false), true),
+            Ok(Pairing::Redial)
+        ));
+        assert!(pair_standby(Some(false), false).is_err());
+    }
 
     #[test]
     fn copy_rejects_an_old_position_or_a_changed_source_branch() {
