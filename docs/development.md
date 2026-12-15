@@ -28,6 +28,18 @@ Set `WALSHADOW_REQUIRE_TOOLS=1` to fail them instead, as CI does
 dependency setup. [Nextest config](../.config/nextest.toml) bounds cluster-test
 concurrency to limit memory and disk use
 
+Run [dependency checks](../.github/workflows/dependencies.yml) from the workspace
+root with Python 3.11+, cargo-audit and cargo-deny.
+
+```bash
+python3 ci/audit.py
+cargo deny --workspace --locked check
+```
+
+Both checks use `[advisories].ignore` in [deny.toml](../deny.toml). Give each
+RustSec ID a reason ending in `(expires YYYY-MM-DD)`. CI rejects exceptions
+starting at midnight UTC on that date. Duplicate versions produce warnings.
+
 ## WAL fixtures and coverage
 
 Generate WAL fixtures from SQL workloads using PostgreSQL major being tested.
