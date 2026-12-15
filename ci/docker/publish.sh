@@ -6,7 +6,10 @@ amd64=pg$2-amd64
 arm64=pg$2-arm64
 case ${GITHUB_REF:?} in
   refs/heads/main) tags=("pg$2" "sha-${GITHUB_SHA:0:7}-pg$2") ;;
-  refs/tags/v[0-9]*) tags=("${GITHUB_REF#refs/tags/v}-pg$2") ;;
+  refs/tags/v[0-9]*)
+    version=${GITHUB_REF#refs/tags/v}
+    tags=("${version%%+*}-pg$2")
+    ;;
   *) echo "Expected main or a version tag" >&2; exit 1 ;;
 esac
 if [[ ${TAGS:?} != "$(printf '%s\n' "${tags[@]}")" ]]; then

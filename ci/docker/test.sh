@@ -106,11 +106,11 @@ cosign sign --yes --oidc-provider github-actions $ref
 cosign verify --certificate-identity $GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha $GITHUB_SHA $ref
 oras tag $ref pg17 sha-0123456-pg17
 EOF
-for version in 1.2.3 1.2.3-rc.4; do
+for version in 1.2.3 1.2.3-rc.4 1.2.3+build.7 1.2.3-rc.4+build.7; do
   export GITHUB_REF="refs/tags/v$version"
   export GITHUB_WORKFLOW_REF="example/walshadow/.github/workflows/docker.yml@$GITHUB_REF"
-  export TAGS="$version-pg17"
+  export TAGS="${version%%+*}-pg17"
   rm "$trace"
   ci/docker/publish.sh "$temp" 17
-  diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref $version-pg17"
+  diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref $TAGS"
 done
