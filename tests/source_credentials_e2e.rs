@@ -1,11 +1,5 @@
 //! k16 fork: `[source] credentials_file` rotated underneath a running daemon,
 //! against real PostgreSQL and ClickHouse. See FORK.md
-//!
-//! The harness is a trimmed copy of `control_plane_e2e.rs`'s, so this file
-//! never edits an upstream test file.
-//!
-//! Skipped silently when `initdb`, `pg_basebackup`, or `clickhouse` is
-//! absent. Linux only because tests use Unix sockets and POSIX data dirs
 
 #![cfg(target_os = "linux")]
 
@@ -13,14 +7,12 @@
 mod fx;
 
 use std::fs;
-use std::net::SocketAddr;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use walshadow::shadow::{Shadow, ShadowConfig};
+use walshadow::shadow::Shadow;
 
 /// Two login roles a rotation alternates between, as on PlanetScale, with
 /// their passwords. Names no other harness string contains, so a log or
@@ -41,39 +33,32 @@ const WALSENDER_ROLES: &str = "SELECT coalesce(string_agg(usename::text, ',' \
 /// credentials file, under scram, so a drill can rotate the file underneath
 /// it. `--user postgres` stays on the command line, as a deployment's flag
 /// defaults would
-struct Harness {
-    _tmp: tempfile::TempDir,
-    source: Shadow,
+struct Harness<'a> {
+    source: fx::StopOnDrop<'a>,
     ch: fx::ChServer,
-    child: Option<Child>,
-    bin: String,
+    child: Child,
+    run: &'a fx::DaemonRun,
     control_socket: PathBuf,
-    metrics_addr: SocketAddr,
-    stderr_path: PathBuf,
-    shadow_data: PathBuf,
-    shadow_sock: PathBuf,
-    shadow_filter_dir: PathBuf,
-    shadow_port: u16,
     credentials: PathBuf,
 }
 
-impl Harness {
-    async fn up(ports: &fx::Ports) -> Result<Self> {
-        let tmp = tempfile::tempdir().unwrap();
+impl Drop for Harness<'_> {
+    fn drop(&mut self) {
+        fx::tools::stop_gracefully(&mut self.child);
+        self.run.stop_shadow();
+    }
+}
 
-        let mut scfg = ShadowConfig::new(
-            tmp.path().join("source-data"),
-            tmp.path().join("source-filtered"),
-        );
-        scfg.port = ports.source;
-        scfg.socket_dir = tmp.path().join("source-sock");
-        scfg.ctl_timeout = Duration::from_secs(60);
-        fs::create_dir_all(&scfg.filter_out_dir).unwrap();
-        fs::create_dir_all(&scfg.socket_dir).unwrap();
-        let source = Shadow::new(scfg);
+impl<'a> Harness<'a> {
+    async fn up(
+        tmp: &'a tempfile::TempDir,
+        source: &'a Shadow,
+        run: &'a fx::DaemonRun,
+        ports: &fx::Ports,
+    ) -> Result<Self> {
         source.initdb().context("initdb source")?;
         source.write_base_conf().context("source base conf")?;
-        fx::append_source_conf(&source).context("append source conf")?;
+        fx::append_source_conf(source).context("append source conf")?;
         // First match wins: the rotation roles need their password, the
         // harness's own `postgres` sessions stay on trust
         let roles = ROTATION_ROLES.map(|(role, _)| role).join(",");
@@ -87,6 +72,7 @@ impl Harness {
             ),
         )
         .context("write source pg_hba")?;
+        let stop_source = fx::StopOnDrop { sh: source };
         source.start().context("start source")?;
 
         source
@@ -139,6 +125,9 @@ impl Harness {
                  [stream]\n\
                  replicate_all = false\n\
                  \n\
+                 [toast]\n\
+                 mode = \"shadow\"\n\
+                 \n\
                  [table.demo.users]\n\
                  columns = [\n  \
                    {{ attnum = 1, target = \"id\",    type = \"Int64\"  }},\n  \
@@ -152,83 +141,23 @@ impl Harness {
         .context("write base ch-config")?;
         fs::create_dir_all(ch_config_path.with_extension("d")).context("create conf.d dir")?;
 
-        let shadow_data = tmp.path().join("shadow-data");
-        let shadow_sock = tmp.path().join("shadow-sock");
-        fs::create_dir_all(&shadow_sock).unwrap();
-        let shadow_filter_dir = tmp.path().join("filtered");
-        fs::create_dir_all(&shadow_filter_dir).unwrap();
-        let spill_dir = tmp.path().join("spill");
-        fs::create_dir_all(&spill_dir).unwrap();
         let control_socket = tmp.path().join("control.sock");
-
-        let bin = std::env::var("CARGO_BIN_EXE_walshadow-stream").unwrap();
-        let pgext_dir = fx::pgext_dir();
-        let stderr_path = tmp.path().join("daemon.stderr.log");
-        let metrics_addr: SocketAddr = format!("127.0.0.1:{}", ports.metrics).parse().unwrap();
-        let args: Vec<String> = [
-            "--host",
-            source.config().socket_dir.to_str().unwrap(),
-            "--port",
-            &ports.source.to_string(),
-            "--user",
-            "postgres",
-            "--dbname",
-            "postgres",
-            "--sslmode",
-            "disable",
-            "--out-dir",
-            shadow_filter_dir.to_str().unwrap(),
-            "--shadow-socket-dir",
-            shadow_sock.to_str().unwrap(),
-            "--shadow-port",
-            &ports.shadow.to_string(),
-            "--shadow-user",
-            "postgres",
-            "--shadow-dbname",
-            "postgres",
-            "--spill-dir",
-            spill_dir.to_str().unwrap(),
-            "--status-interval",
-            "1",
-            "--metrics-bind",
-            &metrics_addr.to_string(),
-            "--walsender-bind",
-            &format!("127.0.0.1:{}", ports.walsender),
-            "--retention-bytes",
-            "0",
-            "--ch-config",
-            ch_config_path.to_str().unwrap(),
-            "--control-socket",
-            control_socket.to_str().unwrap(),
-            "--bootstrap-mode",
-            "direct",
-            "--bootstrap-shadow-data-dir",
-            shadow_data.to_str().unwrap(),
-            "--bridge-lib-dir",
-            pgext_dir.to_str().unwrap(),
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let child = spawn_daemon(&bin, &args, &stderr_path).context("spawn walshadow-stream")?;
-
-        let mut h = Harness {
-            _tmp: tmp,
+        let child = run.spawn(
             source,
+            &ch_config_path,
+            ports.walsender,
+            &["--control-socket", control_socket.to_str().unwrap()],
+        )?;
+        let mut h = Harness {
+            source: stop_source,
             ch,
-            child: Some(child),
-            bin,
+            child,
+            run,
             control_socket,
-            metrics_addr,
-            stderr_path,
-            shadow_data,
-            shadow_sock,
-            shadow_filter_dir,
-            shadow_port: ports.shadow,
             credentials,
         };
 
-        fx::wait_for_listen(h.metrics_addr, Duration::from_secs(60))
+        fx::wait_for_listen(run.metrics_addr, Duration::from_secs(60))
             .context("daemon metrics endpoint never came up")?;
         h.wait_ch(USER_EMAIL, "alice@seed", Duration::from_secs(30))
             .await
@@ -245,7 +174,7 @@ impl Harness {
 
     fn ctl_body(&self, words: &[&str], body: &str) -> Result<String> {
         use std::io::Write;
-        let mut child = Command::new(&self.bin)
+        let mut child = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-stream")?)
             .arg("ctl")
             .arg("--socket")
             .arg(&self.control_socket)
@@ -274,12 +203,12 @@ impl Harness {
 
     /// One counter/gauge off the daemon's `/metrics`; 0 when absent
     fn metric(&self, name: &str) -> Result<u64> {
-        let body = fx::http_get(self.metrics_addr, "/metrics").context("metrics scrape")?;
+        let body = fx::http_get(self.run.metrics_addr, "/metrics").context("metrics scrape")?;
         Ok(fx::parse_metric(&body, name).unwrap_or(0))
     }
 
     fn psql(&self, sql: &str) -> Result<String> {
-        Ok(self.source.psql_one(sql)?)
+        Ok(self.source.sh.psql_one(sql)?)
     }
 
     fn ch_get(&self, sql: &str) -> Result<String> {
@@ -287,7 +216,7 @@ impl Harness {
     }
 
     fn alive(&mut self) -> bool {
-        matches!(self.child.as_mut().map(|c| c.try_wait()), Some(Ok(None)))
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     /// `walshadow_source_timeline` is only published from inside the pump
@@ -306,10 +235,6 @@ impl Harness {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-    }
-
-    fn daemon_log(&self) -> String {
-        fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
 
     async fn wait_ch(&self, sql: &str, want: &str, timeout: Duration) -> Result<()> {
@@ -339,40 +264,6 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
-
-    /// Stop the daemon, its shadow and the source, then return the daemon's
-    /// stderr for the caller to fold into a panic on failure
-    fn teardown(mut self) -> String {
-        if let Some(mut c) = self.child.take() {
-            fx::tools::stop_gracefully(&mut c);
-        }
-        if self.shadow_data.join("postmaster.pid").exists() {
-            let mut cfg =
-                ShadowConfig::new(self.shadow_data.clone(), self.shadow_filter_dir.clone());
-            cfg.port = self.shadow_port;
-            cfg.socket_dir = self.shadow_sock.clone();
-            cfg.ctl_timeout = Duration::from_secs(60);
-            let _ = Shadow::new(cfg).stop();
-        }
-        let _ = self.source.stop();
-        fs::read_to_string(&self.stderr_path).unwrap_or_default()
-    }
-}
-
-fn spawn_daemon(bin: &str, args: &[String], stderr_path: &Path) -> Result<Child> {
-    let stderr_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(stderr_path)
-        .context("open daemon stderr")?;
-    Command::new(bin)
-        .args(args)
-        .env("RUST_LOG", "warn,walshadow=info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file))
-        .process_group(0)
-        .spawn()
-        .context("spawn daemon")
 }
 
 /// Replace the file whole, as a projected Secret volume's symlink swap does:
@@ -387,6 +278,25 @@ fn write_credentials(path: &Path, role: &str, password: &str) -> Result<()> {
     fs::rename(&tmp, path).context("swap in source credentials")
 }
 
+#[tokio::test]
+async fn setup_error_before_daemon_spawn_stops_the_source() -> Result<()> {
+    if !fx::tools::pg_available() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let ports = fx::Ports::alloc();
+    let source = fx::make_source(&tmp);
+    let run = fx::DaemonRun::prepare(tmp.path(), ports.metrics)?;
+    fs::write(tmp.path().join("secrets"), "")?;
+    let err = Harness::up(&tmp, &source, &run, &ports)
+        .await
+        .err()
+        .context("expected a secrets directory error")?;
+    ensure!(err.to_string() == "create secrets dir", "{err:#}");
+    ensure!(!source.is_running()?, "source survived failed setup");
+    Ok(())
+}
+
 /// Rotating `[source] credentials_file` underneath the daemon, the way a
 /// two-role rotation does: open connections keep the role they authenticated
 /// as, every connection after reads the file's new role, and the pump keeps
@@ -396,12 +306,13 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
     if !fx::tools::requirements_available() {
         return;
     }
-    let mut h = Harness::up(&fx::Ports::alloc())
-        .await
-        .expect("bring up harness");
-
+    let tmp = tempfile::tempdir().unwrap();
+    let ports = fx::Ports::alloc();
+    let source = fx::make_source(&tmp);
+    let run = fx::DaemonRun::prepare(tmp.path(), ports.metrics).unwrap();
     let result = async {
-        let [(role_a, _), (role_b, password_b)] = ROTATION_ROLES;
+        let mut h = Harness::up(&tmp, &source, &run, &ports).await?;
+        let [(role_a, password_a), (role_b, password_b)] = ROTATION_ROLES;
         // Boot read the file: BASE_BACKUP and the stream both
         h.wait_walsenders(role_a, Duration::from_secs(10))
             .await
@@ -439,8 +350,28 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
             );
         }
 
-        // Lose the stream: the redial reads the file again
+        write_credentials(&h.credentials, role_a, password_a)?;
+        let rejected = h
+            .ctl(&["schemas"])
+            .err()
+            .context("retired login accepted")?
+            .to_string();
+        ensure!(
+            rejected.contains("SQLSTATE 28P01")
+                && rejected.contains(h.credentials.to_str().unwrap()),
+            "failed login lost its SQLSTATE or credentials file"
+        );
+        ensure!(
+            !rejected.contains(role_a) && !rejected.contains(password_a),
+            "failed login disclosed the file's contents"
+        );
+        run.wait_for_log("horizon sampler failed", Duration::from_secs(10))?;
         h.psql("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_replication")?;
+        run.wait_for_log(
+            "source cannot serve the resume point",
+            Duration::from_secs(10),
+        )?;
+        write_credentials(&h.credentials, role_b, password_b)?;
         h.wait_walsenders(role_b, Duration::from_secs(60))
             .await
             .context("redial after the rotation")?;
@@ -492,21 +423,35 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
             h.metric("walshadow_source_endpoint_swaps_total")? == 0,
             "a rotated secret swapped the feed"
         );
-        let log = h.daemon_log();
+        let log = run.stderr();
+        for failure in [
+            "horizon sampler failed",
+            "source cannot serve the resume point",
+        ] {
+            ensure!(
+                log.lines().any(|line| line.contains(failure)
+                    && line.contains("SQLSTATE 28P01")
+                    && line.contains(h.credentials.to_str().unwrap())),
+                "{failure} lost its SQLSTATE or credentials file"
+            );
+        }
         ensure!(
             !log.contains("source changed"),
             "a rotated secret read as a [source] change"
         );
-        for (_, password) in ROTATION_ROLES {
-            ensure!(!log.contains(password), "the daemon logged a password");
+        for (role, password) in ROTATION_ROLES {
+            ensure!(
+                !log.contains(role) && !log.contains(password),
+                "the daemon logged the file's contents"
+            );
         }
         ensure!(h.alive(), "daemon exited across the rotation");
-        Ok::<(), anyhow::Error>(())
+        Ok::<_, anyhow::Error>(h.child.id())
     }
     .await;
 
-    let stderr = h.teardown();
-    if let Err(e) = result {
-        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
-    }
+    let pid = result.unwrap_or_else(|e| panic!("{e:#}\n--- daemon stderr ---\n{}", run.stderr()));
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert!(!source.is_running().unwrap());
+    assert!(!run.shadow_data_dir.join("postmaster.pid").exists());
 }
