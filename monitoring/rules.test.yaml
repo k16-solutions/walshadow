@@ -794,3 +794,173 @@ tests:
       - {alertname: SnowflakeAccountProbeFailed, eval_time: 5m, exp_alerts: []}
       - {alertname: SnowflakeWarehouseCreditBudget, eval_time: 5m, exp_alerts: []}
       - {alertname: SnowflakeTaggedQueryFailures, eval_time: 5m, exp_alerts: []}
+
+  - name: A stale scrape does not resolve a confirmation and an older runner cannot reopen it
+    interval: 30s
+    input_series:
+      - series: 'walshadow:reconcile:interval_seconds{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '120x16'
+      - series: 'walshadow:reconcile:enabled_timestamp{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '0x16'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders",instance="one"}'
+        values: '0 30x2 stale _ 30x10'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders",instance="one"}'
+        values: '0 30x2 stale _ 30x10'
+      - series: 'walshadow_reconcile_mismatched_rows{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders",instance="one"}'
+        values: '0 3x2 stale _ 3x10'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="other",table="orders"}'
+        values: '0+30x16'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="test",tenant="globex",schema="public",table="orders"}'
+        values: '0+30x16'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="other",tenant="acme",schema="public",table="orders"}'
+        values: '0+30x16'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="other",table="orders"}'
+        values: '0+30x16'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders",instance="two"}'
+        values: '_x8 0 stale'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders",instance="two"}'
+        values: '_x8 240 stale'
+    promql_expr_test:
+      - expr: 'ALERTS_FOR_STATE{alertname="ReconciliationMismatch"}'
+        eval_time: 3m30s
+        exp_samples:
+          - labels: &orders_page_state 'ALERTS_FOR_STATE{alertname="ReconciliationMismatch",cluster="test",tenant="acme",schema="public",table="orders",severity="page"}'
+            value: 30
+    alert_rule_test:
+      - {eval_time: 0s, alertname: ReconciliationMismatch, exp_alerts: []}
+      - eval_time: 30s
+        alertname: ReconciliationMismatch
+        exp_alerts:
+          - &orders_mismatch
+            exp_labels: {cluster: test, tenant: acme, schema: public, table: orders, severity: page}
+            exp_annotations:
+              summary: Reconciliation confirmed a difference after settlement. Check replay and delivery before comparing again.
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#investigate-a-reconciliation-mismatch
+      - {eval_time: 2m, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
+      - {eval_time: 2m30s, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
+      - {eval_time: 3m, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
+      - {eval_time: 4m, alertname: ReconciliationMismatch, exp_alerts: []}
+      - {eval_time: 4m30s, alertname: ReconciliationMismatch, exp_alerts: []}
+      - {eval_time: 7m30s, alertname: ReconciliationNotRunning, exp_alerts: []}
+      - eval_time: 8m
+        alertname: ReconciliationNotRunning
+        exp_alerts:
+          - &orders_late
+            exp_labels: {cluster: test, tenant: acme, schema: public, table: orders, severity: ticket}
+            exp_annotations: &reconciliation_late
+              summary: No settled comparison in two configured intervals. Check the reconciliation runner and reader access.
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#restore-scheduled-reconciliation
+
+  - name: A 10s job confirms at 2s and recovers at 11s before the first 15s scrape
+    interval: 15s
+    input_series:
+      - series: 'walshadow:reconcile:interval_seconds{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '10x10'
+      - series: 'walshadow:reconcile:enabled_timestamp{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '0x10'
+      - series: 'walshadow_reconcile_mismatched_rows{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '_ 0x9'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '_ 11 21 41 51 71 81 101 111 131 141'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '_ 2x9'
+    alert_rule_test:
+      - {eval_time: 0s, alertname: ReconciliationMismatch, exp_alerts: []}
+      - {eval_time: 30s, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
+      - {eval_time: 1m, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
+      - {eval_time: 1m30s, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
+      - {eval_time: 2m, alertname: ReconciliationMismatch, exp_alerts: []}
+      - {eval_time: 2m30s, alertname: ReconciliationNotRunning, exp_alerts: []}
+
+  - name: Missing first run, lost worker and failed refresh use independent per-table intervals
+    interval: 30s
+    input_series:
+      - series: 'walshadow:reconcile:interval_seconds{cluster="test",tenant="acme",schema="public",table="new"}'
+        values: '60x24'
+      - series: 'walshadow:reconcile:enabled_timestamp{cluster="test",tenant="acme",schema="public",table="new"}'
+        values: '30x24'
+      - series: 'walshadow:reconcile:interval_seconds{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '300x24'
+      - series: 'walshadow:reconcile:enabled_timestamp{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '0x24'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '_ _ 60 stale'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="globex",schema="public",table="orders"}'
+        values: '0+30x24'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="other",tenant="acme",schema="public",table="orders"}'
+        values: '0+30x24'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="manual",cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '0+30x24'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="manual",cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '0+30x24'
+      - series: 'walshadow:reconcile:interval_seconds{cluster="test",tenant="globex",schema="public",table="events"}'
+        values: '300x24'
+      - series: 'walshadow:reconcile:enabled_timestamp{cluster="test",tenant="globex",schema="public",table="events"}'
+        values: '0x24'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="globex",schema="public",table="events"}'
+        values: '_ _ 60x20 690'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="test",tenant="globex",schema="public",table="events"}'
+        values: '_ _ 60x21'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: ReconciliationNotRunning, exp_alerts: []}
+      - eval_time: 2m30s
+        alertname: ReconciliationNotRunning
+        exp_alerts:
+          - &never_ran
+            exp_labels: {cluster: test, tenant: acme, schema: public, table: new, severity: ticket}
+            exp_annotations: *reconciliation_late
+      - {eval_time: 10m30s, alertname: ReconciliationNotRunning, exp_alerts: [*never_ran]}
+      - eval_time: 11m
+        alertname: ReconciliationNotRunning
+        exp_alerts:
+          - *never_ran
+          - *orders_late
+          - exp_labels: {cluster: test, tenant: globex, schema: public, table: events, severity: ticket}
+            exp_annotations: *reconciliation_late
+      - {eval_time: 11m, alertname: ReconciliationMismatch, exp_alerts: []}
+      - {eval_time: 11m30s, alertname: ReconciliationNotRunning, exp_alerts: [*never_ran, *orders_late]}
+
+  - name: Adding a job at 29m does not defer the original job's first ticket
+    interval: 1m
+    input_series:
+      - series: 'walshadow:reconcile:interval_seconds{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '900x59'
+      - series: 'walshadow:reconcile:enabled_timestamp{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '0x59'
+      - series: 'walshadow:reconcile:interval_seconds{cluster="test",tenant="acme",schema="public",table="new"}'
+        values: '_x29 900x30'
+      - series: 'walshadow:reconcile:enabled_timestamp{cluster="test",tenant="acme",schema="public",table="new"}'
+        values: '_x29 1740x30'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="new"}'
+        values: '_x28 1680 stale'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="new"}'
+        values: '_x28 1680 stale'
+    alert_rule_test:
+      - {eval_time: 29m, alertname: ReconciliationMismatch, exp_alerts: []}
+      - {eval_time: 29m30s, alertname: ReconciliationNotRunning, exp_alerts: []}
+      - {eval_time: 30m, alertname: ReconciliationNotRunning, exp_alerts: [*orders_late]}
+      - {eval_time: 58m30s, alertname: ReconciliationNotRunning, exp_alerts: [*orders_late]}
+      - {eval_time: 59m, alertname: ReconciliationNotRunning, exp_alerts: [*orders_late, *never_ran]}
+
+  - name: A daily job disappears after confirmation and expires exactly 48h later
+    interval: 1m
+    input_series:
+      - series: 'walshadow:reconcile:interval_seconds{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '86400x2882'
+      - series: 'walshadow:reconcile:enabled_timestamp{cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '0x2882'
+      - series: 'walshadow_reconcile_last_success_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '_ 60 stale _x2879 172920'
+      - series: 'walshadow_reconcile_last_mismatch_timestamp{job="walshadow-reconcile",cluster="test",tenant="acme",schema="public",table="orders"}'
+        values: '_ 60 stale'
+    promql_expr_test:
+      - expr: 'ALERTS_FOR_STATE{alertname="ReconciliationMismatch"}'
+        eval_time: 2d30s
+        exp_samples:
+          - {labels: *orders_page_state, value: 60}
+    alert_rule_test:
+      - {eval_time: 2d30s, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
+      - {eval_time: 2d30s, alertname: ReconciliationNotRunning, exp_alerts: []}
+      - {eval_time: 2d1m, alertname: ReconciliationMismatch, exp_alerts: []}
+      - {eval_time: 2d1m, alertname: ReconciliationNotRunning, exp_alerts: [*orders_late]}
+      - {eval_time: 2d2m, alertname: ReconciliationNotRunning, exp_alerts: []}

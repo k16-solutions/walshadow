@@ -414,7 +414,81 @@ and retry an unsettled run. Use `--oracle` only with a quiet source, the
 matching `--metrics-url` and a `--target-lsn` covered by tenant acknowledgment
 and standby replay. Missing delivery metrics fail the check.
 
-### Monitor with Prometheus and Grafana
+### Schedule read-only reconciliation
+
+Build `cargo build --release --locked --manifest-path tools/reconcile/Cargo.toml`.
+Put `walshadow-reconcile` on PATH and install `prometheus-client` from
+[monitoring requirements](../monitoring/requirements.txt). Copy
+[reconcile.toml](../monitoring/reconcile.toml) outside the repo. Give each
+tenant and PostgreSQL schema a [reader config](../tools/reconcile/example.toml)
+with a standby, SELECT-only roles and absolute credential paths. Map each
+table to a size. Set intervals up to one day, longer than two scans and
+settlement. Size row and byte limits for the full table. The CLI prints
+JSON. Only the scheduled runner exports comparison metrics.
+
+Each pass holds a read-only `REPEATABLE READ` snapshot on the standby.
+At the default 1,000 rows per second, allow about 100 seconds for
+100,000 rows or 17 minutes for one million, plus query overhead. A
+difference triggers a second pass after settlement. Set `timeout_secs`
+for both passes, the Snowflake reads and `settle_secs`. The default
+300-second timeout cannot cover a million-row pass.
+
+With `hot_standby_feedback=on`, long snapshots can delay vacuum cleanup
+on the primary and increase bloat. With feedback off, WAL replay can
+cancel conflicting reads, which return exit 2. A larger
+`max_standby_streaming_delay` trades fewer cancellations for more replay
+lag. The limit applies to total replay delay for streamed WAL across
+queries. Stagger separate schedules for large tables and watch
+replay lag, recovery conflicts and primary vacuum progress before
+expanding coverage.
+
+```bash
+python3 monitoring/reconcile.py /etc/walshadow/schedule.toml inventory reconciliation.rules.yaml
+promtool check rules --lint-fatal reconciliation.rules.yaml
+python3 monitoring/reconcile.py /etc/walshadow/schedule.toml run
+```
+
+Opt in by loading the generated inventory alongside [rules.yaml](../monitoring/rules.yaml)
+in Prometheus. Keep one inventory file per schedule. When tables change,
+pass the same file to `inventory` and reload Prometheus. The command replaces
+the file atomically and keeps the original start time for each cluster,
+tenant, schema and table. Removing a table and adding it back starts a new
+interval. Leave the file in place across runner restarts.
+
+Scrape `127.0.0.1:9492/metrics` as `walshadow-reconcile` with `cluster`
+matching the schedule. Scrape and evaluate every 15s. Retain more than 48h
+of Prometheus history for daily jobs. The rules combine the last 30 minutes
+of scrapes with maxima recorded every 15 minutes to bridge gaps without
+scanning two days of raw samples.
+Run one copy per schedule. It starts at most two comparisons at once and
+skips missed ticks for busy tables.
+
+### Investigate a reconciliation mismatch
+
+`ReconciliationMismatch` pages on a difference that survives the CLI's
+second read (exit 1). The runner keeps `walshadow_reconcile_last_mismatch_timestamp`
+even when a comparison returns equal before the next scrape. The page stays
+active for at least 90s from confirmation to cover scrape and evaluation
+delays and Alertmanager's default 30s group wait. After that, a newer equal
+result or two intervals without a settled result clears it. A missed scrape
+alone does not clear it.
+
+Check the latest `walshadow_reconcile_mismatched_rows`, standby replay,
+tenant delivery lag, reader mapping and the public view. Repeat the read-only
+comparison with the same limits and settlement delay. Escalate persistent
+differences before repair.
+
+### Restore scheduled reconciliation
+
+`ReconciliationNotRunning` tickets after two table intervals since the last
+settled result or the table's first inventory entry. Check the runner,
+scrape labels, reader access, timeouts and scan limits. Errors (exit 2)
+and changing rows (exit 3) leave the last result untouched. On repeated
+exit 2, check the runner's error message and standby conflict counts.
+Repeated cancellations can trigger this ticket. Confirm
+`walshadow_reconcile_last_success_timestamp` advances on exit 0 or 1.
+
+## Monitor with Prometheus and Grafana
 
 Use [the scrape example](../monitoring/prometheus.yml) for one source.
 Replace the target addresses and labels. Give every job the same `cluster`,

@@ -1,0 +1,21 @@
+cluster = "test"
+
+[sizes.small]
+interval_seconds = 900
+
+[sizes.large]
+interval_seconds = 86400
+max_rows = 100000
+max_mib = 128
+timeout_secs = 900
+
+[[reader]]
+config = "/etc/walshadow/acme-reader.toml"
+tenant = "acme"
+schema = "public"
+snowflake_database = "ACME"
+snowflake_schema = "Public"
+
+[reader.tables]
+orders = "small"
+events = "large"
