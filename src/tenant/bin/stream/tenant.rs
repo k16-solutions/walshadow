@@ -1055,9 +1055,23 @@ pub(crate) struct Supervisor {
     retry_at: std::collections::HashMap<String, Instant>,
     pub tracker: walshadow::tenant::lifecycle::TenantTracker,
     metrics: walshadow::tenant::metrics::TenantAggregator,
+    last_metrics: Option<Instant>,
+    staged: Option<walshadow::metrics::MetricsRegistry>,
+    pub status: StatusLines,
 }
 
 impl Supervisor {
+    pub(crate) fn metrics_due(&mut self, now: Instant) -> bool {
+        if self
+            .last_metrics
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.last_metrics = Some(now);
+        true
+    }
+
     pub fn queue_attach(&mut self, id: &str) {
         if !self.attach_queue.iter().any(|q| q == id) {
             self.attach_queue.push_back(id.to_string());
@@ -1723,11 +1737,7 @@ async fn detach(
         ctx.supervisor.forget(id);
         return;
     };
-    let db_names: HashMap<u32, String> = ctx
-        .tenants
-        .iter()
-        .flat_map(|t| t.db_oids.iter().map(move |&oid| (oid, t.dbname.clone())))
-        .collect();
+    let db_names = database_names(ctx.tenants);
     let t = ctx.tenants.remove(at);
     for db in &t.db_oids {
         ctx.stream.filter_mut().remove_target_db(*db);
@@ -1896,46 +1906,77 @@ pub(crate) fn single_primary<'a>(
     tenants.first()
 }
 
-pub(crate) async fn status_lines(
-    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
-    tenants: &[Tenant],
-    decoder_stats: &walshadow::decoder_sink::DecoderStats,
-    xact_line: String,
-    oracle_line: String,
-) -> (String, String, String) {
-    if tenants_cfg.is_none() {
-        return (decoder_stats.summary(), xact_line, oracle_line);
-    }
-    let decoder = tenants
-        .iter()
-        .map(|t| format!("{}={}", t.id, t.decoder_stats.summary()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut xacts = Vec::with_capacity(tenants.len());
-    for t in tenants {
-        let summary = t.xact_buffer.lock().await.stats().summary();
-        xacts.push(format!("{}={summary}", t.id));
-    }
-    let oracle = tenants
-        .iter()
-        .filter_map(|t| {
-            t.oracle
-                .as_ref()
-                .map(|o| format!("{}={}", t.id, o.stats.summary()))
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    (decoder, xacts.join(" "), oracle)
+#[derive(Clone, Default)]
+pub(crate) struct StatusLines {
+    pub decoder: String,
+    pub xact: String,
+    pub oracle: String,
+    pub bridge: String,
 }
 
-pub(crate) async fn stage_metrics(
-    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
-    metrics: &walshadow::metrics::MetricsRegistry,
-) -> Option<walshadow::metrics::MetricsRegistry> {
-    tenants_cfg?;
-    let staged = walshadow::metrics::MetricsRegistry::new();
-    staged.set(metrics.snapshot().await).await;
-    Some(staged)
+impl StatusLines {
+    fn capture(
+        entries: &[walshadow::tenant::metrics::TenantMetricsEntry<'_>],
+        bridge: impl Fn(&str) -> String,
+    ) -> Self {
+        use std::cmp::Reverse;
+        use walshadow::tenant::metrics::TenantMetricsEntry;
+
+        let mut active: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| {
+                let TenantMetricsEntry::Attached(t) = entry else {
+                    return None;
+                };
+                Some(((Reverse(t.lag_bytes), Reverse(t.queue_depth), t.id), t))
+            })
+            .collect();
+        let count = active.len();
+        if count > 3 {
+            active.select_nth_unstable_by_key(3, |(key, _)| *key);
+            active.truncate(3);
+        }
+        active.sort_unstable_by_key(|(key, _)| *key);
+        let mut decoder = vec![format!("tenants={count}")];
+        let mut xact = Vec::new();
+        let mut oracle = Vec::new();
+        let mut bridges = Vec::new();
+        for (_, t) in active {
+            decoder.push(format!("{}={}", t.id, t.decoder.summary()));
+            xact.push(format!("{}={}", t.id, t.xact_stats.summary()));
+            if let Some(stats) = t.oracle {
+                oracle.push(format!("{}={}", t.id, stats.summary()));
+            }
+            bridges.push(bridge(t.id));
+        }
+        Self {
+            decoder: decoder.join(" "),
+            xact: xact.join(" "),
+            oracle: oracle.join(" "),
+            bridge: bridges.join(" "),
+        }
+    }
+}
+
+fn database_names(tenants: &[Tenant]) -> HashMap<u32, Arc<str>> {
+    tenants
+        .iter()
+        .flat_map(|tenant| {
+            let label = Arc::<str>::from(tenant.dbname.as_str());
+            tenant.db_oids.iter().map(move |&oid| (oid, label.clone()))
+        })
+        .collect()
+}
+
+impl Supervisor {
+    pub(crate) async fn stage_metrics(
+        &mut self,
+        metrics: &walshadow::metrics::MetricsRegistry,
+    ) -> walshadow::metrics::MetricsRegistry {
+        let staged = self.staged.get_or_insert_default();
+        staged.set(metrics.snapshot().await).await;
+        staged.clone()
+    }
 }
 
 pub(crate) async fn publish_metrics(
@@ -1952,13 +1993,19 @@ pub(crate) async fn publish_metrics(
     };
     let mut snap = staged.snapshot().await;
     let head = router.last_record_end();
+    let by_id: HashMap<_, _> = tenants.iter().map(|t| (t.id.as_str(), t)).collect();
+    let queues: HashMap<_, _> = router
+        .tenants()
+        .iter()
+        .map(|r| (r.id.as_str(), r.sink.in_flight()))
+        .collect();
     let mut entries = Vec::with_capacity(config.decls.len());
     let mut lifecycle = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
         let destination = decl
             .destination_kind()
             .expect("tenant destination validated on load");
-        let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
+        let Some(&t) = by_id.get(decl.id.as_str()) else {
             let view = supervisor.tracker.unattached_metrics(decl);
             entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Inactive {
                 id: &decl.id,
@@ -1971,11 +2018,7 @@ pub(crate) async fn publish_metrics(
         };
         let sample =
             walshadow::tenant::metrics::BufferSample::capture(&t.ack_probe, &t.xact_buffer).await;
-        let queue_depth = router
-            .tenants()
-            .iter()
-            .find(|r| r.id == t.id)
-            .map_or(0, |r| r.sink.in_flight());
+        let queue_depth = queues.get(t.id.as_str()).copied().unwrap_or_default();
         entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Attached(
             Box::new(walshadow::tenant::metrics::AttachedTenantMetrics {
                 id: &t.id,
@@ -2005,13 +2048,9 @@ pub(crate) async fn publish_metrics(
             ..Default::default()
         });
     }
-    let db_name = |oid: u32| {
-        tenants
-            .iter()
-            .find(|t| t.db_oids.contains(&oid))
-            .map(|t| t.dbname.clone())
-            .unwrap_or_default()
-    };
+    supervisor.status = StatusLines::capture(&entries, |id| by_id[id].bridge_line());
+    let db_names = database_names(tenants);
+    let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
     supervisor
         .metrics
         .apply(&mut snap, &entries, bootstrap_oracle, &db_name);
@@ -2192,6 +2231,72 @@ mod tests {
         assert!(plan.attach.iter().any(|id| id == "a"));
         supervisor.queue_attach_now("a");
         assert_eq!(supervisor.next_attach(&cfg, &[]), Some("a".into()));
+    }
+
+    #[test]
+    fn tenant_status_reports_the_three_largest_lags_from_one_sample() {
+        use walshadow::tenant::metrics::{AttachedTenantMetrics, TenantMetricsEntry};
+        let decoder = walshadow::decoder_sink::DecoderStats::default();
+        let boundary = walshadow::boundary_hold::BoundaryHoldStats::default();
+        let entries = [
+            ("first", 11),
+            ("z", 15),
+            ("a", 15),
+            ("third", 13),
+            ("last", 10),
+        ]
+        .map(|(id, lag_bytes)| {
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                id,
+                dbname: id,
+                phase: "active",
+                destination: walshadow::snowflake::config::DestinationKind::ClickHouse,
+                ack: Default::default(),
+                resume_safe_lsn: 0,
+                lag_bytes,
+                queue_depth: 0,
+                xact_stats: Default::default(),
+                drain_resident: Default::default(),
+                budget: None,
+                oracle: None,
+                decoder: &decoder,
+                emitter: None,
+                boundary_hold: &boundary,
+            }))
+        });
+        let status = StatusLines::capture(&entries, |id| id.to_string());
+        assert_eq!(status.bridge, "a z third");
+        assert!(status.decoder.starts_with("tenants=5 a="));
+        assert!(status.xact.contains("third="));
+        assert!(!status.xact.contains("first="));
+        assert!(!status.decoder.contains("last="));
+        assert!(status.oracle.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tenant_staging_reuses_the_registry_without_publishing_partial_snapshots() {
+        let metrics = walshadow::metrics::MetricsRegistry::new();
+        let mut supervisor = Supervisor::default();
+        let first = supervisor.stage_metrics(&metrics).await;
+        first.update(|s| s.emitter_rows_total = 99).await;
+        assert_eq!(metrics.snapshot().await.emitter_rows_total, 0);
+        metrics.update(|s| s.emitter_rows_total = 42).await;
+        let second = supervisor.stage_metrics(&metrics).await;
+        assert_eq!(second.snapshot().await.emitter_rows_total, 42);
+        assert_eq!(first.snapshot().await.emitter_rows_total, 42);
+    }
+
+    #[test]
+    fn tenant_metrics_publish_immediately_then_once_per_second() {
+        let mut supervisor = Supervisor::default();
+        let start = Instant::now();
+        assert!(supervisor.metrics_due(start));
+        for millis in [0, 50, 250, 999] {
+            assert!(!supervisor.metrics_due(start + Duration::from_millis(millis)));
+        }
+        assert!(supervisor.metrics_due(start + Duration::from_secs(1)));
+        assert!(!supervisor.metrics_due(start + Duration::from_millis(1999)));
+        assert!(supervisor.metrics_due(start + Duration::from_secs(2)));
     }
 
     #[tokio::test]

@@ -1,0 +1,18 @@
+{
+  "automountServiceAccountToken": false,
+  "secrets": {
+    "external": {
+      "enabled": true,
+      "environment": "staging",
+      "region": "us-east-2",
+      "roleArn": "arn:aws:iam::111111111111:role/ws-eso-stage-beta"
+    }
+  },
+  "serviceAccount": {
+    "annotations": {
+      "eks.amazonaws.com/role-arn": "arn:aws:iam::111111111111:role/ws-staging-beta"
+    },
+    "create": true,
+    "name": "beta-daemon"
+  }
+}

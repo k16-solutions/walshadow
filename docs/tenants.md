@@ -269,8 +269,15 @@ receipt.
 
 ## Monitor
 
-Every tenant reports under a `tenant` label, and daemon-wide pipeline metrics
-aggregate across tenants:
+Tenant mode samples pipeline metrics at most once a second. Each tenant has
+a `tenant` label. Daemon-wide pipeline metrics aggregate across tenants.
+
+Each scrape shows up to 20 source tables by inserted rows and 20 by unmapped
+rows. Decoder skips retain up to 20 series per reason. A table can leave
+the list as rankings change. Use aggregate counters for totals.
+The status log reports the attached count and up to three tenants with the
+largest resume lag. Queue depth breaks ties, then tenant ID. Use the
+per-tenant metrics for the full list.
 
 - Counters, histograms and `walshadow_worker_seconds_total` sum attached
   tenants plus a session baseline folded in on detach, so detaching or
@@ -350,6 +357,53 @@ Attached tenants (`priming` and `active`) also export:
 
 Alert on `walshadow_tenant_lag_bytes` approaching `max_lag_bytes`, and on
 `phase="detached"` for a tenant you expect active.
+
+## Compare a standby with Snowflake
+
+Build the reader from the repository root with
+`cargo build --locked --manifest-path tools/reconcile/Cargo.toml`.
+Copy [example.toml](../tools/reconcile/example.toml) to a private location.
+Use one config per active tenant and source namespace. Match names and
+case to the tenant's actual PostgreSQL database and Snowflake public views.
+
+1. On a physical standby use a dedicated non-superuser, with `CONNECT`,
+   schema `USAGE` and `SELECT` only on the comparison tables. Verify that it
+   can execute `pg_control_system()` and `pg_control_checkpoint()` for the
+   cluster identity check. Set `postgres.password_file` and
+   `postgres.sslrootcert` to the password and CA files. Use a DNS name
+   covered by the standby certificate.
+2. Give the Snowflake role `USAGE` on the database, public-view schema and
+   a small reader warehouse, plus `SELECT` on just the views being checked.
+   Set `snowflake.auth.private_key_file` for the configured JWT user.
+   The reader reuses a signed token for up to 14 minutes per run, then
+   rereads the key and signs a new token. For OAuth replace that section
+   with `method = "oauth"` and `token_file`. Each request reads the token file.
+   Restrict all credential files to the reader.
+3. Put a trusted HTTPS reverse proxy in front of the daemon's plain HTTP
+   `/metrics` endpoint. Restrict access to the reader and serve the raw
+   response without redirects. Set the root `metrics_url` to that URL. If
+   using private roots, `https_ca_file` at the root must contain the CAs for
+   both the proxy and Snowflake. It replaces the default HTTPS trust store.
+
+Run a small table first. The default limits per table and side are 10,000
+rows and 32 MiB. Each pass checks one extra row. Exceeding `--max-rows`
+fails the run without reporting a partial comparison. Check standby load
+and warehouse credits before increasing the limit. Use `--rows-per-second`
+to pace standby reads.
+
+```sh
+tools/reconcile/target/debug/walshadow-reconcile \
+  --config /run/secrets/reconcile.toml --tenant test \
+  --table public.orders --snowflake-database TRIAL --snowflake-schema Public \
+  --max-rows 10000 --rows-per-second 500
+```
+
+A difference is checked again after `--settle-secs` (default 30). Exit 0
+means equal, 1 confirms a difference, 2 means the comparison failed or was
+incomplete, and 3 means the reads have not settled. Check replication lag
+and retry an unsettled run. Use `--oracle` only with a quiet source, the
+matching `--metrics-url` and a `--target-lsn` covered by tenant acknowledgment
+and standby replay. Missing delivery metrics fail the check.
 
 ## Shadow
 

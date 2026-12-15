@@ -2244,13 +2244,6 @@ async fn session_body(
         let oracle = primary.and_then(|t| t.oracle.as_ref());
         let oracle_line = oracle.map(|o| o.stats.summary()).unwrap_or_default();
         let oracle_stats = oracle.map(|o| o.stats.as_ref());
-        // Per database, since each dials its own sockets and one can be down
-        // while the rest answer
-        let bridge_line = tenants
-            .iter()
-            .map(|t| t.bridge_line())
-            .collect::<Vec<_>>()
-            .join(" ");
         let decoder_stats_default = walshadow::decoder_sink::DecoderStats::default();
         let decoder_stats: &walshadow::decoder_sink::DecoderStats =
             primary.map_or(&decoder_stats_default, |t| &*t.decoder_stats);
@@ -2281,77 +2274,83 @@ async fn session_body(
                 );
             }
         }
-        let staged_metrics = tenant::stage_metrics(tenants_cfg.as_ref(), &metrics).await;
-        populate_metrics(
-            staged_metrics.as_ref().unwrap_or(&metrics),
-            received,
-            source_wal_end,
-            Pos::new(now_dispatched),
-            shadow_replay,
-            drain_for_metric,
-            emitter_ack_for_metric,
-            ack_commit_ts,
-            stream.filter().stats().last_commit_ts,
-            &record_sink.metrics,
-            record_sink.decoder_xact.in_flight(),
-            record_sink.decoder_xact.processed(),
-            &xact_stats,
-            drain_resident,
-            primary.and_then(|t| t.pipeline.as_ref()).map(|p| &p.budget),
-            decoder_stats,
-            &swap,
-            TimelineView {
-                source_system_id: live_identity.system_id,
-                source_timeline: stream.timeline(),
-                floor_timeline: published_branch,
-                shadow_served_timeline: shadow_served_tli,
-                shadow_replay_timeline: shadow_agg.replay_timeline.unwrap_or(0),
-                floor_lsn: published_floor,
-                stats: timeline_stats,
-                pause_frontier: pause.frontier(),
-                pause_refrozen: pause.refrozen(),
-                wedge: crossing.wedge().cloned(),
-                promotion,
-            },
-            ShadowMetricsView {
-                apply_lag,
-                active_connections: shadow_agg.active_connections as u64,
-                socket_events: shadow_agg.socket_events,
-                backfill_bytes_total: shadow_agg.backfill_bytes_total,
-                send_queue_bytes: shadow_agg.send_queue_bytes,
-            },
-            boundary_hold_stats,
-            tenants
-                .iter()
-                .flat_map(|t| &t.metrics_dbs)
-                .map(DbMetricSources::series)
-                .collect(),
-            StageCounters {
-                emitter: emitter_stats,
-                db_name: &|oid| {
-                    tenants
-                        .iter()
-                        .find(|t| t.db_oids.contains(&oid))
-                        .map(|t| t.dbname.clone())
-                        .unwrap_or_default()
+        if tenants_cfg.is_none() || supervisor.metrics_due(Instant::now()) {
+            let staged_metrics = if tenants_cfg.is_some() {
+                Some(supervisor.stage_metrics(&metrics).await)
+            } else {
+                None
+            };
+            populate_metrics(
+                staged_metrics.as_ref().unwrap_or(&metrics),
+                received,
+                source_wal_end,
+                Pos::new(now_dispatched),
+                shadow_replay,
+                drain_for_metric,
+                emitter_ack_for_metric,
+                ack_commit_ts,
+                stream.filter().stats().last_commit_ts,
+                &record_sink.metrics,
+                record_sink.decoder_xact.in_flight(),
+                record_sink.decoder_xact.processed(),
+                &xact_stats,
+                drain_resident,
+                primary.and_then(|t| t.pipeline.as_ref()).map(|p| &p.budget),
+                decoder_stats,
+                &swap,
+                TimelineView {
+                    source_system_id: live_identity.system_id,
+                    source_timeline: stream.timeline(),
+                    floor_timeline: published_branch,
+                    shadow_served_timeline: shadow_served_tli,
+                    shadow_replay_timeline: shadow_agg.replay_timeline.unwrap_or(0),
+                    floor_lsn: published_floor,
+                    stats: timeline_stats,
+                    pause_frontier: pause.frontier(),
+                    pause_refrozen: pause.refrozen(),
+                    wedge: crossing.wedge().cloned(),
+                    promotion,
                 },
-                oracle: [oracle_stats, bootstrap_metrics.as_ref().map(|b| &*b.oracle)],
-                bootstrap: bootstrap_metrics.as_ref().map(|b| &b.progress),
-                bootstrap_attempt: 0,
-                uptime_secs: start_instant.elapsed().as_secs(),
-            },
-        )
-        .await;
-        tenant::publish_metrics(
-            &metrics,
-            staged_metrics,
-            tenants_cfg.as_ref(),
-            &tenants,
-            &mut supervisor,
-            &record_sink.decoder_xact,
-            bootstrap_metrics.as_ref().map(|b| &*b.oracle),
-        )
-        .await;
+                ShadowMetricsView {
+                    apply_lag,
+                    active_connections: shadow_agg.active_connections as u64,
+                    socket_events: shadow_agg.socket_events,
+                    backfill_bytes_total: shadow_agg.backfill_bytes_total,
+                    send_queue_bytes: shadow_agg.send_queue_bytes,
+                },
+                boundary_hold_stats,
+                tenants
+                    .iter()
+                    .flat_map(|t| &t.metrics_dbs)
+                    .map(DbMetricSources::series)
+                    .collect(),
+                StageCounters {
+                    emitter: emitter_stats,
+                    db_name: &|oid| {
+                        tenants
+                            .iter()
+                            .find(|t| t.db_oids.contains(&oid))
+                            .map(|t| t.dbname.clone())
+                            .unwrap_or_default()
+                    },
+                    oracle: [oracle_stats, bootstrap_metrics.as_ref().map(|b| &*b.oracle)],
+                    bootstrap: bootstrap_metrics.as_ref().map(|b| &b.progress),
+                    bootstrap_attempt: 0,
+                    uptime_secs: start_instant.elapsed().as_secs(),
+                },
+            )
+            .await;
+            tenant::publish_metrics(
+                &metrics,
+                staged_metrics,
+                tenants_cfg.as_ref(),
+                &tenants,
+                &mut supervisor,
+                &record_sink.decoder_xact,
+                bootstrap_metrics.as_ref().map(|b| &*b.oracle),
+            )
+            .await;
+        }
         if advanced {
             let new_segs = (now_dispatched - prev_dispatched) / WAL_SEG_SIZE;
             segments_shipped += new_segs;
@@ -2360,14 +2359,16 @@ async fn session_body(
             let filter = stream.filter();
             let filter_stats = filter.stats();
             let tracker_stats = filter.tracker().stats();
-            let (decoder_line, xact_line, oracle_line) = tenant::status_lines(
-                tenants_cfg.as_ref(),
-                &tenants,
-                decoder_stats,
-                xact_line,
-                oracle_line,
-            )
-            .await;
+            let lines = if let Some(t) = primary {
+                tenant::StatusLines {
+                    decoder: decoder_stats.summary(),
+                    xact: xact_line,
+                    oracle: oracle_line,
+                    bridge: t.bridge_line(),
+                }
+            } else {
+                supervisor.status.clone()
+            };
             tracing::info!(
                 target: "walshadow",
                 segments_shipped,
@@ -2380,10 +2381,10 @@ async fn session_body(
                 relmap_updates = tracker_stats.relmap_updates,
                 pg_class_undecoded = tracker_stats.pg_class_writes_undecoded,
                 pg_class_oid_in_prefix = tracker_stats.pg_class_writes_oid_in_prefix,
-                decoder = %decoder_line,
-                xact_buffer = %xact_line,
-                oracle = %oracle_line,
-                bridge = %bridge_line,
+                decoder = %lines.decoder,
+                xact_buffer = %lines.xact,
+                oracle = %lines.oracle,
+                bridge = %lines.bridge,
                 "status",
             );
             if args.max_segments != 0 && segments_shipped >= args.max_segments {
