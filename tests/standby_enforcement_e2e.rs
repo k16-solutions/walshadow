@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use tokio::net::{UnixListener, UnixStream};
+use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::base_backup::BaseBackupOpts;
 use walrus::pg::replication::conn::{ReplicationConn, SystemIdentity};
 use walshadow::backup_source::{BackupSink, BackupSource, FileAction, FileMeta, PumpStats};
@@ -156,7 +157,8 @@ async fn idle_slot_survives_wal_sender_timeout_before_streaming() -> Result<()> 
 
 fn config(replica: &Shadow) -> String {
     format!(
-        "[source]\nslot='ws_standby'\nreplica_host='{}'\n[tenants]\ncapacity=4\nbridge_workers=1\n",
+        "[source]\nslot='ws_standby'\nreplica_host='{}'\nreplica_user='standby_copy'\n\
+         [tenants]\ncapacity=4\nbridge_workers=1\n",
         replica.config().socket_dir.display()
     )
 }
@@ -193,7 +195,7 @@ fn wait_until(source: &Shadow, what: &str, mut ready: impl FnMut() -> bool) -> R
 }
 
 fn verify_standby_reads(log: &str) -> Result<()> {
-    ensure!(!log.contains("walshadow-branch-"));
+    ensure!(log.contains("walshadow-branch-") && !log.contains("TIMELINE_HISTORY"));
     let (before, backup) = log
         .lines()
         .enumerate()
@@ -214,6 +216,7 @@ fn verify_standby_reads(log: &str) -> Result<()> {
             .find(|(_, line)| line.contains("COPY (SELECT") && line.contains(table))
             .with_context(|| format!("no COPY of {table} on standby"))?;
         let (pid, _) = copy.split_once('|').context("missing COPY backend pid")?;
+        ensure!(copy.contains("|standby_copy|"));
         ensure!(
             log.lines()
                 .take(before)
@@ -234,27 +237,33 @@ fn logged_source(tmp: &tempfile::TempDir) -> Result<Shadow> {
         .open(source.config().data_dir.join("postgresql.conf"))?;
     writeln!(
         conf,
-        "log_line_prefix='%p|'\nlog_statement='all'\nlog_replication_commands=on"
+        "log_line_prefix='%p|%u|'\nlog_statement='all'\nlog_replication_commands=on"
     )?;
     drop(conf);
     source.start()?;
     Ok(source)
 }
 
-async fn seed_databases(source: &Shadow) -> Result<()> {
-    for id in ["a", "b", "c"] {
+async fn seed_databases(source: &Shadow, setup_a: &str) -> Result<()> {
+    source.psql_one("CREATE ROLE standby_copy LOGIN REPLICATION")?;
+    for id in ["a", "b", "c", "d"] {
         let mut pg = fx::pg_cfg(source, "prepare");
         pg.database = format!("app_{id}");
         source.psql_one(&format!("CREATE DATABASE app_{id}"))?;
-        open_sql_client(&pg)
-            .await?
+        let client = open_sql_client(&pg).await?;
+        client
             .batch_execute(
                 "CREATE SCHEMA app; CREATE TABLE app.orders(id bigint PRIMARY KEY, note text);
                  INSERT INTO app.orders SELECT g, 'seed' FROM generate_series(1,20) g;
-                 CREATE TABLE app.legacy(id bigint PRIMARY KEY);
-                 INSERT INTO app.legacy VALUES (1);",
+                 GRANT USAGE ON SCHEMA app TO standby_copy;
+                 GRANT SELECT ON app.orders TO standby_copy;
+                 REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system(),
+                     pg_catalog.pg_control_checkpoint() FROM PUBLIC;",
             )
             .await?;
+        if id == "a" {
+            client.batch_execute(setup_a).await?;
+        }
     }
     source.psql_one("CHECKPOINT")?;
     Ok(())
@@ -268,7 +277,13 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let source = logged_source(&tmp)?;
     let _stop = fx::StopOnDrop { sh: &source };
-    seed_databases(&source).await?;
+    seed_databases(
+        &source,
+        "CREATE TABLE app.legacy(id bigint PRIMARY KEY);
+         INSERT INTO app.legacy VALUES (1);
+         GRANT SELECT ON app.legacy TO standby_copy;",
+    )
+    .await?;
     let replica_dir = tempfile::tempdir()?;
     let replica = standby::start(&source, &replica_dir)?;
     let _replica_stop = fx::StopOnDrop { sh: &replica };
@@ -288,7 +303,11 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
         wait_until(&source, "slot stream", || source.psql_one(
             "SELECT count(*) FROM pg_replication_slots s JOIN pg_stat_replication r ON s.active_pid=r.pid WHERE s.slot_name='ws_standby' AND r.state='streaming'"
         ).is_ok_and(|n| n=="1"))?;
-        let a = format!("{}[tenant.a.table.app.legacy]\nreplicate=true\ninitial_load='base_backup'\n", tenant("a", ports.ch_tcp));
+        let a = format!(
+            "{}[tenant.a.toast]\nmode='disabled'\n\
+             [tenant.a.table.app.legacy]\nreplicate=true\ninitial_load='base_backup'\n",
+            tenant("a", ports.ch_tcp)
+        );
         fs::write(&file, format!("{}{a}", config(&replica)))?;
         reload(&guard)?;
         wait_until(&source, "standby COPY", || ch.query("SELECT count() FROM tenant_a.app_orders FINAL WHERE _is_deleted=0").is_ok_and(|n| n=="20"))?;
@@ -296,8 +315,24 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
         ensure!(run.stderr().contains("a base_backup initial load requires the primary"));
         ensure!(run.stderr().contains("retrying failed backup load through COPY"));
         ensure!(run.stderr().lines().any(|line| line.contains("BASE_BACKUP reads a standby") && !line.contains("user=")));
-        verify_standby_reads(&fs::read_to_string(replica.config().data_dir.join("startup.log"))?)?;
+        let replica_log = replica.config().data_dir.join("startup.log");
+        verify_standby_reads(&fs::read_to_string(&replica_log)?)?;
+        replica.psql_one("SELECT pg_wal_replay_pause()")?;
+        wait_until(&source, "paused replay", || {
+            replica.psql_one("SELECT pg_get_wal_replay_pause_state()").is_ok_and(|s| s == "paused")
+        })?;
+        let before = fs::metadata(&replica_log)?.len() as usize;
+        let d = tenant("d", ports.ch_tcp);
+        fs::write(&file, format!("{}{a}{d}", config(&replica)))?;
+        reload(&guard)?;
+        wait_until(&source, "COPY replay wait", || {
+            fs::read_to_string(&replica_log).is_ok_and(|log| {
+                log[before..].matches("SELECT pg_is_in_recovery(), pg_last_wal_replay_lsn()").count() >= 2
+            })
+        })?;
         ensure!(replica.psql_one("SELECT pg_promote(true, 10)")? == "t");
+        wait_until(&source, "promotion during COPY replay wait", || run.stderr().contains("COPY replica is no longer a hot standby"))?;
+        ensure!(!fs::read_to_string(replica_log)?[before..].contains("COPY (SELECT"));
         replica.psql_one("CHECKPOINT")?;
         let fork_dir = tempfile::tempdir()?;
         let fork = standby::start(&replica, &fork_dir)?;
@@ -310,11 +345,11 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
         let fork_log = fork.config().data_dir.join("startup.log");
         let before = fs::metadata(&fork_log)?.len() as usize;
         let b = tenant("b", ports.ch_tcp);
-        fs::write(&file, format!("{}{a}{b}", config(&fork)))?;
+        fs::write(&file, format!("{}{a}{d}{b}", config(&fork)))?;
         reload(&guard)?;
         wait_until(&source, "divergent standby rejection", || run.stderr().contains("COPY standby is outside the source timeline history"))?;
         ensure!(!fs::read_to_string(fork_log)?[before..].contains("COPY (SELECT"));
-        fs::write(&file, format!("{}{a}{b}{}", config(&source), tenant("c", ports.ch_tcp)))?;
+        fs::write(&file, format!("{}{a}{d}{b}{}", config(&source), tenant("c", ports.ch_tcp)))?;
         reload(&guard)?;
         wait_until(&source, "misrouted COPY rejection", || run.stderr().contains("configured COPY replica is not a hot standby"))?;
         ensure!(!run.stderr().contains("source changed — swapping feed"));
@@ -356,10 +391,21 @@ async fn copy_rejects_an_independently_promoted_sibling_on_the_same_timeline() -
     let root = tempfile::tempdir()?;
     let ancestor = logged_source(&root)?;
     let _ancestor_stop = fx::StopOnDrop { sh: &ancestor };
-    seed_databases(&ancestor).await?;
+    seed_databases(
+        &ancestor,
+        "GRANT USAGE ON SCHEMA pg_toast TO standby_copy;
+         DO $$ BEGIN
+             EXECUTE format('GRANT SELECT ON %s TO standby_copy',
+                 (SELECT reltoastrelid::regclass FROM pg_class WHERE oid = 'app.orders'::regclass));
+         END $$;",
+    )
+    .await?;
     let tmp = tempfile::tempdir()?;
     let source = standby::start(&ancestor, &tmp)?;
     let _stop = fx::StopOnDrop { sh: &source };
+    let cascade_dir = tempfile::tempdir()?;
+    let cascade = standby::start(&source, &cascade_dir)?;
+    let _cascade_stop = fx::StopOnDrop { sh: &cascade };
     ensure!(source.psql_one("SELECT pg_promote(true, 10)")? == "t");
     source.psql_one("CHECKPOINT")?;
     ancestor.psql_one("SELECT pg_switch_wal()")?;
@@ -389,10 +435,10 @@ async fn copy_rejects_an_independently_promoted_sibling_on_the_same_timeline() -
         .timeline_history(2)
         .await?
         .context("missing sibling history")?;
-    ensure!(
-        TimelineHistory::parse(2, &raw)?.begin_of(2)
-            != TimelineHistory::parse(2, &sibling_raw)?.begin_of(2)
-    );
+    let switch = TimelineHistory::parse(2, &raw)?
+        .begin_of(2)
+        .context("missing switchpoint")?;
+    ensure!(Some(switch) != TimelineHistory::parse(2, &sibling_raw)?.begin_of(2));
     drop((primary, fork));
     let sibling_log = sibling.config().data_dir.join("startup.log");
     let before = fs::metadata(&sibling_log)?.len() as usize;
@@ -426,9 +472,14 @@ async fn copy_rejects_an_independently_promoted_sibling_on_the_same_timeline() -
         let replica_log = replica.config().data_dir.join("startup.log");
         let backup = fs::read_to_string(&replica_log)?;
         ensure!(backup.contains("TIMELINE_HISTORY 2") && backup.contains("BASE_BACKUP"));
+        let replayed = format!("SELECT pg_last_wal_replay_lsn() > '{}'::pg_lsn", format_pg_lsn(switch));
+        wait_until(&source, "replay past promotion", || cascade.psql_one(&replayed).is_ok_and(|v| v=="t"))?;
+        ensure!(cascade.psql_one(timeline)? == "1");
+        let cascade_log = cascade.config().data_dir.join("startup.log");
+        let start = fs::metadata(&cascade_log)?.len() as usize;
         let endpoint_dir = tempfile::tempdir()?;
         let endpoint = fx::make_source(&endpoint_dir);
-        let route = route_connections(&endpoint, &[&replica, &sibling, &replica].repeat(2))?;
+        let route = route_connections(&endpoint, &[&cascade, &sibling, &cascade].repeat(2))?;
         let before = fs::metadata(&sibling_log)?.len() as usize;
         let a = tenant("a", ports.ch_tcp);
         fs::write(&file, format!("{}{a}", config(&endpoint)))?;
@@ -436,8 +487,14 @@ async fn copy_rejects_an_independently_promoted_sibling_on_the_same_timeline() -
         wait_until(&source, "promoted branch COPY", || ch.query("SELECT count() FROM tenant_a.app_orders FINAL WHERE _is_deleted=0").is_ok_and(|n| n=="20"))?;
         ensure!(route.is_finished());
         route.await??;
-        let log = fs::read_to_string(&replica_log)?;
-        ensure!(log[backup.len()..].contains("TIMELINE_HISTORY 2") && log[backup.len()..].contains("COPY (SELECT"));
+        ensure!(cascade.psql_one(timeline)? == "1");
+        let log = fs::read_to_string(cascade_log)?;
+        ensure!(log[start..].contains("TIMELINE_HISTORY 2"));
+        for table in ["pg_toast", "orders"] {
+            ensure!(log[start..].lines().any(|line| {
+                line.contains("|standby_copy|") && line.contains("COPY (SELECT") && line.contains(table)
+            }));
+        }
         let log = fs::read_to_string(&sibling_log)?;
         ensure!(log[before..].contains("walshadow-branch-") && !log[before..].contains("COPY (SELECT"));
 

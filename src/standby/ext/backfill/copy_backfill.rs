@@ -5,10 +5,10 @@
 use super::*;
 
 use crate::pg::is_recovery_conflict;
-use crate::source::source_feed::SourceFeed;
 use crate::source::timeline::TimelineHistory;
 use tokio_postgres::Client;
 use tokio_postgres::types::PgLsn;
+use walrus::pg::replication::conn::{ReplicationConn, SystemIdentity};
 
 /// A standby this far behind `S` is not one to load from
 pub(super) const REPLICA_REPLAY_WAIT: Duration = Duration::from_secs(600);
@@ -18,7 +18,32 @@ const STANDBY_PAIR_ATTEMPTS: u64 = 20;
 
 pub(super) struct CopySession {
     pub(super) client: Client,
-    history: Option<watch::Receiver<Arc<TimelineHistory>>>,
+    standby: Option<Standby>,
+}
+
+struct Standby {
+    probe: Mutex<ReplicationConn>,
+    system_id: u64,
+    history: watch::Receiver<Arc<TimelineHistory>>,
+}
+
+fn verify_identity(
+    id: SystemIdentity,
+    system_id: u64,
+    history: &watch::Receiver<Arc<TimelineHistory>>,
+) -> anyhow::Result<()> {
+    let source = history.borrow();
+    anyhow::ensure!(
+        id.system_id == system_id,
+        "COPY standby system ID differs from the source"
+    );
+    anyhow::ensure!(
+        !source.has_changed()
+            && id.timeline == source.target()
+            && source.proves_ancestor(id.timeline, id.xlogpos),
+        "COPY standby is outside the source timeline history"
+    );
+    Ok(())
 }
 
 impl CopySession {
@@ -30,21 +55,12 @@ impl CopySession {
     ) -> anyhow::Result<Self> {
         let source = history.borrow_and_update().clone();
         let timeline = source.target();
-        let mut probe = if timeline > 1 {
-            let mut cfg = pg.clone();
-            cfg.application_name = format!("walshadow-branch-{}", uuid::Uuid::new_v4());
-            let mut feed = SourceFeed::connect(&cfg)
-                .await
-                .context("connect COPY standby history probe")?;
-            let id = feed.identify_system().await?;
-            anyhow::ensure!(
-                id.system_id == system_id && id.timeline == timeline,
-                "COPY standby is outside the source timeline history"
-            );
-            Some((feed, cfg.application_name))
-        } else {
-            None
-        };
+        let mut cfg = pg.clone();
+        cfg.application_name = format!("walshadow-branch-{}", uuid::Uuid::new_v4());
+        let mut probe = ReplicationConn::connect(&cfg)
+            .await
+            .context("connect COPY standby history probe")?;
+        verify_identity(probe.identify_system().await?, system_id, &history)?;
         for attempt in 0..STANDBY_PAIR_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(10 * attempt)).await;
@@ -55,8 +71,9 @@ impl CopySession {
             let row = client
                 .query_one(
                     "SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_database(), \
-                     (pg_catalog.pg_control_system()).system_identifier",
-                    &[],
+                     (SELECT usename = current_user FROM pg_catalog.pg_stat_replication \
+                      WHERE application_name = $1)",
+                    &[&cfg.application_name],
                 )
                 .await
                 .context("verify COPY standby identity")?;
@@ -65,26 +82,15 @@ impl CopySession {
                 "configured COPY replica is not a hot standby"
             );
             anyhow::ensure!(
-                row.get::<_, &str>(1) == database && row.get::<_, i64>(2) as u64 == system_id,
-                "COPY standby database or system ID differs from the source"
+                row.get::<_, &str>(1) == database,
+                "COPY standby database differs from the source"
             );
-            if let Some((feed, name)) = &mut probe {
-                let Some(sender) = client
-                    .query_opt(
-                        "SELECT usename = current_user FROM pg_catalog.pg_stat_replication \
-                     WHERE application_name = $1",
-                        &[name],
-                    )
-                    .await
-                    .context("locate COPY standby history probe")?
-                else {
-                    continue;
-                };
-                anyhow::ensure!(
-                    sender.get::<_, Option<bool>>(0) == Some(true),
-                    "COPY standby history probe has a different role"
-                );
-                let raw = feed
+            let Some(same_role) = row.get::<_, Option<bool>>(2) else {
+                continue;
+            };
+            anyhow::ensure!(same_role, "COPY standby history probe has a different role");
+            if timeline > 1 {
+                let (_, raw) = probe
                     .timeline_history(timeline)
                     .await?
                     .context("COPY standby has no timeline history")?;
@@ -96,19 +102,22 @@ impl CopySession {
             }
             return Ok(Self {
                 client,
-                history: Some(history),
+                standby: Some(Standby {
+                    probe: Mutex::new(probe),
+                    system_id,
+                    history,
+                }),
             });
         }
         anyhow::bail!("COPY could not pair SQL and history connections on the same standby")
     }
 
     pub(super) async fn checked(&self) -> anyhow::Result<&Client> {
-        if let Some(history) = &self.history {
+        if let Some(standby) = &self.standby {
             let row = self
                 .client
                 .query_one(
                     "SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.pg_last_wal_replay_lsn(), \
-                     (pg_catalog.pg_control_checkpoint()).timeline_id, \
                      (SELECT received_tli FROM pg_catalog.pg_stat_wal_receiver)",
                     &[],
                 )
@@ -121,13 +130,14 @@ impl CopySession {
             let replay = row
                 .get::<_, Option<PgLsn>>(1)
                 .context("COPY standby has no replay position")?;
-            let checkpoint = row.get::<_, i32>(2) as u32;
-            let received = row.get::<_, Option<i32>>(3).map(|tli| tli as u32);
-            let history = history.borrow();
+            let received = row.get::<_, Option<i32>>(2);
+            let id = standby.probe.lock().await.identify_system().await?;
+            verify_identity(id, standby.system_id, &standby.history)?;
+            // GetStandbyFlushRecPtr in PG src/backend/replication/walsender.c
+            // includes flushed WAL ahead of replay only on the replay timeline
             anyhow::ensure!(
-                !history.has_changed()
-                    && history.proves_ancestor(checkpoint, replay.into())
-                    && received.is_none_or(|tli| tli == history.target()),
+                id.xlogpos >= u64::from(replay)
+                    && received.is_none_or(|tli| tli as u32 == id.timeline),
                 "COPY standby is outside the source timeline history"
             );
         }
@@ -177,7 +187,7 @@ impl CopyBackfiller {
                 client: open_sql_client(&pg)
                     .await
                     .context("backfill: source sql connect")?,
-                history: None,
+                standby: None,
             }
         };
         session
@@ -226,5 +236,34 @@ impl CopyBackfiller {
                 res => break res,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_rejects_an_old_position_or_a_changed_source_branch() {
+        let (tx, history) = watch::channel(Arc::new(TimelineHistory::parse(2, b"1 0/10").unwrap()));
+        let id = SystemIdentity {
+            system_id: 7,
+            timeline: 2,
+            xlogpos: 0x10,
+        };
+        let check = |id| verify_identity(id, 7, &history);
+        check(id).unwrap();
+        assert!(check(SystemIdentity { system_id: 8, ..id }).is_err());
+        let before = SystemIdentity { xlogpos: 0xf, ..id };
+        assert!(check(before).is_err());
+        assert!(
+            check(SystemIdentity {
+                timeline: 1,
+                ..before
+            })
+            .is_err()
+        );
+        tx.send_replace(Arc::new(TimelineHistory::parse(2, b"1 0/8").unwrap()));
+        assert!(check(id).is_err());
     }
 }
