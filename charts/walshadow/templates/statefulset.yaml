@@ -99,7 +99,8 @@ spec:
               cp -L /etc/walshadow-chart/walshadow.toml {{ include "walshadow.configPath" . }}
               mkdir -p {{ include "walshadow.fragmentDir" . }}
               {{- if not .Values.trial.enabled }}
-              mkdir -p {{ $data }}/live
+              mkdir -p {{ $data }}/live /etc/walshadow/startup.d
+              ln -sfn walshadow.toml /etc/walshadow/startup.toml
               accepted={{ $data }}/live/40-live.toml
               fragment={{ include "walshadow.fragmentDir" . }}/40-live.toml
               ln -sfn /etc/walshadow-live/40-live.toml /etc/walshadow/walshadow.live
@@ -113,6 +114,9 @@ spec:
               for f in /etc/walshadow-chart/*.toml; do
                 [ "${f##*/}" = walshadow.toml ] && continue
                 cp -L "$f" {{ include "walshadow.fragmentDir" . }}/
+                {{- if not .Values.trial.enabled }}
+                cp "{{ include "walshadow.fragmentDir" . }}/${f##*/}" /etc/walshadow/startup.d/
+                {{- end }}
               done
               {{- if .Values.trial.enabled }}
               for file in {{ include "walshadow.fragmentDir" . }}/60-tenant-*.toml; do

@@ -45,6 +45,9 @@ async fn projected_config_keeps_last_valid_snapshot_and_redacts_rejection() -> R
     )?;
     let config = "[ch]\nhost = 'local'\n[source]\ndbname = 'app'\n";
     fs::write(&root, config)?;
+    let startup = dir.path().join("startup.toml");
+    symlink(&root, &startup)?;
+    fs::create_dir(startup.with_extension("d"))?;
     let base = EmitterConfig::from_table(&config.parse()?)?;
     let (resolver, snapshot) = ConfigResolver::new(
         &base,
@@ -67,14 +70,15 @@ async fn projected_config_keeps_last_valid_snapshot_and_redacts_rejection() -> R
         },
     )?;
     ensure!(fs::metadata(&socket)?.permissions().mode() & 0o777 == 0o600);
-    let reload = async || -> Result<String> {
+    let request = async |body: &[u8]| -> Result<String> {
         let mut stream = tokio::net::UnixStream::connect(&socket).await?;
-        stream.write_all(b"reload\n").await?;
+        stream.write_all(body).await?;
         stream.shutdown().await?;
         let mut reply = String::new();
         stream.read_to_string(&mut reply).await?;
         Ok(reply)
     };
+    let reload = async || request(b"reload\n").await;
     ensure!(reload().await? == "OK pending\n");
     reloader.set_resolvers(vec![resolver]).await;
     let project = |version: &str, body: &str| -> Result<()> {
@@ -91,6 +95,21 @@ async fn projected_config_keeps_last_valid_snapshot_and_redacts_rejection() -> R
     ensure!(reply.starts_with("ERR ") && !reply.contains("synthetic-secret"));
     project("invalid", "[ch]\nport = 70000\n")?;
     ensure!(reload().await?.starts_with("ERR "));
+    ensure!(
+        request(b"apply\n[ch]\nport = 9000\n")
+            .await?
+            .starts_with("OK")
+    );
+    ensure!(reloader.take_reconcile());
+    ensure!(
+        reload().await?.starts_with("ERR "),
+        "temporary port masked the rejected value"
+    );
+    ensure!(fs::read(&accepted)?.is_empty());
+    ensure!(!reloader.take_reconcile());
+    fs::remove_file(fragments.join(control::DEFAULT_FRAGMENT))?;
+    let restored = walshadow::emitter_config::load_merged(&root).await?;
+    EmitterConfig::from_table(&restored)?;
     project("v1", "[stream]\npaused = true\n")?;
     let blocked = accepted.with_extension("toml.tmp");
     fs::create_dir(&blocked)?;
