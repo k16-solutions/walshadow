@@ -1,6 +1,7 @@
 use crate::Result;
 use crate::compare::Rows;
 use crate::config::{Args, Auth, Config, Table};
+use crate::metrics::{self, Reading, Snapshot};
 use crate::schema::{Column, Schema, quote};
 use aws_lc_rs::{
     encoding::{AsDer, PublicKeyX509Der},
@@ -8,7 +9,7 @@ use aws_lc_rs::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use reqwest::{Certificate, Client, RequestBuilder, Response, StatusCode, Url, redirect};
+use reqwest::{Certificate, Client, RequestBuilder, Response, StatusCode, redirect};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -114,15 +115,14 @@ impl<'a> Session<'a> {
         })
     }
 
-    pub async fn wait_for_ack(&self, url: &Url, target: u64) -> Result<()> {
-        let label = format!(
-            "walshadow_tenant_ack_lsn{{tenant=\"{}\"}}",
-            self.args.tenant
-        );
+    pub async fn check(&self, previous: Option<Snapshot>) -> Result<Option<Snapshot>> {
+        let mut first = None;
+        let changed = "replication changed during comparison";
         loop {
             let response = self
                 .client
-                .get(url.clone())
+                .get(self.config.metrics_url.clone())
+                .header("Cache-Control", "no-cache, no-store")
                 .send()
                 .await
                 .map_err(|_| "metrics read failed")?;
@@ -131,22 +131,24 @@ impl<'a> Session<'a> {
             }
             let body = read_bounded(response, &mut (4 * 1024 * 1024)).await?;
             let text = std::str::from_utf8(&body).map_err(|_| "invalid metrics encoding")?;
-            let mut values = text
-                .lines()
-                .map(str::split_ascii_whitespace)
-                .filter(|fields| fields.clone().next() == Some(label.as_str()))
-                .map(|mut fields| fields.nth(1).and_then(|v| v.parse::<u64>().ok()));
-            let ack = values
-                .next()
-                .flatten()
-                .ok_or("missing or invalid tenant acknowledgment")?;
-            if values.next().is_some() {
-                return Err("ambiguous tenant acknowledgment");
+            let baseline = first.or(previous);
+            match metrics::read(text, self.config, self.args.target_lsn)? {
+                Reading::Active => return Ok(None),
+                Reading::Behind if baseline.is_some() => return Err(changed),
+                Reading::Behind => {}
+                Reading::Quiet(now) => {
+                    if let Some(before) = baseline
+                        && (now.uptime < before.uptime || now.progress != before.progress)
+                    {
+                        return Err(changed);
+                    }
+                    if first.is_some_and(|start| now.uptime > start.uptime) {
+                        return Ok(Some(now));
+                    }
+                    first = Some(now);
+                }
             }
-            if ack >= target {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(500)).await;
+            sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -181,15 +183,15 @@ impl<'a> Session<'a> {
         mut visit: impl FnMut(Record) -> Result<()>,
     ) -> Result<()> {
         let sf = &self.config.snowflake;
-        let url = format!("{}/api/v2/statements", sf.account_url.trim_end_matches('/'));
+        let url = format!("{}api/v2/statements", sf.account_url);
         let request = self
             .client
             .post(&url)
             .query(&[("requestId", Uuid::new_v4().to_string())])
             .json(&json!({
                 "statement": sql,
-                "database": self.args.snowflake_database,
-                "schema": self.args.snowflake_schema,
+                "database": sf.database,
+                "schema": sf.schema,
                 "warehouse": sf.warehouse,
                 "role": sf.role,
                 "timeout": self.args.read_timeout_secs,
@@ -243,8 +245,8 @@ impl<'a> Session<'a> {
 
     pub async fn scan(&self, table: &Table, schema: &Schema) -> Result<Rows> {
         let args = self.args;
-        let db = quote(&args.snowflake_database);
-        let namespace = &args.snowflake_schema;
+        let db = quote(&self.config.snowflake.database);
+        let namespace = &self.config.snowflake.schema;
         let name = &table.name;
         let describe = format!(
             "SELECT c.COLUMN_NAME, c.DATA_TYPE, c.NUMERIC_PRECISION, c.NUMERIC_SCALE \

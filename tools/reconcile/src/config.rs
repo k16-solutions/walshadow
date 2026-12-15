@@ -11,7 +11,8 @@ use std::time::Duration;
     about = "Compare a PostgreSQL standby with current-state Snowflake views.",
     after_help = "Use example.toml with dedicated SELECT-only roles and a small warehouse. \
     Name each table as namespace.name, e.g. --table public.airbyte_heartbeat. \
-    Pass Snowflake identifiers with their exact case. Set tenant to a non-sensitive metrics alias. \
+    Each config binds one active tenant and PostgreSQL namespace to one Snowflake database and schema. \
+    Pass their exact case. Use a trusted HTTPS endpoint serving the daemon's raw OpenMetrics text. \
     For OAuth, replace [snowflake.auth] with method = \"oauth\" and token_file.\n\
     Exit 0 = equal, 1 = confirmed difference, 2 = incomplete/error, 3 = unsettled. \
     Each pass reads through the row cap plus one. No partial pass can succeed."
@@ -42,14 +43,14 @@ pub struct Args {
     #[arg(
         long,
         requires_all = ["target_lsn", "metrics_url"],
-        help = "After acknowledgment and standby replay, compare every row once"
+        help = "Compare every row once at a quiet WAL head. Requires tenant and Snowflake delivery metrics"
     )]
     pub oracle: bool,
     #[arg(long, help = "Emit Prometheus text instead of a JSON report")]
     pub prometheus: bool,
     #[arg(long, requires = "oracle", value_parser = lsn, value_name = "HEX/HEX", help = "Wait until both tenant acknowledgment and standby replay cover this LSN")]
     pub target_lsn: Option<u64>,
-    #[arg(long, requires = "oracle", value_parser = https, help = "HTTPS Walshadow metrics endpoint carrying walshadow_tenant_ack_lsn")]
+    #[arg(long, requires = "oracle", value_parser = https, help = "Confirm the Walshadow metrics URL pinned in the config")]
     pub metrics_url: Option<Url>,
 }
 
@@ -113,6 +114,8 @@ fn lsn(value: &str) -> Result<u64> {
 fn https(value: &str) -> Result<Url> {
     let url = Url::parse(value).map_err(|_| "invalid endpoint")?;
     if url.scheme() != "https"
+        || value.contains(['@', '\\'])
+        || value.chars().any(char::is_whitespace)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -121,6 +124,25 @@ fn https(value: &str) -> Result<Url> {
         return Err("expected HTTPS endpoint without credentials, query or fragment");
     }
     Ok(url)
+}
+
+fn endpoint<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Url, D::Error> {
+    https(&String::deserialize(input)?).map_err(serde::de::Error::custom)
+}
+
+fn account_origin(url: &Url) -> bool {
+    url.path() == "/"
+        && url.domain().is_some_and(|host| {
+            (host.ends_with(".snowflakecomputing.com") || host.ends_with(".snowflakecomputing.cn"))
+                && host.len() <= 253
+                && host.split('.').all(|part| {
+                    !part.is_empty()
+                        && part.len() <= 63
+                        && !part.starts_with('-')
+                        && !part.ends_with('-')
+                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        })
 }
 
 impl Args {
@@ -146,10 +168,23 @@ impl Args {
         let cfg: Config = toml::from_str(&input).map_err(|_| "invalid config, see example.toml")?;
         let pg = &cfg.postgres;
         let sf = &cfg.snowflake;
+        if self.tenant != cfg.tenant
+            || self.table[0].namespace != pg.namespace
+            || self.snowflake_database != sf.database
+            || self.snowflake_schema != sf.schema
+            || self
+                .metrics_url
+                .as_ref()
+                .is_some_and(|url| *url != cfg.metrics_url)
+        {
+            return Err("requested tenant, mapping or metrics endpoint differs from config");
+        }
         if pg.host.is_empty()
             || pg.host.starts_with('/')
             || pg.port == 0
             || pg.database.is_empty()
+            || pg.database.len() > 63
+            || pg.database.contains(['"', '\\', '\n', '\r'])
             || pg.role.is_empty()
         {
             return Err("invalid PostgreSQL connection settings");
@@ -157,8 +192,8 @@ impl Args {
         identifier(&sf.role)?;
         identifier(&sf.warehouse)?;
         label(&sf.query_tag)?;
-        if https(&sf.account_url)?.path() != "/" {
-            return Err("use Snowflake account origin");
+        if !account_origin(&sf.account_url) {
+            return Err("expected a Snowflake account origin");
         }
         Ok(cfg)
     }
@@ -167,6 +202,9 @@ impl Args {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub tenant: String,
+    #[serde(deserialize_with = "endpoint")]
+    pub metrics_url: Url,
     pub postgres: Postgres,
     pub snowflake: Snowflake,
     pub https_ca_file: Option<PathBuf>,
@@ -178,6 +216,7 @@ pub struct Postgres {
     pub host: String,
     pub port: u16,
     pub database: String,
+    pub namespace: String,
     pub role: String,
     pub password_file: PathBuf,
     pub sslrootcert: PathBuf,
@@ -186,7 +225,10 @@ pub struct Postgres {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snowflake {
-    pub account_url: String,
+    #[serde(deserialize_with = "endpoint")]
+    pub account_url: Url,
+    pub database: String,
+    pub schema: String,
     pub role: String,
     pub warehouse: String,
     pub query_tag: String,
@@ -287,6 +329,83 @@ mod tests {
             assert!(lsn(bad).is_err());
         }
         assert_eq!(lsn("Ab/FF"), Ok((0xab << 32) + 255));
+    }
+
+    #[test]
+    fn bind_the_run_to_the_configured_tenant_and_destination() {
+        let mut args = parse(&[]).unwrap();
+        args.tenant = "another".into();
+        assert!(args.load().is_err());
+        args.tenant = "test".into();
+        args.snowflake_database = "SOMEONE_ELSE".into();
+        assert!(args.load().is_err());
+        args.snowflake_database = "TRIAL".into();
+        args.snowflake_schema = "public".into();
+        assert!(args.load().is_err());
+        args.snowflake_schema = "Public".into();
+        args.table[0].namespace = "other".into();
+        assert!(args.load().is_err());
+        for url in [
+            "https://another.example.invalid/metrics",
+            "https://walshadow.example.invalid:444/metrics",
+            "https://walshadow.example.invalid/other",
+        ] {
+            let args = parse(&["--oracle", "--target-lsn", "0/1", "--metrics-url", url]).unwrap();
+            assert!(args.load().is_err());
+        }
+        let valid = parse(&[
+            "--oracle",
+            "--target-lsn",
+            "0/1",
+            "--metrics-url",
+            "https://walshadow.example.invalid/metrics",
+        ])
+        .unwrap();
+        assert!(valid.load().is_ok());
+    }
+
+    #[test]
+    fn reject_off_domain_origins_before_loading_credentials() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut args = parse(&[]).unwrap();
+        args.config = file.path().to_owned();
+        let sample = include_str!("../example.toml");
+        for host in [
+            "ACME-TEST.SNOWFLAKECOMPUTING.COM:443",
+            "acme.privatelink.snowflakecomputing.com",
+            "acct.cn-northwest-1.snowflakecomputing.cn",
+        ] {
+            std::fs::write(
+                &args.config,
+                sample.replace("org-account.snowflakecomputing.com", host),
+            )
+            .unwrap();
+            assert!(args.load().is_ok(), "rejected {host}");
+        }
+        for host in [
+            "evil.invalid",
+            "127.0.0.1",
+            "[::1]",
+            "snowflakecomputing.com",
+            "snowflakecomputing.cn",
+            "evilsnowflakecomputing.com",
+            "a.snowflakecomputing.com.evil.invalid",
+            "a..snowflakecomputing.com",
+            "a_.snowflakecomputing.com",
+            "-test.snowflakecomputing.com",
+            "test-.snowflakecomputing.com",
+            "user:password@acct.snowflakecomputing.com",
+            "@acct.snowflakecomputing.com",
+            "evil.invalid\\@acct.snowflakecomputing.com",
+            "a.snowflakecomputing.com.",
+        ] {
+            std::fs::write(
+                &args.config,
+                sample.replace("org-account.snowflakecomputing.com", host),
+            )
+            .unwrap();
+            assert!(args.load().is_err(), "accepted {host}");
+        }
     }
 
     #[test]

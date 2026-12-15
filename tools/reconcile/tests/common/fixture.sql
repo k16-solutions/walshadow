@@ -3,6 +3,13 @@ CREATE TABLE public.airbyte_heartbeat(id bigint PRIMARY KEY, text varchar(40));
 INSERT INTO public.airbyte_heartbeat VALUES
     (9223372036854775807, 'synthetic-row-never-print'), (-7, NULL), (0, '');
 CREATE TABLE public.no_key (i int);
+CREATE TABLE public.inherited (LIKE public.airbyte_heartbeat INCLUDING ALL);
+INSERT INTO public.inherited SELECT * FROM public.airbyte_heartbeat;
+CREATE TABLE public.child () INHERITS (public.inherited);
+INSERT INTO public.child VALUES (4, 'child only');
+CREATE TABLE public.partitioned (id bigint PRIMARY KEY, text varchar(40)) PARTITION BY RANGE (id);
+CREATE TABLE public.leaf PARTITION OF public.partitioned DEFAULT;
+INSERT INTO public.leaf VALUES (1, 'partition only');
 CREATE TABLE public.unsupported (id jsonb PRIMARY KEY);
 CREATE TABLE public.wide (id int PRIMARY KEY, data text);
 INSERT INTO public.wide VALUES (1, repeat('x', 1048577));

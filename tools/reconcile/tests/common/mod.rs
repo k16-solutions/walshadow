@@ -1,3 +1,5 @@
+pub mod scrape;
+
 use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -15,6 +17,8 @@ use uuid::Uuid;
 
 pub const HANDLE: &str = "10000000-1111-4222-8333-444444444444";
 pub const SENTINEL: &str = "synthetic-row-never-print";
+pub const ACTIVE: &str =
+    r#"walshadow_tenant_info{tenant="fixture",dbname="postgres",phase="active"} 1"#;
 pub type Reply = (u16, String);
 
 pub fn page(rows: Value) -> Reply {
@@ -92,7 +96,7 @@ fn certificates(root: &Path) -> Arc<ServerConfig> {
     );
     fs::write(
         root.join("extensions"),
-        "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n",
+        "subjectAltName=IP:127.0.0.1,DNS:fixture.snowflakecomputing.com\nbasicConstraints=CA:FALSE\n",
     )
     .unwrap();
     run(
@@ -182,6 +186,7 @@ pub struct Fixture<'a> {
     pub primary: String,
     pub standby: String,
     pub trust_https_ca: bool,
+    pub tenant_info: &'static str,
     tls: Arc<ServerConfig>,
     password: String,
 }
@@ -200,6 +205,7 @@ pub fn with_standby(test: impl FnOnce(&mut Fixture)) {
         }
     }
     let tls = certificates(root);
+    fs::copy(root.join("ca.crt"), root.join("pg-ca.crt")).unwrap();
     run(
         root,
         "initdb",
@@ -262,6 +268,7 @@ pub fn with_standby(test: impl FnOnce(&mut Fixture)) {
         primary: primary.port.clone(),
         standby: standby.port.clone(),
         trust_https_ca: true,
+        tenant_info: ACTIVE,
         tls,
         password,
     });
@@ -288,6 +295,15 @@ impl Fixture<'_> {
         )
     }
 
+    pub fn wait_for_replay(&self, lsn: &str) {
+        let check = format!("SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn");
+        let start = Instant::now();
+        while self.sql(&self.standby, &check).trim() != "t" {
+            assert!(start.elapsed().as_secs() < 5, "standby did not replay WAL");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn run(
         &self,
         port: &str,
@@ -312,16 +328,21 @@ impl Fixture<'_> {
         let config = format!(
             r#"
             {trust}
+            tenant = "fixture"
+            metrics_url = "https://{host}/metrics"
             [postgres]
             host = "127.0.0.1"
             port = {port}
             database = "postgres"
+            namespace = "public"
             role = "reader"
             password_file = "password"
-            sslrootcert = "ca.crt"
+            sslrootcert = "pg-ca.crt"
 
             [snowflake]
-            account_url = "https://{host}/"
+            account_url = "https://fixture.snowflakecomputing.com/"
+            database = "TRIAL_DB"
+            schema = "TrialSchema"
             role = "TEST_READER"
             warehouse = "TEST_XS"
             query_tag = "trial-compare"
@@ -332,6 +353,8 @@ impl Fixture<'_> {
         );
         fs::write(self.root.join("trial.toml"), config).unwrap();
         let mut cmd = command(env!("CARGO_BIN_EXE_walshadow-reconcile"), self.root);
+        cmd.env("HTTPS_PROXY", format!("http://{host}"))
+            .env("NO_PROXY", "127.0.0.1");
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             cmd.env("LLVM_PROFILE_FILE", profile);
         }
@@ -366,9 +389,28 @@ impl Fixture<'_> {
                 panic!("hung reconciliation");
             }
             match listener.accept() {
-                Ok((socket, _)) => {
+                Ok((mut socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut byte = [0];
+                    assert_eq!(socket.peek(&mut byte).unwrap(), 1);
+                    if byte[0] == b'C' {
+                        let mut proxy = BufReader::new(&socket);
+                        let mut connect = String::new();
+                        while !connect.ends_with("\r\n\r\n") {
+                            assert!(proxy.read_line(&mut connect).unwrap() > 0);
+                        }
+                        assert!(connect.starts_with("CONNECT fixture.snowflakecomputing.com:443 "));
+                        assert!(!connect.to_ascii_lowercase().contains("authorization:"));
+                        socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                    }
                     if self.trust_https_ca {
-                        let reply = replies.next().expect("unexpected request");
+                        let reply = if byte[0] != b'C' && !flags.contains(&"--oracle") {
+                            (200, format!("{}\n# EOF\n", self.tenant_info))
+                        } else {
+                            replies.next().expect("unexpected request")
+                        };
                         self.serve(socket, reply, flags.contains(&"--oracle"));
                     } else {
                         let tls = ServerConnection::new(self.tls.clone()).unwrap();
@@ -397,15 +439,21 @@ impl Fixture<'_> {
             );
         }
         assert_eq!(output.status.code(), Some(expected), "{out} {err}");
-        assert!(err.is_empty(), "{err}");
-        assert!(replies.next().is_none(), "missing requests: {out}");
-        out
+        if replies.size_hint().1.is_some() {
+            assert!(replies.next().is_none(), "missing requests: {out}");
+        }
+        let message = if flags.contains(&"--prometheus") && expected == 2 {
+            assert!(out.is_empty());
+            err
+        } else {
+            assert!(err.is_empty(), "{err}");
+            out
+        };
+        println!("walshadow-reconcile {name} {flags:?} exit {expected} {message}");
+        message
     }
 
     fn serve(&self, socket: TcpStream, (status, body): Reply, jwt: bool) {
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         let tls = ServerConnection::new(self.tls.clone()).unwrap();
         let mut stream = BufReader::new(StreamOwned::new(tls, socket));
         let mut headers = String::new();
@@ -414,8 +462,10 @@ impl Fixture<'_> {
         }
         if headers.starts_with("GET /metrics ") {
             assert!(!headers.contains("authorization:"));
+            assert!(headers.contains("cache-control: no-cache, no-store"));
         } else {
             let method = if jwt { "KEYPAIR_JWT" } else { "OAUTH" };
+            assert!(headers.contains("host: fixture.snowflakecomputing.com\r\n"));
             assert!(headers.contains(&format!("x-snowflake-authorization-token-type: {method}")));
             assert!(headers.contains("authorization: Bearer "));
             if headers.starts_with("POST /api/v2/statements?requestId=") {
@@ -441,20 +491,25 @@ impl Fixture<'_> {
                 } else {
                     assert!(sql.contains("\"TRIAL_DB\".\"TrialSchema\"."));
                     assert!(!sql.contains("_WS_"));
-                    if sql.contains("airbyte_heartbeat") {
-                        assert!(sql.contains("\"airbyte_heartbeat\" ORDER BY \"id\" LIMIT "));
-                    } else {
+                    if sql.contains("\"types\"") {
                         assert!(sql.contains("ORDER BY \"part\", \"id\", \"raw\" LIMIT "));
                         assert!(sql.contains("\"Quote\"\"Here\""));
+                    } else {
+                        assert!(sql.contains("ORDER BY \"id\" LIMIT "));
                     }
                 }
             } else {
                 assert!(headers.starts_with(&format!("GET /api/v2/statements/{HANDLE}")));
             }
         }
+        let location = if status == 307 {
+            "Location: https://other.snowflakecomputing.com/collect\r\n"
+        } else {
+            ""
+        };
         write!(
             stream.get_mut(),
-            "HTTP/1.1 {status} test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} test\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();

@@ -1,5 +1,6 @@
 mod compare;
 mod config;
+mod metrics;
 mod postgres;
 mod schema;
 mod snowflake;
@@ -55,11 +56,11 @@ impl Report<'_> {
 
 async fn scan(
     args: &Args,
-    config: &config::Config,
+    client: &mut tokio_postgres::Client,
     session: &Session<'_>,
     table: &Table,
 ) -> Result<(schema::Schema, Scan)> {
-    let (schema, source) = postgres::scan(&config.postgres, args, table).await?;
+    let (schema, source) = postgres::scan(client, args, table).await?;
     let view = session.scan(table, &schema).await?;
     Ok((schema, Scan::compare(source, view, args.oracle)))
 }
@@ -67,18 +68,18 @@ async fn scan(
 async fn run(args: &Args) -> Result<Vec<Report<'_>>> {
     let config = args.load()?;
     let session = Session::new(args, &config)?;
-    if let (Some(url), Some(target)) = (&args.metrics_url, args.target_lsn) {
-        session.wait_for_ack(url, target).await?;
-    }
+    let before = session.check(None).await?;
+    let mut client = postgres::connect(&config.postgres, args).await?;
+    postgres::standby(&client, &config.postgres, args, before).await?;
     let mut reports = Vec::new();
     for table in &args.table {
         let started = Instant::now();
-        let (schema, first) = scan(args, &config, &session, table).await?;
+        let (schema, first) = scan(args, &mut client, &session, table).await?;
         let comparison = if args.oracle || first.equal() {
             first.report(None)
         } else {
             sleep(Duration::from_secs(args.settle_secs)).await;
-            let (current, second) = scan(args, &config, &session, table).await?;
+            let (current, second) = scan(args, &mut client, &session, table).await?;
             if current != schema {
                 return Err("PostgreSQL schema changed during settle window");
             }
@@ -97,6 +98,8 @@ async fn run(args: &Args) -> Result<Vec<Report<'_>>> {
             comparison,
         });
     }
+    let after = session.check(before).await?;
+    postgres::standby(&client, &config.postgres, args, after).await?;
     Ok(reports)
 }
 

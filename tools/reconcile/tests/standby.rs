@@ -1,5 +1,5 @@
 mod common;
-use common::{HANDLE, Reply, SENTINEL, page, with_standby};
+use common::{Fixture, HANDLE, Reply, SENTINEL, page, with_standby};
 use serde_json::{Value, json};
 
 const TABLE: &str = "public.airbyte_heartbeat";
@@ -16,22 +16,280 @@ fn heartbeat() -> Value {
     json!([["-7", null], ["0", ""], ["9223372036854775807", SENTINEL]])
 }
 
-fn ack(lsn: u64) -> Reply {
-    (
-        200,
-        format!(
-            "walshadow_tenant_ack_lsn{{tenant=\"another\"}} 999\nwalshadow_tenant_ack_lsn{{tenant=\"fixture\"}} {lsn}\n"
-        ),
-    )
+fn metrics(pg: &Fixture) -> impl Fn(u64) -> Reply + use<> {
+    let marker = pg.sql(
+        &pg.primary,
+        "
+        SELECT system_identifier FROM pg_control_system();
+        SELECT pg_create_restore_point('before') - '0/0'::pg_lsn;
+        SELECT pg_create_restore_point('after')",
+    );
+    let mut lines = marker.lines();
+    let system = lines.next().unwrap().parse::<u64>().unwrap();
+    let ack = lines.next().unwrap().parse::<u64>().unwrap();
+    let end = lines.next().unwrap();
+    pg.wait_for_replay(end);
+    let replay = u64::from(end.parse::<tokio_postgres::types::PgLsn>().unwrap());
+    move |tick| (200, common::scrape::quiet_scrape(system, ack, replay, tick))
 }
 
 fn report(output: String) -> Value {
     serde_json::from_str(&output).unwrap()
 }
 
+fn set_gauge(text: &str, name: &str, value: &str) -> String {
+    let prefix = format!("walshadow_{name}{{tenant=\"fixture\"}} ");
+    let line = text.lines().find(|line| line.starts_with(&prefix)).unwrap();
+    text.replace(line, &format!("{prefix}{value}"))
+}
+
+#[test]
+fn outbox_ack_is_not_an_apply_receipt() {
+    with_standby(|pg| {
+        let (_, text) = metrics(pg)(1);
+        for dirty in [
+            text.replace("phase=\"queued\"} 0", "phase=\"queued\"} 1"),
+            text.replace("phase=\"verified\"} 0", "phase=\"verified\"} 1"),
+            text.replace("# EOF", "# EOF\n# EOF"),
+            text.replace(
+                "tenant_ack_lsn{tenant=\"fixture\"}",
+                "tenant_ack_lsn{tenant=\"fixture\",other=\"x\"}",
+            ),
+            text.replace(
+                "tenant=\"another\",phase=\"queued\"",
+                "phase=\"queued\",tenant=\"fixture\"",
+            ),
+            text.replace("system_id=\"", "other_id=\""),
+            text.replace("# EOF", "walshadow_source_info{system_id=\"42\"} 1\n# EOF"),
+            set_gauge(&text, "tenant_ack_lsn", "1e12"),
+            text.replace("oldest_unapplied_seconds", "unavailable"),
+            set_gauge(&text, "snowflake_oldest_unapplied_seconds", "1e-400"),
+            set_gauge(&text, "snowflake_merges_in_flight", "1"),
+            set_gauge(&text, "snowflake_open_snapshots", "1"),
+            set_gauge(&text, "snowflake_schema_barrier_blocked", "1"),
+            set_gauge(&text, "snowflake_apply_failed", "1"),
+            set_gauge(&text, "snowflake_backoff_seconds", "0.1"),
+            set_gauge(&text, "tenant_queue_depth", "1"),
+            set_gauge(&text, "tenant_xacts_active", "1"),
+            set_gauge(&text, "tenant_lag_bytes", "0"),
+            set_gauge(&text, "tenant_lag_bytes", "18446744073709551615"),
+            set_gauge(&text, "tenant_decoder_commit_lsn", "999"),
+            set_gauge(&text, "tenant_resume_safe_lsn", "999"),
+            text.replace("phase=\"verified\"", "phase=\"other\""),
+            text.replace("phase=\"retired\"", "phase=\"other\""),
+            text.replace("pending_outstanding_xids 0", "pending_outstanding_xids 1"),
+            text.replace("pending_undecidable_xids 0", "pending_undecidable_xids 1"),
+            text.replace("mode=\"copy\"} 0", "mode=\"copy\"} 1"),
+            text.replace("mode=\"object_store\"", "mode=\"other\""),
+            text.replace("mode=\"archive\"} 0", "mode=\"archive\"} 1"),
+            text.replace("mode=\"streaming\"} 1", "mode=\"streaming\"} 0"),
+            text.replace("source_timeline 1", "source_timeline 4294967296"),
+            text.replace("tenant_decoder_commit_lsn", "unknown"),
+            text.replace("source_head", "received"),
+        ] {
+            assert_ne!(dirty, text);
+            let out = pg.run(&pg.standby, TABLE, ORACLE, [(200, dirty)], 2);
+            assert!(out.contains("apply") || out.contains("invalid Walshadow"));
+            assert!(!out.contains("mismatched_rows"));
+        }
+        let old = format!(
+            "{}\nwalshadow_tenant_ack_lsn{{tenant=\"fixture\"}} 100\n# EOF\n",
+            common::ACTIVE
+        );
+        let out = pg.run(&pg.standby, TABLE, ORACLE, [(200, old)], 2);
+        assert_eq!(report(out)["status"], "error");
+    });
+}
+
+#[test]
+fn reject_ack_from_a_different_database() {
+    with_standby(|pg| {
+        let (_, text) = metrics(pg)(1);
+        for wrong in [
+            text.replace("dbname=\"postgres\"", "dbname=\"other\""),
+            text.replace("phase=\"active\"", "phase=\"priming\""),
+            text.replace("phase=\"active\"", "phase=\"detached\""),
+            text.replace("destination=\"snowflake\"", "destination=\"clickhouse\""),
+            text.replace(
+                "destination=\"snowflake\"} 1",
+                "destination=\"snowflake\"} 0",
+            ),
+            text.replace("# EOF", &format!("{}\n# EOF", common::ACTIVE)),
+        ] {
+            let out = pg.run(&pg.standby, TABLE, ORACLE, [(200, wrong)], 2);
+            assert!(out.contains("active Snowflake tenant"));
+            assert!(!out.contains("last_success"));
+        }
+        pg.tenant_info =
+            r#"walshadow_tenant_info{tenant="fixture",dbname="wrong",phase="active"} 1"#;
+        let out = pg.run(&pg.standby, TABLE, &[], [], 2);
+        assert!(out.contains("active Snowflake tenant"));
+    });
+}
+
+#[test]
+fn withhold_results_when_progress_changes_during_reads() {
+    with_standby(|pg| {
+        let tick = metrics(pg);
+        let (_, text) = tick(3);
+        let mut flags = ORACLE.to_owned();
+        flags.push("--prometheus");
+        for changed in [
+            tick(1).1,
+            set_gauge(&text, "tenant_ack_lsn", "0"),
+            set_gauge(&text, "tenant_rows_emitted_total", "5"),
+            set_gauge(&text, "snowflake_merge_seconds_count", "3"),
+            text.replace("phase=\"published\"} 1", "phase=\"published\"} 2"),
+            text.replace("phase=\"published\"} 0", "phase=\"published\"} 1"),
+            text.replace("phase=\"retired\"} 0", "phase=\"retired\"} 1"),
+            text.replace("phase=\"verified\"} 0", "phase=\"verified\"} 1"),
+            text.replace("phase=\"active\"", "phase=\"detached\""),
+        ] {
+            let out = pg.run(
+                &pg.standby,
+                TABLE,
+                &flags,
+                [
+                    tick(1),
+                    tick(2),
+                    metadata(),
+                    page(json!([])),
+                    (200, changed),
+                ],
+                2,
+            );
+            assert_eq!(report(out)["status"], "error");
+        }
+        let replies = [
+            tick(1),
+            tick(2),
+            metadata(),
+            page(heartbeat()),
+            tick(3),
+            tick(4),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, reply)| {
+            if index == 3 {
+                pg.sql(
+                    &pg.primary,
+                    "UPDATE public.airbyte_heartbeat SET text = 'moved' WHERE id = 0",
+                );
+                let lsn = pg.sql(&pg.primary, "SELECT pg_current_wal_flush_lsn()");
+                pg.wait_for_replay(lsn.trim());
+            }
+            reply
+        });
+        let out = pg.run(&pg.standby, TABLE, ORACLE, replies, 2);
+        assert!(out.contains("advanced"));
+        assert!(!out.contains("tables"));
+    });
+}
+
+#[test]
+fn require_the_same_cluster_and_replayed_record_end() {
+    with_standby(|pg| {
+        let tick = metrics(pg);
+        let system = pg.sql(
+            &pg.standby,
+            "SELECT system_identifier FROM pg_control_system()",
+        );
+        for (from, to) in [
+            ("source_timeline 1", "source_timeline 2"),
+            (system.trim(), "1"),
+        ] {
+            let wrong = |n| (200, tick(n).1.replace(from, to));
+            let out = pg.run(&pg.standby, TABLE, ORACLE, [wrong(1), wrong(2)], 2);
+            assert!(out.contains("differs from the Walshadow source"));
+        }
+
+        let ahead = |n| {
+            (
+                200,
+                tick(n)
+                    .1
+                    .lines()
+                    .map(|line| {
+                        if line.starts_with("walshadow_position_lsn{")
+                            || line.starts_with("walshadow_tenant_lag_bytes{")
+                        {
+                            let (labels, value) = line.rsplit_once(' ').unwrap();
+                            format!("{labels} {}\n", value.parse::<u64>().unwrap() + 8)
+                        } else {
+                            format!("{line}\n")
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let mut flags = ORACLE.to_owned();
+        flags.extend(["--timeout-secs", "1"]);
+        let out = pg.run(&pg.standby, TABLE, &flags, [ahead(1), ahead(2)], 2);
+        assert!(out.contains("run timeout"));
+    });
+}
+
+#[test]
+fn never_follow_a_redirect_to_another_account() {
+    with_standby(|pg| {
+        let out = pg.run(&pg.standby, TABLE, &[], [(307, SENTINEL.into())], 2);
+        assert!(out.contains("Snowflake rejected request"));
+        let tick = metrics(pg);
+        let out = pg.run(
+            &pg.standby,
+            TABLE,
+            ORACLE,
+            [
+                tick(1),
+                tick(2),
+                metadata(),
+                (202, json!({"statementHandle":HANDLE}).to_string()),
+                (307, SENTINEL.into()),
+            ],
+            2,
+        );
+        assert!(out.contains("Snowflake rejected request"));
+        let out = pg.run(&pg.standby, TABLE, ORACLE, [(307, SENTINEL.into())], 2);
+        assert!(out.contains("metrics unavailable"));
+    });
+}
+
+#[test]
+fn compare_only_the_parent_heap() {
+    with_standby(|pg| {
+        let out = pg.run(
+            &pg.standby,
+            "public.inherited",
+            &["--max-rows", "3"],
+            vec![metadata(), page(heartbeat())],
+            0,
+        );
+        assert_eq!(report(out)["tables"][0]["source_rows"], 3);
+    });
+}
+
+#[test]
+fn reject_partitioned_roots_before_reading_a_view() {
+    with_standby(|pg| {
+        let out = pg.run(&pg.standby, "public.partitioned", &[], vec![], 2);
+        assert!(out.contains("table"));
+        let out = pg.run(
+            &pg.standby,
+            "public.leaf",
+            &[],
+            [metadata(), page(json!([["1", "partition only"]]))],
+            0,
+        );
+        assert_eq!(report(out)["tables"][0]["source_rows"], 1);
+    });
+}
+
 #[test]
 fn compare_public_views_after_replay() {
     with_standby(|pg| {
+        let target = pg.sql(&pg.primary, "SELECT pg_current_wal_flush_lsn()");
+        let tick = metrics(pg);
         let out = pg.run(
             &pg.standby,
             TABLE,
@@ -61,7 +319,7 @@ fn compare_public_views_after_replay() {
                 > 0.0
         );
 
-        let pending = (202, json!({"statementHandle": HANDLE}).to_string());
+        let pending = (202, json!({"statementHandle": HANDLE, "statementStatusUrl":"https://other.snowflakecomputing.com/collect"}).to_string());
         let first = (200, json!({
             "statementHandle": HANDLE,
             "resultSetMetaData": {"numRows": 3, "partitionInfo": [{"rowCount":1}, {"rowCount":2}]},
@@ -71,11 +329,24 @@ fn compare_public_views_after_replay() {
             200,
             json!({"data":[["0",""], ["9223372036854775807",SENTINEL]]}).to_string(),
         );
+        let behind = (200, set_gauge(&tick(1).1, "tenant_ack_lsn", "0"));
         let out = pg.run(
             &pg.standby,
             TABLE,
-            ORACLE,
-            vec![ack(0), ack(1), metadata(), pending, first, second],
+            &["--oracle", "--target-lsn", target.trim()],
+            vec![
+                behind,
+                tick(1),
+                tick(1),
+                tick(2),
+                metadata(),
+                pending,
+                first,
+                second,
+                tick(2),
+                tick(2),
+                tick(3),
+            ],
             0,
         );
         assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["oracle"], true);
@@ -95,7 +366,7 @@ fn compare_public_views_after_replay() {
                 &pg.standby,
                 TABLE,
                 ORACLE,
-                vec![ack(1), metadata(), page(data)],
+                vec![tick(1), tick(2), metadata(), page(data), tick(3), tick(4)],
                 1,
             );
             let oracle: Value = serde_json::from_str(&out).unwrap();
@@ -154,11 +425,14 @@ fn compare_public_views_after_replay() {
             TABLE,
             &["--table", "public.types", "--oracle", "--target-lsn", "0/1"],
             vec![
-                ack(1),
+                tick(1),
+                tick(2),
                 metadata(),
                 page(heartbeat()),
                 meta.clone(),
                 page(data.clone()),
+                tick(3),
+                tick(4),
             ],
             0,
         );
@@ -186,7 +460,7 @@ fn compare_public_views_after_replay() {
             &pg.standby,
             "public.types",
             ORACLE,
-            vec![ack(1), meta, page(changed)],
+            vec![tick(1), tick(2), meta, page(changed), tick(3), tick(4)],
             1,
         );
     });
@@ -254,15 +528,7 @@ fn require_stable_differences_for_a_second_pass() {
                         "ALTER TABLE public.airbyte_heartbeat ALTER COLUMN text TYPE varchar(50)",
                     );
                     let lsn = pg.sql(&pg.primary, "SELECT pg_current_wal_flush_lsn()");
-                    let check = format!(
-                        "SELECT pg_last_wal_replay_lsn() >= '{}'::pg_lsn",
-                        lsn.trim()
-                    );
-                    let start = std::time::Instant::now();
-                    while pg.sql(&pg.standby, &check).trim() != "t" {
-                        assert!(start.elapsed().as_secs() < 5, "standby did not replay DDL");
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
+                    pg.wait_for_replay(lsn.trim());
                 }
                 reply
             });
@@ -370,10 +636,11 @@ fn reject_incomplete_reads_and_never_echo_diagnostics() {
 
         let other = (
             200,
-            "walshadow_tenant_ack_lsn{tenant=\"another\"} 10\n".to_owned(),
+            "walshadow_tenant_ack_lsn{tenant=\"another\"} 10\n# EOF\n".to_owned(),
         );
         let out = pg.run(&pg.standby, TABLE, ORACLE, vec![other], 2);
-        assert!(out.contains("missing or invalid tenant"));
+        assert!(out.contains("missing or invalid Walshadow"));
+        let tick = metrics(pg);
         let out = pg.run(
             &pg.standby,
             TABLE,
@@ -384,13 +651,30 @@ fn reject_incomplete_reads_and_never_echo_diagnostics() {
                 "--timeout-secs",
                 "1",
             ],
-            vec![ack(u64::MAX)],
+            std::iter::repeat(tick(1)),
             2,
         );
         assert!(out.contains("run timeout"));
-        let duplicate = (200, ack(1).1.repeat(2));
+        let out = pg.run(
+            &pg.standby,
+            TABLE,
+            &["--oracle", "--target-lsn", "0/1", "--timeout-secs", "1"],
+            [tick(1), tick(2), metadata(), page(json!([]))]
+                .into_iter()
+                .chain(std::iter::repeat(tick(2))),
+            2,
+        );
+        assert!(out.contains("run timeout"));
+        assert!(!out.contains("tables"));
+        let duplicate = (
+            200,
+            tick(1).1.replace(
+                "# EOF",
+                "walshadow_tenant_ack_lsn{tenant=\"fixture\"} 1\n# EOF",
+            ),
+        );
         for (bad, reason) in [
-            (duplicate, "ambiguous tenant"),
+            (duplicate, "ambiguous Walshadow"),
             ((403, SENTINEL.into()), "metrics unavailable"),
         ] {
             let out = pg.run(&pg.standby, TABLE, ORACLE, vec![bad], 2);
@@ -398,7 +682,7 @@ fn reject_incomplete_reads_and_never_echo_diagnostics() {
         }
         pg.trust_https_ca = false;
         let untrusted = pg.run(&pg.standby, TABLE, &[], vec![], 2);
-        assert!(untrusted.contains("HTTPS request failed"));
+        assert!(untrusted.contains("metrics read failed"));
         pg.trust_https_ca = true;
         std::fs::write(pg.root.join("token"), "token with spaces").unwrap();
         assert!(
@@ -412,7 +696,7 @@ fn reject_incomplete_reads_and_never_echo_diagnostics() {
                 .contains("password file")
         );
         std::fs::write(pg.root.join("password"), password).unwrap();
-        std::fs::write(pg.root.join("ca.crt"), b"invalid test certificate").unwrap();
+        std::fs::write(pg.root.join("pg-ca.crt"), b"invalid test certificate").unwrap();
         let out = pg.run(&pg.standby, TABLE, &[], vec![], 2);
         assert!(
             out.contains("TLS connection failed") || out.contains("CA file"),

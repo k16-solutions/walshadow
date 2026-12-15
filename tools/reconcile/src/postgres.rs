@@ -1,6 +1,7 @@
 use crate::Result;
 use crate::compare::Rows;
 use crate::config::{Args, Postgres, Table};
+use crate::metrics::Snapshot;
 use crate::schema::{Column, Schema, quote};
 use futures_util::TryStreamExt;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -18,7 +19,7 @@ const COLUMNS: &str = "
         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary AND i.indisvalid
-        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')
+        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind = 'r'
           AND c.relpersistence = 'p' AND a.attnum > 0 AND NOT a.attisdropped
         UNION ALL
         SELECT a.attnum, a.attname, t.typbasetype, t.typtypmod, a.key_pos, a.indnkeyatts
@@ -30,7 +31,7 @@ const COLUMNS: &str = "
     FROM attrs a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
     WHERE t.typbasetype = 0 ORDER BY a.attnum";
 
-async fn connect(pg: &Postgres, args: &Args) -> Result<Client> {
+pub async fn connect(pg: &Postgres, args: &Args) -> Result<Client> {
     let bad_ca = "invalid PostgreSQL CA file";
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&pg.sslrootcert).map_err(|_| bad_ca)? {
@@ -75,23 +76,48 @@ async fn connect(pg: &Postgres, args: &Args) -> Result<Client> {
     Ok(client)
 }
 
-async fn standby(client: &Client, pg: &Postgres, args: &Args) -> Result<()> {
+pub async fn standby(
+    client: &Client,
+    pg: &Postgres,
+    args: &Args,
+    snapshot: Option<Snapshot>,
+) -> Result<()> {
     let check = "SELECT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'on'
-                        AND current_user = $1 AND NOT current_setting('is_superuser')::boolean,
-                        ($2::pg_lsn IS NULL OR coalesce(pg_last_wal_replay_lsn() >= $2, false))";
-    let target = args.target_lsn.map(tokio_postgres::types::PgLsn::from);
+                        AND current_user::text = $1 AND NOT current_setting('is_superuser')::boolean
+                        AND current_database()::text = $2,
+                        pg_last_wal_replay_lsn(), pg_last_wal_receive_lsn(),
+                        (pg_control_system()).system_identifier, (pg_control_checkpoint()).timeline_id";
     loop {
         let row = timeout(
             args.read_timeout(),
-            client.query_one(check, &[&pg.role, &target]),
+            client.query_one(check, &[&pg.role, &pg.database]),
         )
         .await
         .map_err(|_| "PostgreSQL standby check timeout")?
         .map_err(|_| "PostgreSQL standby check failed")?;
         if !row.get::<_, bool>(0) {
-            return Err("requires a read-only non-superuser on a PostgreSQL standby");
+            return Err(
+                "requires the configured database and read-only non-superuser on a PostgreSQL standby",
+            );
         }
-        if row.get::<_, bool>(1) {
+        let Some(snapshot) = snapshot else {
+            return Ok(());
+        };
+        let expected = snapshot.progress;
+        let position = |i: usize| {
+            row.get::<_, Option<tokio_postgres::types::PgLsn>>(i)
+                .map(u64::from)
+        };
+        let replay = position(1);
+        let received = position(2);
+        if row.get::<_, i64>(3) as u64 != expected.system_id
+            || row.get::<_, i32>(4) as u32 != expected.timeline
+            || replay > Some(expected.replay)
+            || received > Some(expected.replay)
+        {
+            return Err("PostgreSQL standby differs from the Walshadow source or advanced");
+        }
+        if replay == Some(expected.replay) && received == replay {
             return Ok(());
         }
         sleep(Duration::from_millis(500)).await;
@@ -116,7 +142,7 @@ async fn discover(client: &Client, table: &Table) -> Result<Schema> {
         columns.push(col);
     }
     if keys.is_empty() {
-        return Err("expected a permanent PostgreSQL table with a primary key");
+        return Err("expected an ordinary permanent PostgreSQL table with a primary key");
     }
     keys.sort_unstable();
     Ok(Schema {
@@ -143,9 +169,7 @@ async fn fetch(client: &Client, sql: &str, schema: &Schema, rows: &mut Rows) -> 
     Ok(count)
 }
 
-pub async fn scan(pg: &Postgres, args: &Args, table: &Table) -> Result<(Schema, Rows)> {
-    let mut client = connect(pg, args).await?;
-    standby(&client, pg, args).await?;
+pub async fn scan(client: &mut Client, args: &Args, table: &Table) -> Result<(Schema, Rows)> {
     let begin = client
         .build_transaction()
         .isolation_level(IsolationLevel::RepeatableRead)
@@ -164,7 +188,7 @@ pub async fn scan(pg: &Postgres, args: &Args, table: &Table) -> Result<(Schema, 
         .collect::<Vec<_>>()
         .join(", ");
     let declare = format!(
-        "DECLARE snapshot NO SCROLL CURSOR FOR SELECT {columns} FROM {}.{} ORDER BY {} LIMIT {}",
+        "DECLARE snapshot NO SCROLL CURSOR FOR SELECT {columns} FROM ONLY {}.{} ORDER BY {} LIMIT {}",
         quote(&table.namespace),
         quote(&table.name),
         schema.order(),
@@ -192,7 +216,6 @@ pub async fn scan(pg: &Postgres, args: &Args, table: &Table) -> Result<(Schema, 
         ))
         .await;
     }
-    standby(tx.client(), pg, args).await?;
     timeout(args.read_timeout(), tx.rollback())
         .await
         .map_err(|_| "PostgreSQL snapshot close timeout")?
