@@ -173,7 +173,7 @@ async fn run(mut args: Args) -> Result<()> {
     let metrics = MetricsRegistry::new();
     let reloader = Arc::new(Reloader::default());
     // k16 fork: `/status` on the metrics port (see FORK.md)
-    health::serve_status(&args, &metrics, &reloader)?;
+    let _status = health::serve_status(&args, &metrics, &reloader)?;
 
     let _metrics_server = if let Some(addr) = args.metrics_bind {
         let (bound, h) = walshadow::metrics::serve(addr, metrics.clone())

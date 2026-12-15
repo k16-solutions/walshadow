@@ -18,8 +18,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, Weak};
 
 use super::*;
 
@@ -33,7 +33,7 @@ pub struct Health {
     streaming: AtomicBool,
     /// The daemon-owned shadow postmaster answered the watch's last probes
     shadow_up: AtomicBool,
-    status: OnceLock<Arc<dyn StatusSource>>,
+    status: OnceLock<Weak<dyn StatusSource>>,
 }
 
 impl fmt::Debug for Health {
@@ -73,9 +73,10 @@ impl Health {
         self.shadow_up.store(up, Ordering::Relaxed);
     }
 
-    /// Serve `/status` from `source`. Unserved, the path is a 404
-    pub fn serve_status(&self, source: Arc<dyn StatusSource>) {
-        let _ = self.status.set(source);
+    /// Serve `/status` while the caller owns `source`. Otherwise answer 404
+    pub fn serve_status(&self, source: &Arc<impl StatusSource + 'static>) {
+        let weak = Arc::downgrade(source);
+        let _ = self.status.set(weak);
     }
 
     /// `Err` names the first condition keeping the daemon from ready. Only the
@@ -218,7 +219,7 @@ async fn respond(route: Route, registry: &MetricsRegistry) -> Response {
             Err(why) => Response::text(503, format!("not ready: {why}\n")),
         },
         Route::Status => {
-            let Some(source) = registry.health().status.get() else {
+            let Some(source) = registry.health().status.get().and_then(Weak::upgrade) else {
                 return Response::not_found();
             };
             if let Ok(table) = source.status().await
@@ -463,8 +464,8 @@ mod tests {
              [[tables]]\nsource_table = \"app.public.orders\"\n"
             .parse()
             .unwrap();
-        reg.health()
-            .serve_status(Arc::new(FixedStatus(Some(status))));
+        let source = Arc::new(FixedStatus(Some(status)));
+        reg.health().serve_status(&source);
         let (code, head, body) = request(addr, "GET /status HTTP/1.1\r\n\r\n").await;
         assert_eq!(code, 200, "{body}");
         assert!(head.contains("Content-Type: application/json"), "{head}");
@@ -479,10 +480,13 @@ mod tests {
         );
 
         // The first source wins; a failing one is the status's 500
-        reg.health().serve_status(Arc::new(FixedStatus(None)));
+        let failed_source = Arc::new(FixedStatus(None));
+        reg.health().serve_status(&failed_source);
         assert_eq!(get(addr, "/status").await.0, 200);
+        drop(source);
+        assert_eq!(get(addr, "/status").await.0, 404);
         let failing = MetricsRegistry::new();
-        failing.health().serve_status(Arc::new(FixedStatus(None)));
+        failing.health().serve_status(&failed_source);
         let (addr, _handle) = serve("127.0.0.1:0".parse().unwrap(), failing)
             .await
             .unwrap();
