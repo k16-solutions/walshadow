@@ -1713,10 +1713,13 @@ pub(crate) fn spawn_registry_poller(
     schema: String,
     poll: Duration,
     reloader: Arc<walshadow::control::Reloader>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            match walshadow::tenant::ctl::mirror_registry(&config, &cli_base, &schema).await {
+    io: &tokio_util::task::TaskTracker,
+) -> tokio_util::sync::DropGuard {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let guard = stop.clone().drop_guard();
+    io.spawn(async move {
+        while !stop.is_cancelled() {
+            match reloader.poll_registry(&config, &cli_base, &schema).await {
                 Ok(true) => {
                     if let Err(e) = reloader.reload().await {
                         tracing::warn!(target: "walshadow::tenant", error = %format!("{e:#}"), "reload after registry change failed");
@@ -1729,9 +1732,10 @@ pub(crate) fn spawn_registry_poller(
                     "tenant registry poll failed; keeping the last mirror",
                 ),
             }
-            tokio::time::sleep(poll).await;
+            let _ = tokio::time::timeout(poll, stop.cancelled()).await;
         }
-    })
+    });
+    guard
 }
 
 /// Snowflake storage setup is metadata round trips; do it for every start
@@ -1819,4 +1823,44 @@ fn spawn_snowflake_maintenance(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn registry_shutdown_drains_the_current_pass_and_skips_the_poll_interval() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let io = tokio_util::task::TaskTracker::new();
+        let poller = spawn_registry_poller(
+            dir.path().join("walshadow.toml"),
+            format!("[source]\nhost = '127.0.0.1'\nport = {port}\nsslmode = 'disable'\n")
+                .parse()
+                .unwrap(),
+            "walshadow".into(),
+            Duration::from_secs(60),
+            Arc::default(),
+            &io,
+        );
+        let (source, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(poller);
+        io.close();
+        tokio::time::pause();
+        assert!(
+            timeout(Duration::from_millis(100), io.wait())
+                .await
+                .is_err()
+        );
+        tokio::time::resume();
+        drop(source);
+        timeout(Duration::from_secs(2), io.wait()).await.unwrap();
+    }
 }
