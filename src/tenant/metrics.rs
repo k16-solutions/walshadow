@@ -133,6 +133,7 @@ impl XactCounters {
 
 struct OverlappingCounters {
     emitter_rows_total: u64,
+    replication_latency: HistogramSnapshot,
     backfill_copy_rows_total: u64,
     memory_budget_waits_total: u64,
     memory_budget_overshoots_total: u64,
@@ -146,6 +147,7 @@ impl OverlappingCounters {
     fn from_view(v: &TenantMetrics) -> Self {
         Self {
             emitter_rows_total: v.rows_emitted,
+            replication_latency: v.replication_latency.clone(),
             backfill_copy_rows_total: v.backfill_copy_rows,
             memory_budget_waits_total: v.memory_budget_waits_total,
             memory_budget_overshoots_total: v.memory_budget_overshoots_total,
@@ -161,6 +163,10 @@ impl OverlappingCounters {
         let or = |pick: fn(&OracleStats) -> &AtomicU64| t.oracle.map_or(0, |s| ld(pick(s)));
         Self {
             emitter_rows_total: em(|s| &s.rows_emitted),
+            replication_latency: t
+                .emitter
+                .map(|s| s.replication_latency.snapshot(1e6))
+                .unwrap_or_default(),
             backfill_copy_rows_total: em(|s| &s.backfill_copy_rows),
             memory_budget_waits_total: t.budget.map_or(0, MemoryBudget::waits_total),
             memory_budget_overshoots_total: t.budget.map_or(0, MemoryBudget::overshoots_total),
@@ -431,8 +437,6 @@ impl CounterTotals {
         );
         self.toast_values_per_fetch
             .merge(s.toast_values_per_fetch.snapshot(1.0));
-        self.replication_latency_seconds
-            .merge(s.replication_latency.snapshot(1e6));
         add_arr(
             &mut self.bootstrap_gate_tuples_by_verdict,
             [
@@ -522,6 +526,8 @@ impl CounterTotals {
         self.backfill_copy_rows_total += overlap.backfill_copy_rows_total;
         if let Some(e) = t.emitter {
             self.add_emitter(e, overlap.emitter_rows_total, db_name);
+            self.replication_latency_seconds
+                .merge(overlap.replication_latency);
         }
     }
 
@@ -674,6 +680,7 @@ impl GaugeTotals {
         if let Some(ts) = t.ack.ack_commit_ts {
             let idle_heartbeat = t.ack.all_done()
                 && view.xacts_active == 0
+                && view.queue_depth == 0
                 && t.ack.trailing_held > t.ack.watermark_lsn;
             if idle_heartbeat {
                 self.max_idle_ack_ts = self.max_idle_ack_ts.max(Some(ts));
@@ -1187,6 +1194,35 @@ mod tests {
         assert!(!body.contains("walshadow_tenant_xact_bytes_in_memory{tenant=\"initech\"}"));
     }
 
+    #[test]
+    fn aggregation_uses_the_latency_snapshot_captured_for_the_tenant() {
+        let emitter = EmitterStats::default();
+        let decoder = DecoderStats::default();
+        let hold = BoundaryHoldStats::default();
+        let tenant = AttachedTenantMetrics {
+            emitter: Some(&emitter),
+            ..attached("a", "acme", "active", &decoder, &hold)
+        };
+        emitter.replication_latency.observe(10_000);
+        let view = build_tenant_metrics(&tenant);
+        emitter.replication_latency.observe(50_000);
+        let mut totals = CounterTotals::default();
+        totals.add_tenant(
+            XactCounters::default(),
+            &RetiredTenant {
+                xact_stats: None,
+                budget: None,
+                oracle: None,
+                decoder: &decoder,
+                emitter: Some(&emitter),
+                boundary_hold: &hold,
+            },
+            OverlappingCounters::from_view(&view),
+            &db_label,
+        );
+        assert_eq!(totals.replication_latency_seconds, view.replication_latency);
+    }
+
     #[tokio::test]
     async fn detaching_tenants_keeps_counters_monotonic_and_zeros_gauges() {
         let budget_a = MemoryBudget::with_leaf_reserve(1024 * 1024, 64 * 1024);
@@ -1649,6 +1685,19 @@ mod tests {
                 make("stalled_xact", "globex_db", idle_snap, 1),
                 make("active", "acme_db", active_snap, 0),
             ],
+            None,
+            &db_label,
+        );
+        assert_eq!(snap.emitter_ack_commit_timestamp_seconds, Some(1_000_000));
+
+        let queued = TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+            ack: idle_snap,
+            queue_depth: 1,
+            ..attached("queued", "globex_db", "active", &dec, &hold)
+        }));
+        agg.apply(
+            &mut snap,
+            &[queued, make("active", "acme_db", active_snap, 0)],
             None,
             &db_label,
         );
