@@ -196,6 +196,21 @@ impl Harness {
         Ok(h)
     }
 
+    async fn wait_registry(&self) -> Result<PathBuf> {
+        use tokio::time::{sleep, timeout};
+
+        let mirror = self.frag_dir.join("70-registry.toml");
+        let tick = Duration::from_millis(25);
+        timeout(Duration::from_secs(120), async {
+            while !mirror.exists() {
+                sleep(tick).await;
+            }
+        })
+        .await
+        .context(tail(&self.stderr()))?;
+        Ok(mirror)
+    }
+
     fn ctl(&self, words: &[&str], stdin: &str) -> Result<String> {
         use std::io::Write;
         let mut child = Command::new(&self.bin)
@@ -632,6 +647,87 @@ fn spec_of(id: &str, db: &str, ch_port: u16) -> String {
         .join("\n")
 }
 
+#[tokio::test]
+async fn registry_validation_can_outlast_a_statement_but_not_the_transaction() -> Result<()> {
+    use anyhow::ensure;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::unix::pipe;
+    use tokio::time::{sleep, timeout};
+
+    if fx::tools::requirements_available() {
+        let ports = fx::Ports::alloc();
+        let mut h = Harness::up_with(&ports, Registry::Sql).await?;
+        let mirror = h.wait_registry().await?;
+        let result = async {
+            let tick = Duration::from_millis(25);
+            let mut db = connect(&h.source, "postgres").await?;
+            for stall in [false, true] {
+                db.batch_execute(
+                    "INSERT INTO walshadow.tenant (id, dbname, state) \
+                     VALUES ('a', 'app_a', 'detached')",
+                )
+                .await?;
+                while !fs::read_to_string(&mirror)?.contains("[tenant.a]") {
+                    sleep(tick).await;
+                }
+                let prior = fs::read(&mirror)?;
+                let tx = db.transaction().await?;
+                tx.query_one("SELECT id FROM walshadow.tenant FOR UPDATE", &[])
+                    .await?;
+                let mut socket = tokio::net::UnixStream::connect(&h.control_socket).await?;
+                socket.write_all(b"tenant-remove\nid = 'a'\n").await?;
+                socket.shutdown().await?;
+                let blocked = "SELECT 1 FROM pg_locks WHERE NOT granted \
+                               AND pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+                while tx.query_opt(blocked, &[]).await?.is_none() {
+                    sleep(tick).await;
+                }
+                let fragment = h.frag_dir.join("90-slow.toml");
+                ensure!(Command::new("mkfifo").arg(&fragment).status()?.success());
+                let open = || pipe::OpenOptions::new().open_sender(&fragment);
+                let mut writer = open();
+                tx.commit().await?;
+                while let Err(error) = writer {
+                    ensure!(error.raw_os_error() == Some(libc::ENXIO), "{error}");
+                    sleep(tick).await;
+                    writer = open();
+                }
+                fs::remove_file(&fragment)?;
+                let mut response = String::new();
+                if stall {
+                    timeout(Duration::from_secs(7), socket.read_to_string(&mut response)).await??;
+                    ensure!(
+                        response.starts_with("ERR tenant registry SQL timed out"),
+                        "{response}"
+                    );
+                    db.query_one("SELECT id FROM walshadow.tenant FOR UPDATE NOWAIT", &[])
+                        .await?;
+                    ensure!(fs::read(&mirror)? == prior);
+                } else {
+                    sleep(Duration::from_millis(2500)).await;
+                    drop(writer);
+                    socket.read_to_string(&mut response).await?;
+                    ensure!(response.starts_with("OK"), "{response}");
+                    ensure!(
+                        db.query("SELECT id FROM walshadow.tenant", &[])
+                            .await?
+                            .is_empty()
+                    );
+                    ensure!(!fs::read_to_string(&mirror)?.contains("[tenant.a]"));
+                }
+            }
+            Ok(())
+        };
+        let result = timeout(Duration::from_secs(20), result)
+            .await
+            .context("registry validation stalled")
+            .and_then(|r| r);
+        h.stop()?;
+        result.context(tail(&h.stderr()))?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn locked_registry_releases_control_and_recovers() -> Result<()> {
     use anyhow::ensure;
@@ -641,15 +737,8 @@ async fn locked_registry_releases_control_and_recovers() -> Result<()> {
     if fx::tools::requirements_available() {
         let ports = fx::Ports::alloc();
         let mut h = Harness::up_with(&ports, Registry::Sql).await?;
-        let mirror = h.frag_dir.join("70-registry.toml");
+        let mirror = h.wait_registry().await?;
         let tick = Duration::from_millis(25);
-        timeout(Duration::from_secs(120), async {
-            while !mirror.exists() {
-                sleep(tick).await;
-            }
-        })
-        .await
-        .context(tail(&h.stderr()))?;
         let result = async {
             let request = async |doc: &str| -> Result<String> {
                 let mut socket = tokio::net::UnixStream::connect(&h.control_socket).await?;

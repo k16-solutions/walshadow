@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use crate::metrics::MetricsRegistry;
 use crate::snowflake::Keyed;
 use crate::snowflake::config::DestinationValidator;
 
+const SQL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const MIRROR: &str = "70-registry.toml";
 
 pub(super) enum Change<'a> {
@@ -91,7 +92,8 @@ pub(super) async fn sync(
             let tx = client.transaction().await?;
             tx.batch_execute(&format!(
                 "SET LOCAL statement_timeout = '2s'; \
-                 SET LOCAL idle_in_transaction_session_timeout = '2s';\n{}",
+                 SET LOCAL idle_in_transaction_session_timeout = '{}s';\n{}",
+                SQL_TIMEOUT.as_secs(),
                 registry_ddl(schema)
             ))
             .await?;
@@ -138,7 +140,7 @@ pub(super) async fn sync(
             }
         })
     };
-    let (mirror, changed) = tokio::time::timeout(Duration::from_secs(5), sql)
+    let (mirror, changed) = tokio::time::timeout(SQL_TIMEOUT, sql)
         .await
         .context("tenant registry SQL timed out")??;
     let published = mirror.publish(config, metrics).await;
@@ -265,6 +267,31 @@ struct Selection {
 }
 
 impl Selection {
+    fn replacement_group(
+        &self,
+        id: &str,
+        changes: &BTreeMap<&str, (&TenantDecl, TenantDecl)>,
+    ) -> BTreeSet<String> {
+        let mut group = BTreeSet::new();
+        let mut pending = vec![id.to_owned()];
+        while let Some(owner) = pending.pop() {
+            if let Some((_, decl)) = changes.get(owner.as_str())
+                && group.insert(owner)
+            {
+                let mut claims = Destinations::default();
+                claims.check(&self.validator, &self.cluster, decl, false, &mut Vec::new());
+                pending.extend(self.databases.get(&decl.dbname).cloned());
+                pending.extend(self.destinations.owners(&claims).cloned());
+            }
+        }
+        group
+    }
+
+    fn release(&mut self, id: &str) {
+        self.databases.retain(|_, owner| owner != id);
+        self.destinations.release(id);
+    }
+
     fn retain_previous(&mut self, prior: &Table, root: &Table, id: &str) -> Option<TenantDecl> {
         let old = declaration(prior, id).ok()?;
         let effective = declaration(root, id).ok()?;
@@ -375,8 +402,7 @@ fn select_rows(
         }
         reserved.retain(|id, decl| {
             if decl.is_some() {
-                selection.databases.retain(|_, owner| owner != id);
-                selection.destinations.release(id);
+                selection.release(id);
             }
             decl.is_none()
         });
@@ -385,6 +411,42 @@ fn select_rows(
             if selection.admit(&decl, &decl, false).is_ok() {
                 reserved.insert(id, None);
             }
+        }
+    }
+    let edits = overlays.iter().chain(&rows);
+    let mut changes: BTreeMap<_, _> = edits
+        .clone()
+        .filter_map(|(id, result)| {
+            let old = reserved.get(id)?;
+            let raw = result.as_ref().ok()?;
+            if old.as_ref() == Some(raw) {
+                return None;
+            }
+            Some((id.as_str(), (raw, declaration(&merged, id).ok()?)))
+        })
+        .collect();
+    for (id, _) in edits {
+        if changes.len() < 2 {
+            break;
+        }
+        let group = selection.replacement_group(id, &changes);
+        if group.len() < 2 {
+            continue;
+        }
+        let previous = (selection.databases.clone(), selection.destinations.clone());
+        for owner in &group {
+            selection.release(owner);
+        }
+        if group.iter().all(|owner| {
+            let (raw, effective) = &changes[owner.as_str()];
+            selection.admit(raw, effective, false).is_ok()
+        }) {
+            for owner in group {
+                let (raw, _) = changes.remove(owner.as_str()).unwrap();
+                reserved.insert(owner, Some(raw.clone()));
+            }
+        } else {
+            (selection.databases, selection.destinations) = previous;
         }
     }
     let mut rejected = BTreeMap::new();

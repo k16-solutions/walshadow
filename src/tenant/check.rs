@@ -155,7 +155,7 @@ fn check_destination_all(
     dest.zip(cfg)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Destinations {
     snowflake: BTreeMap<(String, String), String>,
     state: BTreeMap<PathBuf, String>,
@@ -188,6 +188,20 @@ impl Destinations {
             Ok((merged, tenants))
         })
         .await?
+    }
+
+    pub(super) fn owners<'a>(&'a self, claims: &'a Self) -> impl Iterator<Item = &'a String> {
+        claims
+            .clickhouse
+            .keys()
+            .filter_map(|k| self.clickhouse.get(k))
+            .chain(
+                claims
+                    .snowflake
+                    .keys()
+                    .filter_map(|k| self.snowflake.get(k)),
+            )
+            .chain(claims.state.keys().filter_map(|k| self.state.get(k)))
     }
 
     pub(super) fn release(&mut self, id: &str) {

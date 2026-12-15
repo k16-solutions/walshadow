@@ -827,6 +827,92 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
     }
 
     #[tokio::test]
+    async fn detached_sql_rows_swap_destinations_only_when_both_moves_are_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("walshadow.toml");
+        let ctx = sql_config(&cfg, "capacity = 2\n").await;
+        let detached = |id: &str, database: &str| {
+            let mut tenant = row(id, &format!("[ch]\ndatabase='{database}'"));
+            tenant.3 = "detached".into();
+            tenant
+        };
+        let original = vec![detached("b", "first"), detached("z", "second")];
+        assert!(mirror(&ctx, original).await.unwrap());
+        let swap = vec![detached("b", "second"), detached("z", "first")];
+        assert!(mirror(&ctx, swap.clone()).await.unwrap());
+        assert!(!mirror(&ctx, swap).await.unwrap());
+        assert!(ctx.metrics.registry_rejections.read().await.is_empty());
+        let before = merged(&ctx).await.unwrap();
+        assert_eq!(
+            before["tenant"]["b"]["ch"]["database"].as_str(),
+            Some("second")
+        );
+        assert_eq!(
+            before["tenant"]["z"]["ch"]["database"].as_str(),
+            Some("first")
+        );
+
+        let mut invalid = detached("z", "second");
+        invalid.2.push_str("\nport='bad'");
+        let claims = vec![detached("a", "free"), detached("b", "first"), invalid];
+        assert!(!mirror(&ctx, claims).await.unwrap());
+        assert_eq!(merged(&ctx).await.unwrap(), before);
+        let rejected = ctx.metrics.registry_rejections.read().await;
+        assert_eq!(rejected["a"], "tenant capacity exceeded");
+        assert_eq!(rejected["b"], "invalid or shared destination database");
+        assert_eq!(rejected["z"], "invalid tenant configuration");
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_edit_cannot_block_an_independent_registry_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("walshadow.toml");
+        let ctx = sql_config(&cfg, "capacity = 4\n").await;
+        let target = |id: &str, dest: &str| row(id, &format!("[ch]\ndatabase='{dest}'"));
+        let original = ["a", "b", "c", "d"].map(|id| target(id, id));
+        assert!(mirror(&ctx, original.into()).await.unwrap());
+        let proposals = vec![
+            target("a", "b"),
+            target("b", "c"),
+            target("c", "d"),
+            target("d", "b"),
+        ];
+        assert!(mirror(&ctx, proposals).await.unwrap());
+        let current = merged(&ctx).await.unwrap();
+        for (id, dest) in [("a", "a"), ("b", "c"), ("c", "d"), ("d", "b")] {
+            assert_eq!(current["tenant"][id]["ch"]["database"].as_str(), Some(dest));
+        }
+        assert_eq!(ctx.metrics.registry_rejections.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_moves_source_databases_and_snowflake_state_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("walshadow.toml");
+        let ctx = sql_config(&cfg, "capacity = 2\n").await;
+        let first = sf_spec("https://acme.snowflakecomputing.com", "/tmp/token", "");
+        let second = first
+            .replace("ACME_DB", "NEXT_DB")
+            .replace("/snowflake/acme", "/snowflake/next");
+        assert!(
+            mirror(&ctx, vec![row("a", &first), row("b", &second)])
+                .await
+                .unwrap()
+        );
+        let mut a = row("a", &second);
+        let mut b = row("b", &first);
+        std::mem::swap(&mut a.1, &mut b.1);
+        assert!(mirror(&ctx, vec![a, b]).await.unwrap());
+        assert!(ctx.metrics.registry_rejections.read().await.is_empty());
+        let current = merged(&ctx).await.unwrap();
+        assert_eq!(current["tenant"]["a"]["dbname"].as_str(), Some("b_db"));
+        assert_eq!(
+            current["tenant"]["b"]["snowflake"]["state"]["directory"].as_str(),
+            Some("/var/lib/walshadow/snowflake/acme")
+        );
+    }
+
+    #[tokio::test]
     async fn valid_sql_overlays_can_swap_operator_databases_together() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("walshadow.toml");
