@@ -182,3 +182,18 @@ fn connection_errors_identify_options_without_echoing_arbitrary_input() {
         assert!(error.contains(diagnostic), "{error}");
     }
 }
+
+#[test]
+fn validation_locates_mistyped_passwords_without_printing_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("config.toml");
+    for section in ["ch", "source"] {
+        std::fs::write(&config, format!("[{section}]\npassword = 12345678")).unwrap();
+        let out = stream(&["validate", "--config", config.to_str().unwrap()]);
+        let error = stderr(&out);
+        assert!(!error.contains("12345678"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("12345678"));
+        assert!(error.contains(&format!("{section}.password")), "{error}");
+        assert!(error.contains(config.to_str().unwrap()), "{error}");
+    }
+}

@@ -280,7 +280,7 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx) -> String {
         "tenant-put" => ctx.tenant_put(&req.config).await,
         "tenant-remove" => ctx.tenant_remove(&req.config).await,
         "tenant-state" => ctx.tenant_state(&req.config).await,
-        other => Err(anyhow::anyhow!("unknown command {other}")),
+        _ => Err(anyhow::anyhow!("unknown command")),
     };
     res.unwrap_or_else(|e| err(format!("{e:#}")))
 }

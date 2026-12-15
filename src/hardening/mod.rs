@@ -35,3 +35,18 @@ pub(crate) fn format_parse_error(text: &str, err: &toml::de::Error) -> String {
     let (line, col) = line_col(text, span.start);
     format!("parse (line {line}, column {col}): {msg}")
 }
+
+pub(crate) fn typed_message(mut error: toml::de::Error) -> String {
+    error.set_input(None);
+    let rendered = error.to_string();
+    let reason = error.message();
+    let message = if reason.starts_with("invalid type:") || reason.starts_with("invalid value:") {
+        format!(
+            "invalid value for the expected type{}",
+            &rendered[reason.len()..]
+        )
+    } else {
+        rendered
+    };
+    message.trim().replace('\n', " ")
+}
