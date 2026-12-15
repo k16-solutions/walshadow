@@ -142,6 +142,7 @@ pub struct ReconcileConfig<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClearOutcome {
+    Attached,
     Removed,
     Detached(DetachedInfo),
     ForceAttach,
@@ -425,6 +426,7 @@ impl TenantTracker {
 
     pub async fn settle_retry(&mut self, spill_dir: &Path, id: &str, now: u64) -> bool {
         if clear_persisted_quarantine(spill_dir, id).await.is_ok() {
+            self.pending_clears.remove(id);
             self.retry_attempts.remove(id);
             true
         } else {
@@ -523,6 +525,10 @@ impl TenantTracker {
                             ),
                         ));
                         plan.attach.push(id.to_string());
+                    } else if self.retry_attempts.contains_key(*id)
+                        && (force_attach.contains(*id) || self.pending_clears.contains(*id))
+                    {
+                        clear_quarantine.insert(id.to_string(), ClearOutcome::Attached);
                     }
                 }
             }
@@ -653,7 +659,11 @@ impl TenantTracker {
             }
         }
         update_next_retry.retain(|id, _| !clear_quarantine.contains_key(id));
-        plan.clear_quarantine = clear_quarantine.keys().cloned().collect();
+        plan.clear_quarantine = clear_quarantine
+            .keys()
+            .filter(|id| !attached.contains(id.as_str()))
+            .cloned()
+            .collect();
         plan.clear_outcomes = clear_quarantine;
         plan.update_next_retry = update_next_retry.into_iter().collect();
         plan
@@ -661,7 +671,7 @@ impl TenantTracker {
 
     fn apply_clear_outcome(&mut self, id: &str, outcome: &ClearOutcome) -> bool {
         match outcome {
-            ClearOutcome::Removed => {
+            ClearOutcome::Attached | ClearOutcome::Removed => {
                 self.detached.remove(id);
                 self.retry_attempts.remove(id);
                 false
@@ -2497,6 +2507,112 @@ mod tests {
             .await
             .unwrap();
         assert!(clear_persisted_quarantine(spill.path(), "c").await.is_err());
+    }
+
+    async fn active_retry(dir: &Path, cfg: &TenantsConfig) -> (TenantTracker, TenantState) {
+        let mut tracker = TenantTracker::default();
+        let mut state = TenantState::new("a", "a_db", 10);
+        tracker.record_detached(
+            "a",
+            &mut state,
+            Eviction::new(DetachReason::Attach, "unavailable"),
+            1000,
+            cfg.retry_backoff,
+        );
+        assert_eq!(
+            tracker.next_due_retry(cfg, ["b"].into_iter(), 1060),
+            Some("a".into())
+        );
+        state.clear_detach();
+        state.phase = Phase::Active;
+        state.attached_lsn = 100;
+        state.start_lsn = 120;
+        state.store(dir).await.unwrap();
+        tracker.on_active("a", 1061);
+        (tracker, state)
+    }
+
+    #[tokio::test]
+    async fn force_attach_clears_active_retry_in_place() {
+        let spill = tempfile::tempdir().unwrap();
+        let dir = tenant_dir(spill.path(), "a");
+        let (root, cfg) = parse(TWO_TENANTS);
+        let (mut tracker, mut state) = active_retry(&dir, &cfg).await;
+        let config = rc(&cfg, &root);
+        let reconcile = |tracker: &mut TenantTracker, force: &BTreeSet<String>| {
+            tracker.reconcile(
+                config,
+                config,
+                ["a", "b"].into_iter(),
+                force,
+                &BTreeMap::new(),
+            )
+        };
+        let force = BTreeSet::from(["a".to_string()]);
+        let none = BTreeSet::new();
+        assert_eq!(reconcile(&mut tracker, &none), ReconcilePlan::default());
+        assert_eq!(tracker.pending_eviction_count("a"), 1);
+
+        let mut plan = reconcile(&mut tracker, &force);
+        tracker
+            .persist_reconcile_plan(spill.path(), &mut plan)
+            .await;
+        assert_eq!(plan, ReconcilePlan::default());
+        assert_eq!(tracker.pending_eviction_count("a"), 0);
+        state.eviction_count = 0;
+        assert_eq!(TenantState::load(&dir).await.unwrap(), Some(state));
+        assert_eq!(reconcile(&mut tracker, &force), ReconcilePlan::default());
+        assert_eq!(tracker.evictions("a")[DetachReason::Attach.index()], 1);
+    }
+
+    #[tokio::test]
+    async fn failed_active_retry_clear_retries_unless_evicted_again() {
+        let (root, cfg) = parse(TWO_TENANTS);
+        let config = rc(&cfg, &root);
+        for evict in [false, true] {
+            let spill = tempfile::tempdir().unwrap();
+            let dir = tenant_dir(spill.path(), "a");
+            let (mut tracker, mut state) = active_retry(&dir, &cfg).await;
+            let blocked = dir.join(format!("{STATE_FILE}.tmp"));
+            tokio::fs::create_dir(&blocked).await.unwrap();
+            let mut plan = tracker.reconcile(
+                config,
+                config,
+                ["a", "b"].into_iter(),
+                &BTreeSet::from(["a".to_string()]),
+                &BTreeMap::new(),
+            );
+            tracker
+                .persist_reconcile_plan(spill.path(), &mut plan)
+                .await;
+            assert_eq!(plan, ReconcilePlan::default());
+            assert_eq!(tracker.pending_eviction_count("a"), 1);
+            assert_eq!(TenantState::load(&dir).await.unwrap().unwrap(), state);
+            tokio::fs::remove_dir(blocked).await.unwrap();
+
+            if evict {
+                tracker.record_detached(
+                    "a",
+                    &mut state,
+                    Eviction::new(DetachReason::Attach, "failed again"),
+                    1062,
+                    cfg.retry_backoff,
+                );
+                assert_eq!(state.eviction_count, 2);
+                state.store(&dir).await.unwrap();
+            } else {
+                state.eviction_count = 0;
+            }
+            let attached = ["a", "b"].into_iter().filter(|id| !evict || *id != "a");
+            let mut reload =
+                tracker.reconcile(config, config, attached, &BTreeSet::new(), &BTreeMap::new());
+            tracker
+                .persist_reconcile_plan(spill.path(), &mut reload)
+                .await;
+            assert_eq!(reload, ReconcilePlan::default());
+            assert_eq!(tracker.pending_eviction_count("a"), 0);
+            assert_eq!(TenantState::load(&dir).await.unwrap(), Some(state));
+        }
     }
 
     #[tokio::test]
