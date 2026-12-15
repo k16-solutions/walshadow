@@ -56,16 +56,23 @@ impl CopySession {
     ) -> anyhow::Result<Self> {
         let source = history.borrow_and_update().clone();
         let timeline = source.target();
-        let mut cfg = pg.clone();
-        cfg.application_name = format!("walshadow-branch-{}", uuid::Uuid::new_v4());
-        let mut probe = SourceFeed::connect(&cfg)
-            .await
-            .context("connect COPY standby history probe")?;
-        verify_identity(probe.identify_system().await?, system_id, &history)?;
+        let rotating = crate::source_credentials::deferred(pg).is_some();
+        let mut retry_probe = None;
         for attempt in 0..STANDBY_PAIR_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(10 * attempt)).await;
             }
+            let (application, mut probe) = if let Some(pair) = retry_probe.take() {
+                pair
+            } else {
+                let mut cfg = pg.clone();
+                cfg.application_name = format!("walshadow-branch-{}", uuid::Uuid::new_v4());
+                let mut probe = SourceFeed::connect(&cfg)
+                    .await
+                    .context("connect COPY standby history probe")?;
+                verify_identity(probe.identify_system().await?, system_id, &history)?;
+                (cfg.application_name, probe)
+            };
             let client = open_sql_client(pg)
                 .await
                 .context("backfill: standby sql connect")?;
@@ -74,7 +81,7 @@ impl CopySession {
                     "SELECT pg_catalog.pg_is_in_recovery(), pg_catalog.current_database(), \
                      (SELECT usename = current_user FROM pg_catalog.pg_stat_replication \
                       WHERE application_name = $1)",
-                    &[&cfg.application_name],
+                    &[&application],
                 )
                 .await
                 .context("verify COPY standby identity")?;
@@ -86,10 +93,17 @@ impl CopySession {
                 row.get::<_, &str>(1) == database,
                 "COPY standby database differs from the source"
             );
-            let Some(same_role) = row.get::<_, Option<bool>>(2) else {
+            let same_role = row.get::<_, Option<bool>>(2);
+            if same_role != Some(true) {
+                if !rotating {
+                    anyhow::ensure!(
+                        same_role.is_none(),
+                        "COPY standby history probe has a different role"
+                    );
+                    retry_probe = Some((application, probe));
+                }
                 continue;
-            };
-            anyhow::ensure!(same_role, "COPY standby history probe has a different role");
+            }
             if timeline > 1 {
                 let raw = probe
                     .timeline_history(timeline)

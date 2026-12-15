@@ -1600,9 +1600,15 @@ pub async fn load_effective(
     ch_config: &std::path::Path,
     base: toml::Table,
 ) -> Result<toml::Table, EmitterError> {
-    let mut root = base;
-    let files = load_merged(ch_config).await?;
-    // k16 fork: a `[source] credentials_file` replaces the CLI login
+    load_effective_with(ch_config, base, None).await
+}
+
+pub(crate) async fn load_effective_with(
+    ch_config: &std::path::Path,
+    mut root: toml::Table,
+    over: Option<(&std::path::Path, &toml::Table)>,
+) -> Result<toml::Table, EmitterError> {
+    let files = load_merged_with(ch_config, over).await?;
     SourceConn::yield_credentials(&mut root, &files);
     merge_tables(&mut root, files);
     Ok(root)
