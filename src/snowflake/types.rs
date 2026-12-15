@@ -83,7 +83,7 @@ pub struct SnowflakeColumn {
     pub data_type: SnowflakeType,
     pub not_null: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TableSchema {
     /// Snowflake schema in the session's configured database.
     pub database: String,
@@ -91,6 +91,29 @@ pub struct TableSchema {
     pub columns: Vec<SnowflakeColumn>,
     pub key_indexes: Vec<usize>,
     pub relation_oid: u32,
+}
+
+impl<'de> Deserialize<'de> for TableSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "TableSchema")]
+        struct StoredSchema {
+            database: String,
+            table: String,
+            columns: Vec<SnowflakeColumn>,
+            key_indexes: Vec<usize>,
+            relation_oid: u32,
+        }
+
+        let schema = StoredSchema::deserialize(d)?;
+        let width = schema.columns.len();
+        if let Some(index) = schema.key_indexes.iter().find(|&&i| i >= width) {
+            return Err(serde::de::Error::custom(format!(
+                "Snowflake key index {index} out of range for {width} columns"
+            )));
+        }
+        Ok(schema)
+    }
 }
 
 pub fn column_name_key(name: &str) -> Option<String> {
