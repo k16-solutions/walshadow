@@ -843,12 +843,17 @@ async fn save(frag: &Fragment, root: &Table) -> Result<()> {
     .with_context(|| format!("write {}", frag.path().display()))
 }
 
-/// `dbname` names one of the config's databases; `None` takes `[source] dbname`
-pub(crate) async fn pg_connect(root: &Table, dbname: Option<&str>) -> Result<Client> {
+pub(crate) fn pg_source(root: &Table) -> Result<SourceConn> {
     let conn = SourceConn::from_table(root).map_err(|e| anyhow::anyhow!("[source] {e}"))?;
     if conn.host.is_empty() {
         bail!("source host not set");
     }
+    Ok(conn)
+}
+
+/// `dbname` names one of the config's databases; `None` takes `[source] dbname`
+pub(crate) async fn pg_connect(root: &Table, dbname: Option<&str>) -> Result<Client> {
+    let conn = pg_source(root)?;
     let mut cfg = conn.to_pg_config();
     if let Some(db) = dbname {
         cfg.database = db.to_string();

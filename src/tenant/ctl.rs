@@ -15,8 +15,11 @@
 //! - `tenant-state`: `id = "…"`, `state = "active" | "detached"`
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::ToSql;
 use toml::{Table, Value};
 
 use crate::control::{Reloader, SharedCtx, ok, ok_toml};
@@ -159,22 +162,17 @@ async fn put(ctx: &SharedCtx, body: &Table) -> Result<()> {
             let mut preview = root.clone();
             crate::emitter_config::merge_tables(&mut preview, decl.to_fragment());
             crate::tenant::check::validate(&preview)?;
-            let client = crate::control::pg_connect(&root, None).await?;
-            client.batch_execute(&registry_ddl(&schema)).await?;
             let s = crate::pg::quote_ident(&schema);
-            client
-                .execute(
-                    &format!(
-                        "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
-                         VALUES ($1, $2, $3, $4, now()) \
-                         ON CONFLICT (id) DO UPDATE SET dbname = EXCLUDED.dbname, \
-                         spec = EXCLUDED.spec, state = EXCLUDED.state, updated_at = now()"
-                    ),
-                    &[&id, &decl.dbname, &toml::to_string(&spec)?, &state],
-                )
-                .await
-                .context("upsert registry row")?;
-            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
+            let write = RegistryWrite {
+                sql: format!(
+                    "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
+                     VALUES ($1, $2, $3, $4, now()) \
+                     ON CONFLICT (id) DO UPDATE SET dbname = EXCLUDED.dbname, \
+                     spec = EXCLUDED.spec, state = EXCLUDED.state, updated_at = now()"
+                ),
+                params: &[&id, &decl.dbname, &toml::to_string(&spec)?, &state],
+            };
+            mirror_registry(&ctx.ch_config, &root, &ctx.cli_base, &schema, Some(write)).await?;
         }
     }
     Ok(())
@@ -196,12 +194,12 @@ async fn remove(ctx: &SharedCtx, body: &Table) -> Result<()> {
             write_validated(ctx, &path, None).await?
         }
         Registry::Sql { schema, .. } => {
-            let client = crate::control::pg_connect(&root, None).await?;
             let s = crate::pg::quote_ident(&schema);
-            client
-                .execute(&format!("DELETE FROM {s}.tenant WHERE id = $1"), &[&id])
-                .await?;
-            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
+            let write = RegistryWrite {
+                sql: format!("DELETE FROM {s}.tenant WHERE id = $1"),
+                params: &[&id],
+            };
+            mirror_registry(&ctx.ch_config, &root, &ctx.cli_base, &schema, Some(write)).await?;
         }
     }
     Ok(())
@@ -234,15 +232,12 @@ async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<()> {
             write_validated(ctx, &path, Some(next.to_fragment())).await?
         }
         Registry::Sql { schema, .. } => {
-            let client = crate::control::pg_connect(&root, None).await?;
             let s = crate::pg::quote_ident(&schema);
-            client
-                .execute(
-                    &format!("UPDATE {s}.tenant SET state = $2, updated_at = now() WHERE id = $1"),
-                    &[&id, &state],
-                )
-                .await?;
-            mirror_registry(&ctx.ch_config, &ctx.cli_base, &schema).await?;
+            let write = RegistryWrite {
+                sql: format!("UPDATE {s}.tenant SET state = $2, updated_at = now() WHERE id = $1"),
+                params: &[&id, &state],
+            };
+            mirror_registry(&ctx.ch_config, &root, &ctx.cli_base, &schema, Some(write)).await?;
         }
     }
     Ok(())
@@ -284,22 +279,61 @@ impl Reloader {
         schema: &str,
     ) -> Result<bool> {
         let _guard = self.fragment_lock.lock().await;
-        mirror_registry(config, cli_base, schema).await
+        let root = crate::emitter_config::load_effective(config, cli_base.clone()).await?;
+        mirror_registry(config, &root, cli_base, schema, None).await
     }
 }
 
-async fn mirror_registry(config: &Path, cli_base: &Table, schema: &str) -> Result<bool> {
-    let root = crate::emitter_config::load_effective(config, cli_base.clone()).await?;
-    let client = crate::control::pg_connect(&root, None).await?;
-    client.batch_execute(&registry_ddl(schema)).await?;
-    let s = crate::pg::quote_ident(schema);
-    let rows = client
-        .query(
-            &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
-            &[],
-        )
+struct RegistryWrite<'a> {
+    sql: String,
+    params: &'a [&'a (dyn ToSql + Sync)],
+}
+
+async fn mirror_registry(
+    config: &Path,
+    root: &Table,
+    cli_base: &Table,
+    schema: &str,
+    write: Option<RegistryWrite<'_>>,
+) -> Result<bool> {
+    let source = crate::control::pg_source(root)?;
+    let sql = async {
+        let (mut client, connection) = crate::source_feed::sql_connection(&source.to_pg_config())
+            .await
+            .map_err(|_| anyhow!("connect to tenant registry failed"))?;
+        let transaction = async move {
+            let tx = client.transaction().await?;
+            tx.batch_execute(&format!(
+                "SET LOCAL statement_timeout = '2s'; \
+                 SET LOCAL idle_in_transaction_session_timeout = '2s';\n{}",
+                registry_ddl(schema)
+            ))
+            .await?;
+            if let Some(write) = write {
+                tx.execute(&write.sql, write.params).await?;
+                tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
+            }
+            let s = crate::pg::quote_ident(schema);
+            let rows = tx
+                .query(
+                    &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
+                    &[],
+                )
+                .await?;
+            tx.commit().await?;
+            Ok(rows)
+        };
+        tokio::try_join!(transaction, connection)
+            .map(|(rows, ())| rows)
+            .map_err(|e| match e.code() {
+                Some(&SqlState::QUERY_CANCELED) => anyhow!("tenant registry SQL timed out"),
+                Some(code) => anyhow!("tenant registry SQL failed (SQLSTATE {})", code.code()),
+                None => anyhow!("tenant registry connection failed"),
+            })
+    };
+    let rows = tokio::time::timeout(Duration::from_secs(5), sql)
         .await
-        .context("read tenant registry")?;
+        .context("tenant registry SQL timed out")??;
     let rows: Vec<(String, String, String, String)> = rows
         .iter()
         .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
@@ -407,6 +441,99 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             metrics: crate::metrics::MetricsRegistry::new(),
             reloader: Arc::new(Reloader::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_registry_releases_the_connection_and_fragment_lock() {
+        use futures::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{advance, pause, resume, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("walshadow.toml");
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            &config,
+            format!(
+                "[source]\nhost = '127.0.0.1'\nport = {port}\nsslmode = 'disable'\n\
+                 user = 'test'\ndbname = 'postgres'\n[tenants]\nregistry = 'sql'\n"
+            ),
+        )
+        .unwrap();
+        let mirror = registry_mirror_path(&config);
+        let prior =
+            "[tenant.a]\ndbname = 'app_a'\n[tenant.a.ch]\nhost = 'localhost'\ndatabase = 'a'\n";
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        std::fs::write(&mirror, prior).unwrap();
+        let ctx = ctx_for(&config);
+        let accept = async |after_login: bool| {
+            timeout(Duration::from_secs(3), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let len = socket.read_u32().await.unwrap() as usize;
+                socket.read_exact(&mut vec![0; len - 4]).await.unwrap();
+                if after_login {
+                    socket
+                        .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                        .await
+                        .unwrap();
+                    assert_eq!(socket.read_u8().await.unwrap(), b'Q');
+                }
+                socket
+            })
+            .await
+            .unwrap()
+        };
+        let stall = async |after_login: bool| {
+            let mut socket = accept(after_login).await;
+            assert!(ctx.reloader.fragment_lock.try_lock().is_err());
+            pause();
+            advance(Duration::from_secs(10)).await;
+            resume();
+            timeout(Duration::from_secs(2), socket.read_to_end(&mut Vec::new()))
+                .await
+                .expect("registry deadline left the connection open")
+                .unwrap();
+        };
+        let (poll, _) = tokio::join!(
+            ctx.reloader
+                .poll_registry(&config, &ctx.cli_base, "walshadow"),
+            stall(false)
+        );
+        assert_eq!(
+            poll.unwrap_err().to_string(),
+            "tenant registry SQL timed out"
+        );
+        assert!(ctx.reloader.fragment_lock.try_lock().is_ok());
+        let state = "id = 'a'\nstate = 'detached'".parse().unwrap();
+        let put = prior.parse().unwrap();
+        for change in [
+            ctx.tenant_put(&put).boxed(),
+            ctx.tenant_state(&state).boxed(),
+            ctx.tenant_remove(&state).boxed(),
+        ] {
+            let (result, _) = tokio::join!(change, stall(true));
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "tenant registry SQL timed out"
+            );
+            assert!(ctx.reloader.fragment_lock.try_lock().is_ok());
+            assert!(!ctx.reloader.take_reconcile());
+        }
+        for (after_login, expected) in [
+            (false, "connect to tenant registry failed"),
+            (true, "tenant registry connection failed"),
+        ] {
+            let (result, _) = tokio::join!(
+                ctx.reloader
+                    .poll_registry(&config, &ctx.cli_base, "walshadow"),
+                async { drop(accept(after_login).await) }
+            );
+            assert_eq!(format!("{:#}", result.unwrap_err()), expected);
+        }
+        assert_eq!(std::fs::read_to_string(&mirror).unwrap(), prior);
+        assert!(!mirror.with_extension("tmp").exists());
     }
 
     #[tokio::test]
