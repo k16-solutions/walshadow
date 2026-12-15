@@ -1,0 +1,529 @@
+import base64
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import tomllib
+import yaml
+from inventory import Invalid, load, validate
+
+HERE = Path(__file__).resolve().parent
+FIXTURES = HERE / "fixtures"
+TERRAFORM = HERE.parent / "terraform"
+API_NS = "walshadow-tenant-api-staging"
+CALLER = "system:serviceaccount:product:backend"
+
+
+def run(root, *command, check=True):
+    return subprocess.run(
+        [
+            sys.executable,
+            HERE / "render.py",
+            *command,
+            "--inventory-dir",
+            root / "inventory",
+            "--generated-dir",
+            root / "generated",
+        ],
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def resources(text):
+    return {
+        (doc["kind"], doc["metadata"].get("namespace"), doc["metadata"]["name"]): doc
+        for doc in yaml.safe_load_all(text)
+    }
+
+
+def daemon_manifests(text):
+    releases = {}
+    for raw in text.removeprefix("---\n").split("\n---\n"):
+        metadata = yaml.safe_load(raw)["metadata"]
+        if metadata.get("labels", {}).get("app.kubernetes.io/name") == "walshadow":
+            release = metadata["labels"]["app.kubernetes.io/instance"]
+            releases.setdefault(release, []).append(raw)
+    return releases
+
+
+class Inventory(unittest.TestCase):
+    def test_refuse_unsafe_placements(self):
+        fixture = load(FIXTURES / "inventory/staging.json")
+        for field, value in [
+            ("environment", "production"),
+            ("west.environment", "production"),
+            ("west.release", "../alpha"),
+            ("west.namespace", API_NS),
+            ("west.service_account", "alpha-daemon"),
+            ("west.service_account", "alpha-walshadow-secrets"),
+            ("west.service_account", "beta-walshadow-secrets"),
+            ("west.service_account", "default"),
+            ("west.admin_database", "support"),
+            ("west.registry_schema", "walshadow.tenant"),
+            ("west.registry_schema", "pg_walshadow"),
+            ("west.port", True),
+            ("west.port", 65536),
+            ("west.pg_major", 15),
+            ("west.pg_major", 20),
+            ("west.slot", "invalid-slot"),
+            ("west.source_secret_name", "walshadow/staging/alpha/source/postgres"),
+            ("west.source_secret_name", "walshadow/staging/beta/source"),
+            ("west.registry_secret_name", "walshadow/staging/alpha/api/registry"),
+            ("west.preflight_secret_name", "walshadow/staging/beta/api/registry"),
+            ("west.max_tables", 0),
+            ("west.capacity", 501),
+            ("west.tenant_limit", 0),
+            ("west.clients", {"finance": {"tenant": "support"}}),
+            ("west.clients", {"support": {"tenant": "acme"}}),
+            ("west.clients", {"postgres": {"tenant": "support"}}),
+            ("west.clients", {"support": {}}),
+            ("west.clients", {"support": {"tenant": "default"}}),
+            ("west.clients", {}),
+            ("west.clients", None),
+            ("clusters", {}),
+            ("callers", {}),
+            ("tiers", {}),
+            ("prometheus_url", "https://user:secret@example.invalid"),
+        ]:
+            with self.subTest(field=field), self.assertRaises(Invalid):
+                data = copy.deepcopy(fixture)
+                if field.startswith("west."):
+                    data["clusters"]["west"][field.split(".")[1]] = value
+                else:
+                    data[field] = value
+                validate(data, "staging")
+
+    def test_collisions_and_limits(self):
+        fixture = load(FIXTURES / "inventory/staging.json")
+        for release in ("alpha", "alpha-walshadow", "tenant-api"):
+            with self.subTest(release=release), self.assertRaisesRegex(Invalid, "release|identity"):
+                data = copy.deepcopy(fixture)
+                west = data["clusters"]["west"]
+                west["release"] = release
+                for key in ("source_secret_name", "registry_secret_name", "preflight_secret_name"):
+                    west[key] = west[key].replace("beta", release)
+                validate(data, "staging")
+        for limit in ("capacity", "tenant_limit"):
+            with self.subTest(limit=limit), self.assertRaisesRegex(Invalid, "exceed"):
+                data = copy.deepcopy(fixture)
+                east = data["clusters"]["east"]
+                east[limit] = 1
+                east["clients"]["billing"] = {"tenant": "billing"}
+                validate(data, "staging")
+        east, west = fixture["clusters"]["east"], fixture["clusters"]["west"]
+        west["host"] = east["host"]
+        validate(fixture, "staging")
+        west["port"] = east["port"]
+        with self.assertRaisesRegex(Invalid, "host and port"):
+            validate(fixture, "staging")
+
+    def test_secondary_keys_are_public_and_unique(self):
+        data = load(FIXTURES / "inventory/staging.json")
+        east = data["clusters"]["east"]["clients"]["finance"]
+        west = data["clusters"]["west"]["clients"]["support"]
+        for key in ("not-base64", "U0VDUkVU"):
+            with self.subTest(key=key), self.assertRaises(Invalid):
+                east["secondary_public_key"] = key
+                validate(data, "staging")
+        header = bytes.fromhex("30820122300d06092a864886f70d01010105000382010f003082010a0282010100")
+        public = base64.b64encode(header + b"\xcd" * 256 + bytes.fromhex("0203010001")).decode()
+        east["secondary_public_key"] = public
+        validate(data, "staging")
+        west["secondary_public_key"] = public
+        with self.assertRaisesRegex(Invalid, "Shared secondary"):
+            validate(data, "staging")
+
+
+class Contract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        module = root / "terraform"
+        module.mkdir()
+        for path in [
+            *TERRAFORM.glob("*.tf"),
+            TERRAFORM / ".terraform.lock.hcl",
+            FIXTURES / "staging.tftest.hcl",
+        ]:
+            shutil.copy(path, module)
+        subprocess.run(
+            ["terraform", "init", "-backend=false", "-input=false", "-lockfile=readonly", "-no-color"],
+            cwd=module,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        cls.two, cls.three = root / "two", root / "three"
+        cls.roles = {}
+        inventory = load(FIXTURES / "inventory/staging.json")
+        for deployment in (cls.two, cls.three):
+            if deployment == cls.three:
+                inventory["clusters"].update(load(FIXTURES / "third.json"))
+            (deployment / "inventory").mkdir(parents=True)
+            (deployment / "inventory/staging.json").write_text(json.dumps(inventory))
+            variables = deployment / "clusters.tfvars.json"
+            variables.write_text(run(deployment, "tfvars", "staging").stdout)
+            plan = subprocess.run(
+                ["terraform", "test", "-json", "-verbose", f"-var-file={variables}"],
+                cwd=module,
+                env={**os.environ, "TMPDIR": "."},
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            (changes,) = [
+                line["test_plan"]
+                for line in map(json.loads, plan.stdout.splitlines())
+                if line["type"] == "test_plan"
+            ]
+            shared = changes["output_changes"]["shared"]["after"]
+            cls.roles[deployment] = {
+                resource["change"]["after"]["arn"]: resource["change"]["after"]
+                for resource in changes["resource_changes"]
+                if resource["type"] == "aws_iam_role" and resource["name"] in ("secrets", "runtime")
+            }
+            for options in ([], ["--check"]):
+                subprocess.run(
+                    [TERRAFORM / "values.sh", *options, "staging", deployment / "generated"],
+                    input=json.dumps(shared),
+                    text=True,
+                    check=True,
+                )
+            run(deployment, "check")
+            (deployment / "manifests.yaml").write_text(run(deployment, "render", "staging").stdout)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = shutil.copytree(self.two, Path(temp.name) / "input")
+        self.inventory = self.root / "inventory/staging.json"
+        self.generated = self.root / "generated/staging"
+
+    def test_third_cluster_preserves_existing_releases(self):
+        old = daemon_manifests((self.two / "manifests.yaml").read_text())
+        grown = daemon_manifests((self.three / "manifests.yaml").read_text())
+        self.assertEqual(set(old), {"alpha", "beta"})
+        self.assertEqual(set(grown), {"alpha", "beta", "walshadow-north"})
+        for name, docs in old.items():
+            self.assertEqual(grown[name], docs)
+        inputs = load(self.three / "inventory/staging.json")
+        expected = {
+            k: {field: cluster[field] for field in ("environment", "release", "namespace", "service_account")}
+            for k, cluster in inputs["clusters"].items()
+        }
+        self.assertEqual(load(self.three / "clusters.tfvars.json"), {"clusters": expected})
+
+    def test_adding_tenant_changes_only_api(self):
+        before = (self.root / "manifests.yaml").read_text()
+        original = (self.root / "clusters.tfvars.json").read_text()
+        data = load(self.inventory)
+        data["clusters"]["east"]["clients"]["billing"] = {"tenant": "billing"}
+        data["callers"][CALLER]["tenants"].append("billing")
+        self.inventory.write_text(json.dumps(data))
+        self.assertEqual(run(self.root, "tfvars", "staging").stdout, original)
+        after = run(self.root, "render", "staging").stdout
+        self.assertEqual(daemon_manifests(before), daemon_manifests(after))
+        api = resources(after)["ConfigMap", API_NS, "tenant-api"]
+        projected = json.loads(api["data"]["inventory.json"])
+        self.assertEqual(projected["clusters"]["east"]["clients"]["billing"], {"tenant": "billing"})
+
+    def test_deterministic_across_inventory_order(self):
+        data = load(self.inventory)
+        data["clusters"] = dict(reversed(data["clusters"].items()))
+        self.inventory.write_text(json.dumps(data, indent=4))
+        self.assertEqual(
+            run(self.root, "render", "staging").stdout, (self.root / "manifests.yaml").read_text()
+        )
+        self.assertEqual(
+            run(self.root, "tfvars", "staging").stdout, (self.root / "clusters.tfvars.json").read_text()
+        )
+
+    def test_iam_trust_matches_rendered_service_accounts(self):
+        for deployment, roles in self.roles.items():
+            docs = resources((deployment / "manifests.yaml").read_text())
+            service_accounts = {
+                doc["metadata"]["annotations"][
+                    "eks.amazonaws.com/role-arn"
+                ]: f"system:serviceaccount:{ns}:{name}"
+                for (kind, ns, name), doc in docs.items()
+                if kind == "ServiceAccount" and ns != API_NS
+            }
+            self.assertEqual(service_accounts.keys(), roles.keys())
+            self.assertEqual(len(roles), 2 * len(load(deployment / "clusters.tfvars.json")["clusters"]))
+            for arn, role in roles.items():
+                self.assertEqual(arn.split("/")[-1], role["name"])
+                (statement,) = json.loads(role["assume_role_policy"])["Statement"]
+                trust = statement["Condition"]["StringEquals"]
+                self.assertEqual([v for k, v in trust.items() if k.endswith(":sub")], [service_accounts[arn]])
+
+    def test_api_and_daemons_share_the_terraform_bindings(self):
+        source = load(self.three / "inventory/staging.json")
+        generated = self.three / "generated/staging"
+        docs = resources((self.three / "manifests.yaml").read_text())
+        kinds = [kind for kind, _, _ in docs]
+        self.assertEqual(kinds.count("StatefulSet"), 3)
+        self.assertEqual(kinds.count("Deployment"), 1)
+        self.assertFalse({"Pod", "Secret", "Job"} & set(kinds))
+        api = docs["ConfigMap", API_NS, "tenant-api"]["data"]
+        self.assertEqual(json.loads(api["tenant-api.json"]), load(generated / "tenant-api.json"))
+        inv = json.loads(api["inventory.json"])
+        for field in ("environment", "prometheus_url", "tiers", "callers"):
+            self.assertEqual(inv[field], source[field])
+        self.assertEqual(inv["clusters"].keys(), source["clusters"].keys())
+        credentials = docs["ExternalSecret", API_NS, "tenant-api-credentials"]["spec"]
+        refs = {item["secretKey"]: item["remoteRef"]["key"] for item in credentials["data"]}
+        irsa = "eks.amazonaws.com/role-arn"
+        for account, role in (("tenant-api", "roleArn"), ("tenant-api-reader", "secretReaderRoleArn")):
+            sa = docs["ServiceAccount", API_NS, account]
+            self.assertEqual(sa["metadata"]["annotations"][irsa], source["api"][role])
+        for key, cluster in source["clusters"].items():
+            with self.subTest(cluster=key):
+                release, ns = cluster["release"], cluster["namespace"]
+                (stateful,) = [
+                    doc
+                    for (kind, namespace, _), doc in docs.items()
+                    if kind == "StatefulSet"
+                    and namespace == ns
+                    and doc["metadata"]["labels"]["app.kubernetes.io/instance"] == release
+                ]
+                name = stateful["metadata"]["name"]
+                daemon = source["daemon"]
+                self.assertEqual(stateful["spec"]["replicas"], 1)
+                pod = stateful["spec"]["template"]["spec"]
+                self.assertEqual(pod["serviceAccountName"], cluster["service_account"])
+                self.assertFalse(pod["automountServiceAccountToken"])
+                self.assertEqual(pod["nodeSelector"], daemon["node_selector"])
+                self.assertEqual(pod["tolerations"], daemon["tolerations"])
+                image = f"{daemon['repository']}:{daemon['revision']}-pg{cluster['pg_major']}"
+                self.assertEqual(pod["containers"][0]["image"], image)
+                self.assertEqual(pod["initContainers"][0]["image"], image)
+                (claim,) = stateful["spec"]["volumeClaimTemplates"]
+                self.assertEqual(claim["spec"]["storageClassName"], daemon["storage_class"])
+                self.assertEqual(claim["spec"]["resources"]["requests"]["storage"], cluster["volume_size"])
+                root = docs["ConfigMap", ns, name]["data"]
+                self.assertEqual(set(root), {"walshadow.toml"})
+                config = tomllib.loads(root["walshadow.toml"])
+                self.assertEqual(
+                    config["source"],
+                    {
+                        "host": cluster["host"],
+                        "port": cluster["port"],
+                        "dbname": cluster["admin_database"],
+                        "slot": cluster["slot"],
+                        "sslmode": "verify-full",
+                        "credentials_file": "/run/secrets/walshadow-source/source.json",
+                    },
+                )
+                self.assertEqual(config["tenants"]["registry"], "sql")
+                for field in ("registry_schema", "capacity", "max_lag_bytes"):
+                    self.assertEqual(config["tenants"][field], cluster[field])
+                self.assertNotIn("tenant", config)
+                self.assertEqual(
+                    inv["clusters"][key],
+                    {
+                        **{
+                            field: cluster[field]
+                            for field in (
+                                "host",
+                                "port",
+                                "admin_database",
+                                "registry_schema",
+                                "pg_major",
+                                "registry_secret_name",
+                                "preflight_secret_name",
+                                "capacity",
+                                "tenant_limit",
+                                "max_tables",
+                                "clients",
+                            )
+                        },
+                        "external_secret": name + "-keys",
+                    },
+                )
+                for purpose in ("registry", "preflight"):
+                    self.assertEqual(refs[f"{key}-{purpose}.json"], cluster[f"{purpose}_secret_name"])
+                binding = load(generated / f"helm/{release}.json")
+                runtime = docs["ServiceAccount", ns, cluster["service_account"]]
+                self.assertEqual(runtime["metadata"]["annotations"], binding["serviceAccount"]["annotations"])
+                reader = docs["ServiceAccount", ns, name + "-secrets"]
+                external = binding["secrets"]["external"]
+                self.assertEqual(reader["metadata"]["annotations"][irsa], external["roleArn"])
+                store = docs["SecretStore", ns, name]["spec"]["provider"]["aws"]
+                self.assertEqual(store["region"], external["region"])
+                self.assertEqual(store["auth"]["jwt"]["serviceAccountRef"]["name"], name + "-secrets")
+                login = docs["ExternalSecret", ns, name + "-source"]["spec"]
+                keys = docs["ExternalSecret", ns, name + "-keys"]["spec"]
+                self.assertEqual(
+                    login["data"],
+                    [{"secretKey": "source.json", "remoteRef": {"key": cluster["source_secret_name"]}}],
+                )
+                (discovery,) = keys["dataFrom"]
+                prefix = f"walshadow/staging/{release}/tenant/"
+                self.assertEqual(discovery["find"]["path"], prefix)
+                for client in cluster["clients"].values():
+                    secret_name = prefix + client["tenant"] + "/snowflake-key"
+                    self.assertRegex(secret_name, discovery["find"]["name"]["regexp"])
+                volumes = {item["name"]: item for item in pod["volumes"]}
+                self.assertEqual(volumes["source-login"]["secret"]["secretName"], name + "-source")
+                self.assertEqual(
+                    volumes["secrets"]["projected"]["sources"], [{"secret": {"name": name + "-keys"}}]
+                )
+                role = docs["Role", ns, f"{API_NS}-{release}"]
+                self.assertEqual(role["rules"][0]["resourceNames"], [name + "-keys"])
+                monitor = docs["PodMonitor", ns, name]
+                self.assertEqual(monitor["metadata"]["labels"]["release"], daemon["monitor_release"])
+                (endpoint,) = monitor["spec"]["podMetricsEndpoints"]
+                labels = {label["targetLabel"]: label["replacement"] for label in endpoint["relabelings"]}
+                self.assertEqual(labels, {"cluster": key, "walshadow_release": release, "job": "walshadow"})
+                policy = docs["NetworkPolicy", ns, name]["spec"]
+                self.assertEqual(policy["egress"][1]["ports"][0]["port"], cluster["port"])
+                self.assertEqual(
+                    [ip["ipBlock"]["cidr"] for ip in policy["egress"][1]["to"]], cluster["source_cidrs"]
+                )
+
+    def rejected(self, *args):
+        result = run(self.root, *args, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("DO-NOT-PRINT", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_unknown_or_duplicate_fields_never_reach_output(self):
+        original = self.inventory.read_text()
+        for path, value in [
+            ("clusters/east/password", "DO-NOT-PRINT"),
+            ("clusters/west/clients/support/private_key", "DO-NOT-PRINT"),
+            ("clusters/west/source_secret_name", "DO-NOT-PRINT"),
+            ("api/shared", "DO-NOT-PRINT"),
+            ("api/image", "DO-NOT-PRINT"),
+            ("api/secretReaderRoleArn", None),
+            ("daemon/env", [{"name": "PGPASSWORD", "value": "DO-NOT-PRINT"}]),
+            ("daemon/node_selector", {"password": "DO-NOT-PRINT"}),
+            (
+                "daemon/tolerations",
+                [
+                    {
+                        "key": "-----BEGIN PRIVATE KEY-----DO-NOT-PRINT",
+                        "operator": "Exists",
+                        "effect": "NoSchedule",
+                    }
+                ],
+            ),
+            ("prometheus_url", "https://user:DO-NOT-PRINT@example.invalid"),
+            ("prometheus_url", 42),
+        ]:
+            with self.subTest(path=path):
+                data = json.loads(original)
+                target = data
+                *parents, name = path.split("/")
+                for key in parents:
+                    target = target[key]
+                target[name] = value
+                self.inventory.write_text(json.dumps(data))
+                self.rejected("render", "staging")
+        self.inventory.write_text('{"clusters":"DO-NOT-PRINT",' + original[1:])
+        self.rejected("tfvars", "staging")
+
+    def test_tiers_cannot_exchange_warehouses(self):
+        path = self.generated / "tenant-api.json"
+        shared = load(path)
+        tiers = shared["snowflake"]["warehouses"]
+        tiers["large"], tiers["standard"] = tiers["standard"], tiers["large"]
+        path.write_text(json.dumps(shared))
+        self.rejected("check")
+
+    def test_only_empty_unconfigured_environments_can_skip_rendering(self):
+        environment = self.root / "generated/production"
+        environment.mkdir()
+        marker = environment / ".unconfigured"
+        marker.touch()
+        run(self.root, "check")
+        self.rejected("render", "production")
+        (environment / "tenant-api.json").write_text("{}")
+        self.rejected("check")
+        (environment / "tenant-api.json").unlink()
+        (self.generated / ".unconfigured").touch()
+        self.rejected("check")
+        for command in ("check", "render"):
+            with self.subTest(command=command):
+                self.rejected(command, "staging")
+        run(self.root, "tfvars", "staging")
+
+    def test_wrong_missing_and_stale_terraform_values(self):
+        self.rejected("render", "production")
+        helm = self.generated / "helm"
+        alpha = helm / "alpha.json"
+        stale = helm / "old.json"
+        shutil.copy(alpha, stale)
+        self.rejected("check")
+        alpha.unlink()
+        stale.unlink()
+        self.rejected("render", "staging")
+        shutil.copy(helm / "beta.json", alpha)
+        self.rejected("render", "staging")
+        for file, path, value in [
+            ("helm/alpha.json", "serviceAccount/name", "default"),
+            ("helm/alpha.json", "secrets/external/environment", "production"),
+            (
+                "helm/alpha.json",
+                "secrets/external/roleArn",
+                "arn:aws:iam::111111111111:role/ws-eso-stage-beta",
+            ),
+            ("helm/alpha.json", "automountServiceAccountToken", True),
+            ("helm/alpha.json", "config", "DO-NOT-PRINT"),
+            ("tenant-api.json", "clusters/east/release", "beta"),
+            ("tenant-api.json", "clusters/east/namespace", "wrong"),
+            ("tenant-api.json", "clusters/east/prefix", "staged/parquet/beta"),
+            ("tenant-api.json", "environment", "production"),
+            ("tenant-api.json", "snowflake/password", "DO-NOT-PRINT"),
+            ("tenant-api.json", "snowflake/account", "postgres://DO-NOT-PRINT@example.invalid"),
+            (
+                "tenant-api.json",
+                "snowflake/provisioner_secret_name",
+                "walshadow/staging/alpha/source/postgres",
+            ),
+            ("tenant-api.json", "snowflake/provisioner_role", "ACCOUNTADMIN"),
+            ("tenant-api.json", "snowflake/warehouses/standard", {"password": "DO-NOT-PRINT"}),
+            ("tenant-api.json", "snowflake/warehouses", {}),
+            ("tenant-api.json", "stage/bucket", "DO-NOT-PRINT"),
+            ("tenant-api.json", "stage/region", "us-east-1"),
+            ("tenant-api.json", "clusters", {}),
+        ]:
+            with self.subTest(path=path):
+                source = self.two / "generated/staging" / file
+                data = load(source)
+                target = data
+                *parents, name = path.split("/")
+                for key in parents:
+                    target = target[key]
+                target[name] = value
+                (self.generated / file).write_text(json.dumps(data))
+                self.rejected("render", "staging")
+                shutil.copy(source, self.generated / file)
+        (self.generated / "tenant-api.json").unlink()
+        self.rejected("check")
+
+    def test_helm_must_preserve_service_account_names(self):
+        data = load(self.inventory)
+        overlay = self.generated / "helm/alpha.json"
+        identity = load(overlay)
+        for name in ("null", "true", "0123"):
+            with self.subTest(name=name):
+                data["clusters"]["east"]["service_account"] = name
+                identity["serviceAccount"]["name"] = name
+                self.inventory.write_text(json.dumps(data))
+                overlay.write_text(json.dumps(identity))
+                self.rejected("render", "staging")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,85 @@
+{
+  "environment": "staging",
+  "prometheus_url": "https://metrics.example.invalid",
+  "api": {
+    "image": "example.invalid/walshadow-tenant-api@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "roleArn": "arn:aws:iam::111111111111:role/services/walshadow-staging-tenant-api",
+    "secretReaderRoleArn": "arn:aws:iam::111111111111:role/services/walshadow-staging-api-reader",
+    "storageClass": "encrypted-gp3",
+    "tlsSecret": "tenant-api-tls",
+    "tlsCaConfigMap": "tenant-api-ca",
+    "sourceCaConfigMap": "postgres-roots",
+    "monitoringNamespace": "monitoring"
+  },
+  "daemon": {
+    "repository": "example.invalid/walshadow",
+    "revision": "sha-0000000",
+    "storage_class": "encrypted-gp3",
+    "node_selector": {
+      "karpenter.sh/nodepool": "walshadow",
+      "karpenter.sh/capacity-type": "on-demand"
+    },
+    "tolerations": [
+      { "key": "walshadow.k16.io/dedicated", "operator": "Exists", "effect": "NoSchedule" }
+    ],
+    "https_cidrs": ["192.0.2.12/32", "192.0.2.13/32", "192.0.2.14/32"],
+    "monitor_release": "kube-prometheus-stack"
+  },
+  "clusters": {
+    "east": {
+      "environment": "staging",
+      "release": "alpha",
+      "namespace": "walshadow",
+      "service_account": "alpha-daemon",
+      "host": "east.example.invalid",
+      "port": 5432,
+      "admin_database": "walshadow_admin",
+      "registry_schema": "walshadow",
+      "pg_major": 18,
+      "slot": "walshadow_east",
+      "source_secret_name": "walshadow/staging/alpha/source/postgres",
+      "registry_secret_name": "walshadow/staging/alpha/api/registry",
+      "preflight_secret_name": "walshadow/staging/alpha/api/preflight",
+      "source_cidrs": ["192.0.2.10/32"],
+      "volume_size": "100Gi",
+      "max_lag_bytes": 2147483648,
+      "capacity": 32,
+      "tenant_limit": 16,
+      "max_tables": 500,
+      "clients": { "finance": { "tenant": "acme" } }
+    },
+    "west": {
+      "environment": "staging",
+      "release": "beta",
+      "namespace": "walshadow",
+      "service_account": "beta-daemon",
+      "host": "west.example.invalid",
+      "port": 5433,
+      "admin_database": "postgres",
+      "registry_schema": "ws_registry",
+      "pg_major": 17,
+      "slot": "walshadow_west",
+      "source_secret_name": "walshadow/staging/beta/source/postgres",
+      "registry_secret_name": "walshadow/staging/beta/api/registry",
+      "preflight_secret_name": "walshadow/staging/beta/api/preflight",
+      "source_cidrs": ["192.0.2.11/32"],
+      "volume_size": "200Gi",
+      "max_lag_bytes": 4294967296,
+      "capacity": 64,
+      "tenant_limit": 32,
+      "max_tables": 250,
+      "clients": { "support": { "tenant": "support" } }
+    }
+  },
+  "tiers": {
+    "standard": { "ack_after": "apply", "max_bytes": 10737418240 },
+    "large": { "ack_after": "outbox", "max_bytes": 21474836480 }
+  },
+  "callers": {
+    "system:serviceaccount:product:backend": {
+      "actions": ["read", "create", "update", "detach", "attach"],
+      "tenants": ["acme", "support"],
+      "tiers": ["standard", "large"]
+    }
+  }
+}
