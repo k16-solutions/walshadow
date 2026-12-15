@@ -25,7 +25,9 @@ assert aws["auth"]["jwt"]["serviceAccountRef"]["name"] == f"{name}-secrets"
 source = resources["ExternalSecret", f"{name}-source"]["spec"]
 keys = resources["ExternalSecret", f"{name}-keys"]["spec"]
 for spec in (source, keys):
+    assert spec["refreshInterval"] == "5m"
     assert spec["secretStoreRef"] == {"kind": "SecretStore", "name": name}
+assert keys["target"] == {"creationPolicy": "Owner", "deletionPolicy": "Merge"}
 assert source["data"] == [{"secretKey": "source.json", "remoteRef": {"key": f"{prefix}/source"}}]
 discovery, = keys["dataFrom"]
 assert discovery["find"] == {
