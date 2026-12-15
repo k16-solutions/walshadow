@@ -556,7 +556,7 @@ fn backup_err(msg: impl std::fmt::Display) -> EmitterError {
 }
 
 /// `[backup]` fields shared across storage backends
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct BackupSection {
     archive: Option<String>,
     region: Option<String>,
@@ -873,7 +873,7 @@ fn reject_backup_loads(db: &str, entries: &DbEntries) -> Result<(), EmitterError
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InstanceConfig {
     pub host: String,
@@ -1592,6 +1592,9 @@ pub async fn load_effective(
     merge_tables(&mut root, load_merged(ch_config).await?);
     Ok(root)
 }
+
+#[path = "hardening/ext/emitter_config.rs"]
+mod hardening;
 
 #[cfg(test)]
 mod tests {
