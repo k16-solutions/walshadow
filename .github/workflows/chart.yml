@@ -12,6 +12,7 @@ on:
     paths:
       - charts/**
       - monitoring/rules.yaml
+      - monitoring/postgres-exporter.yaml
       - monitoring/dashboards/**
       - .github/workflows/chart.yml
   push:

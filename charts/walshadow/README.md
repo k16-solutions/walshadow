@@ -209,18 +209,33 @@ The reloader reports attempts, failures, latest result and last successful
 reload time without logging replies. Match PodMonitor and PrometheusRule
 labels to the Prometheus selectors.
 
+The alert rules, dashboards and PostgreSQL queries come from the
+[monitoring bundle](https://github.com/k16-solutions/walshadow/tree/7d9b383438c8d874a8e1d717c117bd36b86dd6dc/monitoring).
+From the repository root, use `export MONITORING_DIR="$PWD/monitoring"` if
+your checkout includes the bundle. Otherwise extract this tested revision
+into a temporary directory for both examples below.
+
+```bash
+revision=7d9b383438c8d874a8e1d717c117bd36b86dd6dc
+assets=$(mktemp -d)
+git fetch --no-tags https://github.com/k16-solutions/walshadow.git "$revision"
+git archive "$revision" monitoring/rules.yaml monitoring/dashboards \
+  monitoring/postgres-exporter.yaml | tar -x -C "$assets"
+export MONITORING_DIR="$assets/monitoring"
+```
+
 Install the shared rules and Grafana dashboards once per monitoring stack.
-From the repository root, add these arguments to that release's install
-or upgrade. The chart preserves Prometheus and Grafana template expressions.
+Add these arguments to that release's install or upgrade. The chart preserves
+Prometheus and Grafana template expressions.
 
 ```bash
 monitoring=(
   --set metrics.rules.enabled=true
   --set metrics.rules.labels.release=kube-prometheus-stack
-  --set-file metrics.rules.file=monitoring/rules.yaml
+  --set-file "metrics.rules.file=$MONITORING_DIR/rules.yaml"
   --set metrics.dashboards.enabled=true
 )
-for dashboard in monitoring/dashboards/*.json; do
+for dashboard in "$MONITORING_DIR"/dashboards/*.json; do
   name=$(basename "$dashboard" .json)
   monitoring+=(--set-file "metrics.dashboards.files.$name=$dashboard")
 done
@@ -246,7 +261,7 @@ Restrict exporter ingress to Prometheus and egress to DNS and the primary.
 
 ```bash
 kubectl -n walshadow create configmap walshadow-postgres-queries \
-  --from-file=queries.yaml=monitoring/postgres-exporter.yaml
+  --from-file="queries.yaml=$MONITORING_DIR/postgres-exporter.yaml"
 helm install walshadow-postgres prometheus-postgres-exporter \
   --repo https://prometheus-community.github.io/helm-charts --version 8.4.0 \
   -n walshadow -f monitor-values.yaml

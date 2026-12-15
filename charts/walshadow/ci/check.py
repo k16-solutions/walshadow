@@ -144,19 +144,27 @@ class Chart(unittest.TestCase):
         self.assertEqual(json.loads(dashboard["data"]["example.json"])["uid"], "reloads")
 
     def test_monitoring_files(self):
-        rules = MONITORING / "rules.yaml"
-        dashboards = sorted((MONITORING / "dashboards").glob("*.json"))
-        if not rules.exists() and not dashboards:
-            return
+        directory = MONITORING
+        if not directory.exists() and "MONITORING_DIR" not in os.environ:
+            directory = Path(self.enterContext(TemporaryDirectory()))
+            metrics = yaml.safe_load((FIXTURES / "monitoring-values.yaml").read_text())["metrics"]
+            (directory / "rules.yaml").write_text(metrics["rules"]["file"])
+            (directory / "dashboards").mkdir()
+            for name, dashboard in metrics["dashboards"]["files"].items():
+                (directory / "dashboards" / f"{name}.json").write_text(dashboard)
+        else:
+            queries = yaml.safe_load((directory / "postgres-exporter.yaml").read_text())
+            self.assertIn("walshadow_pg_expected_slot", queries)
+        rules = directory / "rules.yaml"
+        dashboards = sorted((directory / "dashboards").glob("*.json"))
+        self.assertTrue(dashboards)
         files = {f"metrics.dashboards.files.{path.stem}": path for path in dashboards}
-        if rules.exists():
-            files["metrics.rules.file"] = rules
+        files["metrics.rules.file"] = rules
         docs = render("snowflake-tenants", {"metrics": {
-            "rules": {"enabled": rules.exists()},
-            "dashboards": {"enabled": bool(dashboards)},
+            "rules": {"enabled": True},
+            "dashboards": {"enabled": True},
         }}, files=files)
-        if rules.exists():
-            self.assertEqual(check_rules(docs), yaml.safe_load(rules.read_text()))
+        self.assertEqual(check_rules(docs), yaml.safe_load(rules.read_text()))
         for path in dashboards:
             data = docs["ConfigMap", "walshadow-dashboards"]["data"]
             self.assertEqual(json.loads(data[path.name]), json.loads(path.read_text()))
