@@ -632,6 +632,156 @@ fn spec_of(id: &str, db: &str, ch_port: u16) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locked_registry_releases_control_and_recovers() -> Result<()> {
+    use anyhow::ensure;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{sleep, timeout};
+
+    if fx::tools::requirements_available() {
+        let ports = fx::Ports::alloc();
+        let mut h = Harness::up_with(&ports, Registry::Sql).await?;
+        let mirror = h.frag_dir.join("70-registry.toml");
+        let tick = Duration::from_millis(25);
+        timeout(Duration::from_secs(120), async {
+            while !mirror.exists() {
+                sleep(tick).await;
+            }
+        })
+        .await
+        .context(tail(&h.stderr()))?;
+        let result = async {
+            let request = async |doc: &str| -> Result<String> {
+                let mut socket = tokio::net::UnixStream::connect(&h.control_socket).await?;
+                socket.write_all(doc.as_bytes()).await?;
+                socket.shutdown().await?;
+                let mut response = String::new();
+                socket.read_to_string(&mut response).await?;
+                Ok(response)
+            };
+            let mut db = connect(&h.source, "postgres").await?;
+            db.execute(
+                "INSERT INTO walshadow.tenant (id, dbname, spec, state) \
+                 VALUES ('a', 'app_a', $1, 'detached')",
+                &[&spec_of("a", "app_a", h.ch_tcp)],
+            )
+            .await?;
+            while !fs::read_to_string(&mirror)?.contains("[tenant.a]") {
+                sleep(tick).await;
+            }
+            let prior = fs::read(&mirror)?;
+            let txn = db.transaction().await?;
+            txn.batch_execute("LOCK TABLE walshadow.tenant IN ACCESS EXCLUSIVE MODE")
+                .await?;
+            let waiting = "SELECT pid FROM pg_locks WHERE relation = 'walshadow.tenant'::regclass AND NOT granted";
+            let pid: i32 = loop {
+                if let Some(row) = txn.query_opt(waiting, &[]).await? {
+                    break row.get(0);
+                }
+                sleep(tick).await;
+            };
+            let apply = timeout(
+                Duration::from_secs(8),
+                request("apply\n[source]\ndbname = 'postgres'\n"),
+            )
+            .await
+            .context("stalled registry poll blocked apply")??;
+            ensure!(apply.starts_with("OK"), "{apply}");
+            let api = h.frag_dir.join("50-api.toml");
+            ensure!(fs::read_to_string(&api)?.contains("postgres"));
+            let pending = txn
+                .query(
+                    "SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted",
+                    &[&pid],
+                )
+                .await?;
+            ensure!(pending.is_empty(), "timed-out poll left a lock waiter");
+            txn.commit().await?;
+
+            let txn = db.transaction().await?;
+            txn.query_one("SELECT id FROM walshadow.tenant FOR UPDATE", &[])
+                .await?;
+            let remove = "tenant-remove\nid = 'a'\n";
+            let failure = timeout(Duration::from_secs(8), request(remove))
+                .await
+                .context("blocked tenant mutation exceeded its SQL deadline")??;
+            ensure!(
+                failure.starts_with("ERR tenant registry SQL timed out"),
+                "{failure}"
+            );
+            let unset = request("unset\n[source]\ndbname = true\n").await?;
+            ensure!(unset.starts_with("OK"), "{unset}");
+            ensure!(!fs::read_to_string(&api)?.contains("dbname"));
+            ensure!(fs::read(&mirror)? == prior && !mirror.with_extension("tmp").exists());
+            txn.commit().await?;
+            db.batch_execute(
+                "CREATE FUNCTION reject_delete() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'PRIVATE_ROW_DETAIL'; END $$; \
+                 CREATE CONSTRAINT TRIGGER reject_delete AFTER DELETE ON walshadow.tenant \
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_delete()",
+            )
+            .await?;
+            let rejected = request(remove).await?;
+            ensure!(
+                rejected.contains("SQLSTATE P0001") && !rejected.contains("PRIVATE_ROW_DETAIL"),
+                "{rejected}"
+            );
+            ensure!(fs::read(&mirror)? == prior);
+            db.batch_execute(
+                "CREATE OR REPLACE FUNCTION reject_delete() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN PERFORM pg_advisory_xact_lock(1); RETURN OLD; END $$",
+            )
+            .await?;
+            let txn = db.transaction().await?;
+            txn.query_one("SELECT pg_advisory_xact_lock(1)", &[])
+                .await?;
+            let blocked = timeout(Duration::from_secs(8), request(remove))
+                .await
+                .context("deferred registry trigger blocked control")??;
+            ensure!(
+                blocked.starts_with("ERR tenant registry SQL timed out"),
+                "{blocked}"
+            );
+            txn.query_one(
+                "SELECT id FROM walshadow.tenant WHERE id = 'a' FOR UPDATE NOWAIT",
+                &[],
+            )
+            .await
+            .context("timed-out deletion left the row locked or committed")?;
+            ensure!(fs::read(&mirror)? == prior);
+            txn.commit().await?;
+            db.batch_execute(
+                "DROP TRIGGER reject_delete ON walshadow.tenant; \
+                 UPDATE walshadow.tenant SET dbname = 'app_b' WHERE id = 'a'",
+            )
+            .await?;
+            while !fs::read_to_string(&mirror)?.contains("app_b") {
+                sleep(tick).await;
+            }
+            let retry = request(remove).await?;
+            ensure!(retry.starts_with("OK"), "{retry}");
+            ensure!(!fs::read_to_string(&mirror)?.contains("[tenant.a]"));
+            ensure!(
+                db.query("SELECT id FROM walshadow.tenant", &[])
+                    .await?
+                    .is_empty()
+            );
+            Ok(())
+        };
+        let result = timeout(Duration::from_secs(20), result)
+            .await
+            .context("registry blocked control or failed to recover")
+            .and_then(|r| r);
+        h.stop()?;
+        result.context(tail(&h.stderr()))?;
+        let log = h.stderr();
+        ensure!(
+            log.contains("tenant registry SQL timed out") && !log.contains("PRIVATE_ROW_DETAIL")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
     if !fx::tools::requirements_available() {
         return;
@@ -696,9 +846,21 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
         .psql_one("UPDATE walshadow.tenant SET state = 'active' WHERE id = 'a'")
         .unwrap();
     h.wait_rows("a", "app_a", 52, t).await.unwrap();
-    assert!(
-        h.frag_dir.join("70-registry.toml").exists(),
-        "registry mirrored into config"
+    h.ctl(&["tenant", "detach", "c"], "").unwrap();
+    let mirror = h.frag_dir.join("70-registry.toml");
+    let read_mirror = || {
+        fs::read_to_string(&mirror)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap()
+    };
+    assert_eq!(
+        read_mirror()["tenant"]["c"]["state"].as_str(),
+        Some("detached")
     );
+    h.ctl(&["tenant", "remove", "c"], "").unwrap();
+    let current = read_mirror();
+    assert!(current["tenant"].get("c").is_none());
+    assert_eq!(current["tenant"]["a"]["dbname"].as_str(), Some("app_a"));
     h.stop().unwrap();
 }

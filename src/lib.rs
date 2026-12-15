@@ -63,6 +63,7 @@ mod toml_de;
 pub mod xact;
 
 // k16 fork: one module per fork feature; see FORK.md
+mod hardening;
 pub mod snowflake;
 pub mod source_credentials;
 pub mod tenant;

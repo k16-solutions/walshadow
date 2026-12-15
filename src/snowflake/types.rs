@@ -83,7 +83,7 @@ pub struct SnowflakeColumn {
     pub data_type: SnowflakeType,
     pub not_null: bool,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TableSchema {
     /// Snowflake schema in the session's configured database.
     pub database: String,
@@ -92,6 +92,60 @@ pub struct TableSchema {
     pub key_indexes: Vec<usize>,
     pub relation_oid: u32,
 }
+
+impl<'de> Deserialize<'de> for TableSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "TableSchema")]
+        struct StoredSchema {
+            database: String,
+            table: String,
+            columns: Vec<SnowflakeColumn>,
+            key_indexes: Vec<usize>,
+            relation_oid: u32,
+        }
+
+        let schema = StoredSchema::deserialize(d)?;
+        let width = schema.columns.len();
+        if let Some(index) = schema.key_indexes.iter().find(|&&i| i >= width) {
+            return Err(serde::de::Error::custom(format!(
+                "Snowflake key index {index} out of range for {width} columns"
+            )));
+        }
+        Ok(schema)
+    }
+}
+
+pub fn column_name_key(name: &str) -> Option<String> {
+    let key = name.to_ascii_uppercase();
+    (!key.is_empty() && !key.starts_with("_WS_")).then_some(key)
+}
+
+pub fn supported_key_type(oid: u32) -> bool {
+    matches!(
+        oid,
+        BOOLOID
+            | CHAROID
+            | INT2OID
+            | INT4OID
+            | INT8OID
+            | OIDOID
+            | NUMERICOID
+            | FLOAT4OID
+            | FLOAT8OID
+            | BYTEAOID
+            | TEXTOID
+            | VARCHAROID
+            | BPCHAROID
+            | NAMEOID
+            | UUIDOID
+            | DATEOID
+            | TIMEOID
+            | TIMESTAMPOID
+            | TIMESTAMPTZOID
+    )
+}
+
 impl TableSchema {
     pub fn from_descriptor(
         desc: &RelDescriptor,
@@ -114,10 +168,7 @@ impl TableSchema {
                 continue;
             }
             let name = mapped.get(&a.attnum).copied().unwrap_or(&a.name);
-            if name.is_empty()
-                || !names.insert(name.to_ascii_uppercase())
-                || name.to_ascii_uppercase().starts_with("_WS_")
-            {
+            if !column_name_key(name).is_some_and(|key| names.insert(key)) {
                 return Err(format!(
                     "invalid, duplicate, or reserved Snowflake column {name:?}"
                 ));
@@ -156,28 +207,7 @@ impl TableSchema {
                     columns[idx].source_name
                 ));
             }
-            if !matches!(
-                columns[idx].type_oid,
-                BOOLOID
-                    | CHAROID
-                    | INT2OID
-                    | INT4OID
-                    | INT8OID
-                    | OIDOID
-                    | NUMERICOID
-                    | FLOAT4OID
-                    | FLOAT8OID
-                    | BYTEAOID
-                    | TEXTOID
-                    | VARCHAROID
-                    | BPCHAROID
-                    | NAMEOID
-                    | UUIDOID
-                    | DATEOID
-                    | TIMEOID
-                    | TIMESTAMPOID
-                    | TIMESTAMPTZOID
-            ) {
+            if !supported_key_type(columns[idx].type_oid) {
                 return Err(format!(
                     "replica identity column {} has no supported canonical key encoding",
                     columns[idx].source_name
