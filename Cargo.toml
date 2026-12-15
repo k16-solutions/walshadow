@@ -80,6 +80,7 @@ serde_json = "1"
 simdutf8 = "0.1"
 smallvec = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "fs", "sync", "signal", "io-util"] }
 tokio-postgres = "0.7"
@@ -151,7 +152,6 @@ harness = false
 walshadow = { path = ".", features = ["test-support"] }
 # Pre-main tracing subscriber for tests
 ctor = "1.0.13"
-tempfile = "3"
 # Enable paused time for batch deadline tests
 tokio = { version = "1", features = ["test-util"] }
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }

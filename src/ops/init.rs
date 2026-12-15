@@ -1,9 +1,4 @@
-//! First-run setup: probe both ends, pick tables, write the config
-//!
-//! `init` takes two connection URLs, validates both endpoints, reports
-//! what the source must fix before replication can start (with the SQL
-//! that fixes it), then writes `[source]` / `[ch]` / `[table.*]`, so a
-//! first run needs no hand-authored TOML
+//! First-run setup: probe PostgreSQL, pick tables, write the config
 //!
 //! Tables land as opt-in intents (`replicate = true`, no `columns`), so
 //! shapes come from the source descriptor and CH tables auto-create —
@@ -25,11 +20,16 @@ use crate::source_feed::open_sql_client;
 pub const PG_URL_ENV: &str = "WALSHADOW_PG_URL";
 pub const CH_URL_ENV: &str = "WALSHADOW_CH_URL";
 
+pub enum Destination {
+    ClickHouse(Option<String>),
+    Snowflake,
+}
+
 pub struct InitOpts {
     /// Config to write. Refuses to clobber unless `force`
     pub config: PathBuf,
     pub source_url: Option<String>,
-    pub ch_url: Option<String>,
+    pub destination: Destination,
     /// Explicit `(namespace, name)` selection; empty defers to `all_tables`
     /// or the picker
     pub tables: Vec<RelName>,
@@ -73,31 +73,10 @@ pub async fn run(opts: InitOpts) -> Result<()> {
         println!("{line}");
     }
 
-    let ch_url = resolve_url(
-        opts.ch_url.clone(),
-        CH_URL_ENV,
-        "ClickHouse URL",
-        "clickhouse://user:password@host:9000/database",
-        terminal(),
-    )?;
-    let ch = crate::dsn::ch_table(&ch_url)?;
-    let ch_cfg = EmitterConfig::from_table(&wrap("ch", ch.clone())).context("[ch]")?;
-    println!("\ndestination {}:{}", ch_cfg.conn.host, ch_cfg.conn.port);
-    let created_db = crate::ch_ddl::ensure_boot_database(&ch_cfg)
-        .await
-        .context("connect ClickHouse")?;
-    let ch_client = crate::ch::connect_client(&ch_cfg)
-        .await
-        .context("connect ClickHouse")?;
-    // chc-rs returns None only before handshake
-    let i = ch_client.server_info().context("ClickHouse handshake")?;
-    println!(
-        "  ✓ reachable, ClickHouse {}.{}.{}",
-        i.version_major, i.version_minor, i.version_patch
-    );
-    if created_db {
-        println!("  ✓ created database {}", ch_cfg.conn.database);
-    }
+    let destination = match &opts.destination {
+        Destination::Snowflake => snowflake_config(),
+        Destination::ClickHouse(url) => probe_clickhouse(url.clone()).await?,
+    };
 
     let listed = introspect::tables(&client, opts.namespace.as_deref())
         .await
@@ -109,8 +88,8 @@ pub async fn run(opts: InitOpts) -> Result<()> {
         );
     }
 
-    let doc = build_config(source, ch, &picked, &opts.initial_load);
-    write_config(&opts.config, &doc)?;
+    let doc = build_config(source, destination, &picked, &opts.initial_load);
+    write_config(&opts.config, &doc, opts.force)?;
 
     println!("\nwrote {}", opts.config.display());
     for rel in &picked {
@@ -120,11 +99,78 @@ pub async fn run(opts: InitOpts) -> Result<()> {
     if blocking {
         println!("\nfix the ✗ items above first — the daemon refuses to start until then");
     }
-    println!(
-        "\nstart streaming:\n  walshadow-stream --ch-config {} …",
-        opts.config.display()
-    );
+    if matches!(opts.destination, Destination::Snowflake) {
+        println!(
+            "\nreplace the Snowflake placeholders, then validate the config:\n  walshadow-stream validate --config {}",
+            opts.config.display()
+        );
+    } else {
+        println!(
+            "\nstart streaming:\n  walshadow-stream --ch-config {} …",
+            opts.config.display()
+        );
+    }
     Ok(())
+}
+
+fn snowflake_config() -> Table {
+    toml::toml! {
+        [destination]
+        kind = "snowflake"
+
+        [stream]
+        replicate_all = false
+
+        [snowflake]
+        account_url = "https://org-account.snowflakecomputing.com/"
+        user = "WALSHADOW_SERVICE"
+        role = "WALSHADOW_REPLICATOR"
+        warehouse = "WALSHADOW_WH"
+        database = "REPLICA_DB"
+        internal_schema = "WALSHADOW_INTERNAL"
+
+        [snowflake.auth]
+        method = "oauth"
+        token_file = "/run/secrets/walshadow/snowflake-oauth-token"
+
+        [snowflake.state]
+        directory = "/var/lib/walshadow/snowflake"
+        max_bytes = 10_737_418_240_i64
+
+        [snowflake.stage]
+        bucket = "replace-with-dedicated-bucket"
+        prefix = "walshadow/replica-db"
+        region = "us-east-2"
+        name = "REPLICA_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE"
+    }
+}
+
+async fn probe_clickhouse(url: Option<String>) -> Result<Table> {
+    let ch_url = resolve_url(
+        url,
+        CH_URL_ENV,
+        "ClickHouse URL",
+        "clickhouse://user:password@host:9000/database",
+        terminal(),
+    )?;
+    let ch = wrap("ch", crate::dsn::ch_table(&ch_url)?);
+    let ch_cfg = EmitterConfig::from_table(&ch).context("[ch]")?;
+    println!("\ndestination {}:{}", ch_cfg.conn.host, ch_cfg.conn.port);
+    let created_db = crate::ch_ddl::ensure_boot_database(&ch_cfg)
+        .await
+        .context("connect ClickHouse")?;
+    let ch_client = crate::ch::connect_client(&ch_cfg)
+        .await
+        .context("connect ClickHouse")?;
+    let i = ch_client.server_info().context("ClickHouse handshake")?;
+    println!(
+        "  ✓ reachable, ClickHouse {}.{}.{}",
+        i.version_major, i.version_minor, i.version_patch
+    );
+    if created_db {
+        println!("  ✓ created database {}", ch_cfg.conn.database);
+    }
+    Ok(ch)
 }
 
 /// Everything `init` can check with an ordinary SQL connection, rendered
@@ -355,10 +401,8 @@ fn index(raw: &str, len: usize) -> Result<usize> {
     Ok(n - 1)
 }
 
-fn build_config(source: Table, ch: Table, picked: &[RelName], initial_load: &str) -> Table {
-    let mut root = Table::new();
+fn build_config(source: Table, mut root: Table, picked: &[RelName], initial_load: &str) -> Table {
     root.insert("source".into(), Value::Table(source));
-    root.insert("ch".into(), Value::Table(ch));
     if picked.is_empty() {
         return root;
     }
@@ -380,10 +424,11 @@ fn build_config(source: Table, ch: Table, picked: &[RelName], initial_load: &str
     root
 }
 
-/// 0600: the file carries both passwords
-fn write_config(path: &Path, doc: &Table) -> Result<()> {
-    // Bare file name: parent is "", which create_dir_all accepts
-    let dir = path.parent().unwrap_or(Path::new(""));
+fn write_config(path: &Path, doc: &Table, force: bool) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let body = format!(
         "# Written by `walshadow-stream init`. Edit freely, or drive it live\n\
@@ -391,13 +436,16 @@ fn write_config(path: &Path, doc: &Table) -> Result<()> {
          # its own fragments beside this file and never rewrites it.\n\n{}",
         toml::to_string(doc).context("serialize config")?
     );
-    std::fs::write(path, body).with_context(|| format!("write {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .context(format!("chmod 0600 {}", path.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create private config in {}", dir.display()))?;
+    file.write_all(body.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
+    if force {
+        file.persist(path)
+    } else {
+        file.persist_noclobber(path)
     }
+    .with_context(|| format!("publish {}", path.display()))?;
     Ok(())
 }
 
@@ -536,12 +584,28 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("nested/ch-config.toml");
         let doc = build_config(Table::new(), Table::new(), &[], "none");
-        write_config(&path, &doc).unwrap();
+        write_config(&path, &doc, false).unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.starts_with("# Written by `walshadow-stream init`"));
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn config_publication_never_writes_through_an_existing_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("existing.toml");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&target, "old").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let doc = build_config(Table::new(), Table::new(), &[], "none");
+        assert!(write_config(&path, &doc, false).is_err());
+        assert!(path.is_symlink());
+        write_config(&path, &doc, true).unwrap();
+        assert!(!path.is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     /// Unreachable source fails naming its endpoint
@@ -562,7 +626,7 @@ mod tests {
         InitOpts {
             config: "/tmp/walshadow-init-test.toml".into(),
             source_url: None,
-            ch_url: None,
+            destination: Destination::ClickHouse(None),
             tables: Vec::new(),
             all_tables: false,
             namespace: None,
@@ -630,7 +694,7 @@ mod tests {
     fn config_holds_opt_in_blocks_keyed_by_pair() {
         let doc = build_config(
             crate::dsn::source_table("postgres://u@h/d").unwrap(),
-            crate::dsn::ch_table("clickhouse://h/db").unwrap(),
+            wrap("ch", crate::dsn::ch_table("clickhouse://h/db").unwrap()),
             &[RelName::new("public", "users")],
             "copy",
         );
@@ -649,7 +713,10 @@ mod tests {
     fn written_config_round_trips_connection_settings() {
         let doc = build_config(
             crate::dsn::source_table("postgres://repl:pw@src:5433/app?sslmode=require").unwrap(),
-            crate::dsn::ch_table("clickhouses://u:p@ch/cdc").unwrap(),
+            wrap(
+                "ch",
+                crate::dsn::ch_table("clickhouses://u:p@ch/cdc").unwrap(),
+            ),
             &[],
             "none",
         );
