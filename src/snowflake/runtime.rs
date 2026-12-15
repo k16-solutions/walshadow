@@ -151,7 +151,8 @@ impl SnowflakeRuntime {
         next.validate()?;
         ensure!(
             next.fingerprint() == self.config.fingerprint(),
-            "Snowflake account, database, internal schema, stage and schema mapping are              bound to durable state; detach and re-attach the tenant to change them"
+            "Snowflake account, database, internal schema, stage (including run_prefix), schema mapping and \
+             primary_role_only are bound to durable state. Detach and re-attach the tenant to change them"
         );
         let current = &self.config;
         ensure!(
@@ -546,6 +547,16 @@ impl SnowflakeRuntime {
             .map(|_| ())
     }
 
+    fn batch_id(&self, sequence: u64, payload: &[u8]) -> String {
+        let hash = Sha256::new()
+            .chain_update(sequence.to_be_bytes())
+            .chain_update(payload);
+        hex::encode(super::scoped_digest(
+            hash,
+            self.config.stage.run_prefix.as_deref(),
+        ))
+    }
+
     /// Durable enqueue, then hand the id to the applier pool. Returns once
     /// the batch is fsynced: the source may acknowledge it
     async fn enqueue_for_appliers(
@@ -567,10 +578,7 @@ impl SnowflakeRuntime {
         };
         let bytes = serde_json::to_vec(&payload)?;
         drop(payload);
-        let mut hash = Sha256::new();
-        hash.update(sequence.to_be_bytes());
-        hash.update(&bytes);
-        let id = hex::encode(hash.finalize());
+        let id = self.batch_id(sequence, &bytes);
         let batch = DurableBatch {
             id: id.clone(),
             channel,
@@ -714,10 +722,7 @@ impl SnowflakeRuntime {
             pending_generation,
         };
         let bytes = serde_json::to_vec(&payload)?;
-        let mut hash = Sha256::new();
-        hash.update(sequence.to_be_bytes());
-        hash.update(&bytes);
-        let id = hex::encode(hash.finalize());
+        let id = self.batch_id(sequence, &bytes);
         let batch = DurableBatch {
             id,
             channel,
@@ -1625,6 +1630,50 @@ mod tests {
     /// Answers every table-setup statement: a zero count for the ownership
     /// scan, and a view listing that names no view of ours
     const SETUP: &str = r#"{"statementHandle":"00000000-0000-0000-0000-000000000001","resultSetMetaData":{"rowType":[{"name":"name"},{"name":"comment"}],"partitionInfo":[{}]},"data":[["0"]]}"#;
+
+    #[tokio::test]
+    async fn run_prefix_separates_batch_ids_across_fresh_outboxes() {
+        async fn first_batch(prefix: Option<&str>) -> DurableBatch {
+            let (_dir, mut runtime, _, schema, _, requests) = fixture(vec![(200, SETUP); 8]).await;
+            runtime.config.stage.run_prefix = prefix.map(str::to_owned);
+            let row = SnowflakeRow {
+                values: vec![crate::snowflake::types::SnowflakeValue::Number("1".into())],
+                key: "key".into(),
+                source_identity: "1".into(),
+                relation_incarnation: 1,
+                load_generation: 0,
+                commit_lsn: 100,
+                record_lsn: 100,
+                row_ordinal: 1,
+                event_id: "first".into(),
+                deleted: false,
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            runtime
+                .enqueue_for_appliers(schema, vec![row], &tx)
+                .await
+                .unwrap();
+            let id = rx.try_recv().unwrap();
+            let batch = runtime.state.get_batch(&id).unwrap().unwrap();
+            assert_eq!(batch.sequence, 1);
+            requests.await.unwrap();
+            batch
+        }
+
+        let legacy = first_batch(None).await;
+        let expected = Sha256::new()
+            .chain_update(1u64.to_be_bytes())
+            .chain_update(&legacy.payload);
+        assert_eq!(legacy.id, hex::encode(expected.finalize()));
+        let first = first_batch(Some("trial_a")).await;
+        let restarted = first_batch(Some("trial_a")).await;
+        let next = first_batch(Some("trial_b")).await;
+        assert_eq!(legacy.payload, first.payload);
+        assert_eq!(first.payload, next.payload);
+        assert_ne!(legacy.id, first.id);
+        assert_eq!(first.id, restarted.id);
+        assert_ne!(first.id, next.id);
+    }
 
     async fn table_setup_statements(kind: LandingTables) -> Vec<String> {
         let (_dir, mut runtime, _, schema, _, requests) = fixture(vec![(200, SETUP); 8]).await;

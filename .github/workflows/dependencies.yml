@@ -1,0 +1,50 @@
+name: Dependencies
+
+on:
+  pull_request:
+  schedule:
+    - cron: '23 4 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Install dependency checks
+        id: tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          curl -fsSL --retry 3 -o audit.tgz https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+          curl -fsSL --retry 3 -o deny.tgz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+          sha256sum -c <<'EOF'
+          4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  audit.tgz
+          9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  deny.tgz
+          EOF
+          mkdir tools
+          tar -xzf audit.tgz -C tools --strip-components=1 --wildcards '*/cargo-audit'
+          tar -xzf deny.tgz -C tools --strip-components=1 --wildcards '*/cargo-deny'
+          echo "$PWD/tools" >> "$GITHUB_PATH"
+
+      - name: Test advisory policy
+        run: python3 -m unittest discover -s ci -p test_audit.py
+
+      - name: cargo audit
+        run: python3 ci/audit.py
+
+      - name: cargo deny
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo deny --workspace --locked check
