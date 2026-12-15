@@ -113,6 +113,28 @@ The replication role needs `CONNECT` on every tenant database and the
 privileges a single-database deployment needs there (runtime-config tables,
 `COPY` initial loads).
 
+### Standby COPY
+
+Set `[source] replica_host` or `replica_user` to route bulk reads to a hot
+standby. Grant the standby login `REPLICATION`, `CONNECT` on each tenant
+database, `USAGE` on selected schemas and `SELECT` on selected tables.
+For tables with row security, use a login exempt from their policies.
+COPY sets `row_security = off` to prevent silently omitting rows.
+Allow both physical replication and SQL connections in `pg_hba.conf`.
+COPY uses the default access to `pg_stat_replication` and
+`pg_stat_wal_receiver`. It needs no `pg_read_all_stats` membership or
+`EXECUTE` on `pg_control_system()` or `pg_control_checkpoint()`.
+
+When COPY seeds the TOAST mirror (default `clickhouse` mode), grant
+`USAGE` on schema `pg_toast` and `SELECT` on each selected table's TOAST
+heap. Find the heap with `SELECT reltoastrelid::regclass FROM pg_class
+WHERE oid = 'app.orders'::regclass AND reltoastrelid <> 0`.
+
+Reserve one WAL sender on the standby per concurrent COPY, in addition to
+other replication clients. Route both connections to the same standby.
+COPY checks the replication connection's identity and WAL history against
+the source and refuses to read from the primary if verification fails.
+
 ## Manage tenants
 
 ```bash

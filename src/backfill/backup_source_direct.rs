@@ -22,7 +22,7 @@ use walrus::pg::backup::{format_pg_lsn, tarball};
 use walrus::pg::replication::base_backup::{
     BackupEvent, BaseBackupOpts, ChannelReader, run_base_backup,
 };
-use walrus::pg::replication::conn::{PgConfig, ReplicationConn};
+use walrus::pg::replication::conn::{PgConfig, ReplicationConn, SystemIdentity};
 
 use crate::backfill::backup_source::{
     BackupSink, BackupSource, EndInfo, PumpStats, PumpTarget, StartInfo, pump_tar_to_sink,
@@ -33,6 +33,7 @@ pub struct DirectSource {
     pub source: PgConfig,
     pub opts: BaseBackupOpts,
     pub wal_leg: Option<WalLeg>,
+    standby: Option<standby::Branch>,
 }
 
 impl DirectSource {
@@ -41,6 +42,7 @@ impl DirectSource {
             source,
             opts,
             wal_leg: None,
+            standby: None,
         }
     }
 }
@@ -57,22 +59,26 @@ impl BackupSource for DirectSource {
             source,
             opts,
             wal_leg,
+            standby,
         } = *self;
         ensure!(
             wal_leg.is_none() || !opts.wal,
             "DirectSource: a WAL leg replaces the archive's WAL, request WAL false"
         );
 
-        let conn = ReplicationConn::connect(&source)
+        let mut conn = ReplicationConn::connect(&source)
             .await
             .context("DirectSource: connect to source PG for BASE_BACKUP")?;
+        if let Some(primary) = &standby {
+            standby::verify_standby(&mut conn, primary).await?;
+        }
 
         // depth=8 matches wal-rus internal sizing; producer back-pressures
         // on slow archive drain
         let (tx, mut rx) = mpsc::channel::<Result<BackupEvent>>(8);
-        let pump = tokio::spawn(async move {
+        let pump = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             run_base_backup(conn, opts, tx).await;
-        });
+        }));
 
         let mut start: Option<StartInfo> = None;
         let mut end: Option<EndInfo> = None;
@@ -85,6 +91,7 @@ impl BackupSource for DirectSource {
             let ev = ev.context("DirectSource: BASE_BACKUP event channel")?;
             match ev {
                 BackupEvent::Start(s) => {
+                    standby::verify_timeline(standby.as_ref(), s.timeline)?;
                     let s = StartInfo {
                         start_lsn: s.start_lsn,
                         timeline: s.timeline,
@@ -95,6 +102,7 @@ impl BackupSource for DirectSource {
                         leg = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
                             standby::stream_window(
                                 wal_leg.source.clone(),
+                                standby.clone(),
                                 s.timeline,
                                 s.start_lsn,
                                 pg_wal.clone(),
@@ -136,6 +144,7 @@ impl BackupSource for DirectSource {
                     }
                 }
                 BackupEvent::Finish(e) => {
+                    standby::verify_timeline(standby.as_ref(), e.timeline)?;
                     let e = EndInfo {
                         end_lsn: e.end_lsn,
                         timeline: e.timeline,

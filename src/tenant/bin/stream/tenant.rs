@@ -48,7 +48,7 @@ use walshadow::xact_buffer::{BufferingDecoderSink, SubxactTracker, XactBuffer, X
 use crate::args::{Args, TENANT_BRIDGES, build_emitter_config, positive_usize};
 use crate::housekeeping::spawn_desc_log_gc;
 use crate::metrics_publish::DbMetricSources;
-use crate::session::SessionTasks;
+use crate::session::{SessionTasks, temporary_slot::TenantWork};
 use crate::shadow_proc::{ShadowLifecycle, open_shadow_sql_client};
 use crate::sinks::DecoderXactPair;
 use crate::source_db::{
@@ -1494,6 +1494,7 @@ pub(crate) struct SessionRefs<'a> {
     pub supervisor: &'a mut Supervisor,
     pub reloader: &'a walshadow::control::Reloader,
     pub spill_dir: &'a Path,
+    pub shadow_lifecycle: &'a ShadowLifecycle,
 }
 
 pub(crate) async fn apply_reconcile(
@@ -1501,10 +1502,10 @@ pub(crate) async fn apply_reconcile(
     merged: &mut toml::Table,
     next: walshadow::tenant::TenantsConfig,
     next_merged: toml::Table,
-    shadow_lifecycle: &ShadowLifecycle,
+    lifecycle: &mut TenantWork<'_>,
     ctx: &mut SessionRefs<'_>,
     force_attach: &std::collections::BTreeSet<String>,
-) {
+) -> Result<Option<()>> {
     use std::collections::BTreeMap;
     use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
     use walshadow::tenant::{TenantState, tenant_dir};
@@ -1547,7 +1548,14 @@ pub(crate) async fn apply_reconcile(
         &persisted,
     );
     for (id, ev) in std::mem::take(&mut plan.detach) {
-        detach(&id, ev, true, next, ctx).await;
+        let Some(()) = lifecycle
+            .run(next.stall_timeout, async |_| {
+                detach(&id, ev, true, next, ctx).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
         if next.get(&id).is_none() {
             ctx.supervisor.tracker.forget_detached(&id);
         }
@@ -1568,19 +1576,21 @@ pub(crate) async fn apply_reconcile(
             ctx.supervisor.queue_attach(&id);
         }
     }
-    if let Err(e) = publish_tenant_bridges(shadow_lifecycle, wanted_databases(next)).await {
+    if let Err(e) = publish_tenant_bridges(ctx.shadow_lifecycle, wanted_databases(next)).await {
         tracing::warn!(
             target: "walshadow::tenant",
             error = %format!("{e:#}"),
             "publishing tenant bridges failed",
         );
     }
+    Ok(Some(()))
 }
 
 pub(crate) async fn evict_tenants(
     tcfg: &walshadow::tenant::TenantsConfig,
     ctx: &mut SessionRefs<'_>,
-) {
+    lifecycle: &mut TenantWork<'_>,
+) -> Result<Option<()>> {
     use walshadow::tenant::router::Eviction;
     use walshadow::tenant::{DetachReason, now_unix_secs};
     ctx.supervisor
@@ -1610,8 +1620,16 @@ pub(crate) async fn evict_tenants(
         }
     }
     for (id, ev) in evict {
-        detach(&id, ev, false, tcfg, ctx).await;
+        let Some(()) = lifecycle
+            .run(tcfg.stall_timeout, async |_| {
+                detach(&id, ev, false, tcfg, ctx).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
     }
+    Ok(Some(()))
 }
 
 pub(crate) async fn activate_primed(
@@ -1621,7 +1639,8 @@ pub(crate) async fn activate_primed(
     merged: &toml::Table,
     tcfg: &walshadow::tenant::TenantsConfig,
     router: &mut walshadow::tenant::router::TenantRouter,
-) {
+    lifecycle: &mut TenantWork<'_>,
+) -> Result<Option<()>> {
     use walshadow::tenant::router::Eviction;
     use walshadow::tenant::{DetachReason, now_unix_secs};
     let head = router.last_record_end();
@@ -1632,7 +1651,15 @@ pub(crate) async fn activate_primed(
         let Some(decl) = tcfg.get(&id) else {
             continue;
         };
-        match activate(t, args, merged, decl, start).await {
+        let Some(result) = lifecycle
+            .run(tcfg.stall_timeout, async |_| {
+                activate(t, args, merged, decl, start).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        match result {
             Ok(_) => supervisor.tracker.on_active(&id, now_unix_secs()),
             Err(e) => {
                 tracing::error!(
@@ -1648,6 +1675,7 @@ pub(crate) async fn activate_primed(
             }
         }
     }
+    Ok(Some(()))
 }
 
 /// Take a tenant out of the session: stop routing to it, stop following its
