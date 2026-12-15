@@ -26,6 +26,7 @@ impl std::fmt::Debug for SecretConfig {
 fn queries() {
     format!("SELECT * FROM {}", crate::pg::quote_ident(table));
     format!("UPDATE {} SET name = $1", target.sql());
+    format!("UPDATE {table} SET name = $1", table = target.sql());
     format!(
         "SHOW TABLES LIKE {} IN SCHEMA {}",
         quote_literal(name),

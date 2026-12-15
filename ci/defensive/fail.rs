@@ -2,6 +2,10 @@ fn queries() {
     // ruleid: walshadow-sql-interpolation
     format!("SELECT {column} FROM users");
     // ruleid: walshadow-sql-interpolation
+    format!("SELECT id, {column} FROM users");
+    // ruleid: walshadow-sql-interpolation
+    format!("INSERT INTO records VALUES ($1, {value})");
+    // ruleid: walshadow-sql-interpolation
     format!("SELECT * FROM {table}");
     // ruleid: walshadow-sql-interpolation
     format!("DROP TABLE IF EXISTS {}", config.table);
@@ -52,6 +56,10 @@ fn logs() {
     dbg!(&config.private_key);
     // ruleid: walshadow-credential-log
     tracing::info!(token = %value, "refreshing");
+    // ruleid: walshadow-credential-log
+    tracing::info!("auth: {}", token.trim());
+    // ruleid: walshadow-credential-log
+    tracing::info!(token = %value.as_str(), "refresh");
 }
 
 #[derive(Debug, Clone)]

@@ -23,8 +23,9 @@ rules:
                 (?: \b(?:from|join|into|using|update|table|schema|database|role|view|column|pipe|stage|copy|use|to)\s+
                     (?: (?:if\s+(?:not\s+)?exists|only) \s+ )? @?
                   | \. | ' | \x60 | \\?" | \blike\s+
-                  | \b(?:select|order\s+by|group\s+by)\s+ (?= \{ (?:\w+_)?(?:name|column|col|field|identifier|ident|key|sort|raw|untrusted|input|expr)\} )
-                  | \b(?:where|and|or|set)\s+(?:\w+\.)?\w+\s*=\s* | \bvalues\s*\(\s*
+                  | (?:\b(?:select|order\s+by|group\s+by)\s+|,\s*) (?= \{ (?:\w+_)?(?:name|column|col|field|identifier|ident|key|sort|raw|untrusted|input|expr)\} )
+                  | \b(?:where|and|or|set)\s+(?:\w+\.)?\w+\s*=\s*
+                  | \bvalues\s*\(\s*(?:[^()";]*?,\s*)?
                 )
                 \K \{ (?P<RAW>[a-z_]\w*) \}
             - regex: |
@@ -41,7 +42,8 @@ rules:
             regex: |
               (?sx) \{ (?P<RAW>\w+) \}
               (?= (?: \\. | [^"\\] )* " \#* [^;]*? , \s* \k<RAW> \s* = \s*
-                  (?:\w+::)* (?:quote_ident|quote_qualified_ident|quote_literal|sql_str) \( )
+                  (?: (?:\w+::)* (?:quote_ident|quote_qualified_ident|quote_literal|sql_str) \(
+                    | (?:\w+\.)+sql\(\)\s*(?=[,)]) ) )
         - not:
             all:
               - inside:
@@ -113,9 +115,9 @@ rules:
             (?: (?<!\{) \{ | (?: ^ | [,=] ) \s* [%?&]* \s* (?: \w+ \s* \. \s* )* )
             (?:(?:\w+_)?(?:password|passwd|passphrase|token|secret|secret_key|access_key|private_key|api_key|dsn|bearer|jwt|credentials?|authorization)|source_url|ch_url|database_url|connection_string)
             (?: (?: : [^}]* )? \}
-              | (?:\(\))? (?: \. (?:as_ref|as_deref|as_str|clone|unwrap|unwrap_or_default|expose_secret|to_string) \(\) )*
+              | (?: \s* = \s* [%?&]* \s* (?: \w+ \. )* \w+ | (?:\(\))? )
+                (?: \. (?:as_ref|as_deref|as_str|clone|unwrap|unwrap_or_default|expose_secret|to_string|trim) \(\) )*
                 (?: \. (?:unwrap_or|expect) \([^()]*\) )? \s* (?: , | $ )
-              | \s* = \s* [%?&]* \s* (?: \w+ \. )* \w+ \s* (?: , | $ )
             )
 
   - id: walshadow-credential-debug
