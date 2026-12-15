@@ -53,8 +53,8 @@ use crate::metrics_publish::{
 };
 use crate::runtime_cfg::{or_signal, sighup_reload};
 use crate::shadow_proc::{
-    OwnedShadow, ShadowLifecycle, bridge_pool_size, build_owned_shadow, open_shadow_sql_client,
-    probe_blocking, start_owned_shadow, walsender_primary_conninfo,
+    OwnedShadow, ShadowLifecycle, bridge_pool_size, build_owned_shadow, probe_blocking,
+    start_owned_shadow, walsender_primary_conninfo,
 };
 use crate::sinks::DaemonSinks;
 use crate::source_db::{ATTACH_MARKER, list_databases};
@@ -1064,42 +1064,21 @@ async fn session_body(
                     io,
                 ));
             }
-            tenant::publish_tenant_bridges(&shadow_lifecycle, tenant::wanted_databases(tcfg))
-                .await?;
-            for decl in &tcfg.decls {
-                match supervisor
-                    .boot_decl(
-                        &shared, args, &merged, tcfg, decl, raw_start, aligned, reloader,
-                    )
-                    .await
-                {
-                    Ok(Some((t, sink, from_lsn))) => {
-                        for db in &t.db_oids {
-                            stream.filter_mut().add_target_db(*db);
-                        }
-                        router.attach(walshadow::tenant::router::RoutedTenant::new(
-                            t.id.clone(),
-                            t.db_oids.clone(),
-                            from_lsn,
-                            sink,
-                        ));
-                        tenants.push(t);
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        tracing::error!(
-                            target: "walshadow::tenant",
-                            tenant = %decl.id,
-                            error = %format!("{e:#}"),
-                            "tenant failed to open; detaching it, other tenants continue",
-                        );
-                        let ev = Eviction::new(DetachReason::Open, format!("open failed: {e:#}"));
-                        supervisor
-                            .record_detached(&args.spill_dir, tcfg, decl, ev)
-                            .await;
-                    }
-                }
-            }
+            let mut ctx = tenant::SessionRefs {
+                tenants: &mut tenants,
+                router: &mut router,
+                stream: &mut stream,
+                supervisor: &mut supervisor,
+                reloader,
+                shadow_lifecycle: &shadow_lifecycle,
+                args,
+                shared: &shared,
+            };
+            or_signal(
+                shutdown,
+                ctx.boot_tenants(tcfg, &merged, raw_start, aligned),
+            )
+            .await?;
         }
     }
     // Manifest and every tenant's descriptor logs now preserve the resume
@@ -1476,8 +1455,9 @@ async fn session_body(
                 stream: &mut stream,
                 supervisor: &mut supervisor,
                 reloader,
-                spill_dir: &args.spill_dir,
                 shadow_lifecycle: &shadow_lifecycle,
+                args,
+                shared: &shared,
             };
             // A reload (control socket, SIGHUP) may add, remove, detach or
             // re-bind tenants; tenant resolvers already took their own knobs
@@ -1521,88 +1501,14 @@ async fn session_body(
             let Some(()) = tenant::evict_tenants(tcfg, &mut ctx, &mut lifecycle).await? else {
                 break 'pump "signal";
             };
-            // Attach at most one queued tenant per iteration, at a position
-            // every earlier record has been routed up to and shadow replayed
             if !paused
                 && !crossing.pending()
-                && let Some(id) = supervisor.next_attach(tcfg, &tenants)
-                && let Some(decl) = tcfg
-                    .get(&id)
-                    .filter(|d| d.desired == walshadow::tenant::Desired::Active)
-                && !tenants.iter().any(|t| t.id == id)
+                && ctx
+                    .attach_next(tcfg, &merged, &primary_dbname, &cfg, &mut lifecycle)
+                    .await?
+                    .is_none()
             {
-                let attach = async |cached: Option<&mut SourceFeed>| {
-                    record_sink.decoder_xact.flush().await?;
-                    let p0 = match record_sink.decoder_xact.last_record_end() {
-                        0 => stream.next_lsn().get(),
-                        end => end,
-                    };
-                    tenant::wait_shadow_replay(
-                        &shadow_state,
-                        record_sink.decoder_xact.last_record_start(),
-                        Duration::from_secs(args.catalog_hold_timeout),
-                    )
-                    .await?;
-                    let shadow_sql = open_shadow_sql_client(
-                        &args.shadow_socket_dir,
-                        args.shadow_port,
-                        &args.shadow_user,
-                        &primary_dbname,
-                    )
-                    .await?;
-                    let source;
-                    let source_sql = if let Some(feed) = cached {
-                        feed.sql_client().await?
-                    } else {
-                        source = walshadow::source_feed::open_sql_client(&cfg).await?;
-                        &source
-                    };
-                    if !tenant::attachment_ready(source_sql, &shadow_sql, &decl.dbname).await? {
-                        return Ok(None);
-                    }
-                    tenant::publish_tenant_bridges(
-                        &shadow_lifecycle,
-                        tenant::wanted_databases(tcfg),
-                    )
-                    .await?;
-                    let (t, sink) = supervisor
-                        .attach(&shared, args, &merged, tcfg, decl, p0, reloader)
-                        .await?;
-                    anyhow::Ok(Some((t, sink, p0)))
-                };
-                let Some(attached) = lifecycle.run(tcfg.stall_timeout, attach).await? else {
-                    break 'pump "signal";
-                };
-                match attached {
-                    Ok(None) => supervisor.retry_attach(&id, Duration::from_secs(1)),
-                    Ok(Some((t, sink, p0))) => {
-                        for db in &t.db_oids {
-                            stream.filter_mut().add_target_db(*db);
-                        }
-                        record_sink.decoder_xact.attach(
-                            walshadow::tenant::router::RoutedTenant::new(
-                                t.id.clone(),
-                                t.db_oids.clone(),
-                                p0,
-                                sink,
-                            ),
-                        );
-                        tenants.push(t);
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            target: "walshadow::tenant",
-                            tenant = %id,
-                            error = %format!("{e:#}"),
-                            "tenant attach failed; it stays detached",
-                        );
-                        let ev =
-                            Eviction::new(DetachReason::Attach, format!("attach failed: {e:#}"));
-                        supervisor
-                            .record_detached(&args.spill_dir, tcfg, decl, ev)
-                            .await;
-                    }
-                }
+                break 'pump "signal";
             }
             let Some(()) = tenant::activate_primed(
                 &mut supervisor,

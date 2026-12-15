@@ -1026,9 +1026,27 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
         h.wait_rows("a", "app_a", 50, t).await?;
         h.wait_rows("b", "app_b", 50, t).await?;
 
-        let broken_c = spec_of("c", "app_c", dead_port);
+        let bridge_conf = h.tmp.path().join("shadow-data").join(walshadow::shadow::TENANT_CONF_FILE);
+        let bridges = || fs::read_to_string(&bridge_conf);
         h.ctl(
             &["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"],
+            &spec_of("c", "app_c", dead_port),
+        )?;
+        h.wait_stderr_count(
+            |line| line.contains("tenant=c") && line.contains("tenant attachment waiting for a dependency"),
+            1,
+            "transient ClickHouse outage",
+            Duration::from_secs(15),
+        ).await?;
+        ensure!(!bridges()?.contains("app_c"), "pending tenant retained bridge workers");
+        let pending = h.wait_metrics(Duration::from_secs(15), |m| {
+            m.lines().any(|line| line.starts_with("walshadow_tenant_info{")
+                && line.contains("tenant=\"c\"") && line.contains("phase=\"pending\""))
+        }).await?;
+        ensure!(!pending.contains("walshadow_tenant_detach_reason{tenant=\"c\""));
+        let broken_c = spec_of("c", "absent_c", h.ch_tcp);
+        h.ctl(
+            &["tenant", "update", "c", "--dbname", "absent_c", "--spec", "-"],
             &broken_c,
         )?;
         let state_c = h.wait_phase("c", "detached", t).await?;
@@ -1049,8 +1067,8 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
             .and_then(|v| v.as_integer())
             .context("detached_at missing")? as u64;
         ensure!(
-            state_c.get("next_retry_at").and_then(|v| v.as_integer()) == Some((detached_at + 60) as i64),
-            "attach failures should retry after the default backoff: {state_c:?}"
+            state_c.get("next_retry_at").is_none(),
+            "unconfigured retries must stay disabled: {state_c:?}"
         );
         let attach_failures = h
             .stderr()
@@ -1109,6 +1127,7 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
         a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-after-reloads')")
             .await?;
         h.wait_rows("a", "app_a", 51, t).await?;
+        ensure!(!bridges()?.contains("absent_c"), "reload admitted a quarantined tenant");
         let after_reloads = h.state("c")?;
         ensure!(
             after_reloads.get("phase").and_then(|v| v.as_str()) == Some("detached")
@@ -1136,6 +1155,7 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
         a.batch_execute("INSERT INTO app.orders VALUES (52, 'app_a-after-restart')")
             .await?;
         h.wait_rows("a", "app_a", 52, t).await?;
+        ensure!(!bridges()?.contains("absent_c"), "restart admitted a quarantined tenant");
         let after_restart = h.state("c")?;
         ensure!(
             after_restart.get("phase").and_then(|v| v.as_str()) == Some("detached")
@@ -1184,7 +1204,7 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
         )?;
         h.ctl(&["reload"], "")?;
         h.ctl(
-            &["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"],
+            &["tenant", "add", "c", "--dbname", "absent_c", "--spec", "-"],
             &broken_c,
         )?;
 
@@ -1321,6 +1341,8 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
             metrics.contains("walshadow_tenant_detach_reason{tenant=\"b\",reason=\"lag\"} 1"),
             "missing lag detach_reason gauge:\n{metrics}"
         );
+        let active = bridges()?;
+        ensure!(active.contains("app_a") && active.contains("app_c") && !active.contains("app_b"), "{active}");
         let listed = h.ctl(&["tenant", "list"], "")?;
         let b_line = listed
             .lines()
@@ -1369,6 +1391,11 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
                 && cleared_b.get("reason_class").and_then(|v| v.as_str()) == Some("lag"),
             "unexpected cleared state for b: {cleared_b:?}"
         );
+        let shown = h.wait_metrics(Duration::from_secs(15), |m| {
+            m.contains("walshadow_tenant_detach_reason{tenant=\"b\",reason=\"operator\"} 1")
+        }).await?;
+        ensure!(!shown.contains("walshadow_tenant_detach_reason{tenant=\"b\",reason=\"lag\"}"));
+        ensure!(!bridges()?.contains("app_b"), "detached tenant requested a bridge");
         a.batch_execute("INSERT INTO app.orders VALUES (55, 'app_a-final')")
             .await?;
         h.wait_rows("a", "app_a", 55, t).await?;

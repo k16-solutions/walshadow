@@ -220,15 +220,16 @@ pub(super) fn encode_tenants(
     let mut detach_reason = declare(
         enc,
         "walshadow_tenant_detach_reason",
-        "1 for a detached tenant's reason class, 0 otherwise.",
+        "Current reason class of a detached tenant.",
         MetricType::Gauge,
     )?;
     for t in tenants {
-        for reason in DetachReason::ALL {
-            let active = u64::from(t.phase == "detached" && t.detach_reason == Some(reason));
+        if t.phase == "detached"
+            && let Some(reason) = t.detach_reason
+        {
             detach_reason
                 .encode_family(&[("tenant", t.id.as_str()), ("reason", reason.label())])?
-                .encode_gauge(&active)?;
+                .encode_gauge(&1u64)?;
         }
     }
     let mut evictions = declare(
@@ -399,10 +400,12 @@ mod tests {
             "walshadow_tenant_replication_latency_seconds_bucket{le=\"+Inf\",tenant=\"globex\"} 0"
         ));
         assert!(out.contains("walshadow_tenant_detach_reason{tenant=\"globex\",reason=\"lag\"} 1"));
-        assert!(
-            out.contains("walshadow_tenant_detach_reason{tenant=\"globex\",reason=\"stall\"} 0")
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.starts_with("walshadow_tenant_detach_reason{"))
+                .count(),
+            1
         );
-        assert!(out.contains("walshadow_tenant_detach_reason{tenant=\"acme\",reason=\"lag\"} 0"));
         assert!(
             out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"stall\"} 1")
         );

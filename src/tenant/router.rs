@@ -156,7 +156,7 @@ impl Eviction {
     pub fn new(reason: DetachReason, detail: impl Into<String>) -> Self {
         Self {
             reason,
-            detail: detail.into(),
+            detail: super::reason::sanitized_detail(&detail.into()),
         }
     }
 }
@@ -217,16 +217,14 @@ impl<S: TenantSink> RoutedTenant<S> {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) if !isolate => Err(e),
             Ok(Err(e)) => {
+                let ev = Eviction::new(DetachReason::Error, format!("pipeline failed: {e}"));
                 tracing::error!(
                     target: "walshadow::tenant",
                     tenant = %self.id,
-                    error = %e,
-                    "tenant pipeline failed in {what}; evicting",
+                    error = %ev.detail,
+                    "tenant pipeline failed in {what}, evicting",
                 );
-                self.evicted = Some(Eviction {
-                    reason: DetachReason::Error,
-                    detail: format!("pipeline failed: {e}"),
-                });
+                self.evicted = Some(ev);
                 Ok(())
             }
             Err(_) => {
