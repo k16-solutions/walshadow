@@ -41,7 +41,11 @@ struct Cloud {
     delete_error: bool,
     truncate: bool,
     wrong_prefix: bool,
-    deny_describe: bool,
+    deny_secret: Option<&'static str>,
+    deny_stage: Option<Method>,
+    deny_sync: bool,
+    metrics_warning: bool,
+    incomplete_statement: bool,
     wrong_version: bool,
     wrong_secret_arn: bool,
     syncs: usize,
@@ -67,17 +71,17 @@ struct Cloud {
 impl Cloud {
     fn secret(&mut self, op: &str, body: Value) -> Response {
         self.secret_requests += 1;
+        if self.deny_secret == Some(op) {
+            return (
+                StatusCode::BAD_REQUEST,
+                [("x-amzn-errortype", "AccessDeniedException")],
+                Json(json!({"__type":"AccessDeniedException","Message":"no access"})),
+            )
+                .into_response();
+        }
         match op {
             "secretsmanager.DescribeSecret" => {
                 assert_eq!(body["SecretId"], KEY);
-                if self.deny_describe {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        [("x-amzn-errortype", "AccessDeniedException")],
-                        Json(json!({"__type":"AccessDeniedException","Message":"no access"})),
-                    )
-                        .into_response();
-                }
                 if let Some(metadata) = &self.metadata {
                     Json(metadata.clone()).into_response()
                 } else {
@@ -131,6 +135,13 @@ impl Cloud {
     }
 
     fn stage(&mut self, method: Method, query: &str, body: &[u8]) -> Response {
+        if self.deny_stage.as_ref() == Some(&method) {
+            return (
+                StatusCode::FORBIDDEN,
+                "<Error><Code>AccessDenied</Code></Error>",
+            )
+                .into_response();
+        }
         if method == Method::GET {
             assert!(query.contains("versions"));
             let params = reqwest::Url::parse(&format!("http://localhost/?{query}")).unwrap();
@@ -284,7 +295,8 @@ impl Cloud {
             .iter()
             .map(|name| json!({"name":name}))
             .collect::<Vec<_>>();
-        Json(json!({"data":rows,"resultSetMetaData":{"rowType":columns,"numRows":rows.len()}}))
+        let count = rows.len() + usize::from(self.incomplete_statement);
+        Json(json!({"data":rows,"resultSetMetaData":{"rowType":columns,"numRows":count}}))
             .into_response()
     }
 }
@@ -368,6 +380,11 @@ async fn endpoint(AppState(state): AppState<Remote>, request: HttpRequest<Body>)
             .1;
         assert!(query.contains(r#"namespace="ws-east",walshadow_release="ws-east",tenant="acme""#));
         assert!(query.contains("registry_applied"));
+        if cloud.metrics_warning {
+            return Json(json!({"status":"success", "warnings":["partial result"],
+                "data":{"resultType":"matrix", "result":cloud.metrics}}))
+            .into_response();
+        }
         return Json(
             json!({"status":"success","data":{"resultType":"matrix","result":cloud.metrics}}),
         )
@@ -403,6 +420,9 @@ async fn endpoint(AppState(state): AppState<Remote>, request: HttpRequest<Body>)
         path,
         "/apis/external-secrets.io/v1/namespaces/ws-east/externalsecrets/ws-east-walshadow-keys"
     );
+    if cloud.deny_sync {
+        return (StatusCode::FORBIDDEN, "access denied").into_response();
+    }
     if parts.method == Method::PATCH {
         let patch = body();
         assert!(
@@ -871,13 +891,18 @@ async fn secret_lost_response_and_unrelated_objects_are_safe() {
     let p = cfg.place("finance").unwrap();
     let owner = Uuid::new_v4();
     let api = &f.services.aws;
-    f.remote.lock().unwrap().deny_describe = true;
-    assert_eq!(
-        api.create_key(&p, owner).await,
-        Err(Failure::Retry("secret_unavailable"))
-    );
-    assert_eq!(f.remote.lock().unwrap().creates, 0);
-    f.remote.lock().unwrap().deny_describe = false;
+    for operation in [
+        "secretsmanager.DescribeSecret",
+        "secretsmanager.CreateSecret",
+    ] {
+        f.remote.lock().unwrap().deny_secret = Some(operation);
+        assert_eq!(
+            api.create_key(&p, owner).await,
+            Err(Failure::Retry("secret_unavailable"))
+        );
+        assert_eq!(f.remote.lock().unwrap().creates, 0);
+    }
+    f.remote.lock().unwrap().deny_secret = None;
     f.remote.lock().unwrap().wrong_version = true;
     assert_eq!(
         api.create_key(&p, owner).await,
@@ -886,6 +911,13 @@ async fn secret_lost_response_and_unrelated_objects_are_safe() {
     let public = api.create_key(&p, owner).await.unwrap();
     assert_eq!(api.create_key(&p, owner).await.unwrap(), public);
     assert_eq!(f.remote.lock().unwrap().creates, 1);
+    f.remote.lock().unwrap().deny_secret = Some("secretsmanager.DeleteSecret");
+    assert_eq!(
+        api.delete_key(&p, owner).await,
+        Err(Failure::Retry("secret_unavailable"))
+    );
+    assert!(!f.remote.lock().unwrap().scheduled);
+    f.remote.lock().unwrap().deny_secret = None;
     f.remote.lock().unwrap().metadata.as_mut().unwrap()["ARN"] =
         json!(ARN.replace("/acme/", "/acme-2/"));
     assert_eq!(
@@ -984,6 +1016,30 @@ async fn secret_lost_response_and_unrelated_objects_are_safe() {
 }
 
 #[tokio::test]
+async fn denied_cleanup_and_sync_requests_cannot_confirm_progress() {
+    let dir = TempDir::new_in("/dev/shm").unwrap();
+    let cfg = config(dir.path());
+    let f = fixture(dir.path()).await;
+    let p = cfg.place("finance").unwrap();
+    let key = format!("{}/payload", p.prefix());
+    f.remote.lock().unwrap().prefix_keys = vec![key.clone()];
+    for method in [Method::GET, Method::POST] {
+        f.remote.lock().unwrap().deny_stage = Some(method);
+        assert_eq!(
+            f.services.aws.stage_empty(&p, true).await,
+            Err(Failure::Retry("stage_unavailable"))
+        );
+        let remote = f.remote.lock().unwrap();
+        assert!(remote.deletes.is_empty());
+        assert_eq!(remote.prefix_keys, std::slice::from_ref(&key));
+    }
+    f.remote.lock().unwrap().deny_sync = true;
+    assert!(f.services.kube.refresh(&p).await.is_err());
+    assert!(f.services.kube.refreshed(&p, 999, 1001).await.is_err());
+    assert_eq!(f.remote.lock().unwrap().syncs, 0);
+}
+
+#[tokio::test]
 async fn metrics_tokens_rotate_without_restarting_or_changing_kubernetes_auth() {
     let dir = TempDir::new().unwrap();
     let mut cfg = config(dir.path());
@@ -1004,6 +1060,12 @@ async fn metrics_tokens_rotate_without_restarting_or_changing_kubernetes_auth() 
             value.map(|v| format!("Bearer {v}"))
         );
     }
+    f.phase("active", 1000);
+    f.remote.lock().unwrap().metrics_warning = true;
+    let error = crate::observe::observe(&client, &p, 1000, Some(SAMPLE_REVISION))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "metrics unavailable");
     fs::write(&token, "do-not-log\nsecond-line").unwrap();
     let error = crate::observe::observe(&client, &p, 1000, None)
         .await
@@ -1753,17 +1815,30 @@ async fn provisioner_rejects_wrong_user_key_stage_and_tier_owner() {
     let mut cfg = config(dir.path());
     let f = fixture(dir.path()).await;
     let (other, pem) = key::key_pair().unwrap();
-    fs::write(dir.path().join("provisioner-user"), "FIXTURE_USER").unwrap();
     fs::write(dir.path().join("provisioner.p8"), pem).unwrap();
     let mut job = new_job(&cfg);
     let p = cfg.place("finance").unwrap();
     let public = f.services.aws.create_key(&p, job.owner).await.unwrap();
+    let user = dir.path().join("provisioner-user");
+    fs::write(&user, p.object("USER")).unwrap();
+    assert!(snowflake::connect(&p, &job).is_err());
+    fs::write(&user, "FIXTURE_USER").unwrap();
     let mut sql = snowflake::connect(&p, &job).unwrap();
     sql.endpoint = format!("{}/api/v2/statements", f.url);
     f.remote.lock().unwrap().provisioner = Some(other.clone());
     f.remote.lock().unwrap().async_statement = true;
     sql.run("SELECT 1").await.unwrap();
+    f.remote.lock().unwrap().incomplete_statement = true;
+    assert!(matches!(
+        sql.run("SELECT 1").await,
+        Err(Failure::Retry("snowflake_unavailable"))
+    ));
+    f.remote.lock().unwrap().incomplete_statement = false;
     let conflict = Err(Failure::Stop("snowflake_ownership_or_config_conflict"));
+    assert_eq!(
+        snowflake::provision(&sql, &p, &job, "invalid").await,
+        conflict
+    );
     assert_eq!(snowflake::provision(&sql, &p, &job, &other).await, conflict);
     let missing = p.object("DB");
     f.remote.lock().unwrap().dropped.push(missing);
@@ -1957,6 +2032,47 @@ async fn priming_is_never_retried_as_a_missing_key() {
         .unwrap();
     assert_eq!(job.step, Monitor);
     assert_eq!(job.attach_retries, 0);
+}
+
+#[tokio::test]
+async fn workers_commit_success_before_claiming_the_next_step() {
+    let dir = TempDir::new_in("/dev/shm").unwrap();
+    let config = config(dir.path());
+    let f = fixture(dir.path()).await;
+    let path = dir.path().join("api.db");
+    let store = Store::open(&path, "staging").unwrap();
+    call(
+        &store,
+        &config,
+        OPS,
+        "acme",
+        create(Uuid::new_v4(), "finance", "standard"),
+    )
+    .unwrap();
+    let (mut job, _) = store.take(1000).unwrap().unwrap();
+    job.step = Step::CheckStage;
+    store.checkpoint(job, 1001).unwrap();
+    let app = App {
+        config,
+        services: f.services,
+        store,
+    };
+    let con = rusqlite::Connection::open(path).unwrap();
+    con.execute_batch(
+        "CREATE TRIGGER stop_next_claim BEFORE INSERT ON audit
+         WHEN NEW.result = 'started' AND json_extract(NEW.details, '$.step') = 'write_key'
+         BEGIN SELECT raise(ABORT, 'unavailable'); END;",
+    )
+    .unwrap();
+    let failure = tokio::time::timeout(std::time::Duration::from_secs(5), crate::work(&app))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.to_string(), "journal unavailable");
+    let view = call(&app.store, &app.config, OPS, "acme", Request::Get).unwrap();
+    assert_eq!(view["step"], "write_key");
+    assert!(view["error"].is_null());
+    assert_eq!(f.remote.lock().unwrap().secret_requests, 0);
 }
 
 #[tokio::test]

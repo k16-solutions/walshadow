@@ -123,7 +123,9 @@ bootstrap retry after 15 seconds. A pending request does not count as a
 successful or failed reload.
 
 On first boot, init validates the projected fragment with the startup config
-before saving it on the data volume. Subsequent starts use the last accepted
+before saving it on the data volume. Each reload checks the fragment against
+both the original startup files and the current settings. Temporary control
+changes cannot mask an invalid value at restart. Subsequent starts use the last accepted
 `live/40-live.toml` from that volume. A rejected change leaves it intact.
 Fix the ConfigMap and reload to apply a correction. Without the sidecar,
 retry a pending manual reload once the session starts. Registry rows reload

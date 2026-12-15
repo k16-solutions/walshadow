@@ -30,6 +30,8 @@ fn isolated_binary_uses_tls_and_counts_denials() -> Result<()> {
         .arg(&ca)
         .output()?;
     ensure!(cert.status.success(), "generate local certificate");
+    let bundle = dir.path().join("prometheus-ca.crt");
+    std::fs::write(&bundle, "must-never-appear")?;
     let owner = dir.path().metadata()?;
     let mut cmd = Command::new("docker");
     cmd.args([
@@ -64,6 +66,10 @@ fn isolated_binary_uses_tls_and_counts_denials() -> Result<()> {
         "{}:/run/secrets/tenant-api/tls.key:ro",
         key.display()
     ));
+    cmd.arg("-v").arg(format!(
+        "{}:/run/secrets/tenant-api/prometheus-ca.crt:ro",
+        bundle.display()
+    ));
     cmd.arg("-v")
         .arg(format!("{}:/var/lib/tenant-api", dir.path().display()));
     let profile = std::env::var_os("LLVM_PROFILE_FILE");
@@ -80,6 +86,10 @@ if /api 2>/dev/shm/error; then exit 1; fi
 grep -q 'invalid inventory or shared outputs' /dev/shm/error
 if grep -q 'must-never-appear' /dev/shm/error; then exit 1; fi
 cp /fixtures/inventory.json /etc/tenant-api/
+if /api 2>/dev/shm/error; then exit 1; fi
+grep -q 'invalid Prometheus client configuration' /dev/shm/error
+if grep -q 'must-never-appear' /dev/shm/error; then exit 1; fi
+cat /run/secrets/tenant-api/tls.crt > /var/lib/tenant-api/prometheus-ca.crt
 /api & pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 url=https://127.0.0.1:8443

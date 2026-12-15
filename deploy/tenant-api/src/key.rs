@@ -26,7 +26,7 @@ pub fn key_pair() -> Result<(String, String)> {
     Ok((STANDARD.encode(public.as_ref()), pem))
 }
 
-pub fn validate_public_key(value: &str) -> Result<()> {
+pub fn validate_public_key(value: &str) -> Result<String> {
     let der = STANDARD.decode(value)?;
     let key = PublicKey::from_der(&der)?;
     let encoded = AsDer::<PublicKeyX509Der>::as_der(&key)?;
@@ -34,5 +34,5 @@ pub fn validate_public_key(value: &str) -> Result<()> {
         key.modulus_len() >= 256 && STANDARD.encode(encoded.as_ref()) == value,
         "invalid RSA public key"
     );
-    Ok(())
+    Ok(fingerprint(&der))
 }

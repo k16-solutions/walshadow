@@ -142,14 +142,11 @@ async fn run(
     Ok(timeout(Duration::from_secs(75), command.output()).await??)
 }
 
-async fn validate(p: &Placement<'_>, rows: &[Row]) -> Result<()> {
+pub(super) async fn validate(root: &toml::Table) -> Result<()> {
     let mut command = Command::new("walshadow-stream");
     command.arg("validate");
     ensure!(
-        run(command, &document(p, rows)?, None)
-            .await?
-            .status
-            .success(),
+        run(command, root, None).await?.status.success(),
         "daemon validation failed"
     );
     Ok(())
@@ -168,7 +165,10 @@ async fn preflight(p: &Placement<'_>, row: Row) -> Result<Report> {
         "100",
     ]);
     let output = run(command, &root, p.cfg.source_ca.as_deref()).await?;
+    parse_report(p, &output)
+}
 
+pub(super) fn parse_report(p: &Placement<'_>, output: &std::process::Output) -> Result<Report> {
     #[derive(Deserialize)]
     struct Response {
         ok: bool,
@@ -321,20 +321,21 @@ async fn apply(
         ))
         .await?;
     }
-    let rows = tx
+    let entries = tx
         .query(
             &format!("SELECT id, dbname, spec, state, {REVISION} FROM {schema}.tenant ORDER BY id LIMIT $1"),
             &[&(p.source.capacity as i64 + 1)],
         )
         .await?;
-    let revision = rows
-        .iter()
-        .find(|r| r.get::<_, &str>(0) == p.id)
-        .map(|r| r.get::<_, String>(4));
-    let mut rows = rows
-        .into_iter()
-        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?, r.try_get(3)?)))
-        .collect::<Result<Vec<Row>, tokio_postgres::Error>>()?;
+    let mut revision = None;
+    let mut rows = Vec::<Row>::with_capacity(entries.len());
+    for entry in entries {
+        let id: String = entry.try_get(0)?;
+        if id == p.id {
+            revision = Some(entry.try_get::<_, String>(4)?);
+        }
+        rows.push((id, entry.try_get(1)?, entry.try_get(2)?, entry.try_get(3)?));
+    }
     if rows.len() > p.source.capacity {
         return Err(Failure::Stop("capacity_exceeded"));
     }
@@ -426,10 +427,12 @@ async fn apply(
             next.3 = "active".into();
         }
         rows.push(next.clone());
-        validate(p, &rows).await.map_err(|error| {
+        let invalid = |error: anyhow::Error| {
             source_failure(p, "validate", &error);
             Failure::Stop("invalid_registry_spec")
-        })?;
+        };
+        let root = document(p, &rows).map_err(invalid)?;
+        validate(&root).await.map_err(invalid)?;
         if change == Change::Check {
             return Ok(None);
         }
