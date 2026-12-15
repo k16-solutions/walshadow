@@ -1633,14 +1633,13 @@ async fn https_runs_audited_worker_without_a_pod_or_cloud() {
     .unwrap();
     assert_eq!(first["state"], "provisioning");
     assert_eq!(blocked["error"], "preflight_blocked");
-    let metrics = client
-        .get(format!("{url}/metrics"))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let response = client.get(format!("{url}/metrics")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let metrics = response.text().await.unwrap();
     assert!(metrics.contains("walshadow_tenant_api_failed 1"));
     assert!(!metrics.contains("finance"));
     assert!(f.remote.lock().unwrap().metadata.is_none());
