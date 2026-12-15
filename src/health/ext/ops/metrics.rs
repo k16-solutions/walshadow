@@ -221,12 +221,12 @@ async fn respond(route: Route, registry: &MetricsRegistry) -> Response {
             let Some(source) = registry.health().status.get() else {
                 return Response::not_found();
             };
-            match source.status().await {
-                Ok(table) => match serde_json::to_string(&table) {
-                    Ok(json) => Response::new(200, JSON, json),
-                    Err(e) => Response::text(500, format!("encode status: {e}\n")),
-                },
-                Err(e) => Response::text(500, format!("{e:#}\n")),
+            if let Ok(table) = source.status().await
+                && let Ok(json) = serde_json::to_string(&table)
+            {
+                Response::new(200, JSON, json)
+            } else {
+                Response::text(500, "status unavailable\n")
             }
         }
     }
@@ -486,6 +486,9 @@ mod tests {
         let (addr, _handle) = serve("127.0.0.1:0".parse().unwrap(), failing)
             .await
             .unwrap();
-        assert_eq!(get(addr, "/status").await, (500, "parse config\n".into()));
+        assert_eq!(
+            get(addr, "/status").await,
+            (500, "status unavailable\n".into())
+        );
     }
 }
