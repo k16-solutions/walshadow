@@ -449,15 +449,9 @@ impl Fixture<'_> {
         if replies.size_hint().1.is_some() {
             assert!(replies.next().is_none(), "missing requests: {out}");
         }
-        let message = if flags.contains(&"--prometheus") && expected == 2 {
-            assert!(out.is_empty());
-            err
-        } else {
-            assert!(err.is_empty(), "{err}");
-            out
-        };
-        println!("walshadow-reconcile {name} {flags:?} exit {expected} {message}");
-        message
+        assert!(err.is_empty(), "{err}");
+        println!("walshadow-reconcile {name} {flags:?} exit {expected} {out}");
+        out
     }
 
     fn serve(&self, socket: TcpStream, (status, mut body): Reply, jwt: bool) {

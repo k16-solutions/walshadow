@@ -29,31 +29,6 @@ struct Report<'a> {
     walshadow_reconcile_duration_seconds: f64,
 }
 
-impl Report<'_> {
-    fn metrics(&self) {
-        let labels = format!(
-            r#"tenant="{}",schema="{}",table="{}""#,
-            self.tenant, self.schema, self.table
-        );
-        println!(
-            "walshadow_reconcile_mismatched_rows{{{labels}}} {}",
-            self.walshadow_reconcile_mismatched_rows
-        );
-        println!(
-            "walshadow_reconcile_unsettled_rows{{{labels}}} {}",
-            self.comparison.unsettled_rows
-        );
-        println!(
-            "walshadow_reconcile_last_success_timestamp{{{labels}}} {}",
-            self.walshadow_reconcile_last_success_timestamp
-        );
-        println!(
-            "walshadow_reconcile_duration_seconds{{{labels}}} {}",
-            self.walshadow_reconcile_duration_seconds
-        );
-    }
-}
-
 async fn scan(
     args: &Args,
     client: &mut tokio_postgres::Client,
@@ -120,11 +95,7 @@ async fn main() -> ExitCode {
         Ok(reports) => reports,
         Err(error) => {
             let message = json!({"status": "error", "error": error});
-            if args.prometheus {
-                eprintln!("{message}");
-            } else {
-                println!("{message}");
-            }
+            println!("{message}");
             return ExitCode::from(2);
         }
     };
@@ -138,15 +109,9 @@ async fn main() -> ExitCode {
     } else {
         ("equal", 0)
     };
-    if args.prometheus {
-        for report in reports {
-            report.metrics();
-        }
-    } else {
-        println!(
-            "{}",
-            json!({"status": status, "oracle": args.oracle, "tables": reports})
-        );
-    }
+    println!(
+        "{}",
+        json!({"status": status, "oracle": args.oracle, "tables": reports})
+    );
     ExitCode::from(code)
 }
