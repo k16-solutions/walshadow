@@ -114,16 +114,46 @@ fn reject_ack_from_a_different_database() {
                 "destination=\"snowflake\"} 1",
                 "destination=\"snowflake\"} 0",
             ),
-            text.replace("# EOF", &format!("{}\n# EOF", common::ACTIVE)),
+            text.replace(r#",destination="snowflake""#, ""),
         ] {
             let out = pg.run(&pg.standby, TABLE, ORACLE, [(200, wrong)], 2);
             assert!(out.contains("active Snowflake tenant"));
             assert!(!out.contains("last_success"));
         }
-        pg.tenant_info =
-            r#"walshadow_tenant_info{tenant="fixture",dbname="wrong",phase="active"} 1"#;
+        pg.metrics = pg
+            .metrics
+            .replace("dbname=\"postgres\"", "dbname=\"wrong\"");
         let out = pg.run(&pg.standby, TABLE, &[], [], 2);
         assert!(out.contains("active Snowflake tenant"));
+    });
+}
+
+#[test]
+fn ordinary_comparisons_require_the_same_source_and_destination_kind() {
+    with_standby(|pg| {
+        let valid = pg.metrics.clone();
+        let system = pg.sql(
+            &pg.standby,
+            "SELECT system_identifier FROM pg_control_system()",
+        );
+        for (from, to, reason) in [
+            (system.trim(), "1", "differs from the Walshadow source"),
+            (
+                "source_timeline 1",
+                "source_timeline 2",
+                "differs from the Walshadow source",
+            ),
+            ("source_info", "unknown", "invalid Walshadow metrics"),
+            ("source_timeline", "unknown", "invalid Walshadow metrics"),
+            (r#",destination="snowflake""#, "", "active Snowflake tenant"),
+            ("snowflake", "clickhouse", "active Snowflake tenant"),
+        ] {
+            pg.metrics = valid.replace(from, to);
+            assert_ne!(pg.metrics, valid);
+            let out = pg.run(&pg.standby, TABLE, &[], [], 2);
+            assert!(out.contains(reason), "{out}");
+            assert!(!out.contains("last_success"));
+        }
     });
 }
 
@@ -136,6 +166,7 @@ fn withhold_results_when_progress_changes_during_reads() {
         flags.push("--prometheus");
         for changed in [
             tick(1).1,
+            text.replace("source_timeline 1", "source_timeline 2"),
             set_gauge(&text, "tenant_ack_lsn", "0"),
             set_gauge(&text, "tenant_rows_emitted_total", "5"),
             set_gauge(&text, "snowflake_merge_seconds_count", "3"),

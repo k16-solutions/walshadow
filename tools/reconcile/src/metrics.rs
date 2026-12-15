@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
-    pub system_id: u64,
-    pub timeline: u32,
     pub replay: u64,
     ack: u64,
     rows: u64,
@@ -15,16 +13,22 @@ pub struct Progress {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Snapshot {
+pub struct Quiet {
     pub uptime: u64,
     pub progress: Progress,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub system_id: u64,
+    pub timeline: u32,
+    pub quiet: Option<Quiet>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reading {
-    Active,
     Behind,
-    Quiet(Snapshot),
+    Ready(Snapshot),
 }
 
 const INVALID: &str = "missing or invalid Walshadow metrics";
@@ -43,8 +47,10 @@ pub fn read(text: &str, config: &Config, target: Option<u64>) -> Result<Reading>
     let text = text.strip_suffix("\n# EOF\n").ok_or(INVALID)?;
     let tenant = format!(r#"tenant="{}""#, config.tenant);
     let database = format!(r#"database="{}","#, config.postgres.database);
-    let active = format!(r#"dbname="{}",phase="active""#, config.postgres.database);
-    let snowflake = format!(r#"{active},destination="snowflake""#);
+    let snowflake = format!(
+        r#"dbname="{}",phase="active",destination="snowflake""#,
+        config.postgres.database
+    );
     let mut samples = BTreeMap::new();
     let mut system_id = None;
     for line in text.lines() {
@@ -115,7 +121,7 @@ pub fn read(text: &str, config: &Config, target: Option<u64>) -> Result<Reading>
                 }
                 match name {
                     "tenant_info" => {
-                        if rest != snowflake && (target.is_some() || rest != active) {
+                        if rest != snowflake {
                             return Err(IDENTITY);
                         }
                         ""
@@ -140,8 +146,13 @@ pub fn read(text: &str, config: &Config, target: Option<u64>) -> Result<Reading>
     if number("tenant_info")? != 1 {
         return Err(IDENTITY);
     }
+    let snapshot = Snapshot {
+        system_id: system_id.ok_or(INVALID)?,
+        timeline: number("source_timeline")?.try_into().map_err(|_| INVALID)?,
+        quiet: None,
+    };
     let Some(target) = target else {
-        return Ok(Reading::Active);
+        return Ok(Reading::Ready(snapshot));
     };
     let ack = number("tenant_ack_lsn")?;
     if ack < target {
@@ -175,24 +186,25 @@ pub fn read(text: &str, config: &Config, target: Option<u64>) -> Result<Reading>
     {
         return Err(BUSY);
     }
-    Ok(Reading::Quiet(Snapshot {
-        uptime: number("uptime_seconds_total")?,
-        progress: Progress {
-            system_id: system_id.ok_or(INVALID)?,
-            timeline: number("source_timeline")?.try_into().map_err(|_| INVALID)?,
-            replay,
-            ack,
-            rows: number("tenant_rows_emitted_total")?,
-            backfill: number("tenant_backfill_copy_rows")?,
-            merges: number("snowflake_merge_seconds_count")?,
-            view_changes: [
-                generation(r#"op="snapshot",phase="published""#)?,
-                generation(r#"op="truncate",phase="published""#)?,
-                generation(r#"op="schema",phase="published""#)?,
-                generation(r#"op="rename",phase="published""#)?,
-                generation(r#"op="drop",phase="retired""#)?,
-            ],
-        },
+    Ok(Reading::Ready(Snapshot {
+        quiet: Some(Quiet {
+            uptime: number("uptime_seconds_total")?,
+            progress: Progress {
+                replay,
+                ack,
+                rows: number("tenant_rows_emitted_total")?,
+                backfill: number("tenant_backfill_copy_rows")?,
+                merges: number("snowflake_merge_seconds_count")?,
+                view_changes: [
+                    generation(r#"op="snapshot",phase="published""#)?,
+                    generation(r#"op="truncate",phase="published""#)?,
+                    generation(r#"op="schema",phase="published""#)?,
+                    generation(r#"op="rename",phase="published""#)?,
+                    generation(r#"op="drop",phase="retired""#)?,
+                ],
+            },
+        }),
+        ..snapshot
     }))
 }
 
@@ -215,24 +227,33 @@ mod tests {
         let check = |text: &str| read(text, &config, Some(ack));
         assert_eq!(
             check(&text),
-            Ok(Reading::Quiet(Snapshot {
-                uptime: 23,
-                progress: Progress {
-                    system_id: system,
-                    timeline: 1,
-                    replay: ack + 64,
-                    ack,
-                    rows: 4,
-                    backfill: 3,
-                    merges: 2,
-                    view_changes: [1, 0, 0, 0, 0],
-                },
+            Ok(Reading::Ready(Snapshot {
+                system_id: system,
+                timeline: 1,
+                quiet: Some(Quiet {
+                    uptime: 23,
+                    progress: Progress {
+                        replay: ack + 64,
+                        ack,
+                        rows: 4,
+                        backfill: 3,
+                        merges: 2,
+                        view_changes: [1, 0, 0, 0, 0],
+                    },
+                })
             }))
         );
         assert_eq!(read(&text, &config, Some(ack + 1)), Ok(Reading::Behind));
         let paused = text.replace(r#"mode="archive"} 0"#, r#"mode="archive"} 1"#);
         assert_eq!(check(&paused), Err(BUSY));
-        assert_eq!(read(&paused, &config, None), Ok(Reading::Active));
+        assert_eq!(
+            read(&paused, &config, None),
+            Ok(Reading::Ready(Snapshot {
+                system_id: system,
+                timeline: 1,
+                quiet: None,
+            }))
+        );
         assert_eq!(
             check(&text.replace(r#"phase="applied""#, r#"phase="unknown""#)),
             Err(INVALID)
@@ -261,8 +282,11 @@ mod tests {
     fn never_round_an_ack_to_meet_the_target() {
         let config = toml::from_str(include_str!("../example.toml")).unwrap();
         let target = (1 << 53) + 1;
-        let sample =
-            |ack| format!("{INFO}\nwalshadow_tenant_ack_lsn{{tenant=\"test\"}} {ack}\n# EOF\n");
+        let sample = |ack| {
+            format!(
+                "{INFO}\nwalshadow_source_info{{system_id=\"1\"}} 1\nwalshadow_source_timeline 1\nwalshadow_tenant_ack_lsn{{tenant=\"test\"}} {ack}\n# EOF\n"
+            )
+        };
         assert_eq!(
             read(&sample("9007199254740992"), &config, Some(target)),
             Ok(Reading::Behind)
@@ -288,7 +312,7 @@ mod tests {
             "{}\n# EOF\n",
             INFO.replace(r#",destination="snowflake""#, "")
         );
-        assert_eq!(read(&legacy, &config, None), Ok(Reading::Active));
+        assert_eq!(read(&legacy, &config, None), Err(IDENTITY));
         assert_eq!(read(&legacy, &config, Some(1)), Err(IDENTITY));
         assert_eq!(
             read(&legacy.replace("} 1", "} 0"), &config, None),

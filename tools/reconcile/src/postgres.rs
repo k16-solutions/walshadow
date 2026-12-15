@@ -80,7 +80,7 @@ pub async fn standby(
     client: &Client,
     pg: &Postgres,
     args: &Args,
-    snapshot: Option<Snapshot>,
+    snapshot: Snapshot,
 ) -> Result<()> {
     let check = "SELECT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'on'
                         AND current_user::text = $1 AND NOT current_setting('is_superuser')::boolean
@@ -100,21 +100,22 @@ pub async fn standby(
                 "requires the configured database and read-only non-superuser on a PostgreSQL standby",
             );
         }
-        let Some(snapshot) = snapshot else {
+        if row.get::<_, i64>(3) as u64 != snapshot.system_id
+            || row.get::<_, i32>(4) as u32 != snapshot.timeline
+        {
+            return Err("PostgreSQL standby differs from the Walshadow source");
+        }
+        let Some(quiet) = snapshot.quiet else {
             return Ok(());
         };
-        let expected = snapshot.progress;
+        let expected = quiet.progress;
         let position = |i: usize| {
             row.get::<_, Option<tokio_postgres::types::PgLsn>>(i)
                 .map(u64::from)
         };
         let replay = position(1);
         let received = position(2);
-        if row.get::<_, i64>(3) as u64 != expected.system_id
-            || row.get::<_, i32>(4) as u32 != expected.timeline
-            || replay > Some(expected.replay)
-            || received > Some(expected.replay)
-        {
+        if replay > Some(expected.replay) || received > Some(expected.replay) {
             return Err("PostgreSQL standby differs from the Walshadow source or advanced");
         }
         if replay == Some(expected.replay) && received == replay {

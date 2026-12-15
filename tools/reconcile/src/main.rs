@@ -98,7 +98,7 @@ async fn run(args: &Args) -> Result<Vec<Report<'_>>> {
             comparison,
         });
     }
-    let after = session.check(before).await?;
+    let after = session.check(Some(before)).await?;
     postgres::standby(&client, &config.postgres, args, after).await?;
     Ok(reports)
 }

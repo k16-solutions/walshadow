@@ -17,8 +17,7 @@ use uuid::Uuid;
 
 pub const HANDLE: &str = "10000000-1111-4222-8333-444444444444";
 pub const SENTINEL: &str = "synthetic-row-never-print";
-pub const ACTIVE: &str =
-    r#"walshadow_tenant_info{tenant="fixture",dbname="postgres",phase="active"} 1"#;
+pub const ACTIVE: &str = r#"walshadow_tenant_info{tenant="fixture",dbname="postgres",phase="active",destination="snowflake"} 1"#;
 pub type Reply = (u16, String);
 
 pub fn page(rows: Value) -> Reply {
@@ -186,7 +185,7 @@ pub struct Fixture<'a> {
     pub primary: String,
     pub standby: String,
     pub trust_https_ca: bool,
-    pub tenant_info: &'static str,
+    pub metrics: String,
     tls: Arc<ServerConfig>,
     password: String,
 }
@@ -263,15 +262,24 @@ pub fn with_standby(test: impl FnOnce(&mut Fixture)) {
         ],
     );
     let standby = Cluster::start(root, "standby");
-    test(&mut Fixture {
+    let mut fixture = Fixture {
         root,
         primary: primary.port.clone(),
         standby: standby.port.clone(),
         trust_https_ca: true,
-        tenant_info: ACTIVE,
+        metrics: String::new(),
         tls,
         password,
-    });
+    };
+    let system = fixture.sql(
+        &fixture.primary,
+        "SELECT system_identifier FROM pg_control_system()",
+    );
+    fixture.metrics = format!(
+        "{ACTIVE}\nwalshadow_source_info{{system_id=\"{}\"}} 1\nwalshadow_source_timeline 1\n# EOF\n",
+        system.trim()
+    );
+    test(&mut fixture);
 }
 
 impl Fixture<'_> {
@@ -407,7 +415,7 @@ impl Fixture<'_> {
                     }
                     if self.trust_https_ca {
                         let reply = if byte[0] != b'C' && !flags.contains(&"--oracle") {
-                            (200, format!("{}\n# EOF\n", self.tenant_info))
+                            (200, self.metrics.clone())
                         } else {
                             replies.next().expect("unexpected request")
                         };

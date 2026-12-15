@@ -115,8 +115,8 @@ impl<'a> Session<'a> {
         })
     }
 
-    pub async fn check(&self, previous: Option<Snapshot>) -> Result<Option<Snapshot>> {
-        let mut first = None;
+    pub async fn check(&self, previous: Option<Snapshot>) -> Result<Snapshot> {
+        let mut first: Option<Snapshot> = None;
         let changed = "replication changed during comparison";
         loop {
             let response = self
@@ -133,17 +133,24 @@ impl<'a> Session<'a> {
             let text = std::str::from_utf8(&body).map_err(|_| "invalid metrics encoding")?;
             let baseline = first.or(previous);
             match metrics::read(text, self.config, self.args.target_lsn)? {
-                Reading::Active => return Ok(None),
                 Reading::Behind if baseline.is_some() => return Err(changed),
                 Reading::Behind => {}
-                Reading::Quiet(now) => {
+                Reading::Ready(now) => {
                     if let Some(before) = baseline
-                        && (now.uptime < before.uptime || now.progress != before.progress)
+                        && (now.system_id != before.system_id || now.timeline != before.timeline)
                     {
                         return Err(changed);
                     }
-                    if first.is_some_and(|start| now.uptime > start.uptime) {
-                        return Ok(Some(now));
+                    let Some(current) = now.quiet else {
+                        return Ok(now);
+                    };
+                    if let Some(before) = baseline.and_then(|s| s.quiet) {
+                        if current.uptime < before.uptime || current.progress != before.progress {
+                            return Err(changed);
+                        }
+                        if first.is_some() && current.uptime > before.uptime {
+                            return Ok(now);
+                        }
                     }
                     first = Some(now);
                 }
