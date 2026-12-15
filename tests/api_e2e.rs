@@ -396,6 +396,40 @@ impl Harness {
         }
     }
 
+    /// Wait until every initial load of `id` is recorded done: rows can be
+    /// visible before the ledger says so, and a restart re-runs a load it
+    /// still holds pending
+    async fn wait_loads_done(&self, id: &str, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let (_, out) = self
+                .call(
+                    "GET",
+                    &format!("/v1/tenants/{id}/jobs"),
+                    Some(&self.read.clone()),
+                    None,
+                    None,
+                )
+                .await;
+            let loads: Vec<&Value> = out["jobs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|j| j["kind"] == "initial_load")
+                .collect();
+            if !loads.is_empty() && loads.iter().all(|j| j["state"] == "done") {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "tenant {id}'s initial loads never finished: {out}\n{}",
+                    tail(&self.stderr())
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     async fn wait_rows(
         &self,
         database: &str,
@@ -1361,6 +1395,9 @@ async fn a_rebind_during_resume_never_routes_the_old_runtime() {
     h.wait_rows("tenant_r", "app_orders", "app_r", 50, t)
         .await
         .unwrap();
+    // A load still pending at the restart would COPY the source again,
+    // writing the rows below through the old binding before it is discarded
+    h.wait_loads_done("r", t).await.unwrap();
 
     // Rows while the daemon is down, then a restart whose resume of r
     // blocks on its frozen destination
