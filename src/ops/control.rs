@@ -38,7 +38,7 @@ pub struct Reloader {
     resolvers: Mutex<Vec<Arc<crate::config::ConfigResolver>>>,
     tenants: Mutex<std::collections::BTreeMap<String, Arc<crate::config::ConfigResolver>>>,
     reconcile: std::sync::atomic::AtomicBool,
-    pub(crate) fragment_lock: Mutex<()>,
+    pub(crate) fragment_lock: Mutex<Option<crate::tenant::audit::Pending>>,
 }
 
 impl Reloader {

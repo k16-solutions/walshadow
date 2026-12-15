@@ -1282,16 +1282,15 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
             .lines()
             .filter(|l| l.contains("walshadow::audit:"))
             .collect::<Vec<_>>();
-        anyhow::ensure!(events.len() == 10, "{events:#?}");
+        anyhow::ensure!(events.len() == 9, "{events:#?}");
         let sql = events
             .iter()
             .filter(|l| l.contains("command=\"registry-sync\""))
             .collect::<Vec<_>>();
-        anyhow::ensure!(sql.len() == 3, "{sql:#?}");
+        anyhow::ensure!(sql.len() == 2, "{sql:#?}");
         for (event, id, diff) in [
-            (sql[0], "b", "remove"),
-            (sql[1], "bad_host", "create"),
-            (sql[2], "bad_host", "remove"),
+            (sql[0], "bad_host", "create"),
+            (sql[1], "bad_host", "remove"),
         ] {
             anyhow::ensure!(
                 event.contains(&format!(r#"tenant="{id}" outcome="ok" diff="{diff}""#))

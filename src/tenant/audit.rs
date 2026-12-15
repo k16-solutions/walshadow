@@ -126,64 +126,71 @@ fn diff_where(before: &Table, after: &Table, include: impl Fn(&str) -> bool) -> 
     fields.join(",")
 }
 
-pub(super) fn registry_changes(before: &Table, after: &Table) -> BTreeMap<String, String> {
-    let empty = Table::new();
-    let before = tenants(before).unwrap_or(&empty);
-    let after = tenants(after).unwrap_or(&empty);
-    let mut changes = BTreeMap::new();
-    for (id, body) in after {
-        let change = match before.get(id) {
-            None => "create".into(),
-            Some(old) if old == body => continue,
-            Some(old) => diff(old.as_table().unwrap_or(&empty), body.as_table().unwrap()),
-        };
-        changes.insert(id.clone(), change);
-    }
-    for id in before.keys() {
-        if !after.contains_key(id) && validate_id(id).is_ok() {
-            changes.insert(id.clone(), "remove".into());
-        }
-    }
-    changes
-}
-
 pub(super) struct SqlEdit {
     pub id: String,
     pub before: Option<RegistryRow>,
 }
 
-pub(super) struct Changes {
-    pub command: Option<(String, String)>,
-    pub sync: BTreeMap<String, String>,
+pub(crate) struct Pending {
+    tenants: Table,
+    commands: BTreeMap<String, Table>,
 }
 
-impl Changes {
-    pub(super) fn prepare(prior: &Table, accepted: &Table, edit: Option<SqlEdit>) -> Self {
-        let mut sync = registry_changes(prior, accepted);
-        let command = edit.map(|edit| {
-            let (caller, independent) = edit.split(prior, accepted);
-            if independent.is_empty() {
-                sync.remove(&edit.id);
-            } else {
-                sync.insert(edit.id.clone(), independent);
-            }
-            (edit.id, caller)
-        });
-        Self { command, sync }
+impl Pending {
+    pub(super) fn new(mut prior: Table) -> Self {
+        let tenants = match prior.remove("tenant") {
+            Some(Value::Table(rows)) => rows,
+            _ => Table::new(),
+        };
+        Self {
+            tenants,
+            commands: BTreeMap::new(),
+        }
     }
-}
 
-impl SqlEdit {
-    fn split(&self, prior: &Table, accepted: &Table) -> (String, String) {
-        let id = self.id.as_str();
+    pub(super) fn changes(&self, after: &Table) -> BTreeMap<String, String> {
+        let empty = Table::new();
+        let before = &self.tenants;
+        let after = tenants(after).unwrap_or(&empty);
+        let mut changes = BTreeMap::new();
+        for (id, body) in after {
+            let change = match before.get(id) {
+                None => "create".into(),
+                Some(old) if old == body => continue,
+                Some(old) => {
+                    let old = old.as_table().unwrap_or(&empty);
+                    let new = body.as_table().unwrap();
+                    let credited = self.commands.get(id).unwrap_or(old);
+                    diff_where(old, new, |key| credited.get(key) != new.get(key))
+                }
+            };
+            if !change.is_empty() {
+                changes.insert(id.clone(), change);
+            }
+        }
+        for id in before.keys() {
+            if !after.contains_key(id) && validate_id(id).is_ok() {
+                changes.insert(id.clone(), "remove".into());
+            }
+        }
+        changes
+    }
+
+    pub(super) fn account(&mut self, edit: &SqlEdit, accepted: &Table) -> String {
+        let id = edit.id.as_str();
         let Some(after) = tenants(accepted)
             .and_then(|t| t.get(id))
             .and_then(Value::as_table)
         else {
-            return ("remove".into(), String::new());
+            self.commands.remove(id);
+            self.tenants.remove(id);
+            return "remove".into();
         };
-        let Some(row) = &self.before else {
-            return ("create".into(), String::new());
+        let Some(row) = &edit.before else {
+            self.commands.remove(id);
+            self.tenants
+                .insert(edit.id.clone(), Value::Table(after.clone()));
+            return "create".into();
         };
         let (before, repaired) = if let Ok(decl) = decl_from_row(row) {
             (decl.fragment_body(), false)
@@ -204,39 +211,43 @@ impl SqlEdit {
             }
             caller.push_str("~other");
         }
-        let independent = tenants(prior)
-            .and_then(|t| t.get(id))
-            .and_then(Value::as_table)
-            .map_or_else(
-                || "create".into(),
-                |old| {
-                    diff_where(old, after, |k| {
-                        known(k) && retained(old.get(k), before.get(k), after.get(k))
-                    })
-                },
-            );
-        (caller, independent)
+        if let Some(old) = self.tenants.get(id).and_then(Value::as_table) {
+            let credited = self
+                .commands
+                .entry(edit.id.clone())
+                .or_insert_with(|| old.clone());
+            credited.retain(|key, _| known(key));
+            apply_command(credited, &before, after);
+        }
+        caller
+    }
+
+    pub(super) fn published(&self, accepted: &Table) {
+        for (id, diff) in self.changes(accepted) {
+            emit("registry-sync", &id, "ok", &diff, None);
+        }
     }
 }
 
-fn retained(prior: Option<&Value>, before: Option<&Value>, after: Option<&Value>) -> bool {
-    if prior == before || prior == after {
-        return false;
-    }
-    if before == after {
-        return true;
-    }
-    let (Some(Value::Table(before)), Some(Value::Table(after))) = (before, after) else {
-        return false;
-    };
-    let empty = Table::new();
-    let prior = prior.and_then(Value::as_table).unwrap_or(&empty);
-    keys(prior, before).any(|key| retained(prior.get(key), before.get(key), after.get(key)))
-}
-
-pub(super) fn published(changes: BTreeMap<String, String>) {
-    for (id, diff) in changes {
-        emit("registry-sync", &id, "ok", &diff, None);
+fn apply_command(prior: &mut Table, before: &Table, after: &Table) {
+    for key in keys(before, after) {
+        if before.get(key) == after.get(key) {
+            continue;
+        }
+        let Some(value) = after.get(key) else {
+            prior.remove(key);
+            continue;
+        };
+        if let (Some(Value::Table(before)), Value::Table(after)) = (before.get(key), value)
+            && let Some(section) = prior
+                .entry(key.clone())
+                .or_insert_with(|| Value::Table(Table::new()))
+                .as_table_mut()
+        {
+            apply_command(section, before, after);
+        } else {
+            prior.insert(key.clone(), value.clone());
+        }
     }
 }
 
@@ -305,9 +316,8 @@ mod tests {
             id: "a".into(),
             before: Some(row("[ch]\npassword = 'old'")),
         };
-        let changes = Changes::prepare(&before, &after, Some(edit));
-        let (id, diff) = changes.command.unwrap();
-        assert_eq!(id, "a");
+        let mut pending = Pending::new(before);
+        let diff = pending.account(&edit, &after);
         CONTROL
             .scope(RefCell::default(), async {
                 target("tenant-put", &"[tenant.a]".parse().unwrap());
@@ -318,10 +328,22 @@ mod tests {
             })
             .await;
         assert_eq!(
-            changes.sync,
+            pending.changes(&after),
             BTreeMap::from([("c".into(), "remove".into()), ("d".into(), "create".into()),])
         );
-        assert!(registry_changes(&after, &after).is_empty());
+        assert!(Pending::new(after.clone()).changes(&after).is_empty());
+    }
+
+    impl SqlEdit {
+        fn split(&self, prior: &Table, accepted: &Table) -> (String, String) {
+            let mut pending = Pending::new(prior.clone());
+            let caller = pending.account(self, accepted);
+            let sync = pending
+                .changes(accepted)
+                .remove(&self.id)
+                .unwrap_or_default();
+            (caller, sync)
+        }
     }
 
     #[test]
@@ -371,6 +393,37 @@ mod tests {
             bad.split(&repaired, &prior),
             ("~other".into(), "~dbname,-state".into())
         );
+    }
+
+    #[test]
+    fn pending_publication_coalesces_sql_edits_without_replaying_command_fields() {
+        let fragment = |spec| decl_from_row(&row(spec)).unwrap().to_fragment();
+        let prior = fragment("[ch]\nhost='old'\npassword='original'");
+        let mut pending = Pending::new(prior);
+        let edit = SqlEdit {
+            id: "a".into(),
+            before: Some(row("[ch]\nhost='old'\npassword='CANARY'")),
+        };
+        let visible = fragment("[ch]\nhost='new'\npassword='CANARY'");
+        assert_eq!(pending.account(&edit, &visible), "~ch");
+        assert_eq!(pending.changes(&visible)["a"], "~ch");
+        let reverted = fragment("[ch]\nhost='new'\npassword='original'");
+        assert!(pending.changes(&reverted).is_empty());
+        let superseded = fragment("max_lag_bytes=42\n[ch]\nhost='new'\npassword='original'");
+        assert_eq!(pending.changes(&superseded)["a"], "+max_lag_bytes");
+        assert_eq!(pending.changes(&Table::new())["a"], "remove");
+
+        let missing = fragment("");
+        assert_eq!(edit.split(&missing, &visible), ("~ch".into(), "+ch".into()));
+        let replaced = fragment("[ch]\nhost='new'");
+        assert_eq!(
+            edit.split(&missing, &replaced),
+            ("~ch".into(), String::new())
+        );
+        let mut pending = Pending::new(missing);
+        assert_eq!(pending.account(&edit, &visible), "~ch");
+        assert_eq!(pending.changes(&visible)["a"], "+ch");
+        assert!(pending.changes(&replaced).is_empty());
     }
 
     #[test]

@@ -103,18 +103,17 @@ impl<'a> Change<'a> {
 
 enum Committed<P> {
     Poll(P),
-    Edit(Mirror),
+    Edit(Box<Mirror>),
 }
 
-pub(super) async fn sync(
+pub(super) async fn snapshot(
     config: &Path,
     cli_base: &Table,
     schema: &str,
-    metrics: &MetricsRegistry,
     root: Table,
     destinations: Destinations,
     change: Option<Change<'_>>,
-) -> Result<bool> {
+) -> Result<Mirror> {
     let source = crate::control::pg_source(&root)?;
     let sql = async {
         let (mut client, connection) = crate::source_feed::sql_connection(&source.to_pg_config())
@@ -161,13 +160,13 @@ pub(super) async fn sync(
                 return Ok(Committed::Poll(prepare));
             }
             let mirror = prepare.await?;
-            if let Some((id, _)) = &mirror.changes.command
-                && let Some(reason) = mirror.rejected.get(id)
+            if let Some(edit) = &mirror.edit
+                && let Some(reason) = mirror.rejected.get(&edit.id)
             {
-                anyhow::bail!("rejected registry tenant {id}: {reason}");
+                anyhow::bail!("rejected registry tenant {}: {reason}", edit.id);
             }
             tx.commit().await?;
-            Ok(Committed::Edit(mirror))
+            Ok(Committed::Edit(Box::new(mirror)))
         };
         tokio::try_join!(transaction, async {
             connection.await.map_err(anyhow::Error::from)
@@ -187,25 +186,19 @@ pub(super) async fn sync(
     let committed = tokio::time::timeout(SQL_TIMEOUT, sql)
         .await
         .context("tenant registry SQL timed out")??;
-    let mut mirror = match committed {
-        Committed::Poll(prepare) => prepare.await?,
-        Committed::Edit(mirror) => mirror,
-    };
-    if let Some((id, diff)) = mirror.changes.command.take() {
-        audit::tenant_saved(|_| diff);
-        return mirror
-            .publish(config, metrics)
-            .await
-            .with_context(|| format!("tenant {id} saved in SQL, mirror update failed"));
+    match committed {
+        Committed::Poll(prepare) => prepare.await,
+        Committed::Edit(mirror) => Ok(*mirror),
     }
-    mirror.publish(config, metrics).await
 }
 
 type Rejections = BTreeMap<String, &'static str>;
 
 pub(super) struct Mirror {
     text: Option<String>,
-    changes: audit::Changes,
+    prior: audit::Pending,
+    fragment: Table,
+    edit: Option<audit::SqlEdit>,
     pub(super) rejected: Rejections,
 }
 
@@ -245,16 +238,8 @@ impl Mirror {
             &mut operators,
             load_merged_with(config, Some((&path, &Table::new()))).await?,
         );
-        let (mirror, rejected, changes) = tokio::task::spawn_blocking(move || {
-            select_rows(
-                merged,
-                root,
-                prior,
-                operators,
-                declarations,
-                destinations,
-                edit,
-            )
+        let (mirror, rejected, prior) = tokio::task::spawn_blocking(move || {
+            select_rows(merged, root, prior, operators, declarations, destinations)
         })
         .await??;
         if !rejected.is_empty() {
@@ -271,18 +256,36 @@ impl Mirror {
         );
         Ok(Self {
             text: (text != previous).then_some(text),
-            changes,
+            prior,
+            fragment: mirror,
+            edit,
             rejected,
         })
     }
 
-    pub(super) async fn publish(self, config: &Path, metrics: &MetricsRegistry) -> Result<bool> {
-        if let Some(text) = &self.text {
-            let dir = config.with_extension("d");
-            tokio::fs::create_dir_all(&dir).await?;
-            crate::fs::write_atomic(&dir, MIRROR, text.as_bytes()).await?;
-            audit::published(self.changes.sync);
+    pub(super) async fn publish(
+        self,
+        config: &Path,
+        metrics: &MetricsRegistry,
+        pending: &mut Option<audit::Pending>,
+    ) -> Result<bool> {
+        let changed = self.text.is_some() || pending.is_some();
+        let publication = pending.get_or_insert(self.prior);
+        if let Some(edit) = self.edit {
+            let diff = publication.account(&edit, &self.fragment);
+            audit::tenant_saved(|_| diff);
         }
+        if changed {
+            let dir = config.with_extension("d");
+            if let Some(text) = self.text {
+                tokio::fs::create_dir_all(&dir).await?;
+                crate::fs::write_atomic(&dir, MIRROR, text.as_bytes()).await?;
+            } else {
+                crate::fs::fsync_dir(&dir).await?;
+            }
+            publication.published(&self.fragment);
+        }
+        *pending = None;
         let mut last = metrics.registry_rejections.write().await;
         for (id, reason) in &self.rejected {
             if last.get(id) != Some(reason) {
@@ -290,7 +293,7 @@ impl Mirror {
             }
         }
         *last = self.rejected;
-        Ok(self.text.is_some())
+        Ok(changed)
     }
 }
 
@@ -409,8 +412,7 @@ pub(super) fn select_rows(
     operators: Table,
     declarations: BTreeMap<String, Result<TenantDecl>>,
     destinations: Destinations,
-    edit: Option<audit::SqlEdit>,
-) -> Result<(Table, Rejections, audit::Changes)> {
+) -> Result<(Table, Rejections, audit::Pending)> {
     let mut cluster = merged.clone();
     cluster.remove("tenant");
     super::check::validate(&cluster)?;
@@ -563,6 +565,5 @@ pub(super) fn select_rows(
     for decl in reserved.into_values().flatten() {
         merge_tables(&mut mirror, decl.to_fragment());
     }
-    let changes = audit::Changes::prepare(&prior, &mirror, edit);
-    Ok((mirror, rejected, changes))
+    Ok((mirror, rejected, audit::Pending::new(prior)))
 }
