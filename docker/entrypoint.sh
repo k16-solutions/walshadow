@@ -1,10 +1,11 @@
 #!/bin/sh
 # walshadow container entrypoint. Creates state directories, then execs the
-# daemon against the configured source and ClickHouse.
+# daemon against the configured source and destination.
 #
 # Connection settings come from WALSHADOW_PG_URL / WALSHADOW_CH_URL (the
 # daemon reads both from the environment), from a config mounted at
-# WALSHADOW_CH_CONFIG, or from the discrete WALSHADOW_SOURCE_* variables.
+# WALSHADOW_CONFIG (or WALSHADOW_CH_CONFIG), or from the discrete
+# WALSHADOW_SOURCE_* variables.
 #
 # `init` and `ctl` run as themselves, so `docker compose run --rm walshadow
 # init` and `docker compose exec walshadow walshadow-stream ctl status` both
@@ -13,7 +14,13 @@
 set -eu
 
 case "${1:-}" in
-    init | ctl)
+    init)
+        if [ -n "${WALSHADOW_CONFIG:-}" ]; then
+            export WALSHADOW_CH_CONFIG="$WALSHADOW_CONFIG"
+        fi
+        exec walshadow-stream "$@"
+        ;;
+    ctl)
         exec walshadow-stream "$@"
         ;;
 esac
@@ -30,24 +37,24 @@ chmod 700 "$SHADOW_DATA"
 mkdir -p "$OUT_DIR" "$SPILL_DIR" "$SOCKET_DIR"
 
 # conf.d drop-in dir the control API writes fragments into (base is ro).
-CH_CONFIG="${WALSHADOW_CH_CONFIG:-/etc/walshadow/ch-config.toml}"
-mkdir -p "${CH_CONFIG%.toml}.d"
+CONFIG="${WALSHADOW_CONFIG:-${WALSHADOW_CH_CONFIG:-/etc/walshadow/ch-config.toml}}"
+mkdir -p "${CONFIG%.toml}.d"
 
 # Discrete source flags for callers predating WALSHADOW_PG_URL
 # (bench/ec2/ec2-walshadow/deploy.sh). Skipped once a URL is set, which the
 # daemon reads for itself.
 if [ -z "${WALSHADOW_PG_URL:-}" ]; then
-    if [ -z "${WALSHADOW_SOURCE_HOST:-}" ] && [ ! -f "$CH_CONFIG" ]; then
+    if [ -z "${WALSHADOW_SOURCE_HOST:-}" ] && [ ! -f "$CONFIG" ]; then
         echo "walshadow: no source configured. Set WALSHADOW_PG_URL," >&2
         echo "  eg postgres://user:password@host:5432/dbname, or mount a" >&2
-        echo "  config at $CH_CONFIG (write one with \`init\`)." >&2
+        echo "  config at $CONFIG (write one with \`init\`)." >&2
         exit 64
     fi
 fi
 
-# Pool sizes fall through to the binary's compiled defaults unless overridden
-# via env. clap rejects a flag passed twice, so only inject when the caller
-# (e.g. EC2 deploy.sh via "$@") didn't already pass it.
+# Pool sizes and bootstrap mode fall through to config and binary defaults
+# unless overridden via env. clap rejects a flag passed twice, so only inject
+# when the caller (e.g. EC2 deploy.sh via "$@") didn't already pass it.
 case " $* " in
     *" --xact-buffer-max "*) ;;
     *) set -- --xact-buffer-max "${WALSHADOW_XACT_BUFFER_MAX:-1073741824}" "$@" ;;
@@ -64,6 +71,12 @@ if [ -n "${WALSHADOW_DECODER_POOL:-}" ]; then
         *) set -- --decoder-pool-size "$WALSHADOW_DECODER_POOL" "$@" ;;
     esac
 fi
+if [ -n "${WALSHADOW_BOOTSTRAP_MODE:-}" ]; then
+    case " $* " in
+        *" --bootstrap-mode "* | *" --bootstrap-mode="*) ;;
+        *) set -- --bootstrap-mode "$WALSHADOW_BOOTSTRAP_MODE" "$@" ;;
+    esac
+fi
 
 set -- \
     --out-dir "$OUT_DIR" \
@@ -71,12 +84,10 @@ set -- \
     --shadow-socket-dir "$SOCKET_DIR" \
     --shadow-port "${WALSHADOW_SHADOW_PORT:-5432}" \
     --shadow-user postgres \
-    --shadow-dbname postgres \
-    --bootstrap-mode direct \
     --bootstrap-shadow-data-dir "$SHADOW_DATA" \
     --walsender-bind 127.0.0.1:5433 \
-    --ch-config "$CH_CONFIG" \
-    --metrics-bind 0.0.0.0:9484 \
+    --config "$CONFIG" \
+    --metrics-bind "${WALSHADOW_METRICS_BIND:-0.0.0.0:9484}" \
     --control-socket "${WALSHADOW_CONTROL_SOCKET:-/var/run/walshadow/control.sock}" \
     --status-interval "${WALSHADOW_STATUS_INTERVAL:-5}" \
     "$@"

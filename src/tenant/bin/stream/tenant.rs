@@ -215,7 +215,10 @@ impl SessionShared {
             &effective,
             self.sysid_num,
             &decl.dbname,
-            Some((tenants.decoder_pool_size, tenants.inserter_pool_size)),
+            Some((
+                decl.id.as_str(),
+                (tenants.decoder_pool_size, tenants.inserter_pool_size),
+            )),
         )
         .await
         .with_context(|| format!("tenant {}: config", decl.id))?;
@@ -1713,13 +1716,7 @@ pub(crate) fn spawn_registry_poller(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            let pass = async {
-                let root = walshadow::emitter_config::load_effective(&config, cli_base.clone())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                walshadow::tenant::ctl::mirror_registry(&config, &root, &schema).await
-            };
-            match pass.await {
+            match walshadow::tenant::ctl::mirror_registry(&config, &cli_base, &schema).await {
                 Ok(true) => {
                     if let Err(e) = reloader.reload().await {
                         tracing::warn!(target: "walshadow::tenant", error = %format!("{e:#}"), "reload after registry change failed");
