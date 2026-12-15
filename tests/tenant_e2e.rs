@@ -336,6 +336,30 @@ impl Harness {
         }
     }
 
+    async fn wait_for_pending_c(&self) -> Result<()> {
+        self.wait_stderr_count(
+            |line| {
+                line.contains("tenant=c")
+                    && line.contains("tenant attachment waiting for a dependency")
+            },
+            1,
+            "transient ClickHouse outage",
+            Duration::from_secs(15),
+        )
+        .await?;
+        let pending = self
+            .wait_metrics(Duration::from_secs(15), |m| {
+                m.lines().any(|line| {
+                    line.starts_with("walshadow_tenant_info{")
+                        && line.contains("tenant=\"c\"")
+                        && line.contains("phase=\"pending\"")
+                })
+            })
+            .await?;
+        ensure!(!pending.contains("walshadow_tenant_detach_reason{tenant=\"c\""));
+        Ok(())
+    }
+
     async fn wait_stderr_count(
         &self,
         pred: impl Fn(&str) -> bool,
@@ -953,12 +977,23 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
     h.wait_phase("a", "active", t).await.unwrap();
     h.wait_rows("a", "app_a", 50, t).await.unwrap();
 
-    // A tenant whose destination is unreachable fails alone
-    let broken =
-        spec_of("c", "app_c", h.ch_tcp).replace(&format!("port = {}", h.ch_tcp), "port = 1");
     h.ctl(
         &["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"],
-        &broken,
+        &spec_of("c", "app_c", fx::reserve_port()),
+    )
+    .unwrap();
+    h.wait_for_pending_c().await.unwrap();
+    let a = connect(&h.source, "app_a").await.unwrap();
+    a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-beside-pending')")
+        .await
+        .unwrap();
+    h.wait_rows("a", "app_a", 51, t).await.unwrap();
+
+    h.ctl(
+        &[
+            "tenant", "update", "c", "--dbname", "absent_c", "--spec", "-",
+        ],
+        &spec_of("c", "absent_c", h.ch_tcp),
     )
     .unwrap();
     let state = h.wait_phase("c", "detached", t).await.unwrap();
@@ -969,28 +1004,29 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
             .contains("attach failed"),
         "{state:?}"
     );
-    let a = connect(&h.source, "app_a").await.unwrap();
-    a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-beside-broken')")
+    assert_eq!(state["reason_class"].as_str(), Some("attach"));
+    assert_eq!(state["quarantined"].as_bool(), Some(true));
+    a.batch_execute("INSERT INTO app.orders VALUES (52, 'app_a-beside-broken')")
         .await
         .unwrap();
-    h.wait_rows("a", "app_a", 51, t).await.unwrap();
+    h.wait_rows("a", "app_a", 52, t).await.unwrap();
 
     // Rows edited straight in SQL take effect within a poll
     h.source
         .psql_one("UPDATE walshadow.tenant SET state = 'detached' WHERE id = 'a'")
         .unwrap();
     h.wait_phase("a", "detached", t).await.unwrap();
-    a.batch_execute("INSERT INTO app.orders VALUES (52, 'app_a-after-detach')")
+    a.batch_execute("INSERT INTO app.orders VALUES (53, 'app_a-after-detach')")
         .await
         .unwrap();
-    h.wait_rows("a", "app_a", 51, Duration::from_secs(2))
+    h.wait_rows("a", "app_a", 52, Duration::from_secs(2))
         .await
         .unwrap();
     // Re-attaching resyncs every table, catching the row written meanwhile
     h.source
         .psql_one("UPDATE walshadow.tenant SET state = 'active' WHERE id = 'a'")
         .unwrap();
-    h.wait_rows("a", "app_a", 52, t).await.unwrap();
+    h.wait_rows("a", "app_a", 53, t).await.unwrap();
     h.ctl(&["tenant", "detach", "c"], "").unwrap();
     let mirror = h.frag_dir.join("70-registry.toml");
     let read_mirror = || {
@@ -1032,18 +1068,8 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
             &["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"],
             &spec_of("c", "app_c", dead_port),
         )?;
-        h.wait_stderr_count(
-            |line| line.contains("tenant=c") && line.contains("tenant attachment waiting for a dependency"),
-            1,
-            "transient ClickHouse outage",
-            Duration::from_secs(15),
-        ).await?;
+        h.wait_for_pending_c().await?;
         ensure!(!bridges()?.contains("app_c"), "pending tenant retained bridge workers");
-        let pending = h.wait_metrics(Duration::from_secs(15), |m| {
-            m.lines().any(|line| line.starts_with("walshadow_tenant_info{")
-                && line.contains("tenant=\"c\"") && line.contains("phase=\"pending\""))
-        }).await?;
-        ensure!(!pending.contains("walshadow_tenant_detach_reason{tenant=\"c\""));
         let broken_c = spec_of("c", "absent_c", h.ch_tcp);
         h.ctl(
             &["tenant", "update", "c", "--dbname", "absent_c", "--spec", "-"],
