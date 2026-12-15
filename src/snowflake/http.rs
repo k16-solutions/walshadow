@@ -85,6 +85,7 @@ pub struct HttpConfig {
     /// DDL in the submission itself
     pub sql_async: bool,
     pub primary_role_only: bool,
+    pub run_prefix: Option<String>,
     pub credential_dir: Option<PathBuf>,
     pub allowed_host_suffixes: Vec<String>,
 }
@@ -252,8 +253,9 @@ impl SnowflakeHttp {
             next.account_url == current.account_url
                 && next.database == current.database
                 && next.schema == current.schema
-                && next.primary_role_only == current.primary_role_only,
-            "Snowflake endpoint, database, schema and primary_role_only are bound to durable state"
+                && next.primary_role_only == current.primary_role_only
+                && next.run_prefix == current.run_prefix,
+            "Snowflake endpoint, database, schema, primary_role_only and stage.run_prefix are bound to durable state"
         );
         *self.config.write().unwrap() = std::sync::Arc::new(next);
         Ok(())
@@ -647,7 +649,7 @@ impl SnowflakeHttp {
         if config.primary_role_only {
             hash.update(b"primary_role_only");
         }
-        let digest = hash.finalize();
+        let digest = super::scoped_digest(hash, config.run_prefix.as_deref());
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&digest[..16]);
         Uuid::from_bytes(bytes)

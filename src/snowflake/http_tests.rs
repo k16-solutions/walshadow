@@ -75,6 +75,7 @@ pub(crate) async fn client(url: Url) -> SnowflakeHttp {
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
         primary_role_only: false,
+        run_prefix: None,
         credential_dir: None,
         allowed_host_suffixes: Vec::new(),
     })
@@ -177,6 +178,7 @@ fn rejects_non_https_and_credential_urls() {
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
         primary_role_only: false,
+        run_prefix: None,
         credential_dir: None,
         allowed_host_suffixes: Vec::new(),
     };
@@ -199,6 +201,28 @@ async fn sql_retry_receipts_are_stable_within_a_destination_and_isolated_between
     first.edit_config(|c| c.schema = Some("OTHER_SCHEMA".into()));
     assert_ne!(receipt, first.sql_request_id(operation));
     assert_ne!(receipt, restarted.sql_request_id(Uuid::new_v4()));
+}
+
+#[tokio::test]
+async fn run_prefix_separates_sql_retries_and_refuses_live_toggles() {
+    let url = Url::parse("http://127.0.0.1:1/").unwrap();
+    let original = client(url.clone()).await;
+    let operation = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
+    let legacy = original.sql_request_id(operation);
+    assert_eq!(legacy.to_string(), "c17317fd-ed50-0827-9fdf-98739f13fce4");
+    let first = client(url.clone()).await;
+    first.edit_config(|c| c.run_prefix = Some("trial_a".into()));
+    let restarted = client(url.clone()).await;
+    restarted.edit_config(|c| c.run_prefix = Some("trial_a".into()));
+    let next = client(url).await;
+    next.edit_config(|c| c.run_prefix = Some("trial_b".into()));
+    let receipt = first.sql_request_id(operation);
+    assert_ne!(legacy, receipt);
+    assert_eq!(receipt, restarted.sql_request_id(operation));
+    assert_ne!(receipt, next.sql_request_id(operation));
+    assert!(first.update_config((*next.cfg()).clone()).is_err());
+    assert!(original.update_config((*first.cfg()).clone()).is_err());
+    assert_eq!(first.sql_request_id(operation), receipt);
 }
 
 #[tokio::test]
@@ -1094,6 +1118,7 @@ async fn discover_ingest_host_accepts_configured_suffix_through_transport() {
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
             primary_role_only: false,
+            run_prefix: None,
             credential_dir: None,
             allowed_host_suffixes: vec!["snowflake-proxy.example.internal".into()],
         }))),
@@ -1142,6 +1167,7 @@ async fn token_rechecks_credential_dir_before_reading() {
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
             primary_role_only: false,
+            run_prefix: None,
             credential_dir: Some(cred_dir),
             allowed_host_suffixes: Vec::new(),
         })
@@ -1272,6 +1298,7 @@ async fn credential_dir_with_symlinked_parent_and_dotdot_matches_load_and_read()
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
             primary_role_only: false,
+            run_prefix: None,
             credential_dir: Some(configured_dir.clone()),
             allowed_host_suffixes: Vec::new(),
         })
@@ -1314,6 +1341,7 @@ async fn token_read_and_parse_errors_name_configured_path_without_leaking_conten
             statement_timeout: Duration::from_secs(5),
             sql_async: false,
             primary_role_only: false,
+            run_prefix: None,
             credential_dir,
             allowed_host_suffixes: Vec::new(),
         })
@@ -1553,6 +1581,7 @@ fn jwt_client(url: Url, key_path: PathBuf, fingerprint: Option<&str>) -> Snowfla
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
         primary_role_only: false,
+        run_prefix: None,
         credential_dir: None,
         allowed_host_suffixes: Vec::new(),
     })
@@ -2344,6 +2373,7 @@ async fn oauth_token_file_rewrite_re_exchanges_ingest_credentials() {
         statement_timeout: std::time::Duration::from_secs(60),
         sql_async: false,
         primary_role_only: false,
+        run_prefix: None,
         credential_dir: None,
         allowed_host_suffixes: Vec::new(),
     })

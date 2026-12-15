@@ -630,6 +630,7 @@ impl SnowflakeConfig {
             statement_timeout: std::time::Duration::from_secs(self.statement_timeout_secs),
             sql_async: self.sql_async,
             primary_role_only: self.primary_role_only,
+            run_prefix: self.stage.run_prefix.clone(),
             credential_dir: self.policy.credential_dir.clone(),
             allowed_host_suffixes: self.policy.allowed_host_suffixes.clone(),
         })
@@ -712,6 +713,10 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
         let next = parsed(&format!(r#"{SNOWFLAKE}run_prefix = "trial_b""#));
         assert_ne!(default.fingerprint(), run.fingerprint());
         assert_ne!(run.fingerprint(), next.fingerprint());
+        assert_eq!(
+            run.http_config().unwrap().run_prefix.as_deref(),
+            Some("trial_a")
+        );
         let writer = run.stage_writer_config();
         assert_eq!(writer.prefix, "walshadow");
         assert_eq!(writer.run_prefix.as_deref(), Some("trial_a"));
