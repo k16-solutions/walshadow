@@ -1,3 +1,4 @@
+mod identity;
 pub mod scrape;
 
 use rustls::{
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 pub const HANDLE: &str = "10000000-1111-4222-8333-444444444444";
 pub const SENTINEL: &str = "synthetic-row-never-print";
-pub const ACTIVE: &str = r#"walshadow_tenant_info{tenant="fixture",dbname="postgres",phase="active",destination="snowflake"} 1"#;
+pub use identity::ACTIVE;
 pub type Reply = (u16, String);
 
 pub fn page(rows: Value) -> Reply {
@@ -275,10 +276,7 @@ pub fn with_standby(test: impl FnOnce(&mut Fixture)) {
         &fixture.primary,
         "SELECT system_identifier FROM pg_control_system()",
     );
-    fixture.metrics = format!(
-        "{ACTIVE}\nwalshadow_source_info{{system_id=\"{}\"}} 1\nwalshadow_source_timeline 1\n# EOF\n",
-        system.trim()
-    );
+    fixture.metrics = identity::active_scrape(system.trim());
     test(&mut fixture);
 }
 
