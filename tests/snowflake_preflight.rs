@@ -583,7 +583,7 @@ fn destination_checks_use_the_configured_mapping_without_opening_snowflake() {
         [destination]
         kind = 'snowflake'
         [snowflake]
-        account_url = 'https://test.invalid'
+        account_url = 'https://test.snowflakecomputing.com'
         user = 'REPLICATOR'
         role = 'REPLICATION'
         warehouse = 'INGEST'
