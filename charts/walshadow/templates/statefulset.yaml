@@ -1,4 +1,5 @@
 {{- $data := include "walshadow.dataDir" . -}}
+{{- $external := .Values.secrets.external.enabled -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -159,7 +160,12 @@ spec:
               mountPath: /tmp
             - name: shm
               mountPath: /dev/shm
-            {{- if .Values.secrets.sources }}
+            {{- if $external }}
+            - name: source-login
+              mountPath: /run/secrets/walshadow-source
+              readOnly: true
+            {{- end }}
+            {{- if or $external .Values.secrets.sources }}
             - name: secrets
               mountPath: /run/secrets/walshadow
               readOnly: true
@@ -200,12 +206,26 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: {{ .Values.shm.sizeLimit }}
-        {{- with .Values.secrets.sources }}
+        {{- if $external }}
+        - name: source-login
+          secret:
+            secretName: {{ include "walshadow.fullname" . }}-source
+            defaultMode: {{ .Values.secrets.defaultMode }}
+            items:
+              - key: source.json
+                path: source.json
+        {{- end }}
+        {{- if or $external .Values.secrets.sources }}
         - name: secrets
           projected:
-            defaultMode: {{ $.Values.secrets.defaultMode }}
+            defaultMode: {{ .Values.secrets.defaultMode }}
             sources:
-              {{- toYaml . | nindent 14 }}
+              {{- if $external }}
+              - secret:
+                  name: {{ include "walshadow.fullname" . }}-keys
+              {{- else }}
+              {{- toYaml .Values.secrets.sources | nindent 14 }}
+              {{- end }}
         {{- end }}
   volumeClaimTemplates:
     - metadata:

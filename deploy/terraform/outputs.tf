@@ -14,6 +14,7 @@ output "shared" {
         automountServiceAccountToken = false
         secrets = {
           external = {
+            enabled     = true
             region      = var.region
             environment = var.environment
             roleArn     = aws_iam_role.secrets[release].arn

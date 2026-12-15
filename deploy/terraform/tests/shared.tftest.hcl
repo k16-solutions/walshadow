@@ -405,6 +405,7 @@ run "staging" {
         values.serviceAccount.annotations["eks.amazonaws.com/role-arn"] == aws_iam_role.runtime[release].arn &&
         values.serviceAccount.name == "${release}-daemon" && !values.automountServiceAccountToken &&
         values.secrets.external == {
+          enabled     = true
           roleArn     = aws_iam_role.secrets[release].arn
           region      = var.region
           environment = var.environment

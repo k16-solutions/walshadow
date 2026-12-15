@@ -20,15 +20,6 @@ stage=$target/staging
 jq -e '.snowflake.provisioner_secret_name == "walshadow/staging/provisioner" and
        .clusters.east.prefix == "staged/parquet/alpha"' "$stage/tenant-api.json" > /dev/null
 
-for release in alpha beta; do
-  helm template "$release" ../../charts/walshadow --namespace walshadow \
-    -f ../../charts/walshadow/ci/snowflake-tenants-values.yaml \
-    -f "$stage/helm/$release.json" --show-only templates/serviceaccount.yaml > "$tmp/sa.yaml"
-  grep -Fq "name: $release-daemon" "$tmp/sa.yaml"
-  grep -Fq "eks.amazonaws.com/role-arn: arn:aws:iam::111111111111:role/ws-staging-$release" "$tmp/sa.yaml"
-  grep -Fq 'automountServiceAccountToken: false' "$tmp/sa.yaml"
-done
-
 expect_failure() {
   if "$@" > /dev/null 2>&1; then
     echo "Unexpected success: $*" >&2
@@ -36,7 +27,20 @@ expect_failure() {
   fi
 }
 
+chart=../../charts/walshadow
+for release in alpha beta; do
+  render=(helm template "$release" "$chart" --namespace walshadow
+    -f "$chart/ci/snowflake-tenants-values.yaml" -f "$stage/helm/$release.json")
+  expect_failure "${render[@]}"
+  render+=(--set-json 'secrets.sources=[]' --set-json 'env=[]')
+  "${render[@]}" | python3 tests/secrets.py "$release"
+  for invalid in environment=dev region=invalid roleArn=invalid; do
+    expect_failure "${render[@]}" --set-string "secrets.external.$invalid"
+  done
+done
+
 expect_failure ./values.sh production "$target" < "$tmp/staging.json"
+jq '.helm_values.alpha.secrets.external.enabled = false' "$tmp/staging.json" | expect_failure ./values.sh staging "$target"
 jq '.tenant_api.snowflake.password = "invalid"' "$tmp/staging.json" | expect_failure ./values.sh staging "$target"
 jq '.helm_values["../escape"] = .helm_values.alpha | del(.helm_values.alpha) |
     .tenant_api.clusters.east.release = "../escape"' "$tmp/staging.json" | expect_failure ./values.sh staging "$target"

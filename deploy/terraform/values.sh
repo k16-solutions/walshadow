@@ -26,7 +26,7 @@ jq -es --arg env "$1" '
       (.key | test("^[a-z0-9][a-z0-9-]{0,49}\\z")) and
       (.value | fields("automountServiceAccountToken secrets serviceAccount")) and
       (.value.secrets | fields("external")) and
-      (.value.secrets.external | fields("environment region roleArn") and .environment == $env) and
+      (.value.secrets.external | fields("enabled environment region roleArn") and .enabled == true and .environment == $env) and
       (.value.serviceAccount | fields("annotations create name")) and
       (.value.serviceAccount.annotations | fields("eks.amazonaws.com/role-arn"))) and
     (.tenant_api |
