@@ -31,14 +31,14 @@ name = "walshadow-snowflake-qualify"
 path = "src/bin/snowflake_qualify.rs"
 
 [dependencies]
-walshadow = { path = ".." }
+walshadow = { path = "..", version = "0.2" }
 uuid = { version = "1", features = ["v4"] }
-ab_glyph = "0.2.32"
 anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 csv = "1.4"
 dejavu = "2.37"
+read-fonts = "0.47"
 serde_json = "1"
 tiny-skia = "0.12"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net", "sync", "io-util", "process"] }
