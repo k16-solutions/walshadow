@@ -81,6 +81,20 @@ fn value(oid: u32, datum: &Datum) -> SnowflakeValue {
 }
 
 #[test]
+fn restored_schema_rejects_out_of_range_keys() {
+    let mut schema = TableSchema::from_descriptor(&desc(), "DB", "T", &[]).unwrap();
+    let bytes = serde_json::to_vec(&schema).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<TableSchema>(&bytes).unwrap(),
+        schema
+    );
+    schema.key_indexes.push(schema.columns.len());
+    let bytes = serde_json::to_vec(&schema).unwrap();
+    let error = serde_json::from_slice::<TableSchema>(&bytes).unwrap_err();
+    assert!(error.to_string().contains("key index 2"), "{error}");
+}
+
+#[test]
 fn schema_rejects_missing_or_nullable_key() {
     let mut d = desc();
     d.replident = ReplIdent::Nothing;

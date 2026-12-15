@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$1"
+amd64=pg$2-amd64
+arm64=pg$2-arm64
+case ${GITHUB_REF:?} in
+  refs/heads/main) tags=("pg$2" "sha-${GITHUB_SHA:0:7}-pg$2") ;;
+  refs/tags/v[0-9]*)
+    version=${GITHUB_REF#refs/tags/v}
+    tags=("${version%%+*}-pg$2")
+    ;;
+  *) echo "Expected main or a version tag" >&2; exit 1 ;;
+esac
+if [[ ${TAGS:?} != "$(printf '%s\n' "${tags[@]}")" ]]; then
+  echo "Image tags do not match the Git ref and PostgreSQL major" >&2
+  exit 1
+fi
+
+jq -s '
+  .[0].manifests = ([.[].manifests[0]] + [.[].manifests[1]]) | .[0]
+' "$amd64/amd64.json" "$arm64/arm64.json" > index.json
+cp -R "$arm64/blobs" "$amd64/"
+digest=$(oras manifest push --oci-layout --descriptor "$amd64" index.json | jq -er '.digest')
+ref="${IMAGE:?}@$digest"
+
+aws ecr get-login-password | docker login --username AWS --password-stdin "${IMAGE%%/*}"
+oras cp --from-oci-layout "$amd64@$digest" "$IMAGE"
+cosign sign --yes --oidc-provider github-actions "$ref"
+cosign verify --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-sha "$GITHUB_SHA" "$ref"
+oras tag "$ref" "${tags[@]}"
+echo "Verified and published $ref as ${tags[*]}" >> "$GITHUB_STEP_SUMMARY"

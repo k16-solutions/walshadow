@@ -20,7 +20,7 @@ the top level: `[destination]`, `[snowflake]` or `[ch]`, `[stream]`,
 `[table.*]`, `[namespace.*]`, `[runtime_config]`, `[system_columns]`,
 `[toast]`. Cluster-wide sections stay at the top: `[source]` (endpoint,
 credentials, slot and the **admin database** in `dbname`), `[memory]`,
-`[bootstrap]`, `[backup]`.
+`[bootstrap]`, `[backup]`, `[snowflake_policy]`.
 
 ```toml
 [source]
@@ -111,6 +111,28 @@ The replication role needs `CONNECT` on every tenant database and the
 privileges a single-database deployment needs there (runtime-config tables,
 `COPY` initial loads).
 
+### Standby COPY
+
+Set `[source] replica_host` or `replica_user` to route bulk reads to a hot
+standby. Grant the standby login `REPLICATION`, `CONNECT` on each tenant
+database, `USAGE` on selected schemas and `SELECT` on selected tables.
+For tables with row security, use a login exempt from their policies.
+COPY sets `row_security = off` to prevent silently omitting rows.
+Allow both physical replication and SQL connections in `pg_hba.conf`.
+COPY uses the default access to `pg_stat_replication` and
+`pg_stat_wal_receiver`. It needs no `pg_read_all_stats` membership or
+`EXECUTE` on `pg_control_system()` or `pg_control_checkpoint()`.
+
+When COPY seeds the TOAST mirror (default `clickhouse` mode), grant
+`USAGE` on schema `pg_toast` and `SELECT` on each selected table's TOAST
+heap. Find the heap with `SELECT reltoastrelid::regclass FROM pg_class
+WHERE oid = 'app.orders'::regclass AND reltoastrelid <> 0`.
+
+Reserve one WAL sender on the standby per concurrent COPY, in addition to
+other replication clients. Route both connections to the same standby.
+COPY checks the replication connection's identity and WAL history against
+the source and refuses to read from the primary if verification fails.
+
 ## Manage tenants
 
 ```bash
@@ -129,6 +151,14 @@ A spec holds the tenant's sections without the `tenant.<id>.` prefix
 (`[snowflake]`, `[stream]`, `[table.public.orders]`, …); `--spec -` reads
 stdin. Every change is validated against the whole merged config before it
 lands, then reloaded; SIGHUP after editing fragments by hand does the same.
+Run `walshadow-stream validate --config <path>` in CI or pre-install hooks to
+run the config-parsing and destination checks boot and reload run against root
+config, `.d` fragments and tenant declarations offline; with `registry = "sql"`,
+it validates the mirrored `70-registry.toml` if present without connecting to
+PostgreSQL. It fails when neither the path nor its `.d` fragments exist, so a
+mistyped path does not pass. Checks needing CLI arguments, files or connections
+(key and state files, the TOAST dir, the bridge database seat limit, bootstrap
+resolution) run only at startup.
 
 | Change | Effect |
 |---|---|
@@ -218,10 +248,29 @@ Every tenant reports under a `tenant` label:
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |
+| `walshadow_tenant_ack_commit_timestamp_seconds` | Highest acknowledged source commit time (Unix seconds, high-water mark); absent until a commit is acknowledged |
+| `walshadow_tenant_replication_latency_seconds` | Commit-to-acknowledgment latency histogram per confirmed commit (1 ms doubling to 131 s) |
 | `walshadow_tenant_queue_depth` | Records waiting for the tenant's decoder |
 | `walshadow_tenant_xacts_active` | Transactions the tenant buffers |
 | `walshadow_tenant_rows_emitted_total` | Rows delivered |
 | `walshadow_tenant_backfill_copy_rows` | Rows its COPY initial loads shipped |
+
+`walshadow_tenant_ack_commit_timestamp_seconds` holds the highest acknowledged
+source commit time (high-water mark) for that tenant and advances only when a
+commit for it is acknowledged; restarting the daemon clears it until the next
+commit is acknowledged. While a tenant's database is idle, the gauge holds that
+high-water mark even as `walshadow_tenant_ack_lsn` moves over idle WAL, so
+`time() - walshadow_tenant_ack_commit_timestamp_seconds` grows with database
+idleness unless periodic heartbeat writes keep it moving. Initial loads, table
+backfills and aborts do not move the gauge or record samples in
+`walshadow_tenant_replication_latency_seconds`. While a tenant is priming,
+commits in its database can advance the gauge before its initial loads reach the
+destination; watch the tenant's phase and initial-load progress alongside it.
+With Snowflake `ack_after = "outbox"`, acknowledgment happens on local outbox
+fsync, so both series measure commit to outbox durability rather than commit to
+Snowflake apply; they can keep advancing during a Snowflake outage while the
+outbox accepts batches, and acknowledgments stall once the outbox reaches
+`state.max_bytes`.
 
 Alert on `walshadow_tenant_lag_bytes` approaching `max_lag_bytes`, and on
 `phase="detached"` for a tenant you expect active.
