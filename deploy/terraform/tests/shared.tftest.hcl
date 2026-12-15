@@ -13,6 +13,18 @@ mock_provider "aws" {
       arn = "arn:aws:kms:us-east-2:111111111111:key/11111111-1111-1111-1111-111111111111"
     }
   }
+  override_resource {
+    target = aws_kms_key.tenant
+    values = { arn = "arn:aws:kms:us-east-2:111111111111:key/11111111-1111-1111-1111-999999999999" }
+  }
+  override_resource {
+    target = aws_iam_role.secrets["alpha"]
+    values = { arn = "arn:aws:iam::111111111111:role/ws-eso-stage-alpha" }
+  }
+  override_resource {
+    target = aws_iam_role.secrets["beta"]
+    values = { arn = "arn:aws:iam::111111111111:role/ws-eso-stage-beta" }
+  }
 
   override_resource {
     target = aws_iam_role.runtime["alpha"]
@@ -139,6 +151,105 @@ run "staging" {
 
   assert {
     condition = (
+      aws_kms_key.tenant.enable_key_rotation &&
+      aws_kms_key.tenant.arn != aws_kms_key.stage.arn &&
+      { for rule in jsondecode(aws_kms_key.tenant.policy).Statement : rule.Action => rule.Condition.ArnEquals["aws:PrincipalArn"] if can(rule.Condition) } == {
+        "kms:GenerateDataKey" = var.tenant_api.role_arn
+        "kms:Decrypt"         = [var.tenant_api.role_arn, aws_iam_role.secrets["alpha"].arn, aws_iam_role.secrets["beta"].arn]
+      } &&
+      alltrue([for rule in jsondecode(aws_kms_key.tenant.policy).Statement :
+        rule.Condition.StringEquals["kms:ViaService"] == "secretsmanager.us-east-2.amazonaws.com" &&
+        rule.Condition.StringLike["kms:EncryptionContext:SecretARN"] == [
+          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/alpha/tenant/*-??????",
+          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/beta/tenant/*-??????"
+        ] if can(rule.Condition)
+      ])
+    )
+    error_message = "Use a separate rotating key for Secrets Manager and only let the API generate data keys."
+  }
+
+  assert {
+    condition = length(aws_iam_role.secrets) == 2 && alltrue([
+      for release, role in aws_iam_role.secrets :
+      role.name == "ws-eso-stage-${release}" &&
+      jsondecode(role.assume_role_policy).Statement == [{
+        Action    = "sts:AssumeRoleWithWebIdentity"
+        Effect    = "Allow"
+        Principal = { Federated = "arn:aws:iam::111111111111:oidc-provider/oidc.eks.us-east-2.amazonaws.com/id/${var.eks_oidc_id}" }
+        Condition = {
+          StringEquals = {
+            "oidc.eks.us-east-2.amazonaws.com/id/${var.eks_oidc_id}:aud" = "sts.amazonaws.com"
+            "oidc.eks.us-east-2.amazonaws.com/id/${var.eks_oidc_id}:sub" = "system:serviceaccount:walshadow:${release}-walshadow-secrets"
+          }
+        }
+      }] &&
+      aws_iam_role_policy.secrets[release].role == role.name &&
+      jsondecode(aws_iam_role_policy.secrets[release].policy).Statement == [
+        {
+          Effect    = "Allow"
+          Action    = ["secretsmanager:ListSecrets", "secretsmanager:BatchGetSecretValue"]
+          Resource  = "*"
+          Condition = { StringEquals = { "aws:RequestedRegion" = "us-east-2" } }
+        },
+        {
+          Effect = "Allow"
+          Action = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+          Resource = [
+            "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/source-??????",
+            "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/tenant/*-??????"
+          ]
+        },
+        {
+          Effect   = "Allow"
+          Action   = "kms:Decrypt"
+          Resource = aws_kms_key.tenant.arn
+          Condition = {
+            StringEquals = { "kms:ViaService" = "secretsmanager.us-east-2.amazonaws.com" }
+            StringLike   = { "kms:EncryptionContext:SecretARN" = "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/${release}/tenant/*-??????" }
+          }
+        }
+      ]
+    ])
+    error_message = "Only the release's external secret service account can fetch its source credential and tenant keys."
+  }
+
+  assert {
+    condition = (
+      aws_iam_role_policy.tenant_keys.role == "walshadow-staging-tenant-api" &&
+      [for rule in jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement : rule.Action] == [
+        "secretsmanager:DescribeSecret", "secretsmanager:CreateSecret", "secretsmanager:TagResource", "secretsmanager:DeleteSecret", ["kms:GenerateDataKey", "kms:Decrypt"]
+      ] &&
+      alltrue([for rule in slice(jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement, 0, 4) :
+        rule.Effect == "Allow" && rule.Resource == [
+          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/alpha/tenant/*-??????",
+          "arn:aws:secretsmanager:us-east-2:111111111111:secret:walshadow/staging/beta/tenant/*-??????"
+        ]
+      ]) &&
+      jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement[1].Condition == {
+        StringEquals = { "secretsmanager:KmsKeyArn" = aws_kms_key.tenant.arn, "aws:RequestTag/environment" = "staging" }
+        Null         = { "aws:RequestTag/walshadow-owner" = "false" }
+      } &&
+      jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement[2].Condition == {
+        StringEquals = { "aws:RequestTag/environment" = "staging" }
+        Null         = { "aws:RequestTag/walshadow-owner" = "false", "aws:ResourceTag/walshadow-owner" = "true" }
+      } &&
+      jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement[3].Condition == {
+        StringEquals  = { "aws:ResourceTag/environment" = "staging" }
+        Null          = { "aws:ResourceTag/walshadow-owner" = "false" }
+        NumericEquals = { "secretsmanager:RecoveryWindowInDays" = 7 }
+        BoolIfExists  = { "secretsmanager:ForceDeleteWithoutRecovery" = "false" }
+      } &&
+      jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement[4].Resource == aws_kms_key.tenant.arn &&
+      jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement[4].Condition == {
+        StringEquals = { "kms:ViaService" = "secretsmanager.us-east-2.amazonaws.com" }
+        StringLike   = { "kms:EncryptionContext:SecretARN" = jsondecode(aws_iam_role_policy.tenant_keys.policy).Statement[0].Resource }
+      }
+    )
+    error_message = "The API needs tagged creation and recoverable deletion for tenant keys without reading, overwriting or retagging existing credentials."
+  }
+
+  assert {
+    condition = (
       snowflake_storage_integration_aws.stage.storage_allowed_locations == toset(["s3://walshadow-staging-111111111111-us-east-2/staged/parquet/"]) &&
       snowflake_storage_integration_aws.stage.storage_provider == "S3" &&
       snowflake_storage_integration_aws.stage.enabled &&
@@ -218,11 +329,11 @@ run "staging" {
       jsondecode(aws_iam_role_policy.offboard.policy).Statement == [
         {
           Effect    = "Allow"
-          Action    = "s3:ListBucket"
+          Action    = ["s3:ListBucket", "s3:ListBucketVersions"]
           Resource  = aws_s3_bucket.stage.arn
           Condition = { StringLike = { "s3:prefix" = "staged/parquet/*" } }
         },
-        { Effect = "Allow", Action = "s3:DeleteObject", Resource = "${aws_s3_bucket.stage.arn}/staged/parquet/*" }
+        { Effect = "Allow", Action = ["s3:DeleteObject", "s3:DeleteObjectVersion"], Resource = "${aws_s3_bucket.stage.arn}/staged/parquet/*" }
       ]
     )
     error_message = "Snowflake may only list, read and decrypt under the root. Offboarding may only list and delete."
@@ -292,11 +403,17 @@ run "staging" {
       toset(keys(output.shared.helm_values)) == toset(["alpha", "beta"]) &&
       alltrue([for release, values in output.shared.helm_values :
         values.serviceAccount.annotations["eks.amazonaws.com/role-arn"] == aws_iam_role.runtime[release].arn &&
-        values.serviceAccount.name == "${release}-daemon" && !values.automountServiceAccountToken
+        values.serviceAccount.name == "${release}-daemon" && !values.automountServiceAccountToken &&
+        values.secrets.external == {
+          roleArn     = aws_iam_role.secrets[release].arn
+          region      = var.region
+          environment = var.environment
+        }
       ]) &&
       output.shared.tenant_api.clusters.east.prefix == "staged/parquet/alpha" &&
       output.shared.tenant_api.clusters.west.prefix == "staged/parquet/beta" &&
       output.shared.tenant_api.stage.kms_key_arn == aws_kms_key.stage.arn &&
+      output.shared.tenant_api.tenant_key_arn == aws_kms_key.tenant.arn &&
       output.shared.tenant_api.snowflake.provisioner_secret_name == "walshadow/staging/provisioner" &&
       output.shared.tenant_api.snowflake.warehouses.standard == "WALSHADOW_STAGING_STANDARD_WH"
     )
@@ -366,6 +483,16 @@ run "production" {
     target          = aws_kms_key.stage
     override_during = plan
     values          = { arn = "arn:aws:kms:us-east-2:222222222222:key/22222222-2222-2222-2222-222222222222" }
+  }
+  override_resource {
+    target          = aws_kms_key.tenant
+    override_during = plan
+    values          = { arn = "arn:aws:kms:us-east-2:222222222222:key/22222222-2222-2222-2222-999999999999" }
+  }
+  override_resource {
+    target          = aws_iam_role.secrets["prod-east"]
+    override_during = plan
+    values          = { arn = "arn:aws:iam::222222222222:role/ws-eso-prod-prod-east" }
   }
   override_resource {
     target          = snowflake_account_role.provisioner
@@ -456,7 +583,7 @@ run "reject_shared_service_account" {
   variables {
     clusters = merge(var.clusters, { west = merge(var.clusters.west, { service_account = "alpha-daemon" }) })
   }
-  expect_failures = [var.clusters]
+  expect_failures = [terraform_data.environment]
 }
 
 run "reject_namespace_default_service_account" {
@@ -480,7 +607,15 @@ run "reject_shared_helm_fullname" {
   variables {
     clusters = merge(var.clusters, { west = merge(var.clusters.west, { release = "alpha-walshadow" }) })
   }
-  expect_failures = [var.clusters]
+  expect_failures = [terraform_data.environment]
+}
+
+run "reject_runtime_using_another_release_reader" {
+  command = plan
+  variables {
+    clusters = merge(var.clusters, { west = merge(var.clusters.west, { service_account = "alpha-walshadow-secrets" }) })
+  }
+  expect_failures = [terraform_data.environment]
 }
 
 run "allow_distinct_namespaces" {
@@ -502,6 +637,22 @@ run "reject_cross_environment_secret" {
   command = plan
   variables {
     tenant_api = merge(var.tenant_api, { provisioner_secret_name = "walshadow/production/provisioner" })
+  }
+  expect_failures = [var.tenant_api]
+}
+
+run "reject_provisioner_in_tenant_keys" {
+  command = plan
+  variables {
+    tenant_api = merge(var.tenant_api, { provisioner_secret_name = "walshadow/staging/alpha/tenant/provisioner" })
+  }
+  expect_failures = [var.tenant_api]
+}
+
+run "reject_provisioner_as_source_credential" {
+  command = plan
+  variables {
+    tenant_api = merge(var.tenant_api, { provisioner_secret_name = "walshadow/staging/beta/source" })
   }
   expect_failures = [var.tenant_api]
 }

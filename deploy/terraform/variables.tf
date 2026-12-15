@@ -115,15 +115,8 @@ variable "clusters" {
   }
 
   validation {
-    condition = (
-      length(distinct([for cluster in var.clusters : cluster.release])) == length(var.clusters) &&
-      length(distinct([
-        for cluster in var.clusters :
-        "${cluster.namespace}:${trimsuffix(substr(strcontains(cluster.release, "walshadow") ? cluster.release : "${cluster.release}-walshadow", 0, 52), "-")}"
-      ])) == length(var.clusters) &&
-      length(distinct([for cluster in var.clusters : "${cluster.namespace}:${cluster.service_account}"])) == length(var.clusters)
-    )
-    error_message = "Give each cluster a unique release, with distinct rendered Helm names and service accounts in each namespace."
+    condition     = length(distinct([for cluster in var.clusters : cluster.release])) == length(var.clusters)
+    error_message = "Give each cluster a unique release."
   }
 }
 
@@ -138,7 +131,8 @@ variable "tenant_api" {
   validation {
     condition = (
       can(regex("^arn:aws:iam::${local.account.aws_account_id}:role/([a-zA-Z0-9_-]+/)*walshadow-${var.environment}-tenant-api$", var.tenant_api.role_arn)) &&
-      can(regex("^walshadow/${var.environment}/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$", var.tenant_api.provisioner_secret_name))
+      can(regex("^walshadow/${var.environment}/[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$", var.tenant_api.provisioner_secret_name)) &&
+      !can(regex("/(tenant|source)(/|$)", var.tenant_api.provisioner_secret_name))
     )
     error_message = "Use this account's walshadow-<environment>-tenant-api role and a walshadow/<environment>/ secret name."
   }

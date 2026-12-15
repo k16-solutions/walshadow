@@ -122,10 +122,10 @@ resource "aws_iam_role_policy" "offboard" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      local.stage_list,
+      merge(local.stage_list, { Action = ["s3:ListBucket", "s3:ListBucketVersions"] }),
       {
         Effect   = "Allow"
-        Action   = "s3:DeleteObject"
+        Action   = ["s3:DeleteObject", "s3:DeleteObjectVersion"]
         Resource = "${local.stage_arn}/*"
       }
     ]

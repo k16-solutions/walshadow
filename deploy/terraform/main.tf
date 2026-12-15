@@ -25,7 +25,12 @@ locals {
   role_arn_prefix  = "arn:aws:iam::${local.account.aws_account_id}:role/"
   bucket_name      = "${local.name}-${local.account.aws_account_id}-${var.region}"
   oidc_issuer      = "oidc.eks.${var.region}.amazonaws.com/id/${var.eks_oidc_id}"
-  releases         = { for cluster in var.clusters : cluster.release => cluster }
+  helm_names = {
+    for id, c in var.clusters : id => trimsuffix(substr(
+      strcontains(c.release, "walshadow") ? c.release : "${c.release}-walshadow", 0, 52
+    ), "-")
+  }
+  releases = { for id, c in var.clusters : c.release => merge(c, { fullname = local.helm_names[id] }) }
 }
 
 provider "aws" {
@@ -50,5 +55,12 @@ resource "terraform_data" "environment" {
 
   lifecycle {
     prevent_destroy = true
+    precondition {
+      condition = length(distinct(concat(
+        [for c in local.releases : "${c.namespace}:${c.fullname}-secrets"],
+        [for c in local.releases : "${c.namespace}:${c.service_account}"]
+      ))) == 2 * length(local.releases)
+      error_message = "Each namespace needs distinct Helm names and separate runtime and secret reader service accounts."
+    }
   }
 }

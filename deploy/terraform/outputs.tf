@@ -12,10 +12,18 @@ output "shared" {
           }
         }
         automountServiceAccountToken = false
+        secrets = {
+          external = {
+            region      = var.region
+            environment = var.environment
+            roleArn     = aws_iam_role.secrets[release].arn
+          }
+        }
       }
     }
     tenant_api = {
-      environment = var.environment
+      environment    = var.environment
+      tenant_key_arn = aws_kms_key.tenant.arn
       stage = {
         bucket      = aws_s3_bucket.stage.bucket
         root_prefix = var.root_prefix

@@ -1,6 +1,17 @@
 locals {
   runtime_arns = [for role in aws_iam_role.runtime : role.arn]
   readers      = concat(local.runtime_arns, [aws_iam_role.snowflake.arn])
+  kms_admin = {
+    Sid       = "DelegateAdministrationToAccountIAM"
+    Effect    = "Allow"
+    Principal = { AWS = "arn:aws:iam::${local.account.aws_account_id}:root" }
+    Action = [
+      "kms:DescribeKey", "kms:GetKeyPolicy", "kms:PutKeyPolicy", "kms:UpdateKeyDescription",
+      "kms:GetKeyRotationStatus", "kms:EnableKeyRotation", "kms:ListResourceTags",
+      "kms:TagResource", "kms:UntagResource"
+    ]
+    Resource = "*"
+  }
 }
 
 resource "aws_s3_bucket" "stage" {
@@ -41,17 +52,7 @@ resource "aws_kms_key" "stage" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      {
-        Sid       = "DelegateAdministrationToAccountIAM"
-        Effect    = "Allow"
-        Principal = { AWS = "arn:aws:iam::${local.account.aws_account_id}:root" }
-        Action = [
-          "kms:DescribeKey", "kms:GetKeyPolicy", "kms:PutKeyPolicy", "kms:UpdateKeyDescription",
-          "kms:GetKeyRotationStatus", "kms:EnableKeyRotation", "kms:ListResourceTags",
-          "kms:TagResource", "kms:UntagResource"
-        ]
-        Resource = "*"
-      },
+      local.kms_admin,
       {
         Sid       = "DelegateStageWritesToRuntimePolicies"
         Effect    = "Allow"

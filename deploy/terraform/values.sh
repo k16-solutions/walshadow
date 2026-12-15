@@ -24,11 +24,14 @@ jq -es --arg env "$1" '
     (.helm_values | keys) == ([.tenant_api.clusters[].release] | sort) and
     all(.helm_values | to_entries[];
       (.key | test("^[a-z0-9][a-z0-9-]{0,49}\\z")) and
-      (.value | fields("automountServiceAccountToken serviceAccount")) and
+      (.value | fields("automountServiceAccountToken secrets serviceAccount")) and
+      (.value.secrets | fields("external")) and
+      (.value.secrets.external | fields("environment region roleArn") and .environment == $env) and
       (.value.serviceAccount | fields("annotations create name")) and
       (.value.serviceAccount.annotations | fields("eks.amazonaws.com/role-arn"))) and
     (.tenant_api |
-      fields("environment clusters stage snowflake") and .environment == $env and
+      fields("environment clusters stage snowflake tenant_key_arn") and .environment == $env and
+      (.tenant_key_arn != .stage.kms_key_arn) and
       (.stage | fields("bucket root_prefix region kms_key_arn")) and
       all(.clusters[]; fields("namespace prefix release")) and
       (.snowflake |
