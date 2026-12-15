@@ -1,0 +1,455 @@
+groups:
+  - name: walshadow.A.source
+    rules:
+      - record: walshadow:slot_retained:ratio
+        expr: |
+          max without (wal_status) (
+            walshadow_pg_slot_retained_bytes / (walshadow_pg_slot_limit_bytes > 0)
+          )
+      - alert: SlotRetainedWalHigh
+        expr: (walshadow:slot_retained:ratio > 0.50) <= 0.75
+        for: 5m
+        labels: &ticket {severity: ticket, cluster: '{{ $labels.cluster }}', tenant: '*'}
+        annotations:
+          summary: Slot retains over 50% of max_slot_wal_keep_size for 5m. Check source WAL rate and floor.
+          runbook_url: &slot https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#retain-source-wal
+      - alert: SlotRetainedWalHigh
+        expr: walshadow:slot_retained:ratio > 0.75
+        labels: &page {severity: page, cluster: '{{ $labels.cluster }}', tenant: '*'}
+        annotations:
+          summary: Slot retains over 75% of max_slot_wal_keep_size. Check disk headroom and restore consumption now.
+          runbook_url: *slot
+      - alert: SlotMissing
+        expr: walshadow_pg_expected_slot_present == 0
+        labels: *page
+        annotations:
+          summary: The configured physical slot is missing on the primary. Check the endpoint and slot name before resuming.
+          runbook_url: *slot
+      - alert: SlotInactive
+        expr: max without (wal_status) (walshadow_pg_slot_active) == 0
+        for: 5m
+        labels: *page
+        annotations:
+          summary: Slot has no consumer for 5m. Check daemon connectivity before retained WAL fills the source.
+          runbook_url: *slot
+      - alert: SlotLostOrUnreserved
+        expr: walshadow_pg_slot_info{wal_status=~"lost|unreserved"} == 1
+        labels: *page
+        annotations:
+          summary: Slot WAL is lost or unreserved. Verify archive coverage and prepare a rebuild immediately.
+          runbook_url: *slot
+      - alert: SlotRetentionUnlimited
+        expr: max without (wal_status) (walshadow_pg_slot_limit_bytes) < 0
+        labels: &info {severity: info, cluster: '{{ $labels.cluster }}', tenant: '*'}
+        annotations:
+          summary: Slot retention is unlimited. Percentage thresholds are disabled. Track retained bytes and source disk.
+          runbook_url: *slot
+      - alert: SourceExporterDown
+        expr: |
+          (up{job="walshadow-postgres"} == 0)
+          or (pg_up{job="walshadow-postgres"} == 0)
+          or (pg_exporter_last_scrape_error{job="walshadow-postgres"} == 1)
+          or (pg_exporter_user_queries_load_error{job="walshadow-postgres"} == 1)
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Source exporter or a PostgreSQL query has failed for 5m. Check scraper access and query configuration.
+          runbook_url: *slot
+      - record: walshadow:source_disk_free:ratio
+        expr: |
+          node_filesystem_avail_bytes{walshadow_volume="source"}
+          / (node_filesystem_size_bytes{walshadow_volume="source"} > 0)
+      - alert: SourceDiskLow
+        expr: (walshadow:source_disk_free:ratio < 0.20) >= 0.10
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Source data volume has under 20% free for 5m. Compare slot retention with WAL generation.
+          runbook_url: *slot
+      - alert: SourceDiskLow
+        expr: walshadow:source_disk_free:ratio < 0.10
+        labels: *page
+        annotations:
+          summary: Source data volume has under 10% free. Restore headroom immediately.
+          runbook_url: *slot
+      - alert: DaemonFloorLag
+        expr: |
+          walshadow_position_lsn{at="received"} - ignoring (at)
+          walshadow_position_lsn{at="floor"} > 10737418240
+        for: 10m
+        labels: *ticket
+        annotations:
+          summary: Received WAL exceeds the durable floor by over 10 GiB for 10m. Tune to the cluster WAL budget.
+          runbook_url: *slot
+
+  - name: walshadow.B.availability
+    rules:
+      - record: walshadow:pod_source:last_seen
+        expr: |
+          max by (namespace, pod, cluster, walshadow_release) (
+            timestamp(up{job=~"walshadow|walshadow-reloader",cluster!="",namespace!="",pod!=""})
+          )
+      - record: walshadow:pod_source:info
+        expr: |
+          (topk by (namespace, pod) (1, last_over_time(walshadow:pod_source:last_seen[30m])) * 0 + 1)
+          or on (namespace, pod)
+          label_join(max by (namespace, pod) (kube_pod_container_info{container="walshadow"}),
+                     "cluster", "/", "namespace", "pod")
+      - alert: WalshadowDown
+        expr: |
+          (up{job="walshadow"} == 0)
+          or ((max by (namespace, pod, container) (kube_pod_container_info{container="walshadow"})
+               unless on (namespace, pod) up{job="walshadow"})
+              * on (namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info)
+        for: 2m
+        labels: *page
+        annotations:
+          summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
+          runbook_url: &restart https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#restart-safely
+      - alert: WalshadowCrashLooping
+        expr: |
+          max by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total{container="walshadow"}[15m]))
+          * on (namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info >= 3
+        labels: *page
+        annotations:
+          summary: Daemon restarted at least 3 times in 15m. Inspect the previous container log and exit reason.
+          runbook_url: *restart
+      - alert: ShadowBridgeDown
+        expr: walshadow_bridge_up == 0
+        for: 5m
+        labels: *page
+        annotations:
+          summary: Shadow bridge has been down for 5m. Check the database worker and shadow startup.
+          runbook_url: &shadow https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#managed-shadow
+      - alert: NotReadyTooLong
+        expr: |
+          min by (namespace, pod, container) (kube_pod_container_status_ready{container="walshadow"})
+          * on (namespace, pod) group_left (cluster, walshadow_release) walshadow:pod_source:info == 0
+        for: 15m
+        labels: *ticket
+        annotations:
+          summary: Kubernetes reports Walshadow unready for 15m. Check the configured readiness probe and bootstrap.
+          runbook_url: &startup https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#common-startup-failures
+
+  - name: walshadow.C.freshness
+    interval: 30s
+    rules:
+      - record: walshadow:heartbeat_bad:ratio
+        expr: |
+          max by (cluster, tenant) (heartbeat_freshness_seconds > bool 60)
+          unless on (cluster, tenant) walshadow_tenant_info{phase!="active"}
+      - alert: FreshnessSLOBurnFast
+        expr: |
+          (avg_over_time(walshadow:heartbeat_bad:ratio[1h]) > 14.4 * 0.001)
+          and (avg_over_time(walshadow:heartbeat_bad:ratio[5m]) > 14.4 * 0.001)
+          and (count_over_time(walshadow:heartbeat_bad:ratio[1h]) >= 108)
+          and walshadow:heartbeat_bad:ratio
+        labels: &tenant_page {severity: page, cluster: '{{ $labels.cluster }}', tenant: '{{ $labels.tenant }}'}
+        annotations:
+          summary: Heartbeats over 60s burn the 99.9% SLO at over 14.4x in both 1h and 5m with at least 90% hourly coverage.
+          runbook_url: &snowflake https://github.com/k16-solutions/walshadow/blob/main/docs/snowflake.md#run-and-observe
+      - alert: FreshnessSLOBurnSlow
+        expr: |
+          (avg_over_time(walshadow:heartbeat_bad:ratio[6h]) > 6 * 0.001)
+          and (avg_over_time(walshadow:heartbeat_bad:ratio[30m]) > 6 * 0.001)
+          and (count_over_time(walshadow:heartbeat_bad:ratio[6h]) >= 648)
+          and walshadow:heartbeat_bad:ratio
+        labels: *tenant_page
+        annotations:
+          summary: Heartbeats over 60s burn the 99.9% SLO at over 6x in both 6h and 30m with at least 90% six-hour coverage.
+          runbook_url: *snowflake
+      - alert: FreshnessAbsolute
+        expr: |
+          (heartbeat_freshness_seconds > 900)
+          unless on (cluster, tenant) walshadow_tenant_info{phase!="active"}
+        for: 5m
+        labels: *tenant_page
+        annotations:
+          summary: Snowflake heartbeat is over 900s old for 5m. Check source writes and delivery through the public view.
+          runbook_url: *snowflake
+      - alert: HeartbeatProbeFailed
+        expr: |
+          (heartbeat_probe_success == 0)
+          unless on (cluster, tenant) walshadow_tenant_info{phase!="active"}
+        for: 5m
+        labels: &tenant_ticket {severity: ticket, cluster: '{{ $labels.cluster }}', tenant: '{{ $labels.tenant }}'}
+        annotations:
+          summary: Heartbeat read failed or returned no timestamp for 5m. Check the read-only role and view.
+          runbook_url: *snowflake
+      - alert: HeartbeatExporterDown
+        expr: up{job="walshadow-heartbeat"} == 0
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Heartbeat exporter scrape failed for 5m. The freshness SLI is unavailable.
+          runbook_url: *snowflake
+      - alert: AckStalled
+        expr: |
+          (changes(walshadow_position_lsn{at="ack"}[5m]) == 0)
+          and ignoring (at) (delta(walshadow_position_lsn{at="received"}[5m]) > 0)
+        for: 5m
+        labels: *page
+        annotations:
+          summary: For 5m the rolling 5m acknowledgement is unchanged while received WAL advances. Check delivery and backpressure.
+          runbook_url: &progress https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#monitor-with-prometheus-and-grafana
+      - alert: TenantAckStalled
+        expr: |
+          (changes(walshadow_tenant_ack_lsn[5m]) == 0)
+          and on (cluster, namespace, walshadow_release, instance) (delta(walshadow_position_lsn{at="received"}[5m]) > 0)
+          and on (cluster, namespace, walshadow_release, instance, tenant) walshadow_tenant_info{phase="active"}
+        for: 5m
+        labels: *tenant_page
+        annotations:
+          summary: For 5m the active tenant has no acknowledgement change in 5m while received WAL advances. Check its destination.
+          runbook_url: &tenant https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#monitor
+      - alert: AckBacklogHigh
+        expr: |
+          walshadow_position_lsn{at="received"} - ignoring (at)
+          walshadow_position_lsn{at="ack"} > 5368709120
+        for: 10m
+        labels: *ticket
+        annotations:
+          summary: Received WAL exceeds the acknowledgement by over 5 GiB for 10m. Check queue and destination throughput.
+          runbook_url: *progress
+      - record: walshadow:tenant_lag:ratio
+        expr: |
+          (walshadow_tenant_lag_bytes / 21474836480)
+          and on (cluster, namespace, walshadow_release, instance, tenant) walshadow_tenant_info{phase=~"active|priming"}
+      - alert: TenantLagNearEviction
+        expr: (walshadow:tenant_lag:ratio >= 0.70) < 0.90
+        for: 2m
+        labels: *tenant_ticket
+        annotations:
+          summary: Tenant lag reached 70% of the 20 GiB example budget for 2m. Match the recording rule to max_lag_bytes.
+          runbook_url: &isolation https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#isolation-and-wal-retention
+      - alert: TenantLagNearEviction
+        expr: walshadow:tenant_lag:ratio >= 0.90
+        labels: *tenant_page
+        annotations:
+          summary: Tenant lag reached 90% of the 20 GiB example budget. Check max_lag_bytes and restore throughput now.
+          runbook_url: *isolation
+
+  - name: walshadow.D.snowflake
+    rules:
+      - alert: SnowflakeErrors
+        expr: |
+          (increase(walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"}[5m]) > 0)
+          or ((walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"} > 0)
+              unless walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"} offset 5m)
+        labels: *page
+        annotations:
+          summary: Snowflake emitted an error in 5m. Check for outbox apply failure and preserve durable state.
+          runbook_url: *snowflake
+      - alert: SnowflakeWarnings
+        expr: |
+          (increase(walshadow_log_events_total{target="walshadow::snowflake",level="WARN"}[5m]) > 0)
+          or ((walshadow_log_events_total{target="walshadow::snowflake",level="WARN"} > 0)
+              unless walshadow_log_events_total{target="walshadow::snowflake",level="WARN"} offset 5m)
+        labels: *ticket
+        annotations:
+          summary: Snowflake emitted a warning in 5m. Check outbox budget, retries and maintenance logs.
+          runbook_url: *snowflake
+
+  - name: walshadow.E.tenants
+    rules:
+      - alert: TenantNotActive
+        expr: |
+          walshadow_tenant_info{phase=~"pending|unreadable"}
+          or (walshadow_tenant_info{phase="detached"}
+              and on (cluster, namespace, walshadow_release, instance, tenant)
+              (walshadow_tenant_detach_reason{reason=~"stall|lag|error|open|attach"} == 1))
+        for: 10m
+        labels: *tenant_ticket
+        annotations:
+          summary: Tenant has been pending, unreadable or detached by eviction for 10m. Check its reason before reattaching.
+          runbook_url: *isolation
+      - alert: TenantEvicted
+        expr: |
+          (increase(walshadow_tenant_evictions_total[5m]) > 0)
+          unless on (cluster, namespace, walshadow_release, instance, tenant)
+          (walshadow_tenant_detach_reason{reason="operator"} == 1)
+        labels: *tenant_page
+        annotations:
+          summary: An eviction occurred in 5m. Inspect the reason and verify retry or quarantine state.
+          runbook_url: *isolation
+      - alert: TenantPrimingTooLong
+        expr: walshadow_tenant_info{phase="priming"} == 1
+        for: 2h
+        labels: *tenant_ticket
+        annotations:
+          summary: Tenant has been priming for 2h. Check oldest source transaction and initial load progress.
+          runbook_url: &priming https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#how-attaching-works
+      - alert: BackfillStuck
+        expr: |
+          (walshadow_config_backfills_pending > 0)
+          and on (cluster, namespace, walshadow_release, instance)
+          (increase(walshadow_backfill_copy_rows_total[10m]) == 0)
+          and on (cluster, namespace, walshadow_release, instance)
+          (increase(walshadow_backfill_backup_bytes_total[10m]) == 0)
+        for: 20m
+        labels: *ticket
+        annotations:
+          summary: Backfills are pending with no daemon COPY rows or backup bytes in the rolling 10m window for 20m.
+          runbook_url: *priming
+      - alert: PendingUndecidable
+        expr: walshadow_pending_undecidable_xids > 0
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Pending transactions have no outcome in shadow pg_xact for 5m. Check backup visibility and replay.
+          runbook_url: *shadow
+
+  - name: walshadow.F.pipeline
+    rules:
+      - alert: ShadowApplyLagHigh
+        expr: (walshadow_shadow_apply_lag_seconds > 300) and (walshadow_shadow_apply_lag_bytes > 0)
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Shadow replay is over 300s behind with outstanding WAL for 5m. Check the shadow receiver.
+          runbook_url: *shadow
+      - alert: CatalogHoldFailures
+        expr: increase(walshadow_catalog_boundary_hold_failures_total[5m]) > 0
+        labels: *ticket
+        annotations:
+          summary: A decoder interrupted a catalog hold in 5m. Check shadow replay and decoder errors.
+          runbook_url: *shadow
+      - alert: PumpStuck
+        expr: |
+          (walshadow_pump_queue_depth > 0)
+          and (increase(walshadow_queue_records_out_total[5m]) == 0)
+          unless ignoring (mode) (walshadow_source_mode{mode="paused"} == 1)
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Pump queue is nonempty with no records dispatched in the rolling 5m window for 5m. Check backpressure.
+          runbook_url: *progress
+      - alert: MemoryPressure
+        expr: |
+          (rate(walshadow_memory_budget_waits_total[5m]) > 1)
+          or (increase(walshadow_memory_budget_overshoots_total[5m]) > 0)
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: For 5m budget waits exceed 1/s or overshoots occur in the rolling 5m window. Check transaction sizes.
+          runbook_url: &budget https://github.com/k16-solutions/walshadow/blob/main/docs/configuration.md#memory-budget
+      - alert: SpillGrowing
+        expr: delta(walshadow_spill_bytes_active[15m]) > 1073741824
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Active spill grows over 1 GiB per 15m for 5m. Check large transactions and volume headroom.
+          runbook_url: *budget
+      - alert: OracleErrors
+        expr: increase(walshadow_oracle_errors_total[5m]) > 0
+        labels: *ticket
+        annotations:
+          summary: Oracle request, transport or validation error in 5m. Check the shadow and bridge logs.
+          runbook_url: *shadow
+
+  - name: walshadow.G.volumes
+    rules:
+      - record: walshadow:volume_available:bytes
+        expr: |
+          min by (namespace, persistentvolumeclaim) (kubelet_volume_stats_available_bytes)
+          * on (namespace, persistentvolumeclaim) group_left (cluster, walshadow_release)
+          label_replace(walshadow:pod_source:info, "persistentvolumeclaim", "data-$1", "pod", "(.+)")
+      - record: walshadow:volume_used:ratio
+        expr: |
+          1 - walshadow:volume_available:bytes
+          / on (namespace, persistentvolumeclaim) group_left ()
+          (max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes) > 0)
+      - alert: VolumeFilling
+        expr: (walshadow:volume_used:ratio >= 0.80) < 0.90
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Walshadow PVC reached 80% used for 5m. Check spill and outbox size and arrange expansion.
+          runbook_url: *restart
+      - alert: VolumeFilling
+        expr: walshadow:volume_used:ratio >= 0.90
+        labels: *page
+        annotations:
+          summary: Walshadow PVC reached 90% used. Restore headroom now and preserve all durable state.
+          runbook_url: *restart
+      - alert: VolumeFillPrediction
+        expr: |
+          (predict_linear(walshadow:volume_available:bytes[6h], 86400) < 0)
+          and (walshadow:volume_available:bytes offset 5h)
+        for: 15m
+        labels: *ticket
+        annotations:
+          summary: For 15m the 6h trend predicts a full PVC within 24h. At least 5h of history is required.
+          runbook_url: *restart
+
+  - name: walshadow.H.operations
+    rules:
+      - alert: CrossingWedged
+        expr: walshadow_crossing_wedged == 1
+        labels: *page
+        annotations:
+          summary: Timeline crossing needs operator intervention. Inspect crossing_blocked_on immediately.
+          runbook_url: &status https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#check-status
+      - alert: PausedTooLong
+        expr: walshadow_source_mode{mode="paused"} == 1
+        for: 30m
+        labels: *ticket
+        annotations:
+          summary: Source has been paused for 30m. Check maintenance intent and retained WAL before resuming.
+          runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#pause-and-resume
+      - alert: EndpointSwapPending
+        expr: walshadow_source_endpoint_swap_pending == 1
+        for: 10m
+        labels: *ticket
+        annotations:
+          summary: Source endpoint swap has been pending for 10m. Check source identity and slot on the new primary.
+          runbook_url: *status
+      - alert: WalshadowErrors
+        expr: increase(walshadow_log_level_events_total{level="ERROR"}[5m]) > 0
+        labels: *ticket
+        annotations:
+          summary: Daemon logged at least one error in 5m. Check the log target and affected database.
+          runbook_url: *status
+      - alert: ConfigReloadFailed
+        expr: |
+          (increase(walshadow_config_reload_failures_total[10m]) > 0)
+          or ((walshadow_config_reload_failures_total > 0)
+              and (walshadow_config_reload_last_success_timestamp_seconds == 0))
+        labels: *ticket
+        annotations:
+          summary: Reload failed in 10m or has never succeeded after a failure. Check config and reloader logs.
+          runbook_url: &reload https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#reload-config
+      - alert: ConfigReloadStalled
+        expr: |
+          (increase(walshadow_config_reload_attempts_total[15m]) > 0)
+          and (time() - walshadow_config_reload_last_success_timestamp_seconds > 900)
+          and (changes(walshadow_config_reload_last_success_timestamp_seconds[15m]) == 0)
+        for: 5m
+        labels: *ticket
+        annotations:
+          summary: Reload attempts in 15m without a success for over 15m persisted for 5m. Check the control socket.
+          runbook_url: *reload
+
+  - name: walshadow.I.account
+    rules:
+      - alert: SnowflakeAccountProbeFailed
+        expr: (walshadow_snowflake_account_probe_success == 0) or (up{job="walshadow-account"} == 0)
+        for: 15m
+        labels: *ticket
+        annotations:
+          summary: Snowflake usage probe failed for 15m. Check read access to metering and query history.
+          runbook_url: *snowflake
+      - alert: SnowflakeWarehouseCreditBudget
+        expr: |
+          walshadow_snowflake_warehouse_credits_24h
+          >= (walshadow_snowflake_warehouse_budget_credits > 0)
+        labels: *ticket
+        annotations:
+          summary: The last 24 complete hours ending 3h ago reached the configured warehouse credit budget. Check other workloads too.
+          runbook_url: *snowflake
+      - alert: SnowflakeTaggedQueryFailures
+        expr: walshadow_snowflake_query_failures_1h > 0
+        labels: *tenant_ticket
+        annotations:
+          summary: A tagged Snowflake query failed in the one-hour history window ending 45m ago. Check query history by tenant and kind.
+          runbook_url: *snowflake

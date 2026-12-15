@@ -1,0 +1,10 @@
+# python3 monitoring/exporter.py monitoring/account.toml --port 9491
+# Scrape as walshadow-account. Use a separate named read-only connector profile
+# with access to WAREHOUSE_METERING_HISTORY and QUERY_HISTORY in ACCOUNT_USAGE.
+connection_name = "walshadow_usage"
+role = "WALSHADOW_USAGE_READER"
+warehouse = "WALSHADOW_WH"
+
+[account]
+tenants = ["acme"]
+warehouse_budget_credits = 24

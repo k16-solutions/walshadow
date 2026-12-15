@@ -1,0 +1,727 @@
+rule_files: [rules.yaml]
+evaluation_interval: 30s
+tests:
+  - name: Physical slots use positive limits only and ignore WAL status changes for inactivity
+    interval: 1m
+    input_series:
+      - series: 'walshadow_pg_slot_retained_bytes{cluster="test",slot_name="foo",wal_status="reserved"}'
+        values: '50x5 51x10'
+      - series: 'walshadow_pg_slot_limit_bytes{cluster="test",slot_name="foo",wal_status="reserved"}'
+        values: '100x16'
+      - series: 'walshadow_pg_slot_retained_bytes{cluster="test",slot_name="bar",wal_status="extended"}'
+        values: '75x5 76x10'
+      - series: 'walshadow_pg_slot_limit_bytes{cluster="test",slot_name="bar",wal_status="extended"}'
+        values: '100x16'
+      - series: 'walshadow_pg_slot_retained_bytes{cluster="test",slot_name="zero"}'
+        values: '100x16'
+      - series: 'walshadow_pg_slot_limit_bytes{cluster="test",slot_name="zero"}'
+        values: '0x16'
+      - series: 'walshadow_pg_slot_retained_bytes{cluster="test",slot_name="unlimited"}'
+        values: '100x16'
+      - series: 'walshadow_pg_slot_limit_bytes{cluster="test",slot_name="unlimited"}'
+        values: '1000x5 -1x10'
+      - series: 'walshadow_pg_expected_slot_present{cluster="test",slot_name="missing"}'
+        values: '1x5 0x10'
+      - series: 'walshadow_pg_slot_active{cluster="test",slot_name="bar",wal_status="reserved"}'
+        values: '1x5 0x6 stale'
+      - series: 'walshadow_pg_slot_active{cluster="test",slot_name="bar",wal_status="extended"}'
+        values: '_x12 0x3'
+      - series: 'walshadow_pg_slot_info{cluster="test",slot_name="foo",wal_status="reserved"}'
+        values: '1x16'
+      - series: 'walshadow_pg_slot_info{cluster="test",slot_name="lost",wal_status="lost"}'
+        values: '_x6 1x10'
+      - series: 'walshadow_pg_slot_info{cluster="test",slot_name="stale",wal_status="unreserved"}'
+        values: '_x6 1x10'
+      - series: 'pg_up{cluster="test",job="walshadow-postgres"}'
+        values: '1x5 0x10'
+      - series: 'node_filesystem_avail_bytes{cluster="test",mountpoint="/pg",walshadow_volume="source"}'
+        values: '20x5 10x10'
+      - series: 'node_filesystem_size_bytes{cluster="test",mountpoint="/pg",walshadow_volume="source"}'
+        values: '100x16'
+      - series: 'node_filesystem_avail_bytes{cluster="test",mountpoint="/wal",walshadow_volume="source"}'
+        values: '40x5 9x10'
+      - series: 'node_filesystem_size_bytes{cluster="test",mountpoint="/wal",walshadow_volume="source"}'
+        values: '100x16'
+      - series: 'node_filesystem_avail_bytes{cluster="test",mountpoint="/unrelated"}'
+        values: '0x16'
+      - series: 'node_filesystem_size_bytes{cluster="test",mountpoint="/unrelated"}'
+        values: '100x16'
+      - series: 'walshadow_position_lsn{cluster="test",at="received"}'
+        values: '100x5 10737418341x10'
+      - series: 'walshadow_position_lsn{cluster="test",at="floor"}'
+        values: '100x16'
+    alert_rule_test:
+      - alertname: SlotRetainedWalHigh
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", slot_name: "foo"}
+            exp_annotations:
+              summary: Slot retains over 50% of max_slot_wal_keep_size for 5m. Check source WAL rate and floor.
+              runbook_url: &retain_source_wal https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#retain-source-wal
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "bar"}
+            exp_annotations:
+              summary: Slot retains over 75% of max_slot_wal_keep_size. Check disk headroom and restore consumption now.
+              runbook_url: *retain_source_wal
+      - alertname: SlotMissing
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "missing"}
+            exp_annotations:
+              summary: The configured physical slot is missing on the primary. Check the endpoint and slot name before resuming.
+              runbook_url: *retain_source_wal
+      - alertname: SlotInactive
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "bar"}
+            exp_annotations:
+              summary: Slot has no consumer for 5m. Check daemon connectivity before retained WAL fills the source.
+              runbook_url: *retain_source_wal
+      - alertname: SlotLostOrUnreserved
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "lost", wal_status: "lost"}
+            exp_annotations:
+              summary: Slot WAL is lost or unreserved. Verify archive coverage and prepare a rebuild immediately.
+              runbook_url: *retain_source_wal
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "stale", wal_status: "unreserved"}
+            exp_annotations:
+              summary: Slot WAL is lost or unreserved. Verify archive coverage and prepare a rebuild immediately.
+              runbook_url: *retain_source_wal
+      - alertname: SlotRetentionUnlimited
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "info", slot_name: "unlimited"}
+            exp_annotations:
+              summary: Slot retention is unlimited. Percentage thresholds are disabled. Track retained bytes and source disk.
+              runbook_url: *retain_source_wal
+      - alertname: SourceExporterDown
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", job: "walshadow-postgres"}
+            exp_annotations:
+              summary: Source exporter or a PostgreSQL query has failed for 5m. Check scraper access and query configuration.
+              runbook_url: *retain_source_wal
+      - alertname: SourceDiskLow
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", mountpoint: "/pg", walshadow_volume: "source"}
+            exp_annotations:
+              summary: Source data volume has under 20% free for 5m. Compare slot retention with WAL generation.
+              runbook_url: *retain_source_wal
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", mountpoint: "/wal", walshadow_volume: "source"}
+            exp_annotations:
+              summary: Source data volume has under 10% free. Restore headroom immediately.
+              runbook_url: *retain_source_wal
+      - alertname: DaemonFloorLag
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Received WAL exceeds the durable floor by over 10 GiB for 10m. Tune to the cluster WAL budget.
+              runbook_url: *retain_source_wal
+      - {alertname: SlotRetainedWalHigh, eval_time: 4m, exp_alerts: []}
+      - {alertname: SlotMissing, eval_time: 4m, exp_alerts: []}
+      - {alertname: SlotInactive, eval_time: 4m, exp_alerts: []}
+      - {alertname: SlotLostOrUnreserved, eval_time: 4m, exp_alerts: []}
+      - {alertname: SlotRetentionUnlimited, eval_time: 4m, exp_alerts: []}
+      - {alertname: SourceExporterDown, eval_time: 4m, exp_alerts: []}
+      - {alertname: SourceDiskLow, eval_time: 4m, exp_alerts: []}
+      - {alertname: DaemonFloorLag, eval_time: 4m, exp_alerts: []}
+
+  - name: Scrape loss, restarts, bridge and readiness are independent
+    interval: 1m
+    input_series:
+      - series: 'up{cluster="test",job="walshadow",namespace="cdc",pod="walshadow-0",walshadow_release="primary"}'
+        values: '1x5 0x15'
+      - series: 'kube_pod_container_info{cluster="eks",container="walshadow",namespace="cdc",pod="walshadow-0"}'
+        values: '1x21'
+      - series: 'kube_pod_container_info{container="walshadow",namespace="cdc",pod="other-0"}'
+        values: '_x6 1x15'
+      - series: 'up{cluster="elsewhere",job="walshadow",namespace="different",pod="other-0"}'
+        values: '1x21'
+      - series: 'up{cluster="lost",job="walshadow",namespace="cdc",pod="lost-0",walshadow_release="gone"}'
+        values: '1x5 stale'
+      - series: 'kube_pod_container_info{cluster="eks",container="walshadow",namespace="cdc",pod="lost-0"}'
+        values: '1x21'
+      - series: 'kube_pod_container_status_restarts_total{cluster="eks",container="walshadow",namespace="cdc",pod="walshadow-0"}'
+        values: '0x5 1x2 2x2 3x10'
+      - series: 'kube_pod_container_status_restarts_total{cluster="test",container="unrelated"}'
+        values: '0+1x21'
+      - series: 'walshadow_bridge_up{cluster="test",database="app"}'
+        values: '1x5 0x15'
+      - series: 'kube_pod_container_status_ready{container="walshadow",namespace="cdc",pod="walshadow-0"}'
+        values: '1x5 0x15'
+    alert_rule_test:
+      - alertname: WalshadowDown
+        eval_time: 21m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", job: "walshadow", namespace: "cdc", pod: "walshadow-0", walshadow_release: "primary"}
+            exp_annotations:
+              summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
+              runbook_url: &restart_safely https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#restart-safely
+          - exp_labels: {cluster: "cdc/other-0", tenant: "*", severity: "page", container: "walshadow", namespace: "cdc", pod: "other-0"}
+            exp_annotations:
+              summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
+              runbook_url: *restart_safely
+          - exp_labels: {cluster: "lost", tenant: "*", severity: "page", container: "walshadow", namespace: "cdc", pod: "lost-0", walshadow_release: "gone"}
+            exp_annotations:
+              summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
+              runbook_url: *restart_safely
+      - alertname: ShadowBridgeDown
+        eval_time: 21m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", database: "app"}
+            exp_annotations:
+              summary: Shadow bridge has been down for 5m. Check the database worker and shadow startup.
+              runbook_url: &managed_shadow https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#managed-shadow
+      - alertname: NotReadyTooLong
+        eval_time: 21m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", container: "walshadow", namespace: "cdc", pod: "walshadow-0", walshadow_release: "primary"}
+            exp_annotations:
+              summary: Kubernetes reports Walshadow unready for 15m. Check the configured readiness probe and bootstrap.
+              runbook_url: &common_startup_failures https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#common-startup-failures
+      - alertname: WalshadowCrashLooping
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", container: "walshadow", namespace: "cdc", pod: "walshadow-0", walshadow_release: "primary"}
+            exp_annotations:
+              summary: Daemon restarted at least 3 times in 15m. Inspect the previous container log and exit reason.
+              runbook_url: *restart_safely
+      - {alertname: WalshadowDown, eval_time: 5m, exp_alerts: []}
+      - {alertname: ShadowBridgeDown, eval_time: 5m, exp_alerts: []}
+      - {alertname: NotReadyTooLong, eval_time: 5m, exp_alerts: []}
+      - {alertname: WalshadowCrashLooping, eval_time: 5m, exp_alerts: []}
+
+  - name: Burn requires both windows, enough observations and a currently reporting tenant
+    interval: 30s
+    input_series:
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="both",instance="probe"}'
+        values: '60x714 61x5'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="fast"}'
+        values: '60x718 61x1'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="slow"}'
+        values: '60x674 61x5 60x40'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="short"}'
+        values: '60x719 61'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="long"}'
+        values: '60x59 61x30 60x630'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="new"}'
+        values: '_x710 100x10'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="detached",job="walshadow-heartbeat",namespace="monitoring"}'
+        values: '120x720'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="detached",namespace="cdc",walshadow_release="primary",instance="daemon",phase="detached"}'
+        values: '1x720'
+      - series: 'walshadow_tenant_info{cluster="other",tenant="both",namespace="cdc",walshadow_release="other",instance="daemon",phase="detached"}'
+        values: '1x720'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="gone"}'
+        values: '120x719 stale'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="healthy"}'
+        values: '60x720'
+    alert_rule_test:
+      - alertname: FreshnessSLOBurnFast
+        eval_time: 6h
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "both", severity: "page"}
+            exp_annotations:
+              summary: Heartbeats over 60s burn the 99.9% SLO at over 14.4x in both 1h and 5m with at least 90% hourly coverage.
+              runbook_url: &run_and_observe https://github.com/k16-solutions/walshadow/blob/main/docs/snowflake.md#run-and-observe
+          - exp_labels: {cluster: "test", tenant: "fast", severity: "page"}
+            exp_annotations:
+              summary: Heartbeats over 60s burn the 99.9% SLO at over 14.4x in both 1h and 5m with at least 90% hourly coverage.
+              runbook_url: *run_and_observe
+      - alertname: FreshnessSLOBurnSlow
+        eval_time: 6h
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "both", severity: "page"}
+            exp_annotations:
+              summary: Heartbeats over 60s burn the 99.9% SLO at over 6x in both 6h and 30m with at least 90% six-hour coverage.
+              runbook_url: *run_and_observe
+          - exp_labels: {cluster: "test", tenant: "slow", severity: "page"}
+            exp_annotations:
+              summary: Heartbeats over 60s burn the 99.9% SLO at over 6x in both 6h and 30m with at least 90% six-hour coverage.
+              runbook_url: *run_and_observe
+      - {alertname: FreshnessSLOBurnFast, eval_time: 30m, exp_alerts: []}
+      - {alertname: FreshnessSLOBurnSlow, eval_time: 30m, exp_alerts: []}
+
+  - name: Heartbeat backstop, failed reads and scrape loss exclude intentional detachment
+    interval: 1m
+    input_series:
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="live",instance="probe"}'
+        values: '900x5 901x5'
+      - series: 'heartbeat_probe_success{cluster="test",tenant="missing"}'
+        values: '1x5 0x5'
+      - series: 'up{cluster="test",job="walshadow-heartbeat"}'
+        values: '1x5 0x5'
+      - series: 'heartbeat_freshness_seconds{cluster="test",tenant="detached",job="walshadow-heartbeat",instance="probe",namespace="monitoring"}'
+        values: '1000x11'
+      - series: 'heartbeat_probe_success{cluster="test",tenant="detached",job="walshadow-heartbeat",instance="probe",namespace="monitoring"}'
+        values: '0x11'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="detached",namespace="cdc",walshadow_release="primary",instance="daemon",phase="detached"}'
+        values: '1x11'
+      - series: 'walshadow_tenant_info{cluster="other",tenant="live",namespace="cdc",walshadow_release="other",instance="daemon",phase="detached"}'
+        values: '1x11'
+    alert_rule_test:
+      - alertname: FreshnessAbsolute
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "live", severity: "page", instance: "probe"}
+            exp_annotations:
+              summary: Snowflake heartbeat is over 900s old for 5m. Check source writes and delivery through the public view.
+              runbook_url: *run_and_observe
+      - alertname: HeartbeatProbeFailed
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "missing", severity: "ticket"}
+            exp_annotations:
+              summary: Heartbeat read failed or returned no timestamp for 5m. Check the read-only role and view.
+              runbook_url: *run_and_observe
+      - alertname: HeartbeatExporterDown
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", job: "walshadow-heartbeat"}
+            exp_annotations:
+              summary: Heartbeat exporter scrape failed for 5m. The freshness SLI is unavailable.
+              runbook_url: *run_and_observe
+      - {alertname: FreshnessAbsolute, eval_time: 5m, exp_alerts: []}
+      - {alertname: HeartbeatProbeFailed, eval_time: 5m, exp_alerts: []}
+      - {alertname: HeartbeatExporterDown, eval_time: 5m, exp_alerts: []}
+
+  - name: Only active stalled tenants on the advancing source alert
+    interval: 1m
+    input_series:
+      - series: 'walshadow_position_lsn{cluster="test",at="received",instance="one"}'
+        values: '100x5 6000000100+1x11'
+      - series: 'walshadow_position_lsn{cluster="test",at="ack",instance="one"}'
+        values: '100x17'
+      - series: 'walshadow_position_lsn{cluster="test",at="received",instance="two"}'
+        values: '100x17'
+      - series: 'walshadow_position_lsn{cluster="test",at="ack",instance="two"}'
+        values: '100x17'
+      - series: 'walshadow_tenant_ack_lsn{cluster="test",tenant="acme",instance="one"}'
+        values: '100x17'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="acme",instance="one",phase="active"}'
+        values: '1x17'
+      - series: 'walshadow_tenant_ack_lsn{cluster="test",tenant="globex",instance="one"}'
+        values: '100+1x17'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="globex",instance="one",phase="active"}'
+        values: '1x17'
+      - series: 'walshadow_tenant_ack_lsn{cluster="test",tenant="paused",instance="one"}'
+        values: '100x17'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="paused",instance="one",phase="detached"}'
+        values: '1x17'
+      - series: 'walshadow_tenant_ack_lsn{cluster="test",tenant="priming",instance="one"}'
+        values: '100x17'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="priming",instance="one",phase="priming"}'
+        values: '1x17'
+      - series: 'walshadow_tenant_ack_lsn{cluster="test",tenant="acme",instance="two"}'
+        values: '100x17'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="acme",instance="two",phase="active"}'
+        values: '1x17'
+      - series: 'walshadow_tenant_lag_bytes{cluster="test",tenant="acme",instance="one"}'
+        values: '0x5 15032385536x11'
+      - series: 'walshadow_tenant_lag_bytes{cluster="test",tenant="globex",instance="one"}'
+        values: '0x5 19327352832x11'
+      - series: 'walshadow_tenant_lag_bytes{cluster="test",tenant="paused",instance="one"}'
+        values: '22000000000x17'
+    alert_rule_test:
+      - alertname: AckStalled
+        eval_time: 17m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", at: "ack", instance: "one"}
+            exp_annotations:
+              summary: For 5m the rolling 5m acknowledgement is unchanged while received WAL advances. Check delivery and backpressure.
+              runbook_url: &monitor_with_prometheus_and_grafana https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#monitor-with-prometheus-and-grafana
+      - alertname: TenantAckStalled
+        eval_time: 17m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "acme", severity: "page", instance: "one"}
+            exp_annotations:
+              summary: For 5m the active tenant has no acknowledgement change in 5m while received WAL advances. Check its destination.
+              runbook_url: &monitor https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#monitor
+      - alertname: AckBacklogHigh
+        eval_time: 17m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", instance: "one"}
+            exp_annotations:
+              summary: Received WAL exceeds the acknowledgement by over 5 GiB for 10m. Check queue and destination throughput.
+              runbook_url: *monitor_with_prometheus_and_grafana
+      - alertname: TenantLagNearEviction
+        eval_time: 17m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "acme", severity: "ticket", instance: "one"}
+            exp_annotations:
+              summary: Tenant lag reached 70% of the 20 GiB example budget for 2m. Match the recording rule to max_lag_bytes.
+              runbook_url: &isolation_and_wal_retention https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#isolation-and-wal-retention
+          - exp_labels: {cluster: "test", tenant: "globex", severity: "page", instance: "one"}
+            exp_annotations:
+              summary: Tenant lag reached 90% of the 20 GiB example budget. Check max_lag_bytes and restore throughput now.
+              runbook_url: *isolation_and_wal_retention
+      - {alertname: AckStalled, eval_time: 5m, exp_alerts: []}
+      - {alertname: TenantAckStalled, eval_time: 5m, exp_alerts: []}
+      - {alertname: AckBacklogHigh, eval_time: 5m, exp_alerts: []}
+      - {alertname: TenantLagNearEviction, eval_time: 5m, exp_alerts: []}
+
+  - name: First Snowflake target error and subsequent warning increments are visible
+    interval: 1m
+    input_series:
+      - series: 'walshadow_log_events_total{cluster="test",target="walshadow::snowflake",level="ERROR"}'
+        values: '_x10 1x10'
+      - series: 'walshadow_log_events_total{cluster="test",target="walshadow::snowflake",level="WARN"}'
+        values: '7x10 8x9'
+      - series: 'walshadow_log_events_total{cluster="test",target="unrelated",level="ERROR"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - alertname: SnowflakeErrors
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", target: "walshadow::snowflake", level: "ERROR"}
+            exp_annotations:
+              summary: Snowflake emitted an error in 5m. Check for outbox apply failure and preserve durable state.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeWarnings
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", target: "walshadow::snowflake", level: "WARN"}
+            exp_annotations:
+              summary: Snowflake emitted a warning in 5m. Check outbox budget, retries and maintenance logs.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeErrors, eval_time: 20m, exp_alerts: []}
+      - {alertname: SnowflakeWarnings, eval_time: 20m, exp_alerts: []}
+
+  - name: Operator detaches stay silent and eviction reports only the affected tenant
+    interval: 1m
+    input_series:
+      - series: 'walshadow_tenant_info{cluster="test",tenant="stuck",phase="priming"}'
+        values: '1x125'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="waiting",phase="pending"}'
+        values: '1x125'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="err",phase="unreadable"}'
+        values: '1x125'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="evicted",phase="detached"}'
+        values: '1x125'
+      - series: 'walshadow_tenant_detach_reason{cluster="test",tenant="evicted",reason="lag"}'
+        values: '1x125'
+      - series: 'walshadow_tenant_evictions_total{cluster="test",tenant="evicted",reason="lag"}'
+        values: '0x9 1x115'
+      - series: 'walshadow_tenant_info{cluster="test",tenant="offline",phase="detached"}'
+        values: '1x125'
+      - series: 'walshadow_tenant_detach_reason{cluster="test",tenant="offline",reason="operator"}'
+        values: '1x125'
+      - series: 'walshadow_tenant_detach_reason{cluster="test",tenant="offline",reason="lag"}'
+        values: '0x125'
+      - series: 'walshadow_tenant_evictions_total{cluster="test",tenant="offline",reason="lag"}'
+        values: '0x9 1x115'
+      - series: 'walshadow_config_backfills_pending{cluster="test",database="app",mode="copy"}'
+        values: '2x125'
+      - series: 'walshadow_backfill_copy_rows_total{cluster="test"}'
+        values: '25x125'
+      - series: 'walshadow_backfill_backup_bytes_total{cluster="test"}'
+        values: '0x125'
+      - series: 'walshadow_pending_undecidable_xids{cluster="test"}'
+        values: '0x5 1x119'
+    alert_rule_test:
+      - alertname: TenantPrimingTooLong
+        eval_time: 120m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "stuck", severity: "ticket", phase: "priming"}
+            exp_annotations:
+              summary: Tenant has been priming for 2h. Check oldest source transaction and initial load progress.
+              runbook_url: &how_attaching_works https://github.com/k16-solutions/walshadow/blob/main/docs/tenants.md#how-attaching-works
+      - alertname: TenantNotActive
+        eval_time: 120m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "evicted", severity: "ticket", phase: "detached"}
+            exp_annotations:
+              summary: Tenant has been pending, unreadable or detached by eviction for 10m. Check its reason before reattaching.
+              runbook_url: *isolation_and_wal_retention
+          - exp_labels: {cluster: "test", tenant: "waiting", severity: "ticket", phase: "pending"}
+            exp_annotations:
+              summary: Tenant has been pending, unreadable or detached by eviction for 10m. Check its reason before reattaching.
+              runbook_url: *isolation_and_wal_retention
+          - exp_labels: {cluster: "test", tenant: "err", severity: "ticket", phase: "unreadable"}
+            exp_annotations:
+              summary: Tenant has been pending, unreadable or detached by eviction for 10m. Check its reason before reattaching.
+              runbook_url: *isolation_and_wal_retention
+      - alertname: BackfillStuck
+        eval_time: 120m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", database: "app", mode: "copy"}
+            exp_annotations:
+              summary: Backfills are pending with no daemon COPY rows or backup bytes in the rolling 10m window for 20m.
+              runbook_url: *how_attaching_works
+      - alertname: PendingUndecidable
+        eval_time: 120m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Pending transactions have no outcome in shadow pg_xact for 5m. Check backup visibility and replay.
+              runbook_url: *managed_shadow
+      - alertname: TenantEvicted
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "evicted", severity: "page", reason: "lag"}
+            exp_annotations:
+              summary: An eviction occurred in 5m. Inspect the reason and verify retry or quarantine state.
+              runbook_url: *isolation_and_wal_retention
+      - {alertname: TenantPrimingTooLong, eval_time: 4m, exp_alerts: []}
+      - {alertname: TenantNotActive, eval_time: 4m, exp_alerts: []}
+      - {alertname: BackfillStuck, eval_time: 4m, exp_alerts: []}
+      - {alertname: PendingUndecidable, eval_time: 4m, exp_alerts: []}
+      - {alertname: TenantEvicted, eval_time: 4m, exp_alerts: []}
+
+  - name: Pipeline backpressure requires work and excludes an operator pause
+    interval: 1m
+    input_series:
+      - series: 'walshadow_shadow_apply_lag_seconds{cluster="test"}'
+        values: '300x9 301x15'
+      - series: 'walshadow_shadow_apply_lag_bytes{cluster="test"}'
+        values: '1x25'
+      - series: 'walshadow_shadow_apply_lag_seconds{cluster="test",instance="idle"}'
+        values: '+Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf +Inf'
+      - series: 'walshadow_shadow_apply_lag_bytes{cluster="test",instance="idle"}'
+        values: '0x25'
+      - series: 'walshadow_catalog_boundary_hold_failures_total{cluster="test"}'
+        values: '0x19 1x5'
+      - series: 'walshadow_pump_queue_depth{cluster="test"}'
+        values: '0x9 10x15'
+      - series: 'walshadow_queue_records_out_total{cluster="test"}'
+        values: '0x25'
+      - series: 'walshadow_source_mode{cluster="test",mode="paused"}'
+        values: '0x25'
+      - series: 'walshadow_source_mode{cluster="test",mode="paused",instance="paused"}'
+        values: '1x25'
+      - series: 'walshadow_pump_queue_depth{cluster="test",instance="paused"}'
+        values: '10x25'
+      - series: 'walshadow_queue_records_out_total{cluster="test",instance="paused"}'
+        values: '0x25'
+      - series: 'walshadow_memory_budget_waits_total{cluster="test"}'
+        values: '0x9 100+100x15'
+      - series: 'walshadow_spill_bytes_active{cluster="test"}'
+        values: '0x9 150000000+150000000x15'
+      - series: 'walshadow_oracle_errors_total{cluster="test"}'
+        values: '0x19 1x5'
+    alert_rule_test:
+      - alertname: ShadowApplyLagHigh
+        eval_time: 22m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Shadow replay is over 300s behind with outstanding WAL for 5m. Check the shadow receiver.
+              runbook_url: *managed_shadow
+      - alertname: CatalogHoldFailures
+        eval_time: 22m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: A decoder interrupted a catalog hold in 5m. Check shadow replay and decoder errors.
+              runbook_url: *managed_shadow
+      - alertname: PumpStuck
+        eval_time: 22m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Pump queue is nonempty with no records dispatched in the rolling 5m window for 5m. Check backpressure.
+              runbook_url: *monitor_with_prometheus_and_grafana
+      - alertname: MemoryPressure
+        eval_time: 22m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: For 5m budget waits exceed 1/s or overshoots occur in the rolling 5m window. Check transaction sizes.
+              runbook_url: &memory_budget https://github.com/k16-solutions/walshadow/blob/main/docs/configuration.md#memory-budget
+      - alertname: SpillGrowing
+        eval_time: 22m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Active spill grows over 1 GiB per 15m for 5m. Check large transactions and volume headroom.
+              runbook_url: *memory_budget
+      - alertname: OracleErrors
+        eval_time: 22m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Oracle request, transport or validation error in 5m. Check the shadow and bridge logs.
+              runbook_url: *managed_shadow
+      - {alertname: ShadowApplyLagHigh, eval_time: 9m, exp_alerts: []}
+      - {alertname: CatalogHoldFailures, eval_time: 9m, exp_alerts: []}
+      - {alertname: PumpStuck, eval_time: 9m, exp_alerts: []}
+      - {alertname: MemoryPressure, eval_time: 9m, exp_alerts: []}
+      - {alertname: SpillGrowing, eval_time: 9m, exp_alerts: []}
+      - {alertname: OracleErrors, eval_time: 9m, exp_alerts: []}
+
+  - name: Only the Helm data claim is monitored even during a failed scrape
+    interval: 1m
+    input_series:
+      - series: 'up{cluster="test",job="walshadow",pod="a-0",namespace="cdc",walshadow_release="a"}'
+        values: '0x360'
+      - series: 'up{cluster="test",job="walshadow",pod="b-0",namespace="cdc",walshadow_release="b"}'
+        values: '0x360'
+      - series: 'kube_pod_container_info{cluster="eks",namespace="cdc",pod="cold-0",container="walshadow"}'
+        values: '1x360'
+      - series: 'kubelet_volume_stats_available_bytes{namespace="cdc",persistentvolumeclaim="data-cold-0"}'
+        values: '201x10 100x349'
+      - series: 'kubelet_volume_stats_capacity_bytes{cluster="eks",namespace="cdc",persistentvolumeclaim="data-cold-0"}'
+        values: '1000x360'
+      - series: 'kubelet_volume_stats_available_bytes{cluster="eks",namespace="cdc",persistentvolumeclaim="data-a-0"}'
+        values: '201x10 200x349'
+      - series: 'kubelet_volume_stats_available_bytes{cluster="eks",namespace="cdc",persistentvolumeclaim="data-b-0"}'
+        values: '201x10 100x349'
+      - series: 'kubelet_volume_stats_available_bytes{cluster="eks",namespace="cdc",persistentvolumeclaim="other"}'
+        values: '0x360'
+      - series: 'kubelet_volume_stats_available_bytes{cluster="eks",namespace="other",persistentvolumeclaim="data-a-0"}'
+        values: '0x360'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="cdc",persistentvolumeclaim="data-a-0"}'
+        values: '1000x360'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="cdc",persistentvolumeclaim="data-b-0"}'
+        values: '1000x360'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="cdc",persistentvolumeclaim="other"}'
+        values: '1000x360'
+      - series: 'kubelet_volume_stats_capacity_bytes{namespace="other",persistentvolumeclaim="data-a-0"}'
+        values: '1000x360'
+      - series: 'up{cluster="test",job="walshadow",pod="growing-0",namespace="cdc",walshadow_release="growing"}'
+        values: '1x360'
+      - series: 'kubelet_volume_stats_available_bytes{cluster="eks",namespace="cdc",persistentvolumeclaim="data-growing-0"}'
+        values: '1000-1x360'
+    alert_rule_test:
+      - alertname: VolumeFilling
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", namespace: "cdc", persistentvolumeclaim: "data-a-0", walshadow_release: "a"}
+            exp_annotations:
+              summary: Walshadow PVC reached 80% used for 5m. Check spill and outbox size and arrange expansion.
+              runbook_url: *restart_safely
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page", namespace: "cdc", persistentvolumeclaim: "data-b-0", walshadow_release: "b"}
+            exp_annotations:
+              summary: Walshadow PVC reached 90% used. Restore headroom now and preserve all durable state.
+              runbook_url: *restart_safely
+          - exp_labels: {cluster: "cdc/cold-0", tenant: "*", severity: "page", namespace: "cdc", persistentvolumeclaim: "data-cold-0"}
+            exp_annotations:
+              summary: Walshadow PVC reached 90% used. Restore headroom now and preserve all durable state.
+              runbook_url: *restart_safely
+      - alertname: VolumeFillPrediction
+        eval_time: 6h
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", namespace: "cdc", persistentvolumeclaim: "data-growing-0", walshadow_release: "growing"}
+            exp_annotations:
+              summary: For 15m the 6h trend predicts a full PVC within 24h. At least 5h of history is required.
+              runbook_url: *restart_safely
+      - {alertname: VolumeFilling, eval_time: 10m, exp_alerts: []}
+      - {alertname: VolumeFillPrediction, eval_time: 10m, exp_alerts: []}
+
+  - name: Operations thresholds and reload attempts distinguish an idle reload loop
+    interval: 1m
+    input_series:
+      - series: 'walshadow_crossing_wedged{cluster="test"}'
+        values: '0x9 1x35'
+      - series: 'walshadow_source_mode{cluster="test",mode="paused"}'
+        values: '0x9 1x35'
+      - series: 'walshadow_source_endpoint_swap_pending{cluster="test"}'
+        values: '0x9 1x35'
+      - series: 'walshadow_log_level_events_total{cluster="test",level="ERROR"}'
+        values: '0x39 1x5'
+      - series: 'walshadow_config_reload_failures_total{cluster="test"}'
+        values: '0x39 1x5'
+      - series: 'walshadow_config_reload_attempts_total{cluster="test"}'
+        values: '1x29 2+1x15'
+      - series: 'walshadow_config_reload_last_success_timestamp_seconds{cluster="test"}'
+        values: '120x45'
+      - series: 'walshadow_config_reload_attempts_total{cluster="test",instance="idle"}'
+        values: '0x45'
+      - series: 'walshadow_config_reload_last_success_timestamp_seconds{cluster="test",instance="idle"}'
+        values: '0x45'
+      - series: 'walshadow_config_reload_attempts_total{cluster="test",instance="ok"}'
+        values: '0+1x45'
+      - series: 'walshadow_config_reload_last_success_timestamp_seconds{cluster="test",instance="ok"}'
+        values: '0+60x45'
+    alert_rule_test:
+      - alertname: CrossingWedged
+        eval_time: 42m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "page"}
+            exp_annotations:
+              summary: Timeline crossing needs operator intervention. Inspect crossing_blocked_on immediately.
+              runbook_url: &check_status https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#check-status
+      - alertname: PausedTooLong
+        eval_time: 42m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", mode: "paused"}
+            exp_annotations:
+              summary: Source has been paused for 30m. Check maintenance intent and retained WAL before resuming.
+              runbook_url: &pause_and_resume https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#pause-and-resume
+      - alertname: EndpointSwapPending
+        eval_time: 42m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Source endpoint swap has been pending for 10m. Check source identity and slot on the new primary.
+              runbook_url: *check_status
+      - alertname: WalshadowErrors
+        eval_time: 42m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", level: "ERROR"}
+            exp_annotations:
+              summary: Daemon logged at least one error in 5m. Check the log target and affected database.
+              runbook_url: *check_status
+      - alertname: ConfigReloadFailed
+        eval_time: 42m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Reload failed in 10m or has never succeeded after a failure. Check config and reloader logs.
+              runbook_url: &reload_config https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#reload-config
+      - alertname: ConfigReloadStalled
+        eval_time: 42m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
+            exp_annotations:
+              summary: Reload attempts in 15m without a success for over 15m persisted for 5m. Check the control socket.
+              runbook_url: *reload_config
+      - {alertname: CrossingWedged, eval_time: 8m, exp_alerts: []}
+      - {alertname: PausedTooLong, eval_time: 8m, exp_alerts: []}
+      - {alertname: EndpointSwapPending, eval_time: 8m, exp_alerts: []}
+      - {alertname: WalshadowErrors, eval_time: 8m, exp_alerts: []}
+      - {alertname: ConfigReloadFailed, eval_time: 8m, exp_alerts: []}
+      - {alertname: ConfigReloadStalled, eval_time: 8m, exp_alerts: []}
+
+  - name: Opt-in account history honors the per-warehouse budget
+    interval: 1m
+    input_series:
+      - series: 'walshadow_snowflake_account_probe_success{cluster="test",warehouse="DOWN"}'
+        values: '1x5 0x15'
+      - series: 'walshadow_snowflake_warehouse_credits_24h{cluster="test",warehouse="CDC"}'
+        values: '19x5 20x15'
+      - series: 'walshadow_snowflake_warehouse_budget_credits{cluster="test",warehouse="CDC"}'
+        values: '20x21'
+      - series: 'walshadow_snowflake_warehouse_credits_24h{cluster="test",warehouse="OTHER"}'
+        values: '999x21'
+      - series: 'walshadow_snowflake_warehouse_budget_credits{cluster="test",warehouse="OTHER"}'
+        values: '0x21'
+      - series: 'walshadow_snowflake_query_failures_1h{cluster="test",warehouse="CDC",tenant="acme",kind="merge"}'
+        values: '0x5 1x15'
+    alert_rule_test:
+      - alertname: SnowflakeAccountProbeFailed
+        eval_time: 21m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", warehouse: "DOWN"}
+            exp_annotations:
+              summary: Snowflake usage probe failed for 15m. Check read access to metering and query history.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeWarehouseCreditBudget
+        eval_time: 21m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", warehouse: "CDC"}
+            exp_annotations:
+              summary: The last 24 complete hours ending 3h ago reached the configured warehouse credit budget. Check other workloads too.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeTaggedQueryFailures
+        eval_time: 21m
+        exp_alerts:
+          - exp_labels: {cluster: "test", tenant: "acme", severity: "ticket", warehouse: "CDC", kind: "merge"}
+            exp_annotations:
+              summary: A tagged Snowflake query failed in the one-hour history window ending 45m ago. Check query history by tenant and kind.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeAccountProbeFailed, eval_time: 5m, exp_alerts: []}
+      - {alertname: SnowflakeWarehouseCreditBudget, eval_time: 5m, exp_alerts: []}
+      - {alertname: SnowflakeTaggedQueryFailures, eval_time: 5m, exp_alerts: []}

@@ -1,0 +1,13 @@
+# Provision separately from the probe config. Verify the non-production
+# endpoint, TLS trust anchor, restricted login and database assignments first.
+user = "walshadow_heartbeat_writer"
+
+[source]
+environment = "staging"
+host = "staging.example.invalid"
+port = 5432
+sslrootcert = "/run/heartbeat/ca.pem"
+passfile = "/run/heartbeat/pgpass"
+
+[databases]
+acme = "acme"
