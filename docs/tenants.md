@@ -193,7 +193,7 @@ the table directly or use `ctl tenant`. The daemon owns the generated
 `<config>.d/70-registry.toml` mirror. Keep credentials as file references
 and set the operator's [Snowflake policy](snowflake.md).
 
-Before onboarding a tenant, [review configuration writers](configuration.md#review-configuration-writers)
+Before onboarding a tenant, [review configuration writers](#review-configuration-writers)
 for its database and the admin database. Revoke application grants on the
 registry, including those inherited through group roles. Keep direct writes
 for audited emergency access. The daemon creates the table
@@ -222,6 +222,67 @@ spec. Correct or remove the row to clear the error on the next successful poll.
 The `ctl` commands validate changes in the SQL transaction. If publishing the
 mirror or reloading fails after commit, the error says the change was saved
 in SQL. Check the row before retrying.
+
+### Review configuration writers
+
+**High risk.** The source database owner reviews write access before onboarding
+and after grant changes. A writer can expand replication scope, start a
+backfill or interrupt delivery. Keep the schema and tables under a dedicated
+administrator role and install [runtime tables](configuration.md#source-side-runtime-config)
+as that role through a private libpq service. Give the daemon read access to
+runtime tables.
+
+```bash
+psql -X "service=source-admin" -v ON_ERROR_STOP=1 \
+    -v walshadow_schema=walshadow \
+    -f sql/runtime_config_install.sql
+```
+
+| Table | Effect on Snowflake |
+|---|---|
+| `config_global` | `id = 1` holds the default `drop_table_strategy`. The ClickHouse batch limits (`row_budget`, `byte_budget`, `flush_timeout_ms`), `compression`, `retry_max_attempts` and `detach_strategy` do not control the Snowflake delivery path. |
+| `config_namespace` | `namespace` scopes `auto_create` and `drop_table_strategy`. `target_database` and `auto_create_name` cannot redirect a Snowflake table. Partitions have their own tables, independent of `detach_strategy`. |
+| `config_table` | `namespace`, `relname` and `match` select rules. `replicate` changes scope and `initial_load` can start a load. Conflicting `target_database` or `target_table` overrides can stop routing. `order_by`, `primary_key`, `engine`, `partition_by`, `route` and metadata names (`lsn`, `xid`, `commit_ts`, `is_deleted`, `leaf`) cannot redesign Snowflake tables. |
+| `config_column` | `namespace`, `relname`, `attname` and `match` select columns. A `target_type` override can block delivery. `nan`, `pos_inf` and `neg_inf` are ClickHouse substitutions. |
+| `tenant` | The optional [SQL registry](#sql-registry) selects a database and destination through `id`, `dbname`, `spec` and `state`. `updated_at` is writable metadata and cannot prove who made a change. |
+
+Run the [writer report](../sql/config_writers.sql) in every source database
+with runtime tables and in the registry database. Set the schema for each
+run. Use a private libpq service and keep the output with the access review.
+
+```bash
+psql -X "service=source-audit" -v walshadow_schema=walshadow -f sql/config_writers.sql
+```
+
+A blank owner means the expected ordinary table is missing. Confirm every
+enabled table exists. The schema row lists logins with ownership or `CREATE`. Table
+rows include ownership, column and table writes, `TRUNCATE` and `TRIGGER`.
+The report includes grants to `PUBLIC`, inherited privileges and roles a
+login can assume with `SET ROLE`. It lists potential access without testing
+connections, row policies or privileged functions. A login with `ADMIN OPTION`
+on a writer role, or on a role that can `SET ROLE` to one, counts as a writer
+because it can grant itself that role. A non-superuser `CREATEROLE` login holds
+`ADMIN OPTION` on every role it creates.
+
+Review the actual grants before applying this example as the owner. Replace
+the application login, group and reader names. Remove any application
+membership or `ADMIN OPTION` in owner or writer roles and correct default privileges too.
+
+```sql
+BEGIN;
+REVOKE CREATE ON SCHEMA walshadow FROM PUBLIC, app_login, writer_group, walshadow_reader;
+REVOKE ALL ON walshadow.config_global, walshadow.config_namespace,
+              walshadow.config_table, walshadow.config_column
+    FROM PUBLIC, app_login, writer_group, walshadow_reader;
+GRANT USAGE ON SCHEMA walshadow TO walshadow_reader;
+GRANT SELECT ON walshadow.config_global, walshadow.config_namespace,
+                walshadow.config_table, walshadow.config_column
+    TO walshadow_reader;
+COMMIT;
+```
+
+Review registry grants separately. Rerun the report and block onboarding
+until every remaining writer has an approved operational role.
 
 ### Audit changes
 
