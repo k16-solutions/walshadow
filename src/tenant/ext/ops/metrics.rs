@@ -2,6 +2,7 @@
 //! `tenant` child module. See FORK.md.
 
 use super::*;
+use crate::tenant::reason::DetachReason;
 
 impl MetricsRegistry {
     pub(super) async fn fill_registry_metrics(&self, snapshot: &mut MetricsSnapshot) {
@@ -22,6 +23,11 @@ pub struct TenantMetrics {
     pub queue_depth: u64,
     pub xacts_active: u64,
     pub backfill_copy_rows: u64,
+    pub detach_reason: Option<DetachReason>,
+    pub detach_detail: Option<String>,
+    pub detached_at: Option<u64>,
+    pub next_retry_at: Option<u64>,
+    pub evictions: [u64; DetachReason::COUNT],
     pub rows_emitted: u64,
     pub decoder_commit_lsn: u64,
     pub xact_bytes_in_memory: u64,
@@ -217,6 +223,34 @@ pub(super) fn encode_tenants(
                 None,
             )?;
     }
+    let mut detach_reason = declare(
+        enc,
+        "walshadow_tenant_detach_reason",
+        "Current reason class of a detached tenant.",
+        MetricType::Gauge,
+    )?;
+    for t in tenants {
+        if t.phase == "detached"
+            && let Some(reason) = t.detach_reason
+        {
+            detach_reason
+                .encode_family(&[("tenant", t.id.as_str()), ("reason", reason.label())])?
+                .encode_gauge(&1u64)?;
+        }
+    }
+    let mut evictions = declare(
+        enc,
+        "walshadow_tenant_evictions_total",
+        "Tenant evictions by reason class.",
+        MetricType::Counter,
+    )?;
+    for t in tenants {
+        for reason in DetachReason::ALL.into_iter().filter(|r| r.is_eviction()) {
+            evictions
+                .encode_family(&[("tenant", t.id.as_str()), ("reason", reason.label())])?
+                .encode_counter::<NoLabelSet, _, u64>(&t.evictions[reason.index()], None)?;
+        }
+    }
     let attached: Vec<&TenantMetrics> = tenants.iter().filter(|t| t.attached).collect();
     if attached.is_empty() {
         return Ok(());
@@ -299,6 +333,8 @@ mod tests {
                     id: "globex".into(),
                     dbname: "globex_db".into(),
                     phase: "detached",
+                    detach_reason: Some(DetachReason::Lag),
+                    evictions: [1, 2, 3, 4, 5, 0],
                     destination: crate::snowflake::config::DestinationKind::Snowflake,
                     ..Default::default()
                 },
@@ -369,6 +405,28 @@ mod tests {
         assert!(out.contains(
             "walshadow_tenant_replication_latency_seconds_bucket{le=\"+Inf\",tenant=\"globex\"} 0"
         ));
+        assert!(out.contains("walshadow_tenant_detach_reason{tenant=\"globex\",reason=\"lag\"} 1"));
+        assert_eq!(
+            out.lines()
+                .filter(|line| line.starts_with("walshadow_tenant_detach_reason{"))
+                .count(),
+            1
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"stall\"} 1")
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"lag\"} 2")
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"error\"} 3")
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"open\"} 4")
+        );
+        assert!(
+            out.contains("walshadow_tenant_evictions_total{tenant=\"globex\",reason=\"attach\"} 5")
+        );
     }
 
     #[tokio::test]

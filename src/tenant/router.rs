@@ -33,6 +33,7 @@ use crate::filter::main_data::{
 use crate::record::{Record, RecordSink, Route, SinkError};
 use crate::source::boundary_hold::BoundaryHoldSink;
 use crate::source::queueing_record_sink::QueueCounters;
+use crate::tenant::reason::DetachReason;
 
 /// Tenants a record belongs to
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +146,21 @@ impl TenantSink for BoundaryHoldSink {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Eviction {
+    pub reason: DetachReason,
+    pub detail: String,
+}
+
+impl Eviction {
+    pub fn new(reason: DetachReason, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: super::reason::sanitized_detail(&detail.into()),
+        }
+    }
+}
+
 /// One tenant's entry point: its hold sink (capture + queueing worker)
 pub struct RoutedTenant<S = BoundaryHoldSink> {
     pub id: String,
@@ -156,7 +172,7 @@ pub struct RoutedTenant<S = BoundaryHoldSink> {
     pub sink: S,
     /// Highest record position the tenant has been sent, real or heartbeat
     last_lsn: u64,
-    evicted: Option<String>,
+    evicted: Option<Eviction>,
 }
 
 impl<S: TenantSink> RoutedTenant<S> {
@@ -171,8 +187,8 @@ impl<S: TenantSink> RoutedTenant<S> {
         }
     }
 
-    pub fn evicted(&self) -> Option<&str> {
-        self.evicted.as_deref()
+    pub fn evicted(&self) -> Option<&Eviction> {
+        self.evicted.as_ref()
     }
 
     /// Fed: not evicted, and `lsn` is inside its descriptor history
@@ -201,13 +217,14 @@ impl<S: TenantSink> RoutedTenant<S> {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) if !isolate => Err(e),
             Ok(Err(e)) => {
+                let ev = Eviction::new(DetachReason::Error, format!("pipeline failed: {e}"));
                 tracing::error!(
                     target: "walshadow::tenant",
                     tenant = %self.id,
-                    error = %e,
-                    "tenant pipeline failed in {what}; evicting",
+                    error = %ev.detail,
+                    "tenant pipeline failed in {what}, evicting",
                 );
-                self.evicted = Some(format!("pipeline failed: {e}"));
+                self.evicted = Some(ev);
                 Ok(())
             }
             Err(_) => {
@@ -216,10 +233,13 @@ impl<S: TenantSink> RoutedTenant<S> {
                     tenant = %self.id,
                     "tenant stalled the shared pump in {what}; evicting",
                 );
-                self.evicted = Some(format!(
-                    "{what} blocked for {}s (destination stalled)",
-                    stall.as_secs()
-                ));
+                self.evicted = Some(Eviction {
+                    reason: DetachReason::Stall,
+                    detail: format!(
+                        "{what} blocked for {}s (destination stalled)",
+                        stall.as_secs()
+                    ),
+                });
                 Ok(())
             }
         }
@@ -335,18 +355,18 @@ impl<S: TenantSink> TenantRouter<S> {
     }
 
     /// Tenants the router evicted, with the reason
-    pub fn evictions(&self) -> Vec<(String, String)> {
+    pub fn evictions(&self) -> Vec<(String, Eviction)> {
         self.tenants
             .iter()
-            .filter_map(|t| t.evicted.clone().map(|why| (t.id.clone(), why)))
+            .filter_map(|t| t.evicted.clone().map(|ev| (t.id.clone(), ev)))
             .collect()
     }
 
-    pub fn mark_evicted(&mut self, id: &str, reason: String) {
+    pub fn mark_evicted(&mut self, id: &str, ev: Eviction) {
         if let Some(t) = self.get_mut(id)
             && t.evicted.is_none()
         {
-            t.evicted = Some(reason);
+            t.evicted = Some(ev);
         }
     }
 
@@ -769,7 +789,27 @@ mod tests {
             let evicted = r.evictions();
             assert_eq!(evicted.len(), 1, "{cb} stall={stalls}: {evicted:?}");
             assert_eq!(evicted[0].0, "bad");
-            assert_eq!(evicted[0].1.contains("stalled"), stalls, "{evicted:?}");
+            assert_eq!(
+                evicted[0].1.reason,
+                if stalls {
+                    DetachReason::Stall
+                } else {
+                    DetachReason::Error
+                }
+            );
+            assert_eq!(
+                evicted[0].1.detail.contains("stalled"),
+                stalls,
+                "{evicted:?}"
+            );
+            assert_eq!(
+                r.tenants()
+                    .iter()
+                    .find(|t| t.id == "bad")
+                    .unwrap()
+                    .evicted(),
+                Some(&evicted[0].1)
+            );
             // Healthy tenant keeps flowing; the evicted one gets nothing more
             r.on_record(&at(6, 0x30)).await.unwrap();
             r.on_record(&at(5, 0x38)).await.unwrap();
@@ -792,6 +832,18 @@ mod tests {
         let mut r = router(false, vec![("default", 5, bad)]);
         assert!(r.on_idle().await.is_err());
         assert!(r.evictions().is_empty());
+    }
+
+    #[test]
+    fn mark_evicted_keeps_first_reason() {
+        let mut r = router(true, vec![("a", 5, Fake::default())]);
+        r.mark_evicted("a", Eviction::new(DetachReason::Error, "first"));
+        r.mark_evicted("a", Eviction::new(DetachReason::Lag, "second"));
+        let ev = r.evictions();
+        assert_eq!(
+            ev,
+            vec![("a".into(), Eviction::new(DetachReason::Error, "first"))]
+        );
     }
 
     /// Same relation OID in two databases reaches only the tenant following

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use walshadow::shadow::{Shadow, ShadowConfig};
 
 const TENANT_DBS: [&str; 3] = ["app_a", "app_b", "app_c"];
@@ -40,6 +40,7 @@ struct Harness {
     child: Option<Child>,
     bin: String,
     args: Vec<String>,
+    config_path: PathBuf,
     frag_dir: PathBuf,
     spill_dir: PathBuf,
     metrics_addr: SocketAddr,
@@ -184,6 +185,7 @@ impl Harness {
             child: Some(child),
             bin,
             args,
+            config_path,
             frag_dir,
             spill_dir,
             metrics_addr,
@@ -354,6 +356,53 @@ impl Harness {
                 );
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn wait_for_pending_c(&self) -> Result<()> {
+        self.wait_stderr_count(
+            |line| {
+                line.contains("tenant=c")
+                    && line.contains("tenant attachment waiting for a dependency")
+            },
+            1,
+            "transient ClickHouse outage",
+            Duration::from_secs(15),
+        )
+        .await?;
+        let pending = self
+            .wait_metrics(Duration::from_secs(15), |m| {
+                m.lines().any(|line| {
+                    line.starts_with("walshadow_tenant_info{")
+                        && line.contains("tenant=\"c\"")
+                        && line.contains("phase=\"pending\"")
+                })
+            })
+            .await?;
+        ensure!(!pending.contains("walshadow_tenant_detach_reason{tenant=\"c\""));
+        Ok(())
+    }
+
+    async fn wait_stderr_count(
+        &self,
+        pred: impl Fn(&str) -> bool,
+        want: usize,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let got = self.stderr().lines().filter(|l| pred(l)).count();
+            if got >= want {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "stderr never had {want} lines matching {label} (got {got})\n{}",
+                    tail(&self.stderr())
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -1025,12 +1074,23 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
     h.advance_after_priming("a", t).await.unwrap();
     h.wait_rows("a", "app_a", 50, t).await.unwrap();
 
-    // A tenant whose destination is unreachable fails alone
-    let broken =
-        spec_of("c", "app_c", h.ch_tcp).replace(&format!("port = {}", h.ch_tcp), "port = 1");
     h.ctl(
         &["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"],
-        &broken,
+        &spec_of("c", "app_c", fx::reserve_port()),
+    )
+    .unwrap();
+    h.wait_for_pending_c().await.unwrap();
+    let a = connect(&h.source, "app_a").await.unwrap();
+    a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-beside-pending')")
+        .await
+        .unwrap();
+    h.wait_rows("a", "app_a", 51, t).await.unwrap();
+
+    h.ctl(
+        &[
+            "tenant", "update", "c", "--dbname", "absent_c", "--spec", "-",
+        ],
+        &spec_of("c", "absent_c", h.ch_tcp),
     )
     .unwrap();
     let state = h.wait_phase("c", "detached", t).await.unwrap();
@@ -1041,28 +1101,29 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
             .contains("attach failed"),
         "{state:?}"
     );
-    let a = connect(&h.source, "app_a").await.unwrap();
-    a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-beside-broken')")
+    assert_eq!(state["reason_class"].as_str(), Some("attach"));
+    assert_eq!(state["quarantined"].as_bool(), Some(true));
+    a.batch_execute("INSERT INTO app.orders VALUES (52, 'app_a-beside-broken')")
         .await
         .unwrap();
-    h.wait_rows("a", "app_a", 51, t).await.unwrap();
+    h.wait_rows("a", "app_a", 52, t).await.unwrap();
 
     // Rows edited straight in SQL take effect within a poll
     h.source
         .psql_one("UPDATE walshadow.tenant SET state = 'detached' WHERE id = 'a'")
         .unwrap();
     h.wait_phase("a", "detached", t).await.unwrap();
-    a.batch_execute("INSERT INTO app.orders VALUES (52, 'app_a-after-detach')")
+    a.batch_execute("INSERT INTO app.orders VALUES (53, 'app_a-after-detach')")
         .await
         .unwrap();
-    h.wait_rows("a", "app_a", 51, Duration::from_secs(2))
+    h.wait_rows("a", "app_a", 52, Duration::from_secs(2))
         .await
         .unwrap();
     // Re-attaching resyncs every table, catching the row written meanwhile
     h.source
         .psql_one("UPDATE walshadow.tenant SET state = 'active' WHERE id = 'a'")
         .unwrap();
-    h.wait_rows("a", "app_a", 52, t).await.unwrap();
+    h.wait_rows("a", "app_a", 53, t).await.unwrap();
     h.ctl(&["tenant", "detach", "c"], "").unwrap();
     let mirror = h.frag_dir.join("70-registry.toml");
     let read_mirror = || {
@@ -1080,6 +1141,396 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
     assert!(current["tenant"].get("c").is_none());
     assert_eq!(current["tenant"]["a"]["dbname"].as_str(), Some("app_a"));
     h.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ports = fx::Ports::alloc();
+    let dead_port = fx::reserve_port();
+    let mut h = Harness::up(&ports).await.expect("harness");
+    let t = Duration::from_secs(120);
+
+    let result: Result<()> = async {
+        h.wait_phase("a", "active", t).await?;
+        h.wait_phase("b", "active", t).await?;
+        h.wait_rows("a", "app_a", 50, t).await?;
+        h.wait_rows("b", "app_b", 50, t).await?;
+
+        let bridge_conf = h.tmp.path().join("shadow-data").join(walshadow::shadow::TENANT_CONF_FILE);
+        let bridges = || fs::read_to_string(&bridge_conf);
+        h.ctl(
+            &["tenant", "add", "c", "--dbname", "app_c", "--spec", "-"],
+            &spec_of("c", "app_c", dead_port),
+        )?;
+        h.wait_for_pending_c().await?;
+        ensure!(!bridges()?.contains("app_c"), "pending tenant retained bridge workers");
+        let broken_c = spec_of("c", "absent_c", h.ch_tcp);
+        h.ctl(
+            &["tenant", "update", "c", "--dbname", "absent_c", "--spec", "-"],
+            &broken_c,
+        )?;
+        let state_c = h.wait_phase("c", "detached", t).await?;
+        ensure!(
+            state_c.get("quarantined").and_then(|v| v.as_bool()) == Some(true),
+            "expected quarantined = true: {state_c:?}"
+        );
+        ensure!(
+            state_c.get("reason_class").and_then(|v| v.as_str()) == Some("attach"),
+            "expected reason_class = attach: {state_c:?}"
+        );
+        ensure!(
+            state_c.get("eviction_count").and_then(|v| v.as_integer()) == Some(1),
+            "expected eviction_count = 1: {state_c:?}"
+        );
+        let detached_at = state_c
+            .get("detached_at")
+            .and_then(|v| v.as_integer())
+            .context("detached_at missing")? as u64;
+        ensure!(
+            state_c.get("next_retry_at").is_none(),
+            "unconfigured retries must stay disabled: {state_c:?}"
+        );
+        let attach_failures = h
+            .stderr()
+            .matches("tenant attach failed; it stays detached")
+            .count();
+        ensure!(
+            attach_failures == 1,
+            "expected 1 attach failure, got {attach_failures}"
+        );
+
+        let metrics = h
+            .wait_metrics(Duration::from_secs(15), |m| {
+                m.contains("walshadow_tenant_evictions_total{tenant=\"c\",reason=\"attach\"} 1")
+            })
+            .await?;
+        ensure!(
+            metrics.contains("walshadow_tenant_detach_reason{tenant=\"c\",reason=\"attach\"} 1"),
+            "missing detach_reason gauge in metrics:\n{metrics}"
+        );
+        let listed = h.ctl(&["tenant", "list"], "")?;
+        let mut lines = listed.lines();
+        let header = lines.next().context("empty tenant list")?;
+        ensure!(
+            header.contains("DETACHED_AT") && header.contains("REASON"),
+            "missing detach columns in header: {header}"
+        );
+        let c_line = lines
+            .find(|l| l.split_whitespace().next() == Some("c"))
+            .with_context(|| format!("tenant c missing from list:\n{listed}"))?;
+        let ts = walshadow::tenant::format_utc_secs(detached_at);
+        ensure!(
+            c_line.contains("detached") && c_line.contains(&ts) && c_line.contains("attach:"),
+            "unexpected tenant list row for c: {c_line}"
+        );
+
+        let reload_skip = |l: &str| {
+            l.contains("tenant=c") && l.contains("skipping re-attach") && l.contains("(reload)")
+        };
+        h.sighup()?;
+        h.wait_stderr_count(
+            reload_skip,
+            1,
+            "tenant=c reload skip after SIGHUP",
+            Duration::from_secs(15),
+        )
+        .await?;
+        h.ctl(&["reload"], "")?;
+        h.wait_stderr_count(
+            reload_skip,
+            2,
+            "tenant=c reload skip after ctl reload",
+            Duration::from_secs(15),
+        )
+        .await?;
+        let a = connect(&h.source, "app_a").await?;
+        a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-after-reloads')")
+            .await?;
+        h.wait_rows("a", "app_a", 51, t).await?;
+        ensure!(!bridges()?.contains("absent_c"), "reload admitted a quarantined tenant");
+        let after_reloads = h.state("c")?;
+        ensure!(
+            after_reloads.get("phase").and_then(|v| v.as_str()) == Some("detached")
+                && after_reloads.get("quarantined").and_then(|v| v.as_bool()) == Some(true)
+                && after_reloads.get("eviction_count").and_then(|v| v.as_integer()) == Some(1),
+            "quarantined tenant changed across reloads: {after_reloads:?}"
+        );
+        ensure!(
+            h.stderr()
+                .matches("tenant attach failed; it stays detached")
+                .count()
+                == attach_failures,
+            "reloads triggered an unexpected attach attempt"
+        );
+
+        h.stop()?;
+        h.start()?;
+        h.wait_stderr_count(
+            |l| l.contains("tenant=c") && l.contains("skipping re-attach") && l.contains("(boot)"),
+            1,
+            "tenant=c boot skip",
+            Duration::from_secs(15),
+        )
+        .await?;
+        a.batch_execute("INSERT INTO app.orders VALUES (52, 'app_a-after-restart')")
+            .await?;
+        h.wait_rows("a", "app_a", 52, t).await?;
+        ensure!(!bridges()?.contains("absent_c"), "restart admitted a quarantined tenant");
+        let after_restart = h.state("c")?;
+        ensure!(
+            after_restart.get("phase").and_then(|v| v.as_str()) == Some("detached")
+                && after_restart.get("quarantined").and_then(|v| v.as_bool()) == Some(true),
+            "quarantined tenant did not stay detached across restart: {after_restart:?}"
+        );
+        ensure!(
+            h.stderr()
+                .matches("tenant attach failed; it stays detached")
+                .count()
+                == attach_failures,
+            "restart triggered an unexpected attach attempt"
+        );
+
+        h.ctl(&["tenant", "remove", "c"], "")?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let st = h.state("c")?;
+            if !st
+                .get("quarantined")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && st
+                    .get("eviction_count")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(0)
+                    == 0
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "remove did not clear c quarantine: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        fs::write(
+            &h.config_path,
+            "[tenants]\n\
+             stall_timeout_secs = 120\n\
+             bridge_workers = 1\n\
+             capacity = 8\n\
+             retry_initial_backoff_secs = 2\n\
+             retry_max_backoff_secs = 6\n",
+        )?;
+        h.ctl(&["reload"], "")?;
+        h.ctl(
+            &["tenant", "add", "c", "--dbname", "absent_c", "--spec", "-"],
+            &broken_c,
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let state_c1 = loop {
+            if let Ok(state) = h.state("c")
+                && state.get("phase").and_then(|v| v.as_str()) == Some("detached")
+                && state.get("eviction_count").and_then(|v| v.as_integer()) == Some(1)
+                && state.get("next_retry_at").is_some()
+            {
+                break state;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "tenant c never recorded first backoff eviction: {:?}",
+                h.state("c").ok()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let det_at_1 = state_c1["detached_at"]
+            .as_integer()
+            .context("detached_at at count 1")? as u64;
+        let first_next_retry = state_c1["next_retry_at"]
+            .as_integer()
+            .context("next_retry_at at count 1")? as u64;
+        ensure!(
+            first_next_retry == det_at_1.saturating_add(2),
+            "expected 2s initial backoff at count 1: detached_at={det_at_1} next_retry_at={first_next_retry}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let state_c2 = loop {
+            if let Ok(state) = h.state("c")
+                && state.get("phase").and_then(|v| v.as_str()) == Some("detached")
+                && state.get("eviction_count").and_then(|v| v.as_integer()) == Some(2)
+                && state.get("next_retry_at").is_some()
+            {
+                break state;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "tenant c never recorded second backoff eviction: {:?}",
+                h.state("c").ok()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let det_at_2 = state_c2["detached_at"]
+            .as_integer()
+            .context("detached_at at count 2")? as u64;
+        let next_retry_2 = state_c2["next_retry_at"]
+            .as_integer()
+            .context("next_retry_at at count 2")? as u64;
+        ensure!(
+            det_at_2 >= first_next_retry,
+            "second retry ran before count 1 deadline: detached_at={det_at_2} first_next_retry={first_next_retry}"
+        );
+        ensure!(
+            next_retry_2.saturating_sub(det_at_2) == 4,
+            "expected 2 * initial (4s) backoff at count 2: detached_at={det_at_2} next_retry_at={next_retry_2}"
+        );
+
+        let fixed_c = spec_of("c", "app_c", h.ch_tcp);
+        h.ctl(
+            &["tenant", "update", "c", "--dbname", "app_c", "--spec", "-"],
+            &fixed_c,
+        )?;
+        let active_c = h.wait_phase("c", "active", t).await?;
+        ensure!(
+            active_c
+                .get("eviction_count")
+                .and_then(|v| v.as_integer())
+                .is_some_and(|n| n >= 1),
+            "expected eviction_count >= 1 after scheduled retry activation: {active_c:?}"
+        );
+        h.wait_rows("c", "app_c", 50, t).await?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = h.state("c")?;
+            if st
+                .get("eviction_count")
+                .and_then(|v| v.as_integer())
+                .unwrap_or(0)
+                == 0
+            {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "healthy active tenant c never cleared eviction_count: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        fs::write(
+            &h.config_path,
+            "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 8\n",
+        )?;
+        let b_lag_frag = tenant_fragment("b", "app_b", h.ch_tcp, "active").replacen(
+            "state = \"active\"\n",
+            "state = \"active\"\nmax_lag_bytes = 1\n",
+            1,
+        );
+        fs::write(h.frag_dir.join("60-tenant-b.toml"), b_lag_frag)?;
+        h.ctl(&["reload"], "")?;
+        a.batch_execute("INSERT INTO app.orders VALUES (53, 'app_a-after-lag-config')")
+            .await?;
+        h.wait_rows("a", "app_a", 53, t).await?;
+
+        let b = connect(&h.source, "app_b").await?;
+        b.batch_execute("BEGIN; INSERT INTO app.orders VALUES (999, 'app_b-lag-pin');")
+            .await?;
+        a.batch_execute("INSERT INTO app.orders VALUES (54, 'app_a-advance-head')")
+            .await?;
+        let state_b = h.wait_phase("b", "detached", t).await?;
+        let _ = b.batch_execute("ROLLBACK").await;
+        ensure!(
+            state_b.get("quarantined").and_then(|v| v.as_bool()) == Some(true),
+            "expected lag-evicted tenant b quarantined: {state_b:?}"
+        );
+        ensure!(
+            state_b.get("reason_class").and_then(|v| v.as_str()) == Some("lag"),
+            "expected reason_class = lag: {state_b:?}"
+        );
+        let b_detached_at = state_b
+            .get("detached_at")
+            .and_then(|v| v.as_integer())
+            .context("b detached_at missing")? as u64;
+        let metrics = h
+            .wait_metrics(Duration::from_secs(15), |m| {
+                m.contains("walshadow_tenant_evictions_total{tenant=\"b\",reason=\"lag\"} 1")
+            })
+            .await?;
+        ensure!(
+            metrics.contains("walshadow_tenant_detach_reason{tenant=\"b\",reason=\"lag\"} 1"),
+            "missing lag detach_reason gauge:\n{metrics}"
+        );
+        let active = bridges()?;
+        ensure!(active.contains("app_a") && active.contains("app_c") && !active.contains("app_b"), "{active}");
+        let listed = h.ctl(&["tenant", "list"], "")?;
+        let b_line = listed
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some("b"))
+            .with_context(|| format!("tenant b missing from list:\n{listed}"))?;
+        let b_ts = walshadow::tenant::format_utc_secs(b_detached_at);
+        ensure!(
+            b_line.contains("detached") && b_line.contains(&b_ts) && b_line.contains("lag:"),
+            "unexpected tenant list row for b: {b_line}"
+        );
+
+        h.stop()?;
+        ensure!(
+            h.state("b")?.get("quarantined").and_then(|v| v.as_bool()) == Some(true),
+            "expected b quarantined on disk before boot clear"
+        );
+        fs::write(
+            h.frag_dir.join("60-tenant-b.toml"),
+            tenant_fragment("b", "app_b", h.ch_tcp, "detached"),
+        )?;
+        h.start()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let cleared_b = loop {
+            let st = h.state("b")?;
+            if !st
+                .get("quarantined")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && st
+                    .get("eviction_count")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(0)
+                    == 0
+                && st.get("next_retry_at").is_none()
+            {
+                break st;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "boot clear path never cleared quarantine for b: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        ensure!(
+            cleared_b.get("phase").and_then(|v| v.as_str()) == Some("detached")
+                && cleared_b.get("reason_class").and_then(|v| v.as_str()) == Some("lag"),
+            "unexpected cleared state for b: {cleared_b:?}"
+        );
+        let shown = h.wait_metrics(Duration::from_secs(15), |m| {
+            m.contains("walshadow_tenant_detach_reason{tenant=\"b\",reason=\"operator\"} 1")
+        }).await?;
+        ensure!(!shown.contains("walshadow_tenant_detach_reason{tenant=\"b\",reason=\"lag\"}"));
+        ensure!(!bridges()?.contains("app_b"), "detached tenant requested a bridge");
+        a.batch_execute("INSERT INTO app.orders VALUES (55, 'app_a-final')")
+            .await?;
+        h.wait_rows("a", "app_a", 55, t).await?;
+
+        Ok(())
+    }
+    .await;
+
+    let _ = h.stop();
+    if let Err(e) = result {
+        panic!("{e:#}\n{}", h.stderr());
+    }
 }
 
 async fn wait_rejections(h: &Harness, count: usize) -> Result<()> {

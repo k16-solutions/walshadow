@@ -37,7 +37,7 @@ pub struct Reloader {
     /// scope of the same document
     resolvers: Mutex<Vec<Arc<crate::config::ConfigResolver>>>,
     tenants: Mutex<std::collections::BTreeMap<String, Arc<crate::config::ConfigResolver>>>,
-    reconcile: std::sync::atomic::AtomicBool,
+    reconcile: tenant::ReconcileRequest,
     pub(crate) fragment_lock: Mutex<()>,
 }
 
@@ -76,12 +76,6 @@ impl Reloader {
         }
     }
 
-    /// Whether a reload happened since the last call
-    pub fn take_reconcile(&self) -> bool {
-        self.reconcile
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-    }
-
     /// Live reconfigure: re-read the merged config + republish. No restart.
     /// Return databases the config now names that this process does not
     /// follow: shadow registers its bridge workers at startup, so they need a
@@ -89,8 +83,7 @@ impl Reloader {
     /// last snapshot; the first error is reported after every tenant had its
     /// turn
     pub async fn reload(&self) -> anyhow::Result<Vec<String>> {
-        self.reconcile
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.request_reconcile();
         let resolvers = self.resolvers.lock().await.clone();
         for r in &resolvers {
             r.reload()

@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use foldhash::{HashMap, HashMapExt};
 use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
@@ -39,7 +40,9 @@ use walshadow::record::WAL_SEG_SIZE;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
-use walshadow::tenant::LEGACY_TENANT;
+use walshadow::tenant::reason::sanitized_detail;
+use walshadow::tenant::router::{Eviction, RoutedTenant};
+use walshadow::tenant::{DetachReason, LEGACY_TENANT, TenantDecl, TenantState, TenantsConfig};
 use walshadow::timeline::TimelineHistory;
 use walshadow::toastdb::ToastDb;
 use walshadow::wal_stream::WalStream;
@@ -48,7 +51,7 @@ use walshadow::xact_buffer::{BufferingDecoderSink, SubxactTracker, XactBuffer, X
 use crate::args::{Args, TENANT_BRIDGES, build_emitter_config, positive_usize};
 use crate::housekeeping::spawn_desc_log_gc;
 use crate::metrics_publish::DbMetricSources;
-use crate::session::SessionTasks;
+use crate::session::{SessionTasks, temporary_slot::TenantWork};
 use crate::shadow_proc::{ShadowLifecycle, open_shadow_sql_client};
 use crate::sinks::DecoderXactPair;
 use crate::source_db::{
@@ -1025,7 +1028,7 @@ async fn open_sql_client_waiting(
                 tracing::warn!(
                     target: "walshadow::tenant",
                     database = %cfg.database,
-                    error = %format!("{e:#}"),
+                    error = %sanitized_detail(&format!("{e:#}")),
                     "source SQL session failed; retrying",
                 );
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1053,6 +1056,7 @@ pub(crate) struct Supervisor {
     priming: std::collections::HashMap<String, Priming>,
     /// Attaches waiting on shadow replay, not retried before their instant
     retry_at: std::collections::HashMap<String, Instant>,
+    pub tracker: walshadow::tenant::lifecycle::TenantTracker,
     metrics: walshadow::tenant::metrics::TenantAggregator,
     last_metrics: Option<Instant>,
     staged: Option<walshadow::metrics::MetricsRegistry>,
@@ -1066,6 +1070,11 @@ impl Supervisor {
         }
     }
 
+    fn queue_attach_now(&mut self, id: &str) {
+        self.retry_at.remove(id);
+        self.queue_attach(id);
+    }
+
     /// Queue `id` again once `after` passes: each attempt flushes the router
     /// and dials shadow, so a database replay has yet to create is not
     /// retried every chunk
@@ -1074,14 +1083,25 @@ impl Supervisor {
         self.queue_attach(id);
     }
 
-    /// First queued tenant whose retry, if any, is due
-    pub fn next_attach(&mut self) -> Option<String> {
+    /// First queued tenant whose retry, if any, is due, or one due backoff retry
+    pub fn next_attach(
+        &mut self,
+        tcfg: &walshadow::tenant::TenantsConfig,
+        tenants: &[Tenant],
+    ) -> Option<String> {
         let now = Instant::now();
-        let at = self
-            .attach_queue
-            .iter()
-            .position(|id| self.retry_at.get(id).is_none_or(|t| *t <= now))?;
-        let id = self.attach_queue.remove(at)?;
+        if let Some(at) = self.attach_queue.iter().position(|id| {
+            self.tracker.can_attach(id) && self.retry_at.get(id).is_none_or(|t| *t <= now)
+        }) {
+            let id = self.attach_queue.remove(at)?;
+            self.retry_at.remove(&id);
+            return Some(id);
+        }
+        let id = self.tracker.next_due_retry(
+            tcfg,
+            tenants.iter().map(|t| t.id.as_str()),
+            walshadow::tenant::now_unix_secs(),
+        )?;
         self.retry_at.remove(&id);
         Some(id)
     }
@@ -1092,92 +1112,22 @@ impl Supervisor {
         self.priming.remove(id);
     }
 
-    /// Reopen a tenant that was active before this boot. `None`: it has no
-    /// usable state (new, priming, detached, or its database changed) and
-    /// attaches afresh once the pump runs
-    #[allow(clippy::too_many_arguments)]
-    pub async fn boot_existing(
-        &mut self,
-        shared: &SessionShared,
-        args: &Args,
-        merged: &toml::Table,
-        tenants: &walshadow::tenant::TenantsConfig,
-        decl: &walshadow::tenant::TenantDecl,
-        raw_start: Pos<RawStart>,
-        aligned: Pos<Floor>,
-        reloader: &Arc<walshadow::control::Reloader>,
-    ) -> Result<Option<(Tenant, BoundaryHoldSink, u64)>> {
-        use walshadow::tenant::{Phase, TenantState, tenant_dir};
-        let dir = tenant_dir(&args.spill_dir, &decl.id);
-        let Some(state) = TenantState::load(&dir).await? else {
-            return Ok(None);
-        };
-        if state.phase != Phase::Active || state.dbname != decl.dbname || args.ignore_cursor {
-            return Ok(None);
-        }
-        let emitter = shared.tenant_emitter(args, merged, tenants, decl).await?;
-        let from = state.attached_lsn;
-        let mut boot = shared.boot(
-            args,
-            decl.id.clone(),
-            emitter,
-            dir,
-            Arc::new(EmitterStats::default()),
-            Pos::new(raw_start.get().max(from)),
-            Pos::new(aligned.get().max(from)),
-        );
-        boot.expect_log = true;
-        boot.min_commit_lsn = state.start_lsn;
-        boot.activation_opt_ins = start_opt_ins(&state.start_tables);
-        let (t, sink) = open_tenant(boot, None).await?;
-        if t.db_oid != state.db_oid {
-            let (id, now, was) = (t.id.clone(), t.db_oid, state.db_oid);
-            t.abandon();
-            anyhow::bail!(
-                "tenant {id}: database {} has oid {now}, not {was}: it was recreated; \
-                 detach and re-attach the tenant",
-                decl.dbname
-            );
-        }
-        if let Some(r) = &t.config_resolver {
-            reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
-        }
-        tracing::info!(
-            target: "walshadow::tenant",
-            tenant = %t.id,
-            dbname = %t.dbname,
-            db_oid = t.db_oid,
-            attached = %format_pg_lsn(from),
-            start = %format_pg_lsn(state.start_lsn),
-            "tenant resumed",
-        );
-        Ok(Some((t, sink, from)))
-    }
-
     /// Attach at `p0`, where the pump is paused and shadow has replayed:
     /// fresh state, descriptor history seeded from shadow at `p0`, nothing
     /// in scope until priming ends. Resolves the start point in the
     /// background
-    #[allow(clippy::too_many_arguments)]
-    pub async fn attach(
+    async fn attach(
         &mut self,
         shared: &SessionShared,
         args: &Args,
-        merged: &toml::Table,
-        tenants: &walshadow::tenant::TenantsConfig,
-        decl: &walshadow::tenant::TenantDecl,
+        emitter: BootDb,
+        decl: &TenantDecl,
         p0: u64,
-        reloader: &Arc<walshadow::control::Reloader>,
+        reloader: &walshadow::control::Reloader,
     ) -> Result<(Tenant, BoundaryHoldSink)> {
-        use walshadow::tenant::{Phase, TenantState, tenant_dir};
+        use walshadow::tenant::{Phase, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
-        // A fresh attachment owns none of an earlier one's history or ledgers
-        if tokio::fs::try_exists(&dir).await.unwrap_or(false) {
-            tokio::fs::remove_dir_all(&dir)
-                .await
-                .with_context(|| format!("clear tenant dir {}", dir.display()))?;
-        }
-        let emitter = shared.tenant_emitter(args, merged, tenants, decl).await?;
+        self.tracker.prepare_attach_dir(&dir, decl).await?;
         // The tenant's descriptor history and floor both start at the attachment
         let mut boot = shared.boot(
             args,
@@ -1195,6 +1145,7 @@ impl Supervisor {
         let mut state = TenantState::new(&decl.id, &decl.dbname, t.db_oid);
         state.phase = Phase::Priming;
         state.attached_lsn = p0;
+        state.eviction_count = self.tracker.pending_eviction_count(&decl.id);
         state.store(&dir).await?;
         if let Some(r) = &t.config_resolver {
             reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
@@ -1236,7 +1187,7 @@ impl Supervisor {
                     tracing::warn!(
                         target: "walshadow::tenant",
                         tenant = %id,
-                        error = %format!("{e:#}"),
+                        error = %sanitized_detail(&format!("{e:#}")),
                         "resolving the start point failed; retrying",
                     );
                     p.start = spawn_start_resolution(p.cfg.clone());
@@ -1265,14 +1216,15 @@ impl Supervisor {
         out
     }
 
-    /// Persist `reason` as the tenant's detached state
+    /// Persist `ev` as the tenant's detached state
     pub async fn record_detached(
         &mut self,
         spill_dir: &Path,
+        tcfg: &walshadow::tenant::TenantsConfig,
         decl: &walshadow::tenant::TenantDecl,
-        reason: String,
+        ev: walshadow::tenant::router::Eviction,
     ) {
-        use walshadow::tenant::{Phase, TenantState, tenant_dir};
+        use walshadow::tenant::{now_unix_secs, tenant_dir};
         self.forget(&decl.id);
         let dir = tenant_dir(spill_dir, &decl.id);
         let mut state = TenantState::load(&dir)
@@ -1280,13 +1232,18 @@ impl Supervisor {
             .ok()
             .flatten()
             .unwrap_or_else(|| TenantState::new(&decl.id, &decl.dbname, 0));
-        state.phase = Phase::Detached;
-        state.reason = Some(reason);
+        self.tracker.record_detached(
+            &decl.id,
+            &mut state,
+            ev,
+            now_unix_secs(),
+            tcfg.retry_backoff,
+        );
         if let Err(e) = state.store(&dir).await {
             tracing::error!(
                 target: "walshadow::tenant",
                 tenant = %decl.id,
-                error = %format!("{e:#}"),
+                error = %sanitized_detail(&format!("{e:#}")),
                 "could not persist detached state",
             );
         }
@@ -1335,14 +1292,14 @@ async fn resolve_start_lsn(cfg: &PgConfig) -> Result<u64> {
 /// every in-scope table opts in with its initial load, bounded at the next
 /// barrier past `start`. Persisted before publication, so a restart resumes
 /// unfinished loads
-pub(crate) async fn activate(
+async fn activate(
     t: &Tenant,
     args: &Args,
     merged: &toml::Table,
     decl: &walshadow::tenant::TenantDecl,
     start: u64,
 ) -> Result<usize> {
-    use walshadow::tenant::{Phase, StartTable, TenantState};
+    use walshadow::tenant::{Phase, StartTable};
     t.xact_buffer.lock().await.set_min_commit_lsn(start);
     let mut tables = Vec::new();
     if let Some(resolver) = &t.config_resolver {
@@ -1382,7 +1339,7 @@ pub(crate) async fn activate(
     state.phase = Phase::Active;
     state.start_lsn = start;
     state.start_tables = tables.clone();
-    state.reason = None;
+    state.clear_detach();
     state.store(&t.dir).await?;
     if let Some(resolver) = &t.config_resolver {
         resolver.set_activation(walshadow::config::Activation {
@@ -1457,37 +1414,583 @@ pub(crate) async fn pinning(tenants: &[Tenant]) -> Option<(&Tenant, AckSnapshot)
     None
 }
 
+pub(crate) struct SessionRefs<'a> {
+    pub tenants: &'a mut Vec<Tenant>,
+    pub router: &'a mut walshadow::tenant::router::TenantRouter,
+    pub stream: &'a mut WalStream,
+    pub supervisor: &'a mut Supervisor,
+    pub reloader: &'a walshadow::control::Reloader,
+    pub args: &'a Args,
+    pub shared: &'a SessionShared,
+    pub shadow_lifecycle: &'a ShadowLifecycle,
+}
+
+struct ResumeRetries<'a> {
+    pending: Vec<(&'a TenantDecl, TenantState)>,
+    ready_since: Option<tokio::time::Instant>,
+    budget: Duration,
+}
+
+impl<'a> ResumeRetries<'a> {
+    fn remaining(&self) -> Duration {
+        self.ready_since.map_or(Duration::MAX, |ready| {
+            self.budget.saturating_sub(ready.elapsed())
+        })
+    }
+
+    fn requeue(&mut self, decl: &'a TenantDecl, state: TenantState, error: &anyhow::Error) -> bool {
+        if !transient_dependency(error) || self.remaining().is_zero() {
+            return false;
+        }
+        self.pending.push((decl, state));
+        true
+    }
+}
+
+fn transient_dependency(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    use tokio_postgres::error::SqlState;
+
+    error.chain().any(|cause| {
+        if let Some(pg) = cause.downcast_ref::<tokio_postgres::Error>() {
+            return pg.is_closed()
+                || cause.source().is_some_and(|e| e.is::<std::io::Error>())
+                || pg.code().is_some_and(|code| {
+                    code.code().starts_with("08")
+                        || matches!(
+                            *code,
+                            SqlState::ADMIN_SHUTDOWN
+                                | SqlState::CRASH_SHUTDOWN
+                                | SqlState::CANNOT_CONNECT_NOW
+                                | SqlState::TOO_MANY_CONNECTIONS
+                        )
+                });
+        }
+        if let Some(shadow) = cause.downcast_ref::<walshadow::shadow::ShadowError>() {
+            use walshadow::shadow::ShadowError;
+            return matches!(
+                shadow,
+                ShadowError::Io(_) | ShadowError::Process { .. } | ShadowError::Timeout { .. }
+            );
+        }
+        if let Some(ch) = cause.downcast_ref::<walshadow::ch::EmitterError>() {
+            return walshadow::ch::is_retryable(ch);
+        }
+        matches!(
+            cause.downcast_ref::<walshadow::bridge::BridgeError>(),
+            Some(walshadow::bridge::BridgeError::Io(_))
+        ) || cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+                    | ErrorKind::NotConnected
+                    | ErrorKind::NetworkUnreachable
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::UnexpectedEof
+            )
+        })
+    })
+}
+
+impl SessionRefs<'_> {
+    pub(crate) async fn boot_tenants(
+        &mut self,
+        tcfg: &TenantsConfig,
+        merged: &toml::Table,
+        raw_start: Pos<RawStart>,
+        aligned: Pos<Floor>,
+    ) -> Result<()> {
+        use walshadow::tenant::lifecycle::BootAction;
+        let mut resume = Vec::new();
+        for decl in &tcfg.decls {
+            let (action, state) = self
+                .supervisor
+                .tracker
+                .boot_persisted(
+                    &self.args.spill_dir,
+                    decl,
+                    self.args.ignore_cursor,
+                    tcfg.retry_backoff,
+                )
+                .await;
+            match action {
+                BootAction::Attach => self.supervisor.queue_attach(&decl.id),
+                BootAction::Resume => {
+                    resume.push((decl, state.context("missing tenant resume state")?))
+                }
+                BootAction::Detached { .. }
+                | BootAction::Quarantined { .. }
+                | BootAction::Unreadable => {}
+            }
+        }
+        publish_tenant_bridges(
+            self.shadow_lifecycle,
+            resume.iter().map(|(d, _)| d.dbname.clone()).collect(),
+        )
+        .await?;
+        let mut failed = false;
+        let mut retries = ResumeRetries {
+            pending: resume,
+            ready_since: None,
+            budget: tcfg.stall_timeout,
+        };
+        let delays = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(200))
+            .with_max_delay(Duration::from_secs(10))
+            .without_max_times()
+            .build();
+        for delay in delays {
+            for (decl, state) in std::mem::take(&mut retries.pending) {
+                match self
+                    .resume(merged, tcfg, decl, &state, raw_start, aligned)
+                    .await
+                {
+                    Ok((t, sink, from)) => {
+                        self.route(t, sink, from);
+                        retries
+                            .ready_since
+                            .get_or_insert_with(tokio::time::Instant::now);
+                    }
+                    Err(e) => {
+                        if retries.requeue(decl, state, &e) {
+                            tracing::warn!(target: "walshadow::tenant", tenant = %decl.id,
+                                error = %sanitized_detail(&format!("{e:#}")),
+                                "tenant resume waiting for a dependency");
+                            continue;
+                        }
+                        failed = true;
+                        let ev = Eviction::new(DetachReason::Open, format!("open failed: {e:#}"));
+                        tracing::error!(target: "walshadow::tenant", tenant = %decl.id, error = %ev.detail,
+                            "tenant failed to open, other tenants continue");
+                        self.supervisor
+                            .record_detached(&self.args.spill_dir, tcfg, decl, ev)
+                            .await;
+                    }
+                }
+            }
+            if retries.pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(delay.min(retries.remaining())).await;
+        }
+        if failed {
+            self.refresh_bridges().await;
+        }
+        Ok(())
+    }
+
+    async fn resume(
+        &self,
+        merged: &toml::Table,
+        tenants: &TenantsConfig,
+        decl: &TenantDecl,
+        state: &TenantState,
+        raw_start: Pos<RawStart>,
+        aligned: Pos<Floor>,
+    ) -> Result<(Tenant, BoundaryHoldSink, u64)> {
+        let dir = walshadow::tenant::tenant_dir(&self.args.spill_dir, &decl.id);
+        let emitter = self
+            .shared
+            .tenant_emitter(self.args, merged, tenants, decl)
+            .await?;
+        let from = state.attached_lsn;
+        let mut boot = self.shared.boot(
+            self.args,
+            decl.id.clone(),
+            emitter,
+            dir,
+            Arc::new(EmitterStats::default()),
+            Pos::new(raw_start.get().max(from)),
+            Pos::new(aligned.get().max(from)),
+        );
+        boot.expect_log = true;
+        boot.min_commit_lsn = state.start_lsn;
+        boot.activation_opt_ins = start_opt_ins(&state.start_tables);
+        let (t, sink) = open_tenant(boot, None).await?;
+        if t.db_oid != state.db_oid {
+            let (id, now, was) = (t.id.clone(), t.db_oid, state.db_oid);
+            t.abandon();
+            anyhow::bail!(
+                "tenant {id}: database {} has oid {now}, not {was}: it was recreated; \
+                 detach and re-attach the tenant",
+                decl.dbname
+            );
+        }
+        if let Some(r) = &t.config_resolver {
+            self.reloader
+                .set_tenant_resolver(&t.id, Some(r.clone()))
+                .await;
+        }
+        tracing::info!(
+            target: "walshadow::tenant",
+            tenant = %t.id,
+            dbname = %t.dbname,
+            db_oid = t.db_oid,
+            attached = %format_pg_lsn(from),
+            start = %format_pg_lsn(state.start_lsn),
+            "tenant resumed",
+        );
+        Ok((t, sink, from))
+    }
+
+    fn route(&mut self, t: Tenant, sink: BoundaryHoldSink, from: u64) {
+        for db in &t.db_oids {
+            self.stream.filter_mut().add_target_db(*db);
+        }
+        self.router.attach(RoutedTenant::new(
+            t.id.clone(),
+            t.db_oids.clone(),
+            from,
+            sink,
+        ));
+        self.tenants.push(t);
+    }
+
+    fn bridge_databases(&self) -> Vec<String> {
+        self.tenants.iter().map(|t| t.dbname.clone()).collect()
+    }
+
+    async fn refresh_bridges(&self) {
+        if let Err(e) = publish_tenant_bridges(self.shadow_lifecycle, self.bridge_databases()).await
+        {
+            tracing::warn!(target: "walshadow::tenant", error = %sanitized_detail(&format!("{e:#}")),
+                "publishing tenant bridges failed");
+        }
+    }
+
+    pub(crate) async fn attach_next(
+        &mut self,
+        tcfg: &TenantsConfig,
+        merged: &toml::Table,
+        primary_dbname: &str,
+        cfg: &PgConfig,
+        lifecycle: &mut TenantWork<'_>,
+    ) -> Result<Option<()>> {
+        let Some(id) = self.supervisor.next_attach(tcfg, self.tenants) else {
+            return Ok(Some(()));
+        };
+        let Some(decl) = tcfg
+            .get(&id)
+            .filter(|d| d.desired == walshadow::tenant::Desired::Active)
+        else {
+            return Ok(Some(()));
+        };
+        if self.tenants.iter().any(|t| t.id == id) {
+            return Ok(Some(()));
+        }
+        let shutdown = lifecycle.shutdown;
+        let mut opening = false;
+        let attach = lifecycle.run(tcfg.stall_timeout, async |cached| {
+            self.router.flush().await?;
+            let p0 = match self.router.last_record_end() {
+                0 => self.stream.next_lsn().get(),
+                end => end,
+            };
+            if !wait_shadow_replay(
+                &self.shared.shadow_state,
+                self.router.last_record_start(),
+                Duration::from_secs(self.args.catalog_hold_timeout),
+            )
+            .await
+            {
+                return Ok(None);
+            }
+            let shadow_sql = open_shadow_sql_client(
+                &self.args.shadow_socket_dir,
+                self.args.shadow_port,
+                &self.args.shadow_user,
+                primary_dbname,
+            )
+            .await?;
+            let source;
+            let source_sql = if let Some(feed) = cached {
+                feed.sql_client().await?
+            } else {
+                source = walshadow::source_feed::open_sql_client(cfg).await?;
+                &source
+            };
+            if !attachment_ready(source_sql, &shadow_sql, &decl.dbname).await? {
+                return Ok(None);
+            }
+            let emitter = self
+                .shared
+                .tenant_emitter(self.args, merged, tcfg, decl)
+                .await?;
+            let mut names = self.bridge_databases();
+            names.push(decl.dbname.clone());
+            opening = true;
+            publish_tenant_bridges(self.shadow_lifecycle, names).await?;
+            let (t, sink) = self
+                .supervisor
+                .attach(self.shared, self.args, emitter, decl, p0, self.reloader)
+                .await?;
+            anyhow::Ok(Some((t, sink, p0)))
+        });
+        let result = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return Ok(None),
+            out = attach => out?,
+        };
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        match result {
+            Ok(None) => self.supervisor.retry_attach(&id, Duration::from_secs(1)),
+            Ok(Some((t, sink, p0))) => self.route(t, sink, p0),
+            Err(e) => {
+                if opening {
+                    self.refresh_bridges().await;
+                }
+                if transient_dependency(&e) {
+                    tracing::warn!(target: "walshadow::tenant", tenant = %id,
+                        error = %sanitized_detail(&format!("{e:#}")),
+                        "tenant attachment waiting for a dependency");
+                    self.supervisor.retry_attach(&id, Duration::from_secs(5));
+                } else {
+                    let ev = Eviction::new(DetachReason::Attach, format!("attach failed: {e:#}"));
+                    tracing::error!(target: "walshadow::tenant", tenant = %id,
+                        error = %ev.detail, "tenant attach failed; it stays detached");
+                    self.supervisor
+                        .record_detached(&self.args.spill_dir, tcfg, decl, ev)
+                        .await;
+                }
+            }
+        }
+        Ok(Some(()))
+    }
+}
+
+pub(crate) async fn apply_reconcile(
+    tenants_cfg: &mut Option<walshadow::tenant::TenantsConfig>,
+    merged: &mut toml::Table,
+    next: walshadow::tenant::TenantsConfig,
+    next_merged: toml::Table,
+    lifecycle: &mut TenantWork<'_>,
+    ctx: &mut SessionRefs<'_>,
+    force_attach: &std::collections::BTreeSet<String>,
+) -> Result<Option<()>> {
+    use std::collections::BTreeMap;
+    use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
+    use walshadow::tenant::tenant_dir;
+    let old = tenants_cfg.take().expect("tenants mode");
+    let old_merged = std::mem::replace(merged, next_merged);
+    let next = tenants_cfg.insert(next);
+    let mut persisted = BTreeMap::new();
+    for d in &next.decls {
+        if ctx.tenants.iter().any(|t| t.id == d.id) {
+            continue;
+        }
+        let dir = tenant_dir(&ctx.args.spill_dir, &d.id);
+        let Some(saved) = lifecycle
+            .run(next.stall_timeout, async |_| TenantState::load(&dir).await)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match saved {
+            Ok(Some(state)) => {
+                persisted.insert(d.id.clone(), PersistedState::Loaded(state));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(
+                    target: "walshadow::tenant",
+                    tenant = %d.id,
+                    error = %sanitized_detail(&format!("{e:#}")),
+                    "could not load tenant state during reconcile; repair it or run `ctl tenant attach`",
+                );
+                persisted.insert(d.id.clone(), PersistedState::Unreadable);
+            }
+        }
+    }
+    let mut plan = ctx.supervisor.tracker.reconcile(
+        ReconcileConfig {
+            tenants: &old,
+            root: &old_merged,
+        },
+        ReconcileConfig {
+            tenants: next,
+            root: merged,
+        },
+        ctx.tenants.iter().map(|t| t.id.as_str()),
+        force_attach,
+        &persisted,
+    );
+    for (id, ev) in std::mem::take(&mut plan.detach) {
+        let Some(()) = lifecycle
+            .run(next.stall_timeout, async |_| {
+                detach(&id, ev, true, next, ctx).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        if next.get(&id).is_none() {
+            ctx.supervisor.tracker.forget_detached(&id);
+        }
+    }
+    loop {
+        let Some(wrote) = lifecycle
+            .run(next.stall_timeout, async |_| {
+                ctx.supervisor
+                    .tracker
+                    .persist_next_change(&ctx.args.spill_dir, &mut plan)
+                    .await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !wrote {
+            break;
+        }
+    }
+    for id in &plan.clear_quarantine {
+        if !plan.attach.contains(id) {
+            ctx.supervisor.forget(id);
+        }
+    }
+    for id in plan.attach {
+        if force_attach.contains(&id) {
+            ctx.supervisor.queue_attach_now(&id);
+        } else {
+            ctx.supervisor.queue_attach(&id);
+        }
+    }
+    ctx.refresh_bridges().await;
+    Ok(Some(()))
+}
+
+pub(crate) async fn evict_tenants(
+    tcfg: &walshadow::tenant::TenantsConfig,
+    ctx: &mut SessionRefs<'_>,
+    lifecycle: &mut TenantWork<'_>,
+) -> Result<Option<()>> {
+    use walshadow::tenant::now_unix_secs;
+    let now = now_unix_secs();
+    let tracker = &mut ctx.supervisor.tracker;
+    for id in tracker.healthy_retries(now, tcfg.retry_backoff) {
+        let Some(_) = lifecycle
+            .run(tcfg.stall_timeout, async |_| {
+                tracker.settle_retry(&ctx.args.spill_dir, &id, now).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+    }
+    let mut evict = ctx.router.evictions();
+    let head = ctx.router.last_record_end();
+    for t in ctx.tenants.iter() {
+        let limit = tcfg
+            .get(&t.id)
+            .and_then(|d| d.max_lag_bytes)
+            .or(tcfg.max_lag_bytes);
+        if let Some(limit) = limit
+            && !evict.iter().any(|(id, _)| id == &t.id)
+        {
+            let lag = head.saturating_sub(t.resume_safe().await.get());
+            if lag > limit {
+                evict.push((
+                    t.id.clone(),
+                    Eviction::new(
+                        DetachReason::Lag,
+                        format!("fell {lag} bytes behind the pump, over its {limit} limit"),
+                    ),
+                ));
+            }
+        }
+    }
+    if evict.is_empty() {
+        return Ok(Some(()));
+    }
+    for (id, ev) in evict {
+        let Some(()) = lifecycle
+            .run(tcfg.stall_timeout, async |_| {
+                detach(&id, ev, false, tcfg, ctx).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+    }
+    ctx.refresh_bridges().await;
+    Ok(Some(()))
+}
+
+pub(crate) async fn activate_primed(
+    supervisor: &mut Supervisor,
+    tenants: &[Tenant],
+    args: &Args,
+    merged: &toml::Table,
+    tcfg: &walshadow::tenant::TenantsConfig,
+    router: &mut walshadow::tenant::router::TenantRouter,
+    lifecycle: &mut TenantWork<'_>,
+) -> Result<Option<()>> {
+    use walshadow::tenant::now_unix_secs;
+    let head = router.last_record_end();
+    for (id, start) in supervisor.primed(head) {
+        let Some(t) = tenants.iter().find(|t| t.id == id) else {
+            continue;
+        };
+        let Some(decl) = tcfg.get(&id) else {
+            continue;
+        };
+        let Some(result) = lifecycle
+            .run(tcfg.stall_timeout, async |_| {
+                activate(t, args, merged, decl, start).await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        match result {
+            Ok(_) => supervisor.tracker.on_active(&id, now_unix_secs()),
+            Err(e) => {
+                tracing::error!(
+                    target: "walshadow::tenant",
+                    tenant = %id,
+                    error = %sanitized_detail(&format!("{e:#}")),
+                    "tenant activation failed; evicting",
+                );
+                router.mark_evicted(
+                    &id,
+                    Eviction::new(DetachReason::Error, format!("activation failed: {e:#}")),
+                );
+            }
+        }
+    }
+    Ok(Some(()))
+}
+
 /// Take a tenant out of the session: stop routing to it, stop following its
 /// database, stop its pipeline (drained when `graceful` and it finishes
-/// within `drain_limit`), and persist it detached with `reason`
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn detach(
+/// within `stall_timeout`), and persist it detached with `ev`
+async fn detach(
     id: &str,
-    reason: String,
+    ev: walshadow::tenant::router::Eviction,
     graceful: bool,
-    drain_limit: Duration,
-    tenants: &mut Vec<Tenant>,
-    router: &mut walshadow::tenant::router::TenantRouter,
-    stream: &mut WalStream,
-    supervisor: &mut Supervisor,
-    reloader: &walshadow::control::Reloader,
-    spill_dir: &Path,
-    decl: Option<&walshadow::tenant::TenantDecl>,
+    tcfg: &walshadow::tenant::TenantsConfig,
+    ctx: &mut SessionRefs<'_>,
 ) {
-    let routed = router.detach(id);
+    let routed = ctx.router.detach(id);
     let queue_counters = routed.as_ref().map(|r| r.sink.inner.counters());
-    reloader.set_tenant_resolver(id, None).await;
-    let Some(at) = tenants.iter().position(|t| t.id == id) else {
+    ctx.reloader.set_tenant_resolver(id, None).await;
+    let Some(at) = ctx.tenants.iter().position(|t| t.id == id) else {
         if let Some(counters) = &queue_counters {
-            router.retire(counters.into());
+            ctx.router.retire(counters.into());
         }
-        supervisor.forget(id);
+        ctx.supervisor.forget(id);
         return;
     };
-    let db_names = database_names(tenants);
-    let t = tenants.remove(at);
+    let db_names = database_names(ctx.tenants);
+    let t = ctx.tenants.remove(at);
     for db in &t.db_oids {
-        stream.filter_mut().remove_target_db(*db);
+        ctx.stream.filter_mut().remove_target_db(*db);
     }
     let dbname = t.dbname.clone();
     let xact_buffer = t.xact_buffer.clone();
@@ -1497,7 +2000,7 @@ pub(crate) async fn detach(
     let emitter_stats = t.emitter_stats.clone();
     let boundary_hold_stats = t.boundary_hold_stats.clone();
     let sink = routed.map(|r| r.sink);
-    let deadline = tokio::time::Instant::now() + drain_limit;
+    let deadline = tokio::time::Instant::now() + tcfg.stall_timeout;
     let mut drained = false;
     if graceful {
         let drain = async {
@@ -1514,7 +2017,7 @@ pub(crate) async fn detach(
             Ok(Err(e)) => tracing::warn!(
                 target: "walshadow::tenant",
                 tenant = %id,
-                error = %format!("{e:#}"),
+                error = %sanitized_detail(&format!("{e:#}")),
                 "tenant drain failed while detaching",
             ),
             Err(_) => tracing::warn!(
@@ -1528,7 +2031,7 @@ pub(crate) async fn detach(
         t.abandon();
     }
     if let Some(counters) = &queue_counters {
-        router.retire(counters.into());
+        ctx.router.retire(counters.into());
     }
     let xact_stats = if drained {
         tokio::time::timeout_at(deadline, xact_buffer.lock())
@@ -1540,7 +2043,7 @@ pub(crate) async fn detach(
     };
     {
         let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
-        supervisor.metrics.retire(
+        ctx.supervisor.metrics.retire(
             id,
             &walshadow::tenant::metrics::RetiredTenant {
                 xact_stats: xact_stats.as_ref(),
@@ -1554,7 +2057,7 @@ pub(crate) async fn detach(
         );
     }
     let fallback;
-    let decl = match decl {
+    let decl = match tcfg.get(id) {
         Some(d) => d,
         None => {
             fallback = walshadow::tenant::TenantDecl {
@@ -1571,74 +2074,13 @@ pub(crate) async fn detach(
     tracing::warn!(
         target: "walshadow::tenant",
         tenant = %id,
-        reason = %reason,
+        reason_class = ev.reason.label(),
+        reason = %ev.detail,
         "tenant detached; it no longer holds WAL, and re-attaching resyncs it",
     );
-    supervisor.record_detached(spill_dir, decl, reason).await;
-}
-
-/// What a reload changes in the tenant set
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct ReconcilePlan {
-    pub detach: Vec<(String, String)>,
-    pub attach: Vec<String>,
-}
-
-/// Diff the old and new declarations against the attached tenants. A
-/// changed database or destination identity detaches and re-attaches: the
-/// tenant's durable state is bound to both
-pub(crate) fn reconcile_plan<'a>(
-    old: &walshadow::tenant::TenantsConfig,
-    next: &walshadow::tenant::TenantsConfig,
-    old_root: &toml::Table,
-    next_root: &toml::Table,
-    attached: impl Iterator<Item = &'a str>,
-) -> ReconcilePlan {
-    use walshadow::tenant::Desired;
-    let attached: std::collections::BTreeSet<&str> = attached.collect();
-    let mut plan = ReconcilePlan::default();
-    for id in &attached {
-        match next.get(id) {
-            None => plan
-                .detach
-                .push((id.to_string(), "removed from config".into())),
-            Some(d) if d.desired == Desired::Detached => plan
-                .detach
-                .push((id.to_string(), "detached by operator".into())),
-            Some(d) => {
-                let rebind = old
-                    .get(id)
-                    .map(|o| {
-                        o.identity_differs_across(d, old_root, next_root)
-                            .unwrap_or(true)
-                    })
-                    .unwrap_or(false);
-                if rebind {
-                    plan.detach.push((
-                        id.to_string(),
-                        "database or destination identity changed; re-attaching".into(),
-                    ));
-                    plan.attach.push(id.to_string());
-                }
-            }
-        }
-    }
-    for d in &next.decls {
-        if d.desired == Desired::Active && !attached.contains(d.id.as_str()) {
-            plan.attach.push(d.id.clone());
-        }
-    }
-    plan
-}
-
-/// Databases shadow should serve bridges for
-pub(crate) fn wanted_databases(tenants: &walshadow::tenant::TenantsConfig) -> Vec<String> {
-    tenants
-        .decls
-        .iter()
-        .filter(|d| d.desired == walshadow::tenant::Desired::Active)
-        .map(|d| d.dbname.clone())
-        .collect()
+    ctx.supervisor
+        .record_detached(&ctx.args.spill_dir, tcfg, decl, ev)
+        .await;
 }
 
 /// A bridge cannot start until replay creates the source database. Refuse a
@@ -1661,11 +2103,11 @@ pub(crate) async fn attachment_ready(
 /// Wait until shadow replayed through `lsn`: a tenant's descriptor history
 /// is seeded from shadow's catalog, which must already show every catalog
 /// change before the attachment
-pub(crate) async fn wait_shadow_replay(
+async fn wait_shadow_replay(
     shadow_state: &Arc<Mutex<walshadow::shadow_stream::ShadowStreamState>>,
     lsn: u64,
     limit: Duration,
-) -> Result<()> {
+) -> bool {
     let deadline = Instant::now() + limit;
     loop {
         {
@@ -1675,15 +2117,13 @@ pub(crate) async fn wait_shadow_replay(
                 .min_apply_lsn
                 .is_some_and(|applied| applied.get() >= lsn)
             {
-                return Ok(());
+                return true;
             }
             state.request_status();
         }
-        anyhow::ensure!(
-            Instant::now() < deadline,
-            "shadow did not replay to {} within {limit:?}",
-            format_pg_lsn(lsn)
-        );
+        if Instant::now() >= deadline {
+            return false;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -1806,20 +2246,20 @@ pub(crate) async fn publish_metrics(
         .map(|r| (r.id.as_str(), r.sink.in_flight()))
         .collect();
     let mut entries = Vec::with_capacity(config.decls.len());
+    let mut lifecycle = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
         let destination = decl
             .destination_kind()
             .expect("tenant destination validated on load");
         let Some(&t) = by_id.get(decl.id.as_str()) else {
+            let view = supervisor.tracker.unattached_metrics(decl);
             entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Inactive {
                 id: &decl.id,
                 dbname: &decl.dbname,
-                phase: match decl.desired {
-                    walshadow::tenant::Desired::Detached => "detached",
-                    walshadow::tenant::Desired::Active => "pending",
-                },
+                phase: view.phase,
                 destination,
             });
+            lifecycle.push(view);
             continue;
         };
         let sample =
@@ -1848,6 +2288,11 @@ pub(crate) async fn publish_metrics(
                 boundary_hold: t.boundary_hold_stats.as_ref(),
             }),
         ));
+        lifecycle.push(walshadow::metrics::TenantMetrics {
+            id: t.id.clone(),
+            evictions: supervisor.tracker.evictions(&t.id),
+            ..Default::default()
+        });
     }
     supervisor.status = StatusLines::capture(&entries, |id| by_id[id].bridge_line());
     let db_names = database_names(tenants);
@@ -1855,6 +2300,16 @@ pub(crate) async fn publish_metrics(
     supervisor
         .metrics
         .apply(&mut snap, &entries, bootstrap_oracle, &db_name);
+    for view in &mut snap.tenants {
+        let Some(l) = lifecycle.iter_mut().find(|l| l.id == view.id) else {
+            continue;
+        };
+        view.detach_reason = l.detach_reason;
+        view.detach_detail = l.detach_detail.take();
+        view.detached_at = l.detached_at;
+        view.next_retry_at = l.next_retry_at;
+        view.evictions = l.evictions;
+    }
     metrics.set(snap).await;
 }
 
@@ -1911,13 +2366,13 @@ pub(crate) fn spawn_registry_poller(
             {
                 Ok(true) => {
                     if let Err(e) = reloader.reload().await {
-                        tracing::warn!(target: "walshadow::tenant", error = %format!("{e:#}"), "reload after registry change failed");
+                        tracing::warn!(target: "walshadow::tenant", error = %sanitized_detail(&format!("{e:#}")), "reload after registry change failed");
                     }
                 }
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
                     target: "walshadow::tenant",
-                    error = %format!("{e:#}"),
+                    error = %sanitized_detail(&format!("{e:#}")),
                     "tenant registry poll failed; keeping the last mirror",
                 ),
             }
@@ -1965,7 +2420,7 @@ async fn prewarm_start_tables(t: &Tenant, tables: &[walshadow::tenant::StartTabl
                         tracing::warn!(
                             target: "walshadow::tenant",
                             table = %desc.rel_name,
-                            error = %format!("{e:#}"),
+                            error = %sanitized_detail(&format!("{e:#}")),
                             "start table prewarm failed; its opt-in retries",
                         )
                     })
@@ -2006,7 +2461,7 @@ fn spawn_snowflake_maintenance(
                 tracing::warn!(
                     target: "walshadow::snowflake",
                     floor = %cut,
-                    error = %format!("{e:#}"),
+                    error = %sanitized_detail(&format!("{e:#}")),
                     "Snowflake state maintenance failed; retrying next interval",
                 );
             }
@@ -2017,8 +2472,175 @@ fn spawn_snowflake_maintenance(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+    use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_resume_budget_requeues_original_cursors_until_a_peer_opens() {
+        use walshadow::tenant::lifecycle::BootAction;
+        use walshadow::tenant::{Phase, tenant_dir};
+
+        let root: toml::Table =
+            toml::from_str("[tenants]\n[tenant.a]\ndbname = 'a_db'\ninitial_load = 'none'\n[tenant.b]\ndbname = 'b_db'\n").unwrap();
+        let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let mut retries = ResumeRetries {
+            pending: Vec::new(),
+            ready_since: None,
+            budget: cfg.stall_timeout,
+        };
+        for decl in &cfg.decls {
+            let mut active = TenantState::new(&decl.id, &decl.dbname, 42);
+            active.phase = Phase::Active;
+            active.attached_lsn = 5;
+            active.start_lsn = 10;
+            active.eviction_count = 2;
+            active
+                .store(&tenant_dir(spill.path(), &decl.id))
+                .await
+                .unwrap();
+            retries.pending.push((decl, active));
+        }
+        let refused =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        for _ in 0..3 {
+            tokio::time::advance(cfg.stall_timeout).await;
+            for (decl, state) in std::mem::take(&mut retries.pending) {
+                assert!(retries.requeue(decl, state, &refused));
+            }
+            assert_eq!(retries.pending.len(), 2);
+        }
+        let mut restarted = Supervisor::default();
+        for (decl, state) in &retries.pending {
+            let (action, saved) = restarted
+                .tracker
+                .boot_persisted(spill.path(), decl, false, None)
+                .await;
+            assert_eq!(action, BootAction::Resume);
+            assert_eq!(saved.as_ref(), Some(state));
+            assert_eq!(restarted.tracker.pending_eviction_count(&decl.id), 2);
+        }
+        let (decl, state) = retries.pending.pop().unwrap();
+        let bad = anyhow::anyhow!("invalid destination database");
+        assert!(!retries.requeue(decl, state, &bad));
+        retries.ready_since = Some(tokio::time::Instant::now());
+        tokio::time::advance(cfg.stall_timeout - Duration::from_secs(1)).await;
+        let (decl, state) = retries.pending.pop().unwrap();
+        assert!(retries.requeue(decl, state, &refused));
+        assert_eq!(retries.remaining(), Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (decl, state) = retries.pending.pop().unwrap();
+        assert!(!retries.requeue(decl, state, &refused));
+        assert!(retries.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transient_tenant_dependencies_do_not_count_as_evictions() {
+        use std::io::{Error, ErrorKind};
+        let connection = Error::from(ErrorKind::ConnectionRefused);
+        let ch = anyhow::Error::new(walshadow::ch::EmitterError::Io(connection))
+            .context("reach ClickHouse");
+        assert!(transient_dependency(&ch));
+        let reload = walshadow::shadow::ShadowError::Process {
+            cmd: "pg_ctl reload".into(),
+            status: 1,
+            stderr: "not running".into(),
+        };
+        assert!(transient_dependency(
+            &anyhow::Error::new(reload).context("publish bridges")
+        ));
+        let cfg = walshadow::ch::EmitterError::Config("bad database".into());
+        assert!(!transient_dependency(&cfg.into()));
+        let socket = tempfile::tempdir().unwrap();
+        let shadow = open_shadow_sql_client(socket.path(), 9, "nobody", "missing")
+            .await
+            .unwrap_err();
+        assert!(transient_dependency(&shadow));
+        assert!(!transient_dependency(&anyhow::anyhow!("database missing")));
+        assert!(!transient_dependency(
+            &Error::from(ErrorKind::NotFound).into()
+        ));
+        let root: toml::Table =
+            toml::from_str("[tenants]\n[tenant.a]\ndbname = 'a_db'\n[tenant.b]\ndbname = 'b_db'\n")
+                .unwrap();
+        let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let mut supervisor = Supervisor::default();
+        supervisor.retry_attach("a", Duration::from_secs(60));
+        supervisor.queue_attach("b");
+        assert_eq!(supervisor.next_attach(&cfg, &[]).as_deref(), Some("b"));
+        assert_eq!(supervisor.next_attach(&cfg, &[]), None);
+        assert_eq!(supervisor.tracker.evictions("a"), [0; DetachReason::COUNT]);
+        assert_eq!(
+            supervisor
+                .tracker
+                .unattached_metrics(cfg.get("a").unwrap())
+                .phase,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn a_previously_queued_attach_cannot_skip_quarantine() {
+        let root: toml::Table = toml::from_str("[tenants]\n[tenant.a]\ndbname = 'a_db'\n").unwrap();
+        let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let mut supervisor = Supervisor::default();
+        supervisor.queue_attach("a");
+        let mut state = TenantState::new("a", "a_db", 1);
+        supervisor.tracker.record_detached(
+            "a",
+            &mut state,
+            Eviction::new(DetachReason::Lag, "lag"),
+            1,
+            None,
+        );
+        assert_eq!(supervisor.next_attach(&cfg, &[]), None);
+        assert_eq!(
+            supervisor
+                .tracker
+                .unattached_metrics(cfg.get("a").unwrap())
+                .phase,
+            "detached"
+        );
+    }
+
+    #[test]
+    fn unreadable_reload_blocks_queued_attachment_until_forced() {
+        let root: toml::Table =
+            toml::from_str("[tenants]\n[tenant.a]\ndbname = 'a_db'\n[tenant.b]\ndbname = 'b_db'\n")
+                .unwrap();
+        let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let reconcile = ReconcileConfig {
+            tenants: &cfg,
+            root: &root,
+        };
+        let mut supervisor = Supervisor::default();
+        supervisor.retry_attach("a", Duration::ZERO);
+        supervisor.queue_attach("b");
+        let unreadable = BTreeMap::from([("a".to_string(), PersistedState::Unreadable)]);
+        let plan = supervisor.tracker.reconcile(
+            reconcile,
+            reconcile,
+            std::iter::empty(),
+            &BTreeSet::new(),
+            &unreadable,
+        );
+        assert!(!plan.attach.iter().any(|id| id == "a"));
+        assert_eq!(supervisor.next_attach(&cfg, &[]), Some("b".into()));
+        assert_eq!(supervisor.next_attach(&cfg, &[]), None);
+
+        let plan = supervisor.tracker.reconcile(
+            reconcile,
+            reconcile,
+            std::iter::empty(),
+            &BTreeSet::from(["a".to_string()]),
+            &unreadable,
+        );
+        assert!(plan.attach.iter().any(|id| id == "a"));
+        supervisor.queue_attach_now("a");
+        assert_eq!(supervisor.next_attach(&cfg, &[]), Some("a".into()));
+    }
 
     #[test]
     fn tenant_status_reports_the_three_largest_lags_from_one_sample() {

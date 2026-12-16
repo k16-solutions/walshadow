@@ -39,7 +39,7 @@ pub(super) async fn reserve(feed: &mut SourceFeed, slot: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct TenantWork<'a> {
+pub(crate) struct TenantWork<'a> {
     pub feed: &'a mut SourceFeed,
     pub shutdown: &'a CancellationToken,
     pub temporary: bool,

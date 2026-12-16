@@ -33,6 +33,8 @@ slot = "walshadow_cluster"
 [tenants]
 stall_timeout_secs = 300     # evict a tenant whose queue refuses records this long
 max_lag_bytes = 21474836480  # evict a tenant trailing the pump by more (optional)
+# retry_initial_backoff_secs = 60  # enable automatic retries after eviction
+# retry_max_backoff_secs = 3600    # backoff cap, default max(initial, 3600)
 decoder_pool_size = 2        # per-tenant pool defaults
 inserter_pool_size = 2
 bridge_workers = 2           # shadow bridge workers per tenant database
@@ -258,9 +260,49 @@ rest:
 - A tenant whose pipeline fails, in any callback, is evicted. In the
   single-database layout a pipeline error still stops the daemon, as before.
 
-An evicted tenant is detached: it stops holding WAL, and
-`tenant.toml` records why. Fix the cause, then `ctl tenant attach`; the
-tenant re-attaches with fresh initial loads. The other tenants never stop.
+At startup the daemon retries transient source, shadow and destination
+failures in rounds. While no saved tenant can resume, it keeps the original
+cursors and retries with a delay of up to ten seconds. Recovery does not
+start a fresh initial load. The pump waits during this outage, so monitor
+WAL retention. Once the first saved tenant opens, the remaining tenants
+share one `stall_timeout_secs` retry budget. An isolated failure past
+that budget follows the open-failure policy below, so one unavailable
+tenant cannot indefinitely delay the tenants that recovered.
+New attachments wait in the queue during an outage so other tenants can keep
+streaming. The daemon requests shadow bridge workers only for databases
+being opened or already attached.
+It releases those workers on eviction or detach.
+
+An evicted tenant is detached and quarantined. It stops holding WAL.
+`tenant.toml` persists the reason class, sanitized detail (up to 512 bytes),
+detach time, quarantine state and next retry time. Diagnostics retain login
+errors and endpoint names while masking URL user information, query strings,
+credential assignments, authorization headers and private keys. Every eviction
+remains quarantined by default across config reloads, SIGHUP, registry polls and daemon restarts.
+Fixing the config and
+reloading does not immediately re-attach a quarantined tenant. `ctl tenant
+attach`, `ctl tenant remove` followed by `ctl tenant add`, a detach observed by
+the session followed by setting `state = "active"`, or a scheduled retry clears
+quarantine and re-attaches with fresh initial loads. Direct registry or config
+edits that remove and re-add a tenant between reconciles require
+`ctl tenant attach`.
+Legacy `tenant.toml` files without quarantine fields re-attach once after
+upgrade without migration. The other tenants never stop.
+
+Set `[tenants] retry_initial_backoff_secs` (and optionally
+`retry_max_backoff_secs`, default `max(retry_initial_backoff_secs, 3600)`) to
+retry all quarantined tenants automatically with exponential backoff capped at the
+max. The next retry time
+persists in `tenant.toml` across restarts. The backoff count resets only after
+the tenant stays active for `retry_max_backoff_secs` (or 3600s when no backoff
+is configured), or on an operator clear as described above. Operator detaches (`ctl tenant detach` or
+`state = "detached"`) are not evictions and never auto-retry. When an operator detaches a
+quarantined tenant, the current reason in metrics and `ctl tenant list` is
+`operator`. The saved state retains the earlier eviction for diagnosis.
+
+`ctl tenant list` shows the detach timestamp and reason for detached tenants.
+A tenant with an unreadable state file reports phase `unreadable` and cannot
+attach or retry until a reload reads the state or an operator runs `ctl tenant attach`.
 
 `ack_after = "outbox"` (Snowflake) acknowledges a batch once it is fsynced
 in the tenant's local outbox and applies it in the background. A Snowflake
@@ -308,11 +350,13 @@ per-tenant metrics for the full list.
   a timestamp is idle on heartbeats, it reports the newest acknowledged commit
   timestamp among them.
 
-Every declared tenant (`priming`, `active`, `pending` or `detached`) exports:
+Every declared tenant (`priming`, `active`, `pending`, `detached` or `unreadable`) exports:
 
 | Metric | Meaning |
 |---|---|
-| `walshadow_tenant_info{tenant,dbname,phase,destination}` | `priming`, `active`, `pending` or `detached`, and `clickhouse` or `snowflake` |
+| `walshadow_tenant_info{tenant,dbname,phase,destination}` | `priming`, `active`, `pending`, `detached` or `unreadable`, and `clickhouse` or `snowflake` |
+| `walshadow_tenant_detach_reason{tenant,reason}` | One series with value `1` for the current reason of each detached tenant (`stall`, `lag`, `error`, `open`, `attach`, `operator`) |
+| `walshadow_tenant_evictions_total{tenant,reason}` | Cumulative evictions by cause (`stall`, `lag`, `error`, `open`, `attach`) |
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |

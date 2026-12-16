@@ -26,10 +26,14 @@
 
 pub mod check;
 pub mod ctl;
+pub mod lifecycle;
 pub mod metrics;
+pub mod reason;
 mod registry;
 pub mod router;
 pub mod validate;
+
+pub use reason::{DetachReason, EvictionBackoff, format_utc_secs, now_unix_secs};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -57,7 +61,7 @@ pub const TENANT_SECTIONS: &[&str] = &[
     "toast",
 ];
 
-const STATE_FILE: &str = "tenant.toml";
+pub(crate) const STATE_FILE: &str = "tenant.toml";
 const STATE_VERSION: u32 = 1;
 
 /// What the operator wants a tenant to be
@@ -115,6 +119,8 @@ pub struct TenantsConfig {
     pub bridge_workers: usize,
     /// Tenant bridge pools shadow reserves worker slots for
     pub capacity: usize,
+    /// Optional exponential backoff for automatic re-attach of evicted tenants
+    pub retry_backoff: Option<EvictionBackoff>,
 }
 
 /// ClickHouse `(host:port, database)` pairs, each owned by one tenant
@@ -218,6 +224,8 @@ impl TenantsConfig {
             inserter_pool_size: Option<usize>,
             bridge_workers: Option<usize>,
             capacity: Option<usize>,
+            retry_initial_backoff_secs: Option<toml::Value>,
+            retry_max_backoff_secs: Option<toml::Value>,
         }
         let d: Defaults = match root
             .get("tenants")
@@ -277,6 +285,36 @@ impl TenantsConfig {
                 )));
             }
         }
+        fn seconds(key: &str, value: Option<toml::Value>) -> Result<Option<u64>> {
+            value
+                .map(|v| {
+                    v.as_integer()
+                        .and_then(|secs| u64::try_from(secs).ok())
+                        .filter(|secs| *secs > 0)
+                        .ok_or_else(|| {
+                            anyhow::Error::new(Keyed::new(key, "expected a positive integer"))
+                        })
+                })
+                .transpose()
+        }
+        let retry_backoff = match (
+            seconds(
+                "tenants.retry_initial_backoff_secs",
+                d.retry_initial_backoff_secs,
+            ),
+            seconds("tenants.retry_max_backoff_secs", d.retry_max_backoff_secs),
+        ) {
+            (Ok(initial), Ok(max)) => {
+                EvictionBackoff::from_secs(initial, max).unwrap_or_else(|e| {
+                    errors.push(e);
+                    None
+                })
+            }
+            (initial, max) => {
+                errors.extend([initial, max].into_iter().filter_map(Result::err));
+                None
+            }
+        };
         let cfg = Self {
             decls,
             registry,
@@ -289,6 +327,7 @@ impl TenantsConfig {
                 .unwrap_or(2)
                 .clamp(1, crate::ops::bridge::MAX_BRIDGE_WORKERS),
             capacity: d.capacity.unwrap_or(64).max(1),
+            retry_backoff,
         };
         cfg.validate_all(declared_count, &mut errors);
         (Some(cfg), errors)
@@ -540,11 +579,25 @@ pub struct TenantState {
     pub start_lsn: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_class: Option<DetachReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quarantined: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub eviction_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<u64>,
     /// Tables in scope when the tenant started, with the initial load each
     /// was opted in with. Re-applied at every boot so an unfinished load
     /// resumes; the backfill ledger no-ops finished ones
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub start_tables: Vec<StartTable>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,8 +618,45 @@ impl TenantState {
             attached_lsn: 0,
             start_lsn: 0,
             reason: None,
+            reason_class: None,
+            detached_at: None,
+            quarantined: false,
+            eviction_count: 0,
+            next_retry_at: None,
             start_tables: Vec::new(),
         }
+    }
+
+    pub fn mark_detached(
+        &mut self,
+        class: DetachReason,
+        detail: String,
+        now: u64,
+        prior_evictions: u32,
+        backoff: Option<EvictionBackoff>,
+    ) {
+        self.phase = Phase::Detached;
+        self.reason = Some(reason::sanitized_detail(&detail));
+        self.reason_class = Some(class);
+        self.detached_at = Some(now);
+        if class.is_eviction() {
+            let count = prior_evictions.saturating_add(1);
+            self.quarantined = true;
+            self.eviction_count = count;
+            self.next_retry_at = backoff.map(|b| now.saturating_add(b.delay(count).as_secs()));
+        } else {
+            self.quarantined = false;
+            self.eviction_count = 0;
+            self.next_retry_at = None;
+        }
+    }
+
+    pub fn clear_detach(&mut self) {
+        self.reason = None;
+        self.reason_class = None;
+        self.detached_at = None;
+        self.quarantined = false;
+        self.next_retry_at = None;
     }
 
     pub async fn load(dir: &Path) -> Result<Option<Self>> {
@@ -576,8 +666,9 @@ impl TenantState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
-        let state: Self =
-            toml::from_str(&text).with_context(|| format!("parse {}", path.display()))?;
+        let mut state: Self =
+            toml::from_str(&text).map_err(|_| anyhow::anyhow!("parse {}", path.display()))?;
+        state.reason = state.reason.as_deref().map(reason::sanitized_detail);
         ensure!(
             state.version == STATE_VERSION,
             "{} has unsupported version {}",
@@ -775,6 +866,140 @@ mod tests {
         });
         s.store(dir.path()).await.unwrap();
         assert_eq!(TenantState::load(dir.path()).await.unwrap(), Some(s));
+    }
+
+    #[tokio::test]
+    async fn detach_diagnostics_are_bounded_and_scrubbed_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tenant.toml");
+        let mut state = TenantState::new("a", "db", 1);
+        for (raw, expected) in [
+            (
+                "refused postgres://role:canary@host/db",
+                "refused postgres://***@host/db",
+            ),
+            (
+                "db error PASSWORD = 'two words canary'",
+                "db error PASSWORD='***'",
+            ),
+            ("connect password=canary", "connect password='***'"),
+            ("Authorization: Bearer canary", "***"),
+            (
+                "password authentication failed for user x",
+                "password authentication failed for user x",
+            ),
+        ] {
+            state.mark_detached(DetachReason::Open, raw.into(), 11, 0, None);
+            state.store(dir.path()).await.unwrap();
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("canary"));
+            assert_eq!(
+                TenantState::load(dir.path())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reason
+                    .as_deref(),
+                Some(expected)
+            );
+            state.reason = Some(raw.into());
+            std::fs::write(&path, toml::to_string(&state).unwrap()).unwrap();
+            let loaded = TenantState::load(dir.path()).await.unwrap().unwrap();
+            assert_eq!(loaded.reason.as_deref(), Some(expected));
+        }
+        let text = format!("{}\u{001b}\n{}", "x".repeat(509), "é".repeat(200));
+        state.mark_detached(DetachReason::Error, text, 22, 0, None);
+        let detail = state.reason.unwrap();
+        assert_eq!(detail.len(), 511);
+        assert!(!detail.contains(char::is_control));
+    }
+
+    #[tokio::test]
+    async fn legacy_tenant_state_loads_without_quarantine_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(
+            dir.path().join("tenant.toml"),
+            "version = 1\nid = 'acme'\ndbname = 'acme_db'\ndb_oid = 16500\n\
+             phase = 'detached'\nattached_lsn = 10\nstart_lsn = 20\n\
+             reason = 'fell 500 bytes behind'\n",
+        )
+        .await
+        .unwrap();
+        let loaded = TenantState::load(dir.path()).await.unwrap().unwrap();
+        assert_eq!(loaded.phase, Phase::Detached);
+        assert_eq!(loaded.reason.as_deref(), Some("fell 500 bytes behind"));
+        assert_eq!(loaded.reason_class, None);
+        assert_eq!(loaded.detached_at, None);
+        assert!(!loaded.quarantined);
+        assert_eq!(loaded.eviction_count, 0);
+        assert_eq!(loaded.next_retry_at, None);
+    }
+
+    #[tokio::test]
+    async fn eviction_and_operator_detach_persist_distinct_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let backoff = EvictionBackoff::from_secs(Some(30), Some(120)).unwrap();
+        let mut s = TenantState::new("acme", "acme_db", 16500);
+        s.mark_detached(
+            DetachReason::Lag,
+            "fell behind".into(),
+            1_700_000_000,
+            0,
+            backoff,
+        );
+        s.store(dir.path()).await.unwrap();
+        let loaded = TenantState::load(dir.path()).await.unwrap().unwrap();
+        assert_eq!(loaded, s);
+        assert!(loaded.quarantined);
+        assert_eq!(loaded.reason_class, Some(DetachReason::Lag));
+        assert_eq!(loaded.detached_at, Some(1_700_000_000));
+        assert_eq!(loaded.eviction_count, 1);
+        assert_eq!(loaded.next_retry_at, Some(1_700_000_030));
+
+        s.mark_detached(
+            DetachReason::Operator,
+            "detached by operator".into(),
+            1_700_000_100,
+            0,
+            backoff,
+        );
+        assert!(!s.quarantined);
+        assert_eq!(s.reason_class, Some(DetachReason::Operator));
+        assert_eq!(s.eviction_count, 0);
+        assert_eq!(s.next_retry_at, None);
+
+        s.eviction_count = 2;
+        s.clear_detach();
+        assert_eq!(s.reason, None);
+        assert_eq!(s.reason_class, None);
+        assert_eq!(s.detached_at, None);
+        assert!(!s.quarantined);
+        assert_eq!(s.next_retry_at, None);
+        assert_eq!(s.eviction_count, 2);
+    }
+
+    #[test]
+    fn backoff_config_defaults_off_and_parses_when_set() {
+        let off = TenantsConfig::from_table(&root("[tenants]\n"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(off.retry_backoff, None);
+
+        let on = TenantsConfig::from_table(&root(
+            "[tenants]\nretry_initial_backoff_secs = 15\nretry_max_backoff_secs = 300\n",
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            on.retry_backoff,
+            Some(EvictionBackoff {
+                initial: Duration::from_secs(15),
+                max: Duration::from_secs(300),
+            })
+        );
+
+        assert!(
+            TenantsConfig::from_table(&root("[tenants]\nretry_max_backoff_secs = 300\n")).is_err()
+        );
     }
 
     #[test]

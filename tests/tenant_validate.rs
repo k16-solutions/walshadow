@@ -53,6 +53,50 @@ fn collision_names_the_route_on_the_conflicting_endpoint() {
 }
 
 #[test]
+fn retry_errors_name_the_offending_fragment_alongside_capacity_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("walshadow.toml");
+    let confd = dir.path().join("walshadow.d");
+    std::fs::create_dir(&confd).unwrap();
+    std::fs::write(
+        &base,
+        "[source]\nhost='pg'\ndbname='postgres'\n[tenants]\ncapacity=1\n\
+         [tenant.a]\ndbname='a'\n[tenant.a.ch]\nhost='ch'\ndatabase='a'\n\
+         [tenant.b]\ndbname='b'\n[tenant.b.ch]\nhost='ch'\ndatabase='b'\n",
+    )
+    .unwrap();
+    let initial = confd.join("10-initial.toml");
+    let max = confd.join("20-max.toml");
+    for (start, limit, bad_initial, bad_max) in [
+        (None, "30", false, true),
+        (Some("0"), "30", true, false),
+        (Some("60"), "30", false, true),
+        (Some("'bad-initial'"), "30", true, false),
+        (Some("-1"), "30", true, false),
+        (Some("'bad-initial'"), "'bad-max'", true, true),
+        (Some("0"), "'bad-max'", true, true),
+        (Some("'bad-initial'"), "0", true, true),
+        (Some("10"), "30", false, false),
+    ] {
+        let retry = start.map_or_else(String::new, |v| format!("retry_initial_backoff_secs={v}"));
+        std::fs::write(&initial, format!("[tenants]\n{retry}\n")).unwrap();
+        std::fs::write(&max, format!("[tenants]\nretry_max_backoff_secs={limit}\n")).unwrap();
+        let out = validate(&base);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("bad-"), "{stderr}");
+        for (file, key, invalid) in [
+            (&base, "capacity", true),
+            (&initial, "retry_initial_backoff_secs", bad_initial),
+            (&max, "retry_max_backoff_secs", bad_max),
+        ] {
+            let expected = format!("{}: tenants.{key}:", file.display());
+            assert_eq!(stderr.contains(&expected), invalid, "{stderr}");
+        }
+    }
+}
+
+#[test]
 fn validate_exits_zero_for_valid_config_and_nonzero_for_broken_fragment() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().join("walshadow.toml");

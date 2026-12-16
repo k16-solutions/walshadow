@@ -32,6 +32,7 @@ use walshadow::record::{MetricsRecordSink, WAL_SEG_SIZE};
 use walshadow::retention::{DEFAULT_TRIM_INTERVAL, max_segment_end, remove_stale_temps};
 use walshadow::segment_sink::{DirSegmentSink, SegFsync};
 use walshadow::source_feed::{SourceEvent, SourceFeed, StandbyStatus};
+use walshadow::tenant::{DetachReason, router::Eviction};
 use walshadow::timeline::TimelineHistory;
 use walshadow::transition::{
     CrossingState, ForkGuards, PrefixOrigin, Switchover, TimelineStats, load_boot_history,
@@ -52,8 +53,8 @@ use crate::metrics_publish::{
 };
 use crate::runtime_cfg::{or_signal, sighup_reload};
 use crate::shadow_proc::{
-    OwnedShadow, ShadowLifecycle, bridge_pool_size, build_owned_shadow, open_shadow_sql_client,
-    probe_blocking, start_owned_shadow, walsender_primary_conninfo,
+    OwnedShadow, ShadowLifecycle, bridge_pool_size, build_owned_shadow, probe_blocking,
+    start_owned_shadow, walsender_primary_conninfo,
 };
 use crate::sinks::DaemonSinks;
 use crate::source_db::{ATTACH_MARKER, list_databases};
@@ -1062,49 +1063,21 @@ async fn session_body(
                     io,
                 ));
             }
-            let active: Vec<_> = tcfg
-                .decls
-                .iter()
-                .filter(|d| d.desired == walshadow::tenant::Desired::Active)
-                .collect();
-            tenant::publish_tenant_bridges(
-                &shadow_lifecycle,
-                active.iter().map(|d| d.dbname.clone()).collect(),
+            let mut ctx = tenant::SessionRefs {
+                tenants: &mut tenants,
+                router: &mut router,
+                stream: &mut stream,
+                supervisor: &mut supervisor,
+                reloader,
+                shadow_lifecycle: &shadow_lifecycle,
+                args,
+                shared: &shared,
+            };
+            or_signal(
+                shutdown,
+                ctx.boot_tenants(tcfg, &merged, raw_start, aligned),
             )
             .await?;
-            for decl in active {
-                match supervisor
-                    .boot_existing(
-                        &shared, args, &merged, tcfg, decl, raw_start, aligned, reloader,
-                    )
-                    .await
-                {
-                    Ok(Some((t, sink, from_lsn))) => {
-                        for db in &t.db_oids {
-                            stream.filter_mut().add_target_db(*db);
-                        }
-                        router.attach(walshadow::tenant::router::RoutedTenant::new(
-                            t.id.clone(),
-                            t.db_oids.clone(),
-                            from_lsn,
-                            sink,
-                        ));
-                        tenants.push(t);
-                    }
-                    Ok(None) => supervisor.queue_attach(&decl.id),
-                    Err(e) => {
-                        tracing::error!(
-                            target: "walshadow::tenant",
-                            tenant = %decl.id,
-                            error = %format!("{e:#}"),
-                            "tenant failed to open; detaching it, other tenants continue",
-                        );
-                        supervisor
-                            .record_detached(&args.spill_dir, decl, format!("open failed: {e:#}"))
-                            .await;
-                    }
-                }
-            }
         }
     }
     // Manifest and every tenant's descriptor logs now preserve the resume
@@ -1301,6 +1274,10 @@ async fn session_body(
         waited_secs: 0.0,
     };
     let mut barrier_logged: Option<Instant> = None;
+    let resumed_at = walshadow::tenant::now_unix_secs();
+    for t in &tenants {
+        supervisor.tracker.on_active(&t.id, resumed_at);
+    }
     let shutdown_reason = 'pump: loop {
         pump_clock.lap(record_sink.decoder_xact.send_wait_seconds());
         // Switch timelines at a switchpoint. Reconnecting may find a switchpoint
@@ -1471,58 +1448,36 @@ async fn session_body(
                 shutdown,
                 temporary: args.temporary_slot,
             };
+            let mut ctx = tenant::SessionRefs {
+                tenants: &mut tenants,
+                router: &mut record_sink.decoder_xact,
+                stream: &mut stream,
+                supervisor: &mut supervisor,
+                reloader,
+                shadow_lifecycle: &shadow_lifecycle,
+                args,
+                shared: &shared,
+            };
             // A reload (control socket, SIGHUP) may add, remove, detach or
             // re-bind tenants; tenant resolvers already took their own knobs
-            if reloader.take_reconcile()
+            if let Some(force_attach) = reloader.take_reconcile()
                 && let Some(path) = args.ch_config.as_deref()
             {
                 match reloader.load_tenants(path, cli_base(args)).await {
                     Ok((next_merged, Some(next))) => {
-                        let old = tenants_cfg.take().expect("tenants mode");
-                        let plan = tenant::reconcile_plan(
-                            &old,
-                            &next,
-                            &merged,
-                            &next_merged,
-                            tenants.iter().map(|t| t.id.as_str()),
-                        );
-                        merged = next_merged;
-                        tenants_cfg = Some(next);
-                        let tcfg = tenants_cfg.as_ref().expect("just set");
-                        for (id, reason) in plan.detach {
-                            let Some(()) = lifecycle
-                                .run(tcfg.stall_timeout, async |_| {
-                                    tenant::detach(
-                                        &id,
-                                        reason,
-                                        true,
-                                        tcfg.stall_timeout,
-                                        &mut tenants,
-                                        &mut record_sink.decoder_xact,
-                                        &mut stream,
-                                        &mut supervisor,
-                                        reloader,
-                                        &args.spill_dir,
-                                        tcfg.get(&id),
-                                    )
-                                    .await
-                                })
-                                .await?
-                            else {
-                                break 'pump "signal";
-                            };
-                        }
-                        for id in plan.attach {
-                            supervisor.queue_attach(&id);
-                        }
-                        if let Err(e) = tenant::publish_tenant_bridges(
-                            &shadow_lifecycle,
-                            tenant::wanted_databases(tcfg),
+                        let Some(()) = tenant::apply_reconcile(
+                            &mut tenants_cfg,
+                            &mut merged,
+                            next,
+                            next_merged,
+                            &mut lifecycle,
+                            &mut ctx,
+                            &force_attach,
                         )
-                        .await
-                        {
-                            tracing::warn!(target: "walshadow::tenant", error = %format!("{e:#}"), "publishing tenant bridges failed");
-                        }
+                        .await?
+                        else {
+                            break 'pump "signal";
+                        };
                     }
                     Ok((_, None)) => tracing::warn!(
                         target: "walshadow::tenant",
@@ -1536,159 +1491,31 @@ async fn session_body(
                 }
             }
             let tcfg = tenants_cfg.as_ref().expect("tenants mode");
-            // Evict tenants the router gave up on, or that trail too far
-            let mut evict = record_sink.decoder_xact.evictions();
-            let head = record_sink.decoder_xact.last_record_end();
-            for t in &tenants {
-                let limit = tcfg
-                    .get(&t.id)
-                    .and_then(|d| d.max_lag_bytes)
-                    .or(tcfg.max_lag_bytes);
-                if let Some(limit) = limit
-                    && !evict.iter().any(|(id, _)| id == &t.id)
-                {
-                    let lag = head.saturating_sub(t.resume_safe().await.get());
-                    if lag > limit {
-                        evict.push((
-                            t.id.clone(),
-                            format!("fell {lag} bytes behind the pump, over its {limit} limit"),
-                        ));
-                    }
-                }
-            }
-            for (id, reason) in evict {
-                let Some(()) = lifecycle
-                    .run(tcfg.stall_timeout, async |_| {
-                        tenant::detach(
-                            &id,
-                            reason,
-                            false,
-                            tcfg.stall_timeout,
-                            &mut tenants,
-                            &mut record_sink.decoder_xact,
-                            &mut stream,
-                            &mut supervisor,
-                            reloader,
-                            &args.spill_dir,
-                            tcfg.get(&id),
-                        )
-                        .await
-                    })
-                    .await?
-                else {
-                    break 'pump "signal";
-                };
-            }
-            // Attach at most one queued tenant per iteration, at a position
-            // every earlier record has been routed up to and shadow replayed
+            let Some(()) = tenant::evict_tenants(tcfg, &mut ctx, &mut lifecycle).await? else {
+                break 'pump "signal";
+            };
             if !paused
                 && !crossing.pending()
-                && let Some(id) = supervisor.next_attach()
-                && let Some(decl) = tcfg
-                    .get(&id)
-                    .filter(|d| d.desired == walshadow::tenant::Desired::Active)
-                && !tenants.iter().any(|t| t.id == id)
-            {
-                let attach = async |cached: Option<&mut SourceFeed>| {
-                    record_sink.decoder_xact.flush().await?;
-                    let p0 = match record_sink.decoder_xact.last_record_end() {
-                        0 => stream.next_lsn().get(),
-                        end => end,
-                    };
-                    tenant::wait_shadow_replay(
-                        &shadow_state,
-                        record_sink.decoder_xact.last_record_start(),
-                        Duration::from_secs(args.catalog_hold_timeout),
-                    )
-                    .await?;
-                    let shadow_sql = open_shadow_sql_client(
-                        &args.shadow_socket_dir,
-                        args.shadow_port,
-                        &args.shadow_user,
-                        &primary_dbname,
-                    )
-                    .await?;
-                    let source;
-                    let source_sql = if let Some(feed) = cached {
-                        feed.sql_client().await?
-                    } else {
-                        source = walshadow::source_feed::open_sql_client(&cfg).await?;
-                        &source
-                    };
-                    if !tenant::attachment_ready(source_sql, &shadow_sql, &decl.dbname).await? {
-                        return Ok(None);
-                    }
-                    tenant::publish_tenant_bridges(
-                        &shadow_lifecycle,
-                        tenant::wanted_databases(tcfg),
-                    )
-                    .await?;
-                    let (t, sink) = supervisor
-                        .attach(&shared, args, &merged, tcfg, decl, p0, reloader)
-                        .await?;
-                    anyhow::Ok(Some((t, sink, p0)))
-                };
-                let Some(attached) = lifecycle.run(tcfg.stall_timeout, attach).await? else {
-                    break 'pump "signal";
-                };
-                match attached {
-                    Ok(None) => supervisor.retry_attach(&id, Duration::from_secs(1)),
-                    Ok(Some((t, sink, p0))) => {
-                        for db in &t.db_oids {
-                            stream.filter_mut().add_target_db(*db);
-                        }
-                        record_sink.decoder_xact.attach(
-                            walshadow::tenant::router::RoutedTenant::new(
-                                t.id.clone(),
-                                t.db_oids.clone(),
-                                p0,
-                                sink,
-                            ),
-                        );
-                        tenants.push(t);
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            target: "walshadow::tenant",
-                            tenant = %id,
-                            error = %format!("{e:#}"),
-                            "tenant attach failed; it stays detached",
-                        );
-                        supervisor
-                            .record_detached(&args.spill_dir, decl, format!("attach failed: {e:#}"))
-                            .await;
-                    }
-                }
-            }
-            // Primed tenants publish their start scope
-            let head = record_sink.decoder_xact.last_record_end();
-            for (id, start) in supervisor.primed(head) {
-                let Some(t) = tenants.iter().find(|t| t.id == id) else {
-                    continue;
-                };
-                let Some(decl) = tcfg.get(&id) else {
-                    continue;
-                };
-                let Some(activated) = lifecycle
-                    .run(tcfg.stall_timeout, async |_| {
-                        tenant::activate(t, args, &merged, decl, start).await
-                    })
+                && ctx
+                    .attach_next(tcfg, &merged, &primary_dbname, &cfg, &mut lifecycle)
                     .await?
-                else {
-                    break 'pump "signal";
-                };
-                if let Err(e) = activated {
-                    tracing::error!(
-                        target: "walshadow::tenant",
-                        tenant = %id,
-                        error = %format!("{e:#}"),
-                        "tenant activation failed; evicting",
-                    );
-                    record_sink
-                        .decoder_xact
-                        .mark_evicted(&id, format!("activation failed: {e:#}"));
-                }
+                    .is_none()
+            {
+                break 'pump "signal";
             }
+            let Some(()) = tenant::activate_primed(
+                &mut supervisor,
+                &tenants,
+                args,
+                &merged,
+                tcfg,
+                &mut record_sink.decoder_xact,
+                &mut lifecycle,
+            )
+            .await?
+            else {
+                break 'pump "signal";
+            };
         }
         // `durable` (fsynced) lags `dispatched`; advertise it as flush/cursor.
         let dispatched = stream.dispatched_lsn();
@@ -2278,9 +2105,8 @@ async fn session_body(
                 if tenants_cfg.is_none() {
                     anyhow::bail!("decode+insert pipeline failed: {msg}");
                 }
-                record_sink
-                    .decoder_xact
-                    .mark_evicted(&t.id, format!("pipeline failed: {msg}"));
+                let ev = Eviction::new(DetachReason::Error, format!("pipeline failed: {msg}"));
+                record_sink.decoder_xact.mark_evicted(&t.id, ev);
             }
         }
         let now_dispatched = stream.dispatched_lsn();
@@ -2971,4 +2797,4 @@ mod tests {
 }
 
 #[path = "../../temporary_slot/ext/bin/stream/session.rs"]
-mod temporary_slot;
+pub(crate) mod temporary_slot;
