@@ -49,6 +49,19 @@ def check_rules(docs):
 
 
 class Chart(unittest.TestCase):
+    def test_image_digest(self):
+        legacy = stateful(render("legacy"))["template"]["spec"]
+        self.assertEqual(legacy["containers"][0]["image"], "walshadow:pg18")
+        digest = "sha256:" + "a" * 64
+        docs = render("legacy", {"image": {"digest": digest}, "reloader": {"enabled": True}})
+        pod = stateful(docs)["template"]["spec"]
+        hook = docs["Pod", "walshadow-check"]["spec"]
+        images = [c["image"] for c in pod["initContainers"] + pod["containers"] + hook["containers"]]
+        self.assertEqual(images, [f"walshadow:pg18@{digest}"] * 4)
+        for bad in (digest[:-1], digest.upper(), "latest"):
+            render("legacy", {"image": {"digest": bad}}, reject=True)
+        render("sql-registry", {"image": {"tag": "pg17", "digest": digest}}, reject=True)
+
     def test_static(self):
         docs = render("snowflake-tenants")
         spec = stateful(docs)

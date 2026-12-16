@@ -47,7 +47,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- define "walshadow.image" -}}
 {{- $repo := required "image.repository is required" .Values.image.repository }}
 {{- $tag := required "image.tag is required: its PostgreSQL major must equal the source's" .Values.image.tag }}
-{{- printf "%s:%s" $repo $tag }}
+{{- printf "%s:%s" $repo $tag }}{{ with .Values.image.digest }}@{{ . }}{{ end }}
 {{- end }}
 
 {{/* Paths inside the container. Fixed so docs and runbooks can name them. */}}

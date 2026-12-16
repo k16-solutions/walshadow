@@ -14,6 +14,7 @@ from inventory import (
     ENVIRONMENTS,
     IDENTITY,
     Invalid,
+    daemon_tag,
     fullname,
     load,
     project,
@@ -58,10 +59,12 @@ def helm(chart, release, namespace, values, files, lint):
 
 def daemon_values(inventory, name, cluster):
     daemon = inventory["daemon"]
+    tag = daemon_tag(daemon, cluster)
     return {
         "image": {
             "repository": daemon["repository"],
-            "tag": f"{cluster.get('revision', daemon['revision'])}-pg{cluster['pg_major']}",
+            "tag": tag,
+            "digest": daemon["digests"][tag],
         },
         "source": {
             "host": cluster["host"],

@@ -12,6 +12,7 @@ image:
   # Required. The image's PostgreSQL major must equal the source's major: the
   # shadow is a physical clone, and a base backup can't cross majors.
   tag: ""
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

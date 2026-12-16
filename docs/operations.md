@@ -365,7 +365,7 @@ its absolute path. Store reviewed inventory in `inventory/<environment>.json`
 and generated overlays in `values/<environment>/` there. Keep both out of
 the public source repository and its Actions variables.
 Review the source identity, release, namespace, slot, PostgreSQL major, capacity,
-daemon revision, API image digest and network policy before rollout. Use the
+daemon revision, image digests and network policy before rollout. Use the
 [staging example](../deploy/gitops/fixtures/inventory/staging.json) for the
 shape only. Prepare the namespaces, controllers, certificates and network
 access in [Install the tenant API](#install-the-tenant-api). The renderer
@@ -444,10 +444,16 @@ ExternalSecrets, one ready daemon per cluster, fresh WAL and API health before
 onboarding tenants. Check the grants in the preceding section after registry
 creation. Add tenants through the API.
 
-To canary a daemon build, override `clusters.<id>.revision` with
-`sha-<short-sha>` or a release version. The renderer appends the PostgreSQL
+Record each verified multi-platform image digest in `daemon.digests`, keyed
+by the exact tag, for example `sha-0000000-pg18`. Include every deployed
+PostgreSQL major. The renderer requires a pin for each tag and emits
+`repository:tag@sha256:…`.
+
+To canary a daemon build, add its digest and override `clusters.<id>.revision`
+with `sha-<short-sha>` or a release version. The renderer appends the PostgreSQL
 major. Confirm only that cluster's StatefulSet changes. After verifying
-replication and alerting, update `daemon.revision` and remove the override.
+replication and alerting, add the remaining pins, update `daemon.revision`
+and remove the override.
 
 For rollback, stop new requests and restore the last compatible inventory,
 overlays and image references together. Render, review the diff and reapply.
