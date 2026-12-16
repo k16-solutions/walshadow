@@ -44,6 +44,13 @@ pub struct InitOpts {
 /// Probe, select, write. Returns after the config exists on disk; starting
 /// the daemon stays the caller's step
 pub async fn run(opts: InitOpts) -> Result<()> {
+    run_for(opts, crate::snowflake::config::DestinationKind::ClickHouse).await
+}
+
+pub async fn run_for(
+    opts: InitOpts,
+    destination: crate::snowflake::config::DestinationKind,
+) -> Result<()> {
     if opts.config.exists() && !opts.force {
         bail!(
             "{} exists — pass --force to overwrite, or edit it in place",
@@ -71,6 +78,10 @@ pub async fn run(opts: InitOpts) -> Result<()> {
     let findings = probe_source(&client, version_num, conn.slot.as_deref()).await?;
     for line in &findings {
         println!("{line}");
+    }
+
+    if destination == crate::snowflake::config::DestinationKind::Snowflake {
+        return opts.init_snowflake(&client, source, &findings).await;
     }
 
     let ch_url = resolve_url(
@@ -110,7 +121,7 @@ pub async fn run(opts: InitOpts) -> Result<()> {
     }
 
     let doc = build_config(source, ch, &picked, &opts.initial_load);
-    write_config(&opts.config, &doc)?;
+    opts.publish_config(&doc)?;
 
     println!("\nwrote {}", opts.config.display());
     for rel in &picked {
@@ -663,3 +674,8 @@ mod tests {
         assert!(ch.conn.secure);
     }
 }
+
+#[path = "../hardening/ext/ops/init.rs"]
+mod hardening;
+#[path = "../snowflake/ext/ops/init.rs"]
+mod snowflake;

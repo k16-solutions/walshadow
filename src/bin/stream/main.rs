@@ -54,6 +54,9 @@ mod tenant;
 #[path = "../../tenant/bin/stream/validate.rs"]
 mod validate;
 
+#[path = "../../snowflake/ext/bin/stream/init.rs"]
+mod snowflake_init;
+
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
@@ -82,7 +85,9 @@ fn main() -> Result<()> {
     }
     if argv.get(1).map(String::as_str) == Some("init") {
         let rest = std::iter::once(format!("{} init", argv[0])).chain(argv.into_iter().skip(2));
-        let opts = InitArgs::parse_from(rest).into_opts();
+        let Some(opts) = snowflake_init::dispatch(InitArgs::parse_from(rest))? else {
+            return Ok(());
+        };
         return runtime(None)?.block_on(async {
             init_tracing(None);
             walshadow::init::run(opts).await

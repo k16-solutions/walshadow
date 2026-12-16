@@ -45,18 +45,54 @@ separate validation.
 
 ## Install and configure
 
+Clone [the K16 fork](https://github.com/k16-solutions/walshadow) with
+`--recurse-submodules` and put the source PostgreSQL major's binaries on
+`PATH`. Build from the
+repository root with the [development dependencies](development.md).
+Run as the daemon user with write access to `/etc/walshadow` and
+`/var/lib/walshadow`. Replace the sample source URL and table with yours.
+
 ```bash
-cargo build --release --bin walshadow-stream
-cp config/snowflake.toml /etc/walshadow/snowflake.toml
-# Edit PostgreSQL/Snowflake identifiers, paths, stage location, and selected tables.
-walshadow-stream validate --config /etc/walshadow/snowflake.toml
+cargo build --release --locked --bin walshadow-stream
+make -C pgext PG_CONFIG="$(command -v pg_config)"
+export PATH="${CARGO_TARGET_DIR:-$PWD/target}/release:$PATH"
+unset WALSHADOW_CH_URL
+export WALSHADOW_PG_URL='postgres://walshadow_repl@postgres.example.internal:5432/app?sslmode=require&slot=walshadow_snowflake'
+walshadow-stream init --destination snowflake \
+    --config /etc/walshadow/snowflake.toml --table public orders
 ```
 
-The example is [config/snowflake.toml](../config/snowflake.toml). Select exactly
-one destination with `[destination] kind = "snowflake"`; do not include `[ch]`.
-`walshadow-stream init` currently writes ClickHouse configuration, so edit the
-Snowflake TOML directly. Use `--config` (the existing `--ch-config` spelling is
-an alias) to supply the file.
+Supply your PostgreSQL URL through a protected environment or `--source-url`.
+Use an existing physical slot or omit `&slot=…` for slotless operation.
+`init` probes PostgreSQL and lists tables. It skips ClickHouse and makes no
+Snowflake or S3 requests. Leave `WALSHADOW_CH_URL` unset when starting the
+daemon, since it would add a conflicting `[ch]` section.
+
+Repeat `--table SCHEMA TABLE`, use `--all-tables` with optional `--schema`, or
+choose interactively. Snowflake init sets `[stream] replicate_all = false`,
+so only selected tables replicate. Check their keys against the requirements
+above. The file has mode `0600` and includes any password in the PostgreSQL
+URL. To supply that password only at runtime, remove `password` from
+`[source]` and keep `WALSHADOW_PG_URL` in the daemon's protected environment.
+
+Keep `[destination] kind = "snowflake"`. The generated `account_url` and
+`stage.bucket` are empty so validation fails until you set both. Replace
+the other examples with your provisioned values before starting.
+
+| Section | Values to set |
+|---|---|
+| `[snowflake]` | Set `account_url` to the HTTPS account origin. Set `user`, `role`, `warehouse`, `database` and `internal_schema` to the provisioned identifiers. |
+| `[snowflake.auth]` | For `method = "oauth"`, set `token_file` to the refreshed token's path. For `method = "jwt"`, remove `token_file` and set `account` and `private_key_file`. |
+| `[snowflake.state]` | Choose a private, persistent `directory` and a positive `max_bytes` budget. The example uses 10 GiB. |
+| `[snowflake.stage]` | Set `bucket`, `region`, a dedicated `prefix` without leading or trailing slashes and the three-part `name`, for example `REPLICA_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE`. See [prerequisites](#snowflake-prerequisites). |
+
+For setup without a PostgreSQL connection, edit a copy of
+[config/snowflake.toml](../config/snowflake.toml), including its `[source]`
+and table settings. Check the resulting file with the same command.
+
+```bash
+walshadow-stream validate --config /etc/walshadow/snowflake.toml
+```
 
 `walshadow-stream validate --config <path>` loads root config, sibling `.d`
 fragments in lexical order and tenant declarations, running the config-parsing
@@ -248,12 +284,36 @@ required by the [SQL API](https://docs.snowflake.com/en/developer-guide/sql-api/
 
 ## Run and observe
 
-Provide PostgreSQL authentication externally (for example, through a protected
-`WALSHADOW_PG_URL` environment variable) and start with the configured slot:
+For a fresh managed shadow, run from the repository root with matching
+PostgreSQL tools on `PATH`.
 
 ```bash
-walshadow-stream --config /etc/walshadow/snowflake.toml --bootstrap-mode off
+install -d -m 700 /var/lib/walshadow/{shadow-data,out,spill,socket}
+walshadow-stream --config /etc/walshadow/snowflake.toml \
+    --bootstrap-mode direct --bootstrap-shadow-data-dir /var/lib/walshadow/shadow-data \
+    --out-dir /var/lib/walshadow/out --spill-dir /var/lib/walshadow/spill \
+    --shadow-socket-dir /var/lib/walshadow/socket --walsender-bind 127.0.0.1:5433 \
+    --bridge-lib-dir "$PWD/pgext"
 ```
+
+The daemon and `validate` accept `--ch-config` as an alias for `--config`.
+Outside the container, `init` and `validate` also read `WALSHADOW_CH_CONFIG`.
+Pass `--config` explicitly to the daemon. In the
+[container entrypoint](configuration.md#container-entrypoint), set
+`WALSHADOW_CONFIG` to the mounted config path. It takes precedence over
+`WALSHADOW_CH_CONFIG` for `init` and the daemon. The entrypoint supplies
+the bind address and reads `WALSHADOW_SHADOW_DATA`, `WALSHADOW_OUT_DIR`,
+`WALSHADOW_SPILL_DIR` and `WALSHADOW_SHADOW_SOCKET_DIR` for the daemon
+paths. Invoke `walshadow-stream validate` directly in the container,
+bypassing the entrypoint.
+
+For either destination, `--bootstrap-mode` overrides `[bootstrap] mode`,
+which defaults to `direct` when omitted. The entrypoint passes
+`WALSHADOW_BOOTSTRAP_MODE` only when set and no explicit flag is present.
+`direct` takes a base backup from PostgreSQL. `object_store` reads a wal-g
+backup configured in `[backup]`. An initialized shadow resumes in any mode.
+After the first bootstrap, use `off` to refuse an empty shadow directory.
+The checked-in example sets `off`, so keep the explicit override on first start.
 
 The example selects `public.orders` with `initial_load = "copy"`, so existing
 rows are loaded from a PostgreSQL SQL snapshot while WAL continues. `none`
@@ -316,16 +376,16 @@ Streaming usage rather than `QUERY_HISTORY`.
 ## Verification and qualification
 
 Local checks exercise protocol responses and deterministic Parquet without live
-credentials:
+credentials. Prepare PostgreSQL, ClickHouse and WAL fixtures as in
+[development](development.md#wal-fixtures-and-coverage) before running the full suite.
 
 ```bash
-cargo test --lib destination::snowflake
-cargo nextest run --workspace --all-targets --locked
+make -C pgext test-deps PG_CONFIG="$(command -v pg_config)"
+cargo test --locked --lib snowflake::
+WALSHADOW_REQUIRE_TOOLS=1 cargo nextest run --workspace --all-targets --locked
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --lib --bins
-make -C pgext
-make -C pgext faultshim.so
 ```
 
 Ignored live tests use an explicit config path and create then drop isolated
@@ -347,20 +407,22 @@ policy; it drops only its own Snowflake schemas.
 
 The local benchmark runner can poll the public Snowflake view for single-row,
 sustained, and interleaved workloads while writing to the real PostgreSQL
-source. Start the daemon with a dedicated test table first, then run, for
-example:
+source. The runner truncates the source table. Use a dedicated, replicated
+table with `id bigint PRIMARY KEY`, `name text` and `email text`. Set
+`--pg-host`, `--pg-port`, `--pg-user` and `--pg-dbname` for the benchmark
+source. The defaults are `127.0.0.1:5432`, user and database `postgres`.
+Use the exact case of the Snowflake view name.
 
 ```bash
 cargo run -p walshadow-bench --bin walshadow-local-bench -- \
   --bench sustained --dest snowflake \
   --snowflake-config /etc/walshadow/snowflake.toml \
-  --snowflake-table REPLICA_DB.PUBLIC.USERS \
+  --snowflake-table REPLICA_DB.demo.users \
   --table demo.users --rate 500 --duration-secs 1800
 ```
 
-The runner issues source TRUNCATE and waits for the public view to empty; it
-does not directly clear Snowflake storage. Its current-state count and probe
-measurements do not establish full value equality, initial-load or bootstrap
+The runner waits for the public view to empty after TRUNCATE. Its counts and
+probes do not establish full value equality, initial-load or bootstrap
 performance, or cloud cost. A production qualification still requires three
 matched source/daemon workload runs against ClickHouse and Snowflake, at least
 80% current-state throughput,

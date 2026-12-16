@@ -1,14 +1,16 @@
 # Get started
 
 Connect an existing PostgreSQL database to an existing ClickHouse service with
-Docker Compose
+Docker Compose. For Snowflake, clone [the K16 fork](https://github.com/k16-solutions/walshadow)
+with submodules and follow [Snowflake setup](snowflake.md#install-and-configure)
+to run `walshadow-stream init --destination snowflake`
 
 ## Before starting
 
 Prepare:
 
 - Docker with Compose
-- PostgreSQL 16 or newer
+- PostgreSQL 16 through 19
 - ClickHouse Native endpoint
 - PostgreSQL account with `REPLICATION` and read access to selected tables
 - Matching PostgreSQL major for walshadow image
@@ -41,10 +43,16 @@ cd walshadow
 # Match image to source PostgreSQL major
 export PG_MAJOR=17
 
-# Configure existing PostgreSQL and ClickHouse endpoints
-export WALSHADOW_PG_URL='postgres://replicator:secret@db.internal:5432/app?sslmode=require'
-export WALSHADOW_CH_URL='clickhouse://default:secret@ch.internal:9000/cdc'
+# Supply the two URLs without recording passwords in shell history
+read -rsp 'PostgreSQL URL: ' WALSHADOW_PG_URL && echo
+read -rsp 'ClickHouse URL: ' WALSHADOW_CH_URL && echo
+export WALSHADOW_PG_URL WALSHADOW_CH_URL
 ```
+
+Use [connection URLs](configuration.md#connection-urls) such as
+`postgres://replicator@db.internal:5432/app?sslmode=require` and
+`clickhouse://default@ch.internal:9000/cdc`. Include passwords if required.
+The corresponding flags are `--source-url` and `--ch-url`
 
 Use `clickhouses://` for ClickHouse Native over TLS. Default secure port is
 9440, default plaintext port is 9000. When the host differs from the name on
@@ -64,13 +72,25 @@ every source table with a usable row key for initial load
 docker compose -f docker/docker-compose.yml build
 docker compose -f docker/docker-compose.yml run --rm walshadow \
     init --all-tables
+docker compose -f docker/docker-compose.yml run --rm --entrypoint walshadow-stream \
+    walshadow validate --config /etc/walshadow/ch-config.toml
 ```
 
-`init` reports all source requirements together and prints SQL remedies when
-possible. Fix each reported error, then rerun command
+ClickHouse is the default for `init`. It reports source requirements together
+and prints SQL remedies when possible. Fix each reported error. If the config
+already exists, edit it or rerun `init` with `--force` to replace it. The
+owner-only file includes any passwords from the URLs
 
-`init` writes `[source]`, `[ch]`, and one `[table.*]` block per chosen table.
-Those blocks set initial load, not scope. Broad scope stays on because
+The [container entrypoint](configuration.md#container-entrypoint) runs `init`
+and `ctl` directly. Override it for `validate`, which checks the file and
+fragments without connecting. The supplied Compose file mounts
+`/etc/walshadow` and uses the default path above. For a custom path, set
+`WALSHADOW_CONFIG` in the service environment for both `init` and the
+daemon. This overrides `WALSHADOW_CH_CONFIG` in the entrypoint. Pass the
+same path to `validate --config`
+
+ClickHouse init writes `[source]`, `[ch]`, and one `[table.*]` block per
+chosen table. Those blocks set initial load. Broad scope stays on because
 `replicate_all` defaults to `true`, so unchosen and future user tables
 replicate too, from start LSN and without initial load
 
@@ -78,6 +98,13 @@ To replicate only tables you name, add `[stream] replicate_all = false` to
 written config, see [Select tables](table-selection.md)
 
 ## 3. Start replication
+
+For either destination, leave `WALSHADOW_BOOTSTRAP_MODE` unset to use
+`[bootstrap] mode` from the config, defaulting to `direct`. Compose passes
+the variable to the entrypoint, which supplies `--bootstrap-mode` unless
+you pass that flag explicitly. Use `direct` for a fresh source backup,
+`object_store` for a [configured archive](configuration.md#backup-archive)
+or `off` to require an initialized shadow
 
 ```bash
 docker compose -f docker/docker-compose.yml up -d
@@ -88,7 +115,7 @@ First run copies source into managed shadow, loads selected rows into
 ClickHouse, then starts continuous replication. Wait for:
 
 ```text
-walshadow::bootstrap: shadow caught up to bootstrap end_lsn
+walshadow::shadow: shadow caught up to bootstrap end_lsn
 ```
 
 Later starts resume from persisted state without copying every table again
@@ -98,8 +125,8 @@ Later starts resume from persisted state without copying every table again
 Insert or update one selected source row, then query matching ClickHouse table
 
 ```bash
-clickhouse-client --host ch.internal --database cdc \
-    --user default --password secret --query \
+clickhouse client --host ch.internal --database cdc \
+    --user default --ask-password --query \
     "SELECT * FROM public_users FINAL WHERE _is_deleted = 0 ORDER BY id"
 ```
 

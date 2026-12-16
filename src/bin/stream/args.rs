@@ -61,6 +61,13 @@ pub(crate) struct InitArgs {
     /// Overwrite an existing config
     #[arg(long)]
     pub(crate) force: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "clickhouse",
+        help = "Probe ClickHouse or write Snowflake settings without connecting to Snowflake"
+    )]
+    pub(crate) destination: walshadow::snowflake::config::DestinationKind,
 }
 
 impl InitArgs {

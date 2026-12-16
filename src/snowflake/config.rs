@@ -71,10 +71,11 @@ impl DestinationValidator {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum DestinationKind {
     #[default]
+    #[value(name = "clickhouse")]
     #[serde(rename = "clickhouse")]
     ClickHouse,
     Snowflake,
