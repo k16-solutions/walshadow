@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import tomllib
 import yaml
 from inventory import (
     API_CLUSTER,
@@ -17,6 +18,7 @@ from inventory import (
     load,
     project,
     require,
+    unique_object,
     validate,
     validate_shared,
 )
@@ -173,14 +175,18 @@ def render(inventory, generated, lint):
                 lint,
             )
         )
-    seen = set()
+    return index_manifests(manifests)
+
+
+def index_manifests(manifests):
+    indexed = {}
     for doc in manifests:
         meta = doc["metadata"]
         identity = (doc["kind"], meta.get("namespace"), meta["name"])
         require(doc["kind"] != "Secret", "Supply Secret references only")
-        require(identity not in seen, "Colliding Kubernetes resources")
-        seen.add(identity)
-    return manifests
+        require(identity not in indexed, "Colliding Kubernetes resources")
+        indexed[identity] = doc
+    return indexed
 
 
 def check_storage(manifests, catalog):
@@ -225,6 +231,79 @@ def check_storage(manifests, catalog):
             )
 
 
+class RenderLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep)
+        require(len(mapping) == len(node.value), "Duplicate key in previous render")
+        return mapping
+
+
+def rollout(resources, env):
+    namespace = f"walshadow-tenant-api-{env}"
+    config = resources["ConfigMap", namespace, "tenant-api"]["data"]
+    inventory = json.loads(config["inventory.json"], object_pairs_hook=unique_object)
+    shared = json.loads(config["tenant-api.json"], object_pairs_hook=unique_object)
+    require(inventory["environment"] == shared["environment"] == env, "Compare renders for one environment")
+    clusters = inventory["clusters"]
+    require(
+        isinstance(clusters, dict) and clusters and clusters.keys() == shared["clusters"].keys(),
+        "Incomplete cluster inventory",
+    )
+    api = resources["Deployment", namespace, "tenant-api"]["spec"]["template"]
+    journal = resources["PersistentVolumeClaim", namespace, "tenant-api-journal"]["spec"]
+    credentials = {
+        ("SecretStore", namespace, "tenant-api"),
+        ("ExternalSecret", namespace, "tenant-api-credentials"),
+    }
+    daemons, claims, bindings = {}, {}, {}
+    for name, placement in shared["clusters"].items():
+        ns, release = placement["namespace"], fullname(placement["release"])
+        spec = resources["StatefulSet", ns, release]["spec"]
+        daemons[ns, release] = spec["template"]
+        claims[ns, release] = spec["volumeClaimTemplates"], spec["persistentVolumeClaimRetentionPolicy"]
+        root = resources["ConfigMap", ns, release]["data"]["walshadow.toml"]
+        credentials.add(("SecretStore", ns, release))
+        credentials.add(("ExternalSecret", ns, release + "-source"))
+        credentials.add(("ExternalSecret", ns, release + "-keys"))
+        daemon = tomllib.loads(root)
+        cluster = clusters[name]
+        bindings[name] = (
+            daemon["source"],
+            project(daemon["tenants"], "registry registry_schema"),
+            project(cluster, "pg_major registry_secret_name preflight_secret_name external_secret"),
+            {db: client["tenant"] for db, client in cluster["clients"].items()},
+        )
+    require(
+        len(daemons) == len(clusters) == sum(kind == "StatefulSet" for kind, _, _ in resources),
+        "Expected one StatefulSet per source",
+    )
+    references = {key: resources[key]["spec"] for key in credentials}
+    return api, daemons, (journal, claims), (shared, bindings, inventory["tiers"], references)
+
+
+def review_changes(previous, resources, env):
+    try:
+        with previous.open() as stream:
+            baseline = index_manifests(yaml.load_all(stream, Loader=RenderLoader))
+        old_api, old_daemons, old_claims, old_bindings = rollout(baseline, env)
+    except (OSError, AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+        raise Invalid("Supply a complete previous render from the same environment") from error
+    api, daemons, claims, bindings = rollout(resources, env)
+    restarts = sum(daemons[key] != old_daemons[key] for key in daemons.keys() & old_daemons.keys())
+    actions = []
+    if restarts:
+        actions.append(f"Review daemon restarts ({restarts})")
+    if api != old_api:
+        actions.append("Review tenant API restart")
+    if claims != old_claims:
+        actions.append("Review persistent storage migration")
+    if bindings != old_bindings:
+        actions.append("Review continuity and possible resync")
+    if actions:
+        print(*actions, sep="\n", file=sys.stderr)
+        sys.exit(3)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Project a Git inventory into Terraform cluster variables or namespaced Helm manifests."
@@ -252,7 +331,14 @@ def main():
         type=Path,
         help="verify rendered claims against kubectl get storageclasses -o json before emitting output",
     )
+    parser.add_argument(
+        "--previous-render",
+        type=Path,
+        help="compare with the last approved render and exit 3 when rollout review is needed",
+    )
     args = parser.parse_args()
+    if args.previous_render and (not args.environment or args.command != "check"):
+        parser.error("--previous-render requires check with one environment")
     if args.storage_classes and (not args.environment or args.command == "tfvars"):
         parser.error("--storage-classes requires check or render with one environment")
     if args.environment:
@@ -288,11 +374,13 @@ def main():
             variables = {"clusters": {k: project(v, IDENTITY) for k, v in clusters.items()}}
             print(json.dumps(variables, indent=2, sort_keys=True))
             return
-        manifests = render(inventory, args.generated_dir / env, args.command == "check")
+        indexed = render(inventory, args.generated_dir / env, args.command == "check")
         if args.storage_classes:
-            check_storage(manifests, load(args.storage_classes))
+            check_storage(indexed.values(), load(args.storage_classes))
+        if args.previous_render:
+            review_changes(args.previous_render, indexed, env)
         if args.command == "render":
-            print(yaml.safe_dump_all(manifests, explicit_start=True, width=120), end="")
+            print(yaml.safe_dump_all(indexed.values(), explicit_start=True, width=120), end="")
         else:
             print(f"{env} passed Helm lint and render for {len(clusters)} daemons and one tenant API")
 

@@ -365,6 +365,21 @@ access in [Install the tenant API](#install-the-tenant-api). The renderer
 produces both daemon and API objects. Let one deployment pipeline manage
 them with `kubectl`. Skip the standalone Helm install.
 
+Require a reviewed private pull request for chart values, config fragments,
+inventory and generated overlays. Use the tenant API for tenant changes.
+Restrict writes to workloads, ConfigMaps and mounted secrets to the deployment
+pipeline and the controllers that own them.
+
+Treat pod access as control access. Deny routine users and service accounts
+`pods/exec`, `pods/attach` and `pods/ephemeralcontainers`. Reserve direct
+`ctl` writes and direct registry edits outside the tenant API for time-limited
+emergency access. Record the incident, named operator, affected tenant and
+approved change. Correlate Kubernetes audit events and session times with
+`walshadow::audit`, or use a distinct database login and PostgreSQL auditing
+for SQL. A socket UID or a mirror update alone cannot identify a person.
+Revoke emergency access, reconcile the change through the normal path and
+verify the audit trail before closing the incident.
+
 Run these steps from the repository root with the reviewed staging inventory.
 Set `tf_root` to the environment's Terraform root, `context` to the staging
 Kubernetes context and `work` to an absolute private directory. Use Bash
@@ -396,6 +411,23 @@ With the export, each daemon claim and the API journal must use
 `ReadWriteOncePod` and an expandable, encrypted gp3 EBS CSI class with
 `Retain`. Check the bound volumes and KMS keys separately. A StorageClass
 describes new allocations and cannot prove how an existing volume is encrypted.
+
+For upgrades, have private CI compare the proposal with the last approved
+render from the same environment. Fetch that artifact from trusted release
+storage outside the proposed change. Keep both renders and the diff private.
+
+```sh
+python3 deploy/gitops/render.py check staging "${inputs[@]}" \
+    --previous-render "$work/approved-staging.yaml"
+```
+
+Exit 3 blocks automatic rollout for review. Pod template changes flag daemon
+or API restarts. Claim changes require a storage plan. Check WAL continuity,
+placement and the need for a fresh load when the source, slot, registry,
+tenant assignment, tier or shared destination changes. A warning does not
+authorize a resync or slot drop. Require separate approval for the exact
+render after review. Stop on any other nonzero exit. For the first install,
+review the entire render and save the approved artifact for the next change.
 
 Review the inventory, generated overlays and Kubernetes diff together. A diff
 exit of 1 means changes. Stop on errors. From the approved revision, render
