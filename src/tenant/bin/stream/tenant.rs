@@ -1060,17 +1060,6 @@ pub(crate) struct Supervisor {
 }
 
 impl Supervisor {
-    pub(crate) fn metrics_due(&mut self, now: Instant) -> bool {
-        if self
-            .last_metrics
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-        {
-            return false;
-        }
-        self.last_metrics = Some(now);
-        true
-    }
-
     pub fn queue_attach(&mut self, id: &str) {
         if !self.attach_queue.iter().any(|q| q == id) {
             self.attach_queue.push_back(id.to_string());
@@ -1781,10 +1770,18 @@ impl Supervisor {
     pub(crate) async fn stage_metrics(
         &mut self,
         metrics: &walshadow::metrics::MetricsRegistry,
-    ) -> walshadow::metrics::MetricsRegistry {
+        now: Instant,
+    ) -> Option<walshadow::metrics::MetricsRegistry> {
+        if self
+            .last_metrics
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.last_metrics = Some(now);
         let staged = self.staged.get_or_insert_default();
         staged.set(metrics.snapshot().await).await;
-        staged.clone()
+        Some(staged.clone())
     }
 }
 
@@ -2028,29 +2025,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tenant_staging_reuses_the_registry_without_publishing_partial_snapshots() {
+    async fn tenant_staging_publishes_a_complete_sample_once_per_second() {
         let metrics = walshadow::metrics::MetricsRegistry::new();
         let mut supervisor = Supervisor::default();
-        let first = supervisor.stage_metrics(&metrics).await;
+        let start = Instant::now();
+        let first = supervisor.stage_metrics(&metrics, start).await.unwrap();
         first.update(|s| s.emitter_rows_total = 99).await;
         assert_eq!(metrics.snapshot().await.emitter_rows_total, 0);
         metrics.update(|s| s.emitter_rows_total = 42).await;
-        let second = supervisor.stage_metrics(&metrics).await;
+        for millis in [0, 50, 250, 999] {
+            assert!(
+                supervisor
+                    .stage_metrics(&metrics, start + Duration::from_millis(millis))
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(first.snapshot().await.emitter_rows_total, 99);
+        let second = supervisor
+            .stage_metrics(&metrics, start + Duration::from_secs(1))
+            .await
+            .unwrap();
         assert_eq!(second.snapshot().await.emitter_rows_total, 42);
         assert_eq!(first.snapshot().await.emitter_rows_total, 42);
-    }
-
-    #[test]
-    fn tenant_metrics_publish_immediately_then_once_per_second() {
-        let mut supervisor = Supervisor::default();
-        let start = Instant::now();
-        assert!(supervisor.metrics_due(start));
-        for millis in [0, 50, 250, 999] {
-            assert!(!supervisor.metrics_due(start + Duration::from_millis(millis)));
-        }
-        assert!(supervisor.metrics_due(start + Duration::from_secs(1)));
-        assert!(!supervisor.metrics_due(start + Duration::from_millis(1999)));
-        assert!(supervisor.metrics_due(start + Duration::from_secs(2)));
     }
 
     #[tokio::test]
