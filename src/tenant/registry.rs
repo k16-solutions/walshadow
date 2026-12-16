@@ -3,10 +3,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use tokio_postgres::Transaction;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::{Row, Transaction};
 use toml::{Table, Value};
 
+use super::audit;
 use super::check::{DestinationValidator, Destinations, extract_error_key};
 use super::{RegistryRow, TenantDecl, TenantsConfig, decl_from_row, registry_ddl};
 use crate::emitter_config::{load_merged_with, merge_tables};
@@ -23,6 +24,10 @@ pub(super) enum Change<'a> {
     State(&'a str, &'a str),
 }
 
+fn registry_row(row: Row) -> RegistryRow {
+    (row.get(0), row.get(1), row.get(2), row.get(3))
+}
+
 impl<'a> Change<'a> {
     pub(super) fn id(&self) -> &'a str {
         match *self {
@@ -31,32 +36,52 @@ impl<'a> Change<'a> {
         }
     }
 
-    async fn apply(&self, tx: &Transaction<'_>, schema: &str) -> Result<&'a str> {
+    async fn apply(&self, tx: &Transaction<'_>, schema: &str) -> Result<audit::SqlEdit> {
         let s = crate::pg::quote_ident(schema);
         let id = self.id();
+        let lock =
+            format!("SELECT id, dbname, spec, state FROM {s}.tenant WHERE id = $1 FOR UPDATE");
+        let mut before = tx.query_opt(&lock, &[&id]).await?;
         let count = match *self {
             Self::Put(decl) => {
                 let state = match decl.desired {
                     super::Desired::Active => "active",
                     super::Desired::Detached => "detached",
                 };
+                let spec = toml::to_string(&decl.spec())?;
+                let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
+                    &[&id, &decl.dbname, &spec, &state];
+                if before.is_none() {
+                    let inserted = tx
+                        .execute(
+                            &format!(
+                                "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
+                                 VALUES ($1, $2, $3, $4, now()) ON CONFLICT (id) DO NOTHING"
+                            ),
+                            params,
+                        )
+                        .await
+                        .context("insert registry row")?;
+                    if inserted == 1 {
+                        return Ok(audit::SqlEdit {
+                            id: id.into(),
+                            before: None,
+                        });
+                    }
+                    before = tx.query_opt(&lock, &[&id]).await?;
+                }
+                ensure!(before.is_some(), "no tenant {id} in SQL registry");
                 tx.execute(
                     &format!(
-                        "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
-                         VALUES ($1, $2, $3, $4, now()) \
-                         ON CONFLICT (id) DO UPDATE SET dbname = EXCLUDED.dbname, \
-                         spec = EXCLUDED.spec, state = EXCLUDED.state, updated_at = now()"
+                        "UPDATE {s}.tenant SET dbname = $2, spec = $3, state = $4, \
+                         updated_at = now() WHERE id = $1"
                     ),
-                    &[
-                        &decl.id,
-                        &decl.dbname,
-                        &toml::to_string(&decl.spec())?,
-                        &state,
-                    ],
+                    params,
                 )
                 .await
-                .context("upsert registry row")?
+                .context("update registry row")?
             }
+            _ if before.is_none() => anyhow::bail!("no tenant {id} in SQL registry"),
             Self::Remove(id) => {
                 tx.execute(&format!("DELETE FROM {s}.tenant WHERE id = $1"), &[&id])
                     .await?
@@ -70,44 +95,37 @@ impl<'a> Change<'a> {
             }
         };
         ensure!(count == 1, "no tenant {id} in SQL registry");
-        Ok(id)
+        Ok(audit::SqlEdit {
+            id: id.into(),
+            before: before.map(registry_row),
+        })
     }
 }
 
-enum Committed<'a, P> {
+enum Committed<P> {
     Poll(P),
-    Edit(&'a str, Mirror),
+    Edit(Box<Mirror>),
 }
 
-impl<P: Future<Output = Result<Mirror>>> Committed<'_, P> {
-    async fn publish(self, config: &Path, metrics: &MetricsRegistry) -> Result<bool> {
-        let (mirror, changed) = match self {
-            Self::Poll(prepare) => (
-                tokio::time::timeout(POLL_VALIDATION_TIMEOUT, prepare)
-                    .await
-                    .context("tenant registry validation timed out")??,
-                None,
-            ),
-            Self::Edit(id, mirror) => (mirror, Some(id)),
-        };
-        let published = mirror.publish(config, metrics).await;
-        if let Some(id) = changed {
-            return published
-                .with_context(|| format!("tenant {id} saved in SQL, mirror update failed"));
+impl<P: Future<Output = Result<Mirror>>> Committed<P> {
+    async fn into_mirror(self) -> Result<Mirror> {
+        match self {
+            Self::Poll(prepare) => tokio::time::timeout(POLL_VALIDATION_TIMEOUT, prepare)
+                .await
+                .context("tenant registry validation timed out")?,
+            Self::Edit(mirror) => Ok(*mirror),
         }
-        published
     }
 }
 
-pub(super) async fn sync(
+pub(super) async fn snapshot(
     config: &Path,
     cli_base: &Table,
     schema: &str,
-    metrics: &MetricsRegistry,
     root: Table,
     destinations: Destinations,
     change: Option<Change<'_>>,
-) -> Result<bool> {
+) -> Result<Mirror> {
     let source = crate::control::pg_source(&root)?;
     let sql = async {
         let (mut client, connection) = crate::source_feed::sql_connection(&source.to_pg_config())
@@ -137,10 +155,10 @@ pub(super) async fn sync(
             if privileges.is_none_or(|row| row.get::<_, bool>(0)) {
                 tx.batch_execute(&registry_ddl(schema)).await?;
             }
-            let changed = if let Some(change) = change {
-                let id = change.apply(&tx, schema).await?;
+            let edit = if let Some(change) = change {
+                let edit = change.apply(&tx, schema).await?;
                 tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
-                Some(id)
+                Some(edit)
             } else {
                 None
             };
@@ -150,21 +168,21 @@ pub(super) async fn sync(
                     &[],
                 )
                 .await?;
-            let rows = rows
-                .into_iter()
-                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-                .collect();
-            let prepare = Mirror::prepare(config, cli_base, schema, root, rows, destinations);
-            let Some(id) = changed else {
+            let rows = rows.into_iter().map(registry_row).collect();
+            let poll = edit.is_none();
+            let prepare = Mirror::prepare(config, cli_base, schema, root, rows, destinations, edit);
+            if poll {
                 tx.commit().await?;
                 return Ok(Committed::Poll(prepare));
-            };
+            }
             let mirror = prepare.await?;
-            if let Some(reason) = mirror.rejected.get(id) {
-                anyhow::bail!("rejected registry tenant {id}: {reason}");
+            if let Some(edit) = &mirror.edit
+                && let Some(reason) = mirror.rejected.get(&edit.id)
+            {
+                anyhow::bail!("rejected registry tenant {}: {reason}", edit.id);
             }
             tx.commit().await?;
-            Ok(Committed::Edit(id, mirror))
+            Ok(Committed::Edit(Box::new(mirror)))
         };
         tokio::try_join!(transaction, async {
             connection.await.map_err(anyhow::Error::from)
@@ -184,13 +202,16 @@ pub(super) async fn sync(
     let committed = tokio::time::timeout(SQL_TIMEOUT, sql)
         .await
         .context("tenant registry SQL timed out")??;
-    committed.publish(config, metrics).await
+    committed.into_mirror().await
 }
 
 type Rejections = BTreeMap<String, &'static str>;
 
 pub(super) struct Mirror {
     text: Option<String>,
+    prior: audit::Pending,
+    fragment: Table,
+    edit: Option<audit::SqlEdit>,
     pub(super) rejected: Rejections,
 }
 
@@ -202,6 +223,7 @@ impl Mirror {
         root: Table,
         rows: Vec<RegistryRow>,
         destinations: Destinations,
+        edit: Option<audit::SqlEdit>,
     ) -> Result<Self> {
         let path = config.with_extension("d").join(MIRROR);
         let previous = match tokio::fs::read_to_string(&path).await {
@@ -229,7 +251,7 @@ impl Mirror {
             &mut operators,
             load_merged_with(config, Some((&path, &Table::new()))).await?,
         );
-        let (mirror, rejected) = tokio::task::spawn_blocking(move || {
+        let (mirror, rejected, prior) = tokio::task::spawn_blocking(move || {
             select_rows(merged, root, prior, operators, declarations, destinations)
         })
         .await??;
@@ -247,16 +269,36 @@ impl Mirror {
         );
         Ok(Self {
             text: (text != previous).then_some(text),
+            prior,
+            fragment: mirror,
+            edit,
             rejected,
         })
     }
 
-    pub(super) async fn publish(self, config: &Path, metrics: &MetricsRegistry) -> Result<bool> {
-        if let Some(text) = &self.text {
-            let dir = config.with_extension("d");
-            tokio::fs::create_dir_all(&dir).await?;
-            crate::fs::write_atomic(&dir, MIRROR, text.as_bytes()).await?;
+    pub(super) async fn publish(
+        self,
+        config: &Path,
+        metrics: &MetricsRegistry,
+        pending: &mut Option<audit::Pending>,
+    ) -> Result<bool> {
+        let changed = self.text.is_some() || pending.is_some();
+        let publication = pending.get_or_insert(self.prior);
+        if let Some(edit) = self.edit {
+            let diff = publication.account(&edit, &self.fragment);
+            audit::tenant_saved(|_| diff);
         }
+        if changed {
+            let dir = config.with_extension("d");
+            if let Some(text) = self.text {
+                tokio::fs::create_dir_all(&dir).await?;
+                crate::fs::write_atomic(&dir, MIRROR, text.as_bytes()).await?;
+            } else {
+                crate::fs::fsync_dir(&dir).await?;
+            }
+            publication.published(&self.fragment);
+        }
+        *pending = None;
         let mut last = metrics.registry_rejections.write().await;
         for (id, reason) in &self.rejected {
             if last.get(id) != Some(reason) {
@@ -264,7 +306,7 @@ impl Mirror {
             }
         }
         *last = self.rejected;
-        Ok(self.text.is_some())
+        Ok(changed)
     }
 }
 
@@ -383,7 +425,7 @@ pub(super) fn select_rows(
     operators: Table,
     declarations: BTreeMap<String, Result<TenantDecl>>,
     destinations: Destinations,
-) -> Result<(Table, Rejections)> {
+) -> Result<(Table, Rejections, audit::Pending)> {
     let mut cluster = merged.clone();
     cluster.remove("tenant");
     super::check::validate(&cluster)?;
@@ -536,7 +578,7 @@ pub(super) fn select_rows(
     for decl in reserved.into_values().flatten() {
         merge_tables(&mut mirror, decl.to_fragment());
     }
-    Ok((mirror, rejected))
+    Ok((mirror, rejected, audit::Pending::new(prior)))
 }
 
 #[cfg(test)]
@@ -548,24 +590,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("source.toml");
         let metrics = MetricsRegistry::new();
-        let poll = |delay: Duration, body: &'static str| {
-            Committed::Poll(async move {
+        let poll = async |delay: Duration, body: &'static str| {
+            let mirror = Committed::Poll(async move {
                 tokio::time::sleep(delay).await;
                 Ok(Mirror {
                     text: Some(body.to_owned()),
+                    prior: audit::Pending::new(Table::new()),
+                    fragment: Table::new(),
+                    edit: None,
                     rejected: Rejections::new(),
                 })
             })
+            .into_mirror()
+            .await?;
+            mirror.publish(&config, &metrics, &mut None).await
         };
         let extra = Duration::from_secs(1);
-        assert!(
-            poll(SQL_TIMEOUT + extra, "accepted")
-                .publish(&config, &metrics)
-                .await
-                .unwrap()
-        );
+        assert!(poll(SQL_TIMEOUT + extra, "accepted").await.unwrap());
         let err = poll(POLL_VALIDATION_TIMEOUT + extra, "too late")
-            .publish(&config, &metrics)
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "tenant registry validation timed out");
