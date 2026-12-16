@@ -290,23 +290,20 @@ Select the source cluster and tenant in the Snowflake dashboard. The delivery
 panels and tenant alerts require a daemon that exports
 `walshadow_snowflake_outbox_capacity_bytes`. On older daemons the log-based
 alerts stay active. During a staggered upgrade the rules select the signal
-per daemon. The `walshadow_snowflake_batches_total` recording rule reads
-the transport and result counter `walshadow_snowflake_batch_attempts_total`.
-Use `walshadow_snowflake_batches{phase}` for the current queue.
+per daemon. Use `walshadow_snowflake_batch_attempts_total` for transport
+results and `walshadow_snowflake_batches{phase}` for the current queue.
 
 - A hard apply error, a rejected row or a 401 or 403 pages the operator.
   Check the failing batch, schema, credential mount and warehouse grants.
   Preserve the outbox and confirm receipt readback after recovery.
-- Outbox usage opens a ticket at 80% and pages at 95%. A zero remaining
-  capacity also pages. Check pending rows, TOAST and retained WAL before
+- Outbox usage opens a ticket at 80% and pages after 10 minutes at 95%.
+  The outbox waits for space instead of failing, so a load that fills it
+  and drains does not page. A zero remaining capacity also pages. Check pending rows, TOAST and retained WAL before
   increasing the budget. If verified batches are waiting, compare MERGE
   duration and concurrency against landing throughput.
 - Check transport failures after more than ten retries in five minutes.
   For a blocked schema change, check the DDL and outstanding generations.
   Check landing and receipt cleanup after a failed maintenance run.
-- The credential ticket measures time since the mounted file was last
-  modified. At 90 days, verify rotation. An unknown modification time does
-  not trigger this ticket.
 
 ### Query tags
 

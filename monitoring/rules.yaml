@@ -231,14 +231,10 @@ groups:
 
   - name: walshadow.D.snowflake
     rules:
-      - record: walshadow_snowflake_batches_total
-        expr: walshadow_snowflake_batch_attempts_total
       - record: walshadow:snowflake_outbox_used:ratio
         expr: |
           walshadow_snowflake_outbox_bytes / (walshadow_snowflake_outbox_capacity_bytes > 0)
           or (walshadow_snowflake_outbox_capacity_bytes == 0) + 1
-      - record: walshadow:snowflake_credential_age:seconds
-        expr: time() - (walshadow_snowflake_credential_mtime_seconds > 0)
       - alert: SnowflakeApplyStopped
         expr: walshadow_snowflake_apply_failed == 1
         labels: *tenant_page
@@ -284,6 +280,7 @@ groups:
           runbook_url: *snowflake
       - alert: SnowflakeOutboxFilling
         expr: walshadow:snowflake_outbox_used:ratio >= 0.95
+        for: 10m
         labels: *tenant_page
         annotations:
           summary: Snowflake outbox usage reached 95%. Check retained WAL and recover delivery before the source stalls.
@@ -302,12 +299,6 @@ groups:
         labels: *tenant_ticket
         annotations:
           summary: A schema change has waited five minutes. Check the DDL and pending generations before resuming.
-          runbook_url: *snowflake
-      - alert: CredentialStale
-        expr: walshadow:snowflake_credential_age:seconds >= 90 * 86400
-        labels: *tenant_ticket
-        annotations:
-          summary: The mounted credential file was last modified at least 90 days ago. Verify rotation and the mounted file.
           runbook_url: *snowflake
       - alert: MaintenanceFailing
         expr: |
