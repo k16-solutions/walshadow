@@ -157,7 +157,12 @@ impl<'a> Session<'a> {
             let body = read_bounded(response, &mut (4 * 1024 * 1024)).await?;
             let text = std::str::from_utf8(&body).map_err(|_| "invalid metrics encoding")?;
             let baseline = first.or(previous);
-            match metrics::read(text, self.config, self.args.target_lsn)? {
+            match metrics::read(
+                text,
+                &self.config.tenant,
+                &self.config.postgres.database,
+                self.args.target_lsn,
+            )? {
                 Reading::Behind if baseline.is_some() => return Err(changed),
                 Reading::Behind => {}
                 Reading::Ready(now) => {

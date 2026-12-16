@@ -496,6 +496,10 @@ async fn sql_polls_and_reads_all_partitions_with_context() {
     let result = client.execute_sql("SELECT 1", id, TEST_TAG).await.unwrap();
     assert_eq!(result.statement_handle, handle);
     assert_eq!(result.rows.len(), 2);
+    let durations = client.traffic.snapshot().durations;
+    assert_eq!(durations.len(), 1);
+    assert_eq!(durations[0].0, "sql");
+    assert_eq!(durations[0].1.count, 3);
     let requests = task.await.unwrap();
     assert!(requests[0].contains(&format!("requestId={}", client.sql_request_id(id))));
     assert!(requests[0].contains("\"warehouse\":\"WH\""));
@@ -511,21 +515,32 @@ async fn sql_polls_and_reads_all_partitions_with_context() {
 #[tokio::test]
 async fn retry_keeps_request_id_and_restart_safe_retry_flag() {
     let (url, task) = server(vec![
+        (429, "throttled"),
         (503, "upstream unavailable"),
         (200, r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","resultSetMetaData":{"rowType":[],"partitionInfo":[{}]},"data":[]}"#),
     ]).await;
     let client = client(url).await;
     let id = Uuid::new_v4();
     client.execute_sql("SELECT 1", id, TEST_TAG).await.unwrap();
+    let stats = client.traffic.snapshot();
+    assert_eq!(
+        stats.responses,
+        [
+            (("sql", "200".to_owned()), 1),
+            (("sql", "429".to_owned()), 1),
+            (("sql", "503".to_owned()), 1),
+        ]
+    );
+    assert_eq!(stats.retries[&("submit", "throttled")], 1);
+    assert_eq!(stats.retries[&("submit", "server")], 1);
     let requests = task.await.unwrap();
     assert!(
         requests
             .iter()
             .all(|request| request.contains(&format!("requestId={}", client.sql_request_id(id))))
     );
-    assert!(requests[0].contains("retry=true"));
-    assert!(requests[1].contains("retry=true"));
     for request in &requests {
+        assert!(request.contains("retry=true"));
         assert_eq!(
             request_query_tag(request),
             json!({"tenant": "acme", "schema": "public", "table": "orders", "kind": "verify"})
@@ -706,6 +721,36 @@ async fn explicit_reopen_with_durable_replay_allows_uncommitted_discard() {
     );
     let requests = task.await.unwrap();
     assert!(requests[2].contains("\"fail_on_uncommitted_rows\":false"));
+}
+
+#[tokio::test]
+async fn streaming_rejections_increment_only_for_reported_rows() {
+    let (url, task) = server(vec![
+        (200, "127.0.0.1"),
+        (200, "scoped"),
+        (
+            200,
+            r#"{"channel_statuses":{"CH":{"channel_status_code":"ACTIVE","rows_error_count":3}}}"#,
+        ),
+        (
+            200,
+            r#"{"channel_statuses":{"CH":{"channel_status_code":"ACTIVE"}}}"#,
+        ),
+    ])
+    .await;
+    let client = client(url).await;
+    let channel = test_channel();
+    assert!(matches!(
+        client
+            .channel_status(&channel)
+            .await
+            .unwrap_err()
+            .downcast_ref::<Failure>(),
+        Some(Failure::RejectedRows(3))
+    ));
+    assert!(client.channel_status(&channel).await.is_err());
+    assert_eq!(client.traffic.snapshot().rejected_rows, 3);
+    assert_eq!(task.await.unwrap().len(), 4);
 }
 
 #[test]
@@ -920,6 +965,7 @@ async fn a_short_read_is_transient_but_a_complete_invalid_response_is_not() {
     for interrupted in [true, false] {
         let error = client
             .send(
+                HttpOp::Read,
                 Method::GET,
                 url.join("?token=private").unwrap(),
                 None,
@@ -1222,6 +1268,7 @@ async fn discover_ingest_host_accepts_configured_suffix_through_transport() {
             allowed_host_suffixes: vec!["snowflake-proxy.example.internal".into()],
         }))),
         cache: Default::default(),
+        traffic: Default::default(),
     };
 
     assert_eq!(
@@ -1716,6 +1763,7 @@ fn bearer_token(request: &str) -> String {
 
 #[derive(serde::Deserialize)]
 struct DecodedClaims {
+    exp: u64,
     iss: String,
     sub: String,
 }
@@ -1830,14 +1878,34 @@ async fn key_file_rename_rotates_jwt_and_drops_cached_ingest_token() {
     client.channel_status(&channel).await.unwrap();
     client.channel_status(&channel).await.unwrap();
 
+    let before = client.traffic.snapshot();
+    assert!(before.credential_mtime > 0);
+    assert!(
+        before.jwt_expiry
+            > SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+    );
     let staged = dir.path().join("key.p8.next");
     std::fs::write(&staged, KEY_2_PKCS8).unwrap();
+    let timestamp = before.credential_mtime - 300;
+    std::fs::File::open(&staged)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(timestamp))
+        .unwrap();
     std::fs::rename(&staged, &key_path).unwrap();
 
     client.execute_sql_once("SELECT 2", TEST_TAG).await.unwrap();
     client.channel_status(&channel).await.unwrap();
 
+    let stats = client.traffic.snapshot();
+    assert_eq!(stats.credential_mtime, timestamp);
     let requests = task.await.unwrap();
+    assert_eq!(
+        stats.jwt_expiry,
+        verify_jwt(&bearer_token(&requests[5]), KEY_2_PUB).exp
+    );
     assert_eq!(requests.len(), 9);
     assert_eq!(
         verify_jwt(&bearer_token(&requests[0]), KEY_1_PUB).iss,

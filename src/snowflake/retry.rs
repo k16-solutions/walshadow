@@ -45,6 +45,27 @@ impl Failure {
     }
 }
 
+pub(super) fn retry_reason(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<Failure>() {
+        Some(failure) if failure.is_auth_failure() => "auth",
+        Some(Failure::Http {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            ..
+        }) => "throttled",
+        Some(Failure::Http { status, .. }) if status.is_server_error() => "server",
+        Some(
+            Failure::Http {
+                status: StatusCode::REQUEST_TIMEOUT,
+                ..
+            }
+            | Failure::CommitTimeout,
+        ) => "timeout",
+        _ if error.is::<super::stage::TransientUpload>() => "s3",
+        _ if transient(error) => "transport",
+        _ => "hard",
+    }
+}
+
 pub(super) fn transient(error: &anyhow::Error) -> bool {
     if let Some(failure) = error.downcast_ref::<Failure>() {
         return match failure {
@@ -63,6 +84,7 @@ pub(super) fn transient(error: &anyhow::Error) -> bool {
 
 #[derive(Debug, Default)]
 pub struct RetryStats {
+    pub(crate) delivery: Option<std::sync::Arc<super::delivery_stats::DeliveryStats>>,
     pub retries: u64,
     pub transient: u64,
     pub failed: u64,
@@ -107,6 +129,16 @@ pub(super) enum Policy {
 }
 
 impl Retries {
+    pub(super) fn new(delivery: std::sync::Arc<super::delivery_stats::DeliveryStats>) -> Self {
+        Self {
+            status: watch::Sender::new(RetryStats {
+                delivery: Some(delivery),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<RetryStats> {
         self.status.subscribe()
     }
@@ -155,6 +187,14 @@ impl Retries {
                 || matches!(error.downcast_ref::<Failure>(), Some(Failure::Shutdown))
             {
                 return Err(error);
+            }
+            if let Some(stats) = &self.status.borrow().delivery {
+                let op = if policy == Policy::Outbox {
+                    "batch"
+                } else {
+                    "operation"
+                };
+                stats.traffic.retry(op, retry_reason(&error));
             }
             retry.wait(hard, &error).await?;
         }

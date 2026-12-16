@@ -1,11 +1,13 @@
 //! Snowflake SQL API and Snowpipe Streaming Named Channel transport.
 use super::credential;
-use super::retry::{DELIVERY_ATTEMPT, Failure, transient};
+use super::delivery_stats::{Request as HttpOp, Traffic};
+use super::retry::{DELIVERY_ATTEMPT, Failure, retry_reason, transient};
 use anyhow::{Context, Result, bail, ensure};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::{Client, Method, StatusCode, Url, redirect::Policy};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use std::{
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -94,6 +96,7 @@ pub struct HttpConfig {
 
 #[derive(Clone)]
 pub struct SnowflakeHttp {
+    pub(super) traffic: std::sync::Arc<Traffic>,
     client: Client,
     /// Swappable so role, warehouse and credential paths change live
     config: std::sync::Arc<std::sync::RwLock<std::sync::Arc<HttpConfig>>>,
@@ -200,6 +203,7 @@ impl SnowflakeHttp {
             client,
             config: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(config))),
             cache: Default::default(),
+            traffic: Default::default(),
         })
     }
 
@@ -214,6 +218,7 @@ impl SnowflakeHttp {
             client,
             config: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(config))),
             cache: Default::default(),
+            traffic: Default::default(),
         })
     }
 
@@ -248,14 +253,16 @@ impl SnowflakeHttp {
     }
 
     async fn token(&self) -> Result<(String, &'static str)> {
+        use std::os::unix::fs::MetadataExt;
         use tokio::io::AsyncReadExt;
         let config = self.cfg();
         match &config.auth {
             AuthConfig::OAuthTokenFile { path } => {
                 let context = || format!("read Snowflake OAuth token_file {}", path.display());
-                let (mut file, _) = credential::open_file(path, config.credential_dir.as_deref())
-                    .await
-                    .with_context(context)?;
+                let (mut file, meta) =
+                    credential::open_file(path, config.credential_dir.as_deref())
+                        .await
+                        .with_context(context)?;
                 let mut token = String::new();
                 file.read_to_string(&mut token)
                     .await
@@ -266,6 +273,10 @@ impl SnowflakeHttp {
                     "invalid Snowflake OAuth token file {}",
                     path.display()
                 );
+                self.traffic
+                    .credential_mtime
+                    .store(meta.mtime().max(0) as u64, Ordering::Relaxed);
+                self.traffic.jwt_expiry.store(0, Ordering::Relaxed);
                 Ok((token.to_owned(), "OAUTH"))
             }
             AuthConfig::JwtKeyFile {
@@ -313,6 +324,10 @@ impl SnowflakeHttp {
                     exp: now + 59 * 60,
                 };
                 let token = encode(&Header::new(Algorithm::RS256), &claims, &key)?;
+                self.traffic
+                    .credential_mtime
+                    .store(stamp.mtime.max(0) as u64, Ordering::Relaxed);
+                self.traffic.jwt_expiry.store(claims.exp, Ordering::Relaxed);
                 *self.cache.jwt.lock().unwrap() = Some(CachedJwt {
                     token: token.clone(),
                     minted: std::time::Instant::now(),
@@ -334,8 +349,24 @@ impl SnowflakeHttp {
         Ok(config.account_url.join(path)?)
     }
 
+    async fn request(
+        &self,
+        op: HttpOp,
+        request: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let started = std::time::Instant::now();
+        let result = request.send().await.map_err(reqwest::Error::without_url);
+        self.traffic.request(
+            op,
+            started,
+            result.as_ref().ok().map(|r| r.status().as_u16()),
+        );
+        result
+    }
+
     async fn send(
         &self,
+        op: HttpOp,
         method: Method,
         url: Url,
         body: Option<Value>,
@@ -343,7 +374,7 @@ impl SnowflakeHttp {
         token_type: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
         let (status, bytes) = self
-            .send_bytes(method, url, body, bearer, token_type)
+            .send_bytes(op, method, url, body, bearer, token_type)
             .await?;
         let body = serde_json::from_slice(&bytes).context("Snowflake response was not JSON")?;
         Ok((status, body))
@@ -351,6 +382,7 @@ impl SnowflakeHttp {
 
     async fn send_bytes(
         &self,
+        op: HttpOp,
         method: Method,
         url: Url,
         body: Option<Value>,
@@ -374,10 +406,9 @@ impl SnowflakeHttp {
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let response = req
-            .send()
+        let response = self
+            .request(op, req)
             .await
-            .map_err(reqwest::Error::without_url)
             .context("Snowflake HTTP request")?;
         let status = response.status();
         ensure!(
@@ -395,7 +426,14 @@ impl SnowflakeHttp {
         for attempt in 0..MAX_ATTEMPTS {
             let (token, kind) = self.token().await?;
             match self
-                .send(Method::GET, url.clone(), None, Some(&token), Some(kind))
+                .send(
+                    HttpOp::Read,
+                    Method::GET,
+                    url.clone(),
+                    None,
+                    Some(&token),
+                    Some(kind),
+                )
                 .await
             {
                 Ok(result) => return Ok(result),
@@ -404,9 +442,12 @@ impl SnowflakeHttp {
                     if refreshed_auth || attempt + 1 >= MAX_ATTEMPTS {
                         return Err(error);
                     }
+                    self.traffic.retry(HttpOp::Read.labels().1, "auth");
                     refreshed_auth = true;
                 }
                 Err(error) if retry_request(attempt, &error) => {
+                    self.traffic
+                        .retry(HttpOp::Read.labels().1, retry_reason(&error));
                     tokio::time::sleep(backoff(attempt)).await;
                 }
                 Err(error) => return Err(error),
@@ -576,7 +617,14 @@ impl SnowflakeHttp {
                 "parameters": parameters,
             });
             match self
-                .send(Method::POST, url, Some(body), Some(&token), Some(kind))
+                .send(
+                    HttpOp::Submit,
+                    Method::POST,
+                    url,
+                    Some(body),
+                    Some(&token),
+                    Some(kind),
+                )
                 .await
             {
                 Ok((status, value))
@@ -591,9 +639,14 @@ impl SnowflakeHttp {
                     if refreshed_auth || attempt + 1 >= MAX_ATTEMPTS {
                         return Err(e);
                     }
+                    self.traffic.retry(HttpOp::Submit.labels().1, "auth");
                     refreshed_auth = true;
                 }
-                Err(e) if retry_request(attempt, &e) => tokio::time::sleep(backoff(attempt)).await,
+                Err(e) if retry_request(attempt, &e) => {
+                    self.traffic
+                        .retry(HttpOp::Submit.labels().1, retry_reason(&e));
+                    tokio::time::sleep(backoff(attempt)).await;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -717,6 +770,7 @@ impl SnowflakeHttp {
             let (token, kind) = self.token().await?;
             match self
                 .send_bytes(
+                    HttpOp::Discover,
                     Method::GET,
                     self.url("/v2/streaming/hostname")?,
                     None,
@@ -731,6 +785,7 @@ impl SnowflakeHttp {
                     if refreshed_auth {
                         return Err(e);
                     }
+                    self.traffic.retry(HttpOp::Discover.labels().1, "auth");
                     refreshed_auth = true;
                 }
                 Err(e) => return Err(e),
@@ -769,7 +824,7 @@ impl SnowflakeHttp {
             if let Some(role) = &self.cfg().role {
                 request = request.header("X-Snowflake-Role", role);
             }
-            let response = request.send().await.map_err(reqwest::Error::without_url)?;
+            let response = self.request(HttpOp::Exchange, request).await?;
             let status = response.status();
             ensure!(!status.is_redirection(), "Snowflake scoped-token redirect");
             if status.is_success() {
@@ -780,6 +835,7 @@ impl SnowflakeHttp {
             if err.is_auth_failure() {
                 self.invalidate_jwt();
                 if !refreshed_auth {
+                    self.traffic.retry(HttpOp::Exchange.labels().1, "auth");
                     refreshed_auth = true;
                     continue;
                 }
@@ -825,6 +881,7 @@ impl SnowflakeHttp {
 
     fn invalidate_jwt(&self) {
         *self.cache.jwt.lock().unwrap() = None;
+        self.traffic.jwt_expiry.store(0, Ordering::Relaxed);
     }
 
     async fn invalidate_credentials(&self) {
@@ -833,12 +890,18 @@ impl SnowflakeHttp {
     }
 
     async fn ingest(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value> {
+        let op = if method == Method::PUT {
+            HttpOp::Open
+        } else {
+            HttpOp::Status
+        };
         let mut attempt = 0;
         let mut refreshed_auth = false;
         loop {
             let (host, scoped) = self.ingest_credentials().await?;
             match self
                 .send(
+                    op,
                     method.clone(),
                     self.ingest_url(&host, path)?,
                     body.clone(),
@@ -859,10 +922,12 @@ impl SnowflakeHttp {
                     if refreshed_auth || attempt + 1 >= MAX_ATTEMPTS {
                         return Err(e);
                     }
+                    self.traffic.retry(op.labels().1, "auth");
                     refreshed_auth = true;
                 }
                 // Channel open and status reads are idempotent
                 Err(e) if retry_request(attempt, &e) => {
+                    self.traffic.retry(op.labels().1, retry_reason(&e));
                     tokio::time::sleep(backoff(attempt)).await;
                 }
                 Err(e) => return Err(e),
@@ -905,7 +970,7 @@ impl SnowflakeHttp {
             )
             .await?;
         let continuation_token = required_str(&body, "next_continuation_token")?.to_owned();
-        let status = parse_status(
+        let status = self.parse_status(
             body.get("channel_status")
                 .context("missing open channel status")?,
         )?;
@@ -989,7 +1054,7 @@ impl SnowflakeHttp {
             if let Some(role) = &self.cfg().role {
                 request = request.header("X-Snowflake-Role", role);
             }
-            let response = request.send().await.map_err(reqwest::Error::without_url)?;
+            let response = self.request(HttpOp::Append, request).await?;
             let status = response.status();
             ensure!(
                 !status.is_redirection(),
@@ -1005,6 +1070,7 @@ impl SnowflakeHttp {
             if err.is_auth_failure() {
                 self.invalidate_credentials().await;
                 if !refreshed_auth {
+                    self.traffic.retry(HttpOp::Append.labels().1, "auth");
                     refreshed_auth = true;
                     continue;
                 }
@@ -1026,7 +1092,17 @@ impl SnowflakeHttp {
             .get("channel_statuses")
             .and_then(|v| v.get(&channel.channel))
             .context("missing named channel status")?;
-        parse_status(status)
+        self.parse_status(status)
+    }
+
+    fn parse_status(&self, body: &Value) -> Result<ChannelStatus> {
+        parse_status(body).inspect_err(|error| {
+            if let Some(Failure::RejectedRows(rows)) = error.downcast_ref::<Failure>() {
+                self.traffic
+                    .rejected_rows
+                    .fetch_add(*rows, Ordering::Relaxed);
+            }
+        })
     }
 }
 

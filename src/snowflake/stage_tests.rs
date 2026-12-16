@@ -337,7 +337,14 @@ pub(crate) async fn local_stage(
             .retry_config(RetryConfig::disabled())
             .build(),
     );
-    (StageWriter { client, config }, requests)
+    (
+        StageWriter {
+            client,
+            config,
+            traffic: Default::default(),
+        },
+        requests,
+    )
 }
 
 #[tokio::test]
@@ -367,6 +374,10 @@ async fn s3_retry_reuses_the_conditional_put_and_verifies_the_existing_bytes() {
     assert_eq!(file.key, expected.key);
     assert_eq!(file.sha256, expected.sha256);
     assert_eq!(retries.subscribe().borrow().retries, 2);
+    let traffic = stage.traffic.snapshot();
+    assert_eq!(traffic.s3_bytes, 0);
+    assert_eq!(traffic.s3_put_errors, 1);
+    assert_eq!(traffic.s3_get_errors, 1);
     let requests = requests.await.unwrap();
     for (index, request) in requests.iter().enumerate() {
         let method = if matches!(index, 2 | 4) { "GET" } else { "PUT" };
@@ -376,6 +387,20 @@ async fn s3_retry_reuses_the_conditional_put_and_verifies_the_existing_bytes() {
             assert!(request.contains(&expected.sha256));
         }
     }
+}
+
+#[tokio::test]
+async fn s3_bytes_count_only_newly_uploaded_parquet() {
+    let (stage, requests) = local_stage(vec![(200, vec![])]).await;
+    let (bytes, _) = encode_batch(&config(), "batch", &schema(), &[row()]).unwrap();
+    stage
+        .stage_batch("batch", &schema(), &[row()])
+        .await
+        .unwrap();
+    let traffic = stage.traffic.snapshot();
+    assert_eq!(traffic.s3_bytes, bytes.len() as u64);
+    assert_eq!(traffic.s3_put_errors + traffic.s3_get_errors, 0);
+    assert_eq!(requests.await.unwrap().len(), 1);
 }
 
 #[tokio::test]

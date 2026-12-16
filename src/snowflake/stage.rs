@@ -8,7 +8,10 @@ use aws_sdk_s3::{Client, config::Region, primitives::ByteStream};
 use parquet::{arrow::ArrowWriter, basic::ZstdLevel, file::properties::WriterProperties};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Cursor, sync::Arc};
+use std::{
+    io::Cursor,
+    sync::{Arc, atomic::Ordering},
+};
 
 const HARD_MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 
@@ -34,6 +37,7 @@ pub struct StagedFile {
 }
 
 pub struct StageWriter {
+    pub(super) traffic: Arc<super::delivery_stats::Traffic>,
     client: Client,
     config: StageConfig,
 }
@@ -72,6 +76,7 @@ impl StageWriter {
             .await;
         Ok(Self {
             client: Client::new(&aws),
+            traffic: Default::default(),
             config,
         })
     }
@@ -97,10 +102,16 @@ impl StageWriter {
             .send()
             .await;
         match result {
-            Ok(_) => Ok(descriptor),
+            Ok(_) => {
+                self.traffic
+                    .s3_bytes
+                    .fetch_add(file.len() as u64, Ordering::Relaxed);
+                Ok(descriptor)
+            }
             Err(error) => {
                 let status = error.raw_response().map(|r| r.status().as_u16());
                 if status != Some(412) {
+                    self.traffic.s3_put_errors.fetch_add(1, Ordering::Relaxed);
                     return Err(if retryable_s3(&error, status) {
                         anyhow::Error::from(error).context(TransientUpload)
                     } else {
@@ -117,6 +128,7 @@ impl StageWriter {
                     .send()
                     .await
                     .map_err(|error| {
+                        self.traffic.s3_get_errors.fetch_add(1, Ordering::Relaxed);
                         let status = error.raw_response().map(|r| r.status().as_u16());
                         if retryable_s3(&error, status) {
                             anyhow::Error::from(error).context(TransientUpload)
@@ -124,11 +136,10 @@ impl StageWriter {
                             error.into()
                         }
                     })?;
-                let collected = existing
-                    .body
-                    .collect()
-                    .await
-                    .map_err(|error| anyhow::Error::from(error).context(TransientUpload))?;
+                let collected = existing.body.collect().await.map_err(|error| {
+                    self.traffic.s3_get_errors.fetch_add(1, Ordering::Relaxed);
+                    anyhow::Error::from(error).context(TransientUpload)
+                })?;
                 let existing = collected.into_bytes();
                 ensure!(
                     existing.len() == file.len()

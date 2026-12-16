@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch, WriteOptions};
 use serde::{Deserialize, Serialize};
 
+use super::delivery_stats::{DeliveryStats, Transport, millis};
 use crate::toast::fetched::FetchedValue;
 use crate::toast::{ChunkAssembler, ChunkStore, ChunkStoreError, ToastRow};
 
@@ -87,6 +88,31 @@ pub struct GenerationRecord {
     pub phase: GenerationPhase,
 }
 
+impl GenerationRecord {
+    fn operation(&self) -> Option<&'static str> {
+        if self.operation_id.starts_with("schema_") {
+            None
+        } else if self.operation_id.starts_with("truncate_") {
+            Some("truncate")
+        } else {
+            Some("snapshot")
+        }
+    }
+
+    fn record_phase(&self, delivery: &DeliveryStats) {
+        let Some(op) = self.operation() else { return };
+        let phase = match self.phase {
+            GenerationPhase::Prepared => "prepared",
+            GenerationPhase::Loaded => "loaded",
+            GenerationPhase::Published => "published",
+            GenerationPhase::Replayed => "replayed",
+            GenerationPhase::Retired => "retired",
+            GenerationPhase::Aborted => "aborted",
+        };
+        delivery.progress(op, phase);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingRow {
     pub id: String,
@@ -148,7 +174,8 @@ pub struct StateStore {
     heads: Mutex<HashMap<String, u64>>,
     /// Unapplied sequences per channel, so candidate scans start at the
     /// oldest outstanding batch instead of the channel's first sequence
-    outstanding: Mutex<HashMap<String, std::collections::BTreeSet<u64>>>,
+    outstanding: Mutex<HashMap<String, BTreeMap<u64, u64>>>,
+    pub(super) delivery: Arc<DeliveryStats>,
     /// Applied manifests seen by the previous [`gc_applied`](Self::gc_applied),
     /// removed on the next call so a late idempotent transition still finds them
     gc_grace: Mutex<HashSet<String>>,
@@ -236,6 +263,7 @@ impl StateStore {
             mutation: Arc::new(Mutex::new(())),
             heads: Mutex::new(HashMap::new()),
             outstanding: Mutex::new(HashMap::new()),
+            delivery: Arc::new(DeliveryStats::new(max_bytes)),
             gc_grace: Mutex::new(HashSet::new()),
             space: Arc::new(tokio::sync::Notify::new()),
             admission_stop: std::sync::OnceLock::new(),
@@ -375,12 +403,18 @@ impl StateStore {
             let _ = fs::remove_file(&path);
             return result;
         }
+        let since = millis(std::time::SystemTime::now());
         self.outstanding
             .lock()
             .unwrap()
             .entry(batch.channel.clone())
             .or_default()
-            .insert(batch.sequence);
+            .insert(batch.sequence, since);
+        self.delivery
+            .outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enqueue(since, batch.payload.len() as u64);
         result
     }
 
@@ -509,7 +543,7 @@ impl StateStore {
             .lock()
             .unwrap()
             .get(channel)
-            .and_then(|seqs| seqs.first().copied())
+            .and_then(|seqs| seqs.keys().next().copied())
         else {
             return Ok(false);
         };
@@ -571,10 +605,10 @@ impl StateStore {
     }
 
     pub fn mark_verified(&self, id: &str) -> anyhow::Result<()> {
-        self.transition(id, BatchPhase::Queued, BatchPhase::Verified)
+        self.transition(id, BatchPhase::Queued, BatchPhase::Verified, None)
     }
     pub fn mark_applied(&self, id: &str) -> anyhow::Result<()> {
-        self.transition(id, BatchPhase::Verified, BatchPhase::Applied)
+        self.transition(id, BatchPhase::Verified, BatchPhase::Applied, None)
     }
 
     /// Reserve a sequence that survives restart even when nothing is ever
@@ -829,6 +863,7 @@ impl StateStore {
         wb.put(key, serde_json::to_vec(&record)?);
         wb.put(b"generation/head", generation_id.to_le_bytes());
         self.write_sync(wb)?;
+        record.record_phase(&self.delivery);
         crash_at!(Prepared);
         Ok(record)
     }
@@ -900,6 +935,7 @@ impl StateStore {
             let mut wb = WriteBatch::default();
             wb.put(key, serde_json::to_vec(&record)?);
             self.write_sync(wb)?;
+            record.record_phase(&self.delivery);
             crash_at!(Aborted);
         }
         Ok(())
@@ -925,6 +961,7 @@ impl StateStore {
         if record.phase == from {
             record.phase = to;
             self.put_sync(key, serde_json::to_vec(&record)?)?;
+            record.record_phase(&self.delivery);
             #[cfg(feature = "test-support")]
             match to {
                 GenerationPhase::Loaded => crash_at!(Loaded),
@@ -965,6 +1002,9 @@ impl StateStore {
             (pending_occupied + new_bytes).to_le_bytes(),
         );
         self.write_sync(wb)?;
+        self.delivery
+            .pending
+            .store(pending_occupied + new_bytes, Ordering::Relaxed);
         crash_at!(PendingCaptured);
         Ok(())
     }
@@ -1114,6 +1154,9 @@ impl StateStore {
         wb.put(key, serde_json::to_vec(&old)?);
         self.write_sync(wb)?;
         if to == PendingPhase::Retired {
+            self.delivery
+                .pending
+                .fetch_sub(old.payload_len, Ordering::Relaxed);
             crash_at!(PendingRetired);
             self.space.notify_waiters();
         } else {
@@ -1124,6 +1167,7 @@ impl StateStore {
 
     pub fn toast_store(&self) -> DurableToastStore {
         DurableToastStore {
+            delivery: self.delivery.clone(),
             max_bytes: self.max_bytes,
             space: self.space.clone(),
             admission_stop: self.admission_stop.get().cloned(),
@@ -1134,7 +1178,22 @@ impl StateStore {
         }
     }
 
-    fn transition(&self, id: &str, from: BatchPhase, to: BatchPhase) -> anyhow::Result<()> {
+    pub(super) fn mark_landed(&self, id: &str, transport: Transport) -> anyhow::Result<()> {
+        self.transition(
+            id,
+            BatchPhase::Queued,
+            BatchPhase::Verified,
+            Some(transport),
+        )
+    }
+
+    fn transition(
+        &self,
+        id: &str,
+        from: BatchPhase,
+        to: BatchPhase,
+        transport: Option<Transport>,
+    ) -> anyhow::Result<()> {
         let _guard = self.mutation.lock().unwrap();
         let mut m = self
             .manifest(id)?
@@ -1148,6 +1207,16 @@ impl StateStore {
             copy_payload(&path, &m, std::io::sink())?;
         }
         if m.phase == from {
+            let mut outstanding = self
+                .outstanding
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Snowflake sequence lock poisoned"))?;
+            let sequences = outstanding
+                .get_mut(&m.channel)
+                .ok_or_else(|| anyhow::anyhow!("missing outbox channel"))?;
+            let since = *sequences
+                .get(&m.sequence)
+                .ok_or_else(|| anyhow::anyhow!("missing outbox sequence"))?;
             m.phase = to;
             if to == BatchPhase::Applied {
                 let occupied = self.occupied()?;
@@ -1158,16 +1227,30 @@ impl StateStore {
                 wb.put(manifest_key(id), serde_json::to_vec(&m)?);
                 wb.put(b"occupied", remaining.to_le_bytes());
                 self.write_sync(wb)?;
+                sequences.remove(&m.sequence);
+                self.delivery
+                    .outbox
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .apply(since, m.payload_len);
                 crash_at!(Applied);
             } else {
                 self.put_sync(manifest_key(id), serde_json::to_vec(&m)?)?;
+                if let Some(transport) = transport {
+                    self.delivery
+                        .transfer(transport)
+                        .land_ms
+                        .observe(millis(std::time::SystemTime::now()).saturating_sub(since));
+                }
+                self.delivery
+                    .outbox
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .verify();
                 crash_at!(Verified);
             }
         }
         if to == BatchPhase::Applied {
-            if let Some(seqs) = self.outstanding.lock().unwrap().get_mut(&m.channel) {
-                seqs.remove(&m.sequence);
-            }
             if path.exists() {
                 fs::remove_file(&path)?;
                 sync_dir(&self.root.join("payloads"))?;
@@ -1202,6 +1285,11 @@ impl StateStore {
         }
         if removed > 0 {
             self.write_sync(wb)?;
+            self.delivery
+                .outbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .applied -= removed as u64;
         }
         *grace = seen;
         Ok(removed)
@@ -1361,6 +1449,7 @@ impl StateStore {
         }
         let generation_head = read_u64(&self.db, b"generation/head")?;
         let mut generation_ids = HashSet::new();
+        let mut open_snapshots = 0;
         for item in self.db.prefix_iterator(b"generation/") {
             let (key, value) = item?;
             if !key.starts_with(b"generation/") {
@@ -1377,7 +1466,22 @@ impl StateStore {
                     && generation_ids.insert(record.generation_id),
                 "generation journal corrupt"
             );
+            if record.operation() == Some("snapshot")
+                && matches!(
+                    record.phase,
+                    GenerationPhase::Prepared
+                        | GenerationPhase::Loaded
+                        | GenerationPhase::Published
+                )
+            {
+                open_snapshots += 1;
+            }
         }
+        self.delivery
+            .generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .open_snapshots = open_snapshots;
         // A final payload without a manifest is an enqueue that crashed
         // before its commit point; nothing was sent or acknowledged for it
         for entry in fs::read_dir(self.root.join("payloads"))? {
@@ -1393,13 +1497,35 @@ impl StateStore {
                 fs::remove_file(entry.path())?;
             }
         }
-        let mut outstanding = self.outstanding.lock().unwrap();
-        for m in manifests.iter().filter(|m| m.phase != BatchPhase::Applied) {
+        self.delivery
+            .pending
+            .store(pending_bytes, Ordering::Relaxed);
+        self.delivery.toast.store(toast_bytes, Ordering::Relaxed);
+        let mut outstanding = self
+            .outstanding
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Snowflake sequence lock poisoned"))?;
+        let mut outbox = self
+            .delivery
+            .outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for m in &manifests {
+            if m.phase == BatchPhase::Applied {
+                outbox.applied += 1;
+                continue;
+            }
+            let since = millis(self.payload_path(&m.id).metadata()?.modified()?);
             outstanding
                 .entry(m.channel.clone())
                 .or_default()
-                .insert(m.sequence);
+                .insert(m.sequence, since);
+            outbox.enqueue(since, m.payload_len);
+            if m.phase == BatchPhase::Verified {
+                outbox.verify();
+            }
         }
+        drop(outbox);
         drop(outstanding);
         for m in &manifests {
             if m.phase == BatchPhase::Applied {
@@ -1579,6 +1705,7 @@ fn with_payload<T>(
 
 #[derive(Clone)]
 pub struct DurableToastStore {
+    delivery: Arc<DeliveryStats>,
     max_bytes: u64,
     space: Arc<tokio::sync::Notify>,
     admission_stop: Option<tokio_util::sync::CancellationToken>,
@@ -1734,6 +1861,7 @@ impl DurableToastStore {
         }
         batch.put(b"toast/occupied", next.to_le_bytes());
         self.write(batch)?;
+        self.delivery.toast.store(next, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -1834,6 +1962,7 @@ impl DurableToastStore {
                 .ok_or_else(|| toast_error("TOAST byte accounting underflow"))?;
             batch.put(b"toast/occupied", remaining.to_le_bytes());
             self.write(batch)?;
+            self.delivery.toast.store(remaining, Ordering::Relaxed);
         }
         if !dead_markers.is_empty() {
             let _guard = self.mutation.lock().unwrap();
@@ -2049,7 +2178,9 @@ impl ChunkStore for DurableToastStore {
             .checked_sub(removed)
             .ok_or_else(|| toast_error("TOAST byte accounting underflow"))?;
         batch.put(b"toast/occupied", remaining.to_le_bytes());
-        self.write(batch)
+        self.write(batch)?;
+        self.delivery.toast.store(remaining, Ordering::Relaxed);
+        Ok(())
     }
     async fn rewrite_barrier(
         &self,

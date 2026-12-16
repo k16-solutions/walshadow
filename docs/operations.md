@@ -149,6 +149,8 @@ Choose thresholds from workload's normal lag and retained-WAL budget
 Grafana reads walshadow metrics only. It does not connect to source or
 ClickHouse
 
+See [Snowflake delivery metrics](snowflake.md#delivery-metrics) for per-tenant monitoring.
+
 ## Pause and resume
 
 ```bash
