@@ -643,14 +643,18 @@ impl SnowflakeRuntime {
             }
         }?;
         if let Some(oid) = barrier {
-            self.state
-                .delivery
-                .barriers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&oid);
+            self.clear_schema_barrier(oid);
         }
         Ok(())
+    }
+
+    fn clear_schema_barrier(&self, oid: u32) {
+        self.state
+            .delivery
+            .barriers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&oid);
     }
 
     pub fn truncate(&self, _rel: &RelName) -> Result<()> {
@@ -1141,7 +1145,7 @@ impl SnowflakeRuntime {
                     self.plan_tag(plan, StatementKind::Receipt),
                 )
                 .await?;
-            if receipt_exists(&receipt.rows, batch.expected_rows)? {
+            if self.check_receipts(receipt_exists(&receipt.rows, batch.expected_rows))? {
                 crash_at!(ReceiptRead);
                 self.mark_verified_or_applied(&batch.id, None)?;
                 self.state.mark_applied(&batch.id)?;
@@ -1434,7 +1438,7 @@ impl SnowflakeRuntime {
                 self.plan_tag(&plan, StatementKind::Receipt),
             )
             .await?;
-        if receipt_exists(&receipt.rows, first.expected_rows)? {
+        if self.check_receipts(receipt_exists(&receipt.rows, first.expected_rows))? {
             crash_at!(ReceiptRead);
             self.state.mark_applied(&first.id)?;
             return Ok(());
@@ -1493,7 +1497,7 @@ impl SnowflakeRuntime {
         self.read_back_group(plan, &selected).await
     }
 
-    fn check_receipts(&self, result: Result<()>) -> Result<()> {
+    fn check_receipts<T>(&self, result: Result<T>) -> Result<T> {
         result.inspect_err(|_| {
             self.state
                 .delivery
@@ -2098,6 +2102,42 @@ pub(crate) mod tests {
         runtime.state.enqueue(&batch).unwrap();
         runtime.state.mark_verified(id).unwrap();
         batch
+    }
+
+    #[tokio::test]
+    async fn recovered_receipt_probes_count_corruption_without_retiring_the_batch() {
+        let responses = vec![
+            (200, sql_result(json!([["wrong"]]))),
+            (200, sql_result(json!([["3"]]))),
+            (200, sql_result(json!([["1"]]))),
+        ];
+        let (_dir, runtime, _, schema, plan, requests) = fixture(responses).await;
+        let batch = live_batch(&runtime, &schema, "recovery", 2);
+        let payload: Payload = serde_json::from_slice(&batch.payload).unwrap();
+        runtime
+            .apply_batch(&batch, &payload, false, &plan)
+            .await
+            .unwrap_err();
+        assert_eq!(runtime.state.delivery.snapshot().receipt_failures, 1);
+        runtime
+            .materialize_live_group(&batch, &schema, &Notify::new())
+            .await
+            .unwrap_err();
+        assert_eq!(runtime.state.delivery.snapshot().receipt_failures, 2);
+        assert_eq!(
+            runtime.state.phase(&batch.id).unwrap(),
+            Some(super::super::state::BatchPhase::Verified)
+        );
+        runtime
+            .apply_batch(&batch, &payload, false, &plan)
+            .await
+            .unwrap();
+        assert_eq!(runtime.state.delivery.snapshot().receipt_failures, 2);
+        assert_eq!(
+            runtime.state.phase(&batch.id).unwrap(),
+            Some(super::super::state::BatchPhase::Applied)
+        );
+        assert_eq!(requests.await.unwrap().len(), 3);
     }
 
     #[tokio::test]

@@ -190,8 +190,10 @@ impl SnowflakeRuntime {
                 );
                 continue;
             }
+            self.block_schema(oid);
             let _guards = self.lock_schema_pair(&record.old, &record.new).await;
             self.run_schema_change(&record).await?;
+            self.clear_schema_barrier(oid);
         }
         self.recover_dropped_relations(&mut recovered).await?;
         self.recovered.get_or_init(|| recovered);
@@ -287,9 +289,11 @@ impl SnowflakeRuntime {
             {
                 continue;
             }
+            self.block_schema(oid);
             let lock = self.table_lock(&record.schema).await;
             let _guard = lock.lock().await;
             self.run_drop(&record).await?;
+            self.clear_schema_barrier(oid);
         }
         Ok(())
     }
@@ -1276,10 +1280,16 @@ mod tests {
 
         let owned = reply(json!([["T", record.expected_marker]]));
         let empty = reply(json!([]));
-        let (runtime, requests) =
-            SnowflakeRuntime::for_test(dir.path(), vec![(200, owned), (200, empty), (200, empty)])
-                .await;
+        let (runtime, requests) = SnowflakeRuntime::for_test(
+            dir.path(),
+            vec![(403, "denied"), (200, owned), (200, empty), (200, empty)],
+        )
+        .await;
+        assert_eq!(runtime.state.delivery.snapshot().blocked, 0);
+        runtime.recover_schema_changes().await.unwrap_err();
+        assert_eq!(runtime.state.delivery.snapshot().blocked, 1);
         runtime.recover_schema_changes().await.unwrap();
+        assert_eq!(runtime.state.delivery.snapshot().blocked, 0);
         assert_eq!(
             runtime
                 .state
@@ -1296,7 +1306,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(requests.await.unwrap()[1].contains("DROP VIEW IF EXISTS"));
+        assert!(requests.await.unwrap()[2].contains("DROP VIEW IF EXISTS"));
     }
 
     #[tokio::test]
@@ -1354,7 +1364,8 @@ mod tests {
         );
         let owned = reply(json!([["T", format!("walshadow:source:1:table:{table}")]]));
         let published = reply(json!([["T", plan.view_marker]]));
-        let mut responses = vec![(200, empty); 5];
+        let mut responses = vec![(403, "denied")];
+        responses.extend([(200, empty); 5]);
         responses.extend(
             [
                 count, count, storage, owned, empty, published, storage, published,
@@ -1362,7 +1373,11 @@ mod tests {
             .map(|body| (200, body)),
         );
         let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), responses).await;
+        assert_eq!(runtime.state.delivery.snapshot().blocked, 0);
+        runtime.recover_schema_changes().await.unwrap_err();
+        assert_eq!(runtime.state.delivery.snapshot().blocked, 1);
         runtime.recover_schema_changes().await.unwrap();
+        assert_eq!(runtime.state.delivery.snapshot().blocked, 0);
         assert_eq!(
             runtime
                 .state
@@ -1382,7 +1397,7 @@ mod tests {
             GenerationPhase::Replayed
         );
         assert_eq!(runtime.active_generation(&record.new).unwrap(), 1);
-        assert!(requests.await.unwrap()[4].contains("MERGE INTO"));
+        assert!(requests.await.unwrap()[5].contains("MERGE INTO"));
     }
 
     #[tokio::test]
