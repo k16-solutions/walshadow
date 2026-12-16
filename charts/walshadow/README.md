@@ -41,6 +41,19 @@ Use a new Helm release with [trial values](ci/trial-values.yaml). This
 requires an image with `walshadow-preflight`, `walshadow-stream validate`,
 `--temporary-slot` and the mounted source login. Set a unique physical slot
 name, an unused alphanumeric `trial.runId`, a deadline and a transfer cap.
+Set `trial.estimatedBackupMiB` to a recent whole-cluster physical backup
+size, rounded up in MiB. Include every database and tablespace even for a
+one-table test. Use the transfer size before compression. Get the estimate
+from existing backup records or from the source owner.
+
+Helm rejects a backup that would consume the entire Job window even at
+the configured cap. At 8192 KiB/s a 4096 MiB backup takes at least 512
+seconds of the example's 900 seconds. Allow additional time for scheduling,
+preflight, checkpoint, replay, COPY and verification. A successful render
+cannot guarantee completion or safe source load. If the budget is too
+small, use a smaller isolated source. Review any change to the transfer
+cap or deadline with the source owner.
+
 Use a standby address or PlanetScale's `source.replicaUser: "|replica"`.
 The init container verifies the merged config and runs read-only metadata
 preflight against a standby before opening the temporary slot.
@@ -59,8 +72,8 @@ independently of tenant selection. Include only selected tenants. Helm checks
 the bindings against the source database name, uppercased with hyphens changed
 to underscores. It cannot verify remote ownership or grants.
 
-For ID `c2-test-2`, `dbname: client-2`, run `a1` and stage prefix
-`experiment/c2-test`, the release uses the following names.
+For ID `demo-2`, `dbname: client-2`, run `a1` and stage prefix
+`experiment/demo`, the release uses the following names.
 
 | Object | Name |
 | --- | --- |
@@ -69,7 +82,7 @@ For ID `c2-test-2`, `dbname: client-2`, run `a1` and stage prefix
 | Internal schema | `WALSHADOW_RUN_A1_INTERNAL` |
 | Public views | `WALSHADOW_RUN_A1_PUBLIC` |
 | Existing stage | `WALSHADOW_CLIENT_2_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE` |
-| Existing stage URL | `s3://walshadow-test-stage/experiment/c2-test/client-2/` |
+| Existing stage URL | `s3://walshadow-example-stage/experiment/demo/client-2/` |
 | Objects relative to the stage | `trial_a1/` |
 
 Only listed `public` tables replicate. The Job requires a fresh volume, uses
@@ -125,8 +138,10 @@ successful or failed reload.
 On first boot, init validates the projected fragment with the startup config
 before saving it on the data volume. Each reload checks the fragment against
 both the original startup files and the current settings. Temporary control
-changes cannot mask an invalid value at restart. Subsequent starts use the last accepted
-`live/40-live.toml` from that volume. A rejected change leaves it intact.
+changes cannot mask an invalid value at restart. Later starts try the saved
+`live/40-live.toml` first. If an upgrade makes that fragment invalid, init
+checks the projected fragment once. If it passes, init saves it and starts
+the daemon. If both fail, init exits and leaves the saved file intact.
 Fix the ConfigMap and reload to apply a correction. Without the sidecar,
 retry a pending manual reload once the session starts. Registry rows reload
 through the registry poll. Use fresh state for destination changes.
@@ -225,10 +240,10 @@ The reloader reports attempts, failures, latest result and last successful
 reload time without logging replies. Match PodMonitor and PrometheusRule
 labels to the Prometheus selectors.
 
-The published chart includes the alert rules, dashboards and PostgreSQL
-queries from its release. Pull the same version you installed. In a source
-checkout that includes the monitoring bundle, set `CHART_DIR=charts/walshadow`
-and `MONITORING_DIR=monitoring` instead.
+Chart releases built from a checkout with `monitoring/` include the alert
+rules, dashboards and PostgreSQL queries. Pull the version you installed.
+For a release without these files, point `MONITORING_DIR` at the monitoring
+directory from a compatible, versioned checkout before enabling these resources.
 
 ```bash
 assets=$(mktemp -d)

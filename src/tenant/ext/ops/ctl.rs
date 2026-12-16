@@ -106,7 +106,7 @@ impl TenantCommand {
 
 pub(super) fn render_tenants(root: &Table) -> Option<String> {
     let rows = root.get("tenants")?.as_array()?;
-    let cells: Vec<[String; 6]> = rows
+    let cells: Vec<[String; 7]> = rows
         .iter()
         .filter_map(Value::as_table)
         .map(|t| {
@@ -122,6 +122,7 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
                 str_of(t, "phase"),
                 num("lag_bytes"),
                 str_of(t, "ack_lsn"),
+                str_of(t, "registry_error"),
             ]
         })
         .collect();
@@ -132,6 +133,11 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
         "PHASE",
         "LAG_BYTES",
         "ACK_LSN",
+        if cells.iter().any(|row| !row[6].is_empty()) {
+            "REGISTRY_ERROR"
+        } else {
+            ""
+        },
     ];
     let mut widths = header.map(str::len);
     for row in &cells {
@@ -139,7 +145,7 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
             *w = (*w).max(c.len());
         }
     }
-    let line = |cols: [&str; 6]| {
+    let line = |cols: [&str; 7]| {
         cols.iter()
             .zip(widths)
             .map(|(c, w)| format!("{c:<w$}"))
