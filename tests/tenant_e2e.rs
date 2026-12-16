@@ -699,11 +699,11 @@ async fn registry_validation_can_outlast_a_statement_but_not_the_transaction() -
                     sleep(tick).await;
                     writer = open();
                 }
-                fs::remove_file(&fragment)?;
                 let mut response = String::new();
                 if stall {
                     let deadline = Instant::now() + Duration::from_secs(7);
                     timeout_at(deadline, socket.read_to_string(&mut response)).await??;
+                    fs::remove_file(&fragment)?;
                     ensure!(
                         response.starts_with("ERR tenant registry SQL timed out"),
                         "{response}"
@@ -717,6 +717,7 @@ async fn registry_validation_can_outlast_a_statement_but_not_the_transaction() -
                     ensure!(fs::read(&mirror)? == prior);
                 } else {
                     sleep(Duration::from_millis(2500)).await;
+                    fs::remove_file(&fragment)?;
                     drop(writer);
                     socket.read_to_string(&mut response).await?;
                     ensure!(response.starts_with("OK"), "{response}");
