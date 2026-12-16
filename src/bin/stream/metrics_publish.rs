@@ -267,7 +267,7 @@ impl DrainResident {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn populate_metrics(
-    registry: &MetricsRegistry,
+    registry: Option<&MetricsRegistry>,
     source_received_lsn: Pos<SourceReceived>,
     source_wal_end: Option<u64>,
     filter_lsn: Pos<FilterDispatched>,
@@ -290,6 +290,7 @@ pub(crate) async fn populate_metrics(
     by_database: Vec<DbSeries>,
     counters: StageCounters<'_>,
 ) {
+    let Some(registry) = registry else { return };
     let prev = registry.snapshot().await;
     let (apply_lag_bytes, apply_lag_seconds) = shadow_view
         .apply_lag
