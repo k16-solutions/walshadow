@@ -1,0 +1,24 @@
+{
+  "north": {
+    "environment": "staging",
+    "release": "walshadow-north",
+    "namespace": "replication",
+    "service_account": "north-daemon",
+    "host": "north.example.invalid",
+    "port": 5432,
+    "admin_database": "walshadow_admin",
+    "registry_schema": "walshadow",
+    "pg_major": 16,
+    "slot": "walshadow_north",
+    "source_secret_name": "walshadow/staging/walshadow-north/source/postgres",
+    "registry_secret_name": "walshadow/staging/walshadow-north/api/registry",
+    "preflight_secret_name": "walshadow/staging/walshadow-north/api/preflight",
+    "source_cidrs": ["192.0.2.15/32"],
+    "volume_size": "100Gi",
+    "max_lag_bytes": 2147483648,
+    "capacity": 16,
+    "tenant_limit": 8,
+    "max_tables": 100,
+    "clients": {}
+  }
+}

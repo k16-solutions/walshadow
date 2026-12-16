@@ -33,6 +33,7 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 | `src/snowflake/**`, `src/tenant/**`, `src/standby/**` | The fork's features (see [above](#the-forks-features)) |
 | `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs` | Fork integration tests |
 | `deploy/tenant-api/**` | Tenant admission service, its locked Rust workspace, SQL grants, chart and image |
+| `deploy/gitops/**` | Cluster inventory, Terraform input projection and release rendering |
 | `tests/container_entrypoint.rs` | Tests of the fork's `docker/entrypoint.sh` options |
 | `src/live/**`, `src/bin/walshadow-reload/**`, `tests/reload_sidecar.rs` | ConfigMap reload, restart validation and control socket tests |
 | `bench/src/snowflake.rs`, `bench/src/qualification.rs`, `bench/src/bin/snowflake_qualify.rs` | Snowflake benchmarks |
