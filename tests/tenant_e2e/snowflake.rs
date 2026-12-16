@@ -295,7 +295,8 @@ async fn recovery_does_not_stop_live_attach_resume_or_segment_shutdown() {
         fs::write(&fixture, "local-fixture")?;
         let policy = "[snowflake_policy]\nallowed_host_suffixes = ['walshadow.invalid']\n";
         let root = fs::read_to_string(&h.config_path)?;
-        let root = format!("{root}max_resident_bytes = 201326592\n{policy}");
+        let root =
+            format!("{root}max_resident_bytes = 201326592\nmax_lag_bytes = 134217728\n{policy}");
         fs::write(&h.config_path, root)?;
         let spec = format!(
             r#"
@@ -534,7 +535,17 @@ replicate = true
             "walshadow_tenant_resident_payload_bytes{tenant=\"c\"}",
         )
         .context("offline tenant payload gauge")?;
-        ensure!(held <= 4 << 20, "offline tenant held {held} decoded bytes");
+        let payload = fx::parse_metric(&body, "walshadow_tenants_payload_limit_bytes")
+            .context("shared payload limit")?;
+        ensure!(
+            payload == 64 << 20,
+            "unexpected payload pool of {payload} bytes"
+        );
+        let admission = payload / 2;
+        ensure!(
+            held <= admission / 2,
+            "offline tenant held {held} decoded bytes of {admission} admission bytes"
+        );
         h.stop()?;
         ensure!(!open()?.pending_ids()?.is_empty());
         let single = h.tmp.path().join("single.toml");
