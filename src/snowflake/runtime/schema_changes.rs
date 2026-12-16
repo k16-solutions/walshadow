@@ -30,6 +30,16 @@ struct SchemaChangeRecord {
     projection: SchemaProjection,
 }
 
+impl SchemaChangeRecord {
+    fn operation(&self) -> &'static str {
+        if table_key(&self.old) == table_key(&self.new) {
+            "schema"
+        } else {
+            "rename"
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct DropRecord {
     operation_id: String,
@@ -307,6 +317,7 @@ impl SnowflakeRuntime {
             )?,
             "DROP journal changed concurrently"
         );
+        self.state.delivery.progress("drop", "prepared");
         Ok(candidate)
     }
 
@@ -366,8 +377,13 @@ impl SnowflakeRuntime {
             &record.commit_lsn.to_le_bytes(),
         )?;
         crash_at!(DropRetired);
-        self.state
-            .put_metadata(&drop_complete_key(&record.operation_id), b"1")?;
+        if self.state.compare_exchange_metadata(
+            &drop_complete_key(&record.operation_id),
+            None,
+            b"1",
+        )? {
+            self.state.delivery.progress("drop", "retired");
+        }
         crash_at!(DropComplete);
         self.ready.lock().await.remove(&table_key(&record.schema));
         Ok(())
@@ -435,6 +451,9 @@ impl SnowflakeRuntime {
                 previous.as_deref(),
                 &serde_json::to_vec(&candidate)?,
             )? {
+                self.state
+                    .delivery
+                    .progress(candidate.operation(), "prepared");
                 return Ok(candidate);
             }
         }
@@ -503,6 +522,7 @@ impl SnowflakeRuntime {
                 self.prepare_schema_storage(record, &plan, &old_plan)
                     .await?;
                 self.state.mark_generation_loaded(&record.operation_id)?;
+                self.state.delivery.progress(record.operation(), "loaded");
             }
             GenerationPhase::Loaded | GenerationPhase::Published | GenerationPhase::Replayed => {}
             GenerationPhase::Aborted | GenerationPhase::Retired => {
@@ -521,6 +541,9 @@ impl SnowflakeRuntime {
             self.advance_schema_active(record, generation.generation_id)?;
             crash_at!(SchemaPointerAdvanced);
             self.state.mark_generation_published(&record.operation_id)?;
+            self.state
+                .delivery
+                .progress(record.operation(), "published");
         }
         ensure!(
             self.storage_exists(&plan).await?
@@ -536,6 +559,9 @@ impl SnowflakeRuntime {
             .await?;
         crash_at!(SchemaRecorded);
         self.state.mark_generation_replayed(&record.operation_id)?;
+        if generation.phase != GenerationPhase::Replayed {
+            self.state.delivery.progress(record.operation(), "replayed");
+        }
         Ok(())
     }
 
@@ -1059,6 +1085,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_type_change_keeps_the_tenant_schema_barrier_blocked() {
+        use crate::schema::{INT4OID, TEXTOID};
+        use crate::snowflake::test_support::attr;
+        let root = tempfile::tempdir().unwrap();
+        let (runtime, requests) = SnowflakeRuntime::for_test(root.path(), vec![]).await;
+        let mut old = desc();
+        let mut key = attr(1, "id", INT4OID);
+        key.not_null = true;
+        old.attributes = vec![key, attr(2, "value", INT4OID)];
+        let mut new = old.clone();
+        new.attributes[1] = attr(2, "value", TEXTOID);
+        let diff = SchemaDiff {
+            type_changes: vec![(old.attributes[1].clone(), new.attributes[1].clone())],
+            ..Default::default()
+        };
+        let change = SchemaEvent::Changed {
+            old: Arc::new(old),
+            new: Arc::new(new),
+            diff,
+        };
+        let err = runtime.apply_schema_at(&change, 99).await.unwrap_err();
+        assert!(err.to_string().contains("requires a rebuild"), "{err:#}");
+        assert_eq!(runtime.state.delivery.snapshot().blocked, 1);
+        assert!(requests.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn unresolved_pending_visibility_blocks_schema_generation_before_remote_effects() {
         let dir = tempfile::tempdir().unwrap();
         let config: SnowflakeConfig = serde_json::from_value(json!({
@@ -1362,8 +1415,14 @@ mod tests {
             rel_name: RelName::new("PUBLIC", "T"),
             partition: None,
         };
+        assert!(runtime.apply_schema_at(&drop, 0).await.is_err());
+        assert_eq!(runtime.state.delivery.snapshot().blocked, 1);
         runtime.apply_schema_at(&drop, 100).await.unwrap();
         assert_eq!(runtime.retry_status().borrow().retries, 1);
+        let stats = runtime.state.delivery.snapshot();
+        assert_eq!(stats.blocked, 0);
+        assert_eq!(stats.generations.counts[&("drop", "prepared")], 1);
+        assert_eq!(stats.generations.counts[&("drop", "retired")], 1);
         runtime.recover_schema_changes().await.unwrap();
         assert!(runtime.recovered_descriptor(7, 99));
         assert!(runtime.recovered_descriptor(7, 100));

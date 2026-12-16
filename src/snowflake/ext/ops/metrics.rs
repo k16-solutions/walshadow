@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::snowflake::config::DestinationKind;
+use crate::snowflake::delivery_stats::DeliverySnapshot;
 use std::sync::atomic::Ordering;
 
 const DEST_CLICKHOUSE: u8 = 1;
@@ -164,6 +165,16 @@ pub(super) fn encode_emitter(
         )?;
     }
     if !snap.snowflake_retries.is_empty() {
+        let delivery: Vec<_> = snap
+            .snowflake_retries
+            .iter()
+            .filter_map(|(tenant, rx)| {
+                Some((tenant.as_str(), rx.borrow().delivery.as_ref()?.snapshot()))
+            })
+            .collect();
+        if !delivery.is_empty() {
+            encode_delivery(&delivery, enc)?;
+        }
         let retries: Vec<_> = snap
             .snowflake_retries
             .iter()
@@ -198,6 +209,257 @@ pub(super) fn encode_emitter(
             "tenant",
             retries.iter().map(|&(id, _, _, failed)| (id, failed)),
         )?;
+    }
+    Ok(())
+}
+
+fn encode_delivery(
+    tenants: &[(&str, DeliverySnapshot)],
+    enc: &mut DescriptorEncoder<'_>,
+) -> fmt::Result {
+    gauge_series(
+        enc,
+        "walshadow_snowflake_outbox_bytes",
+        "Logical bytes of unapplied outbound batches.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.bytes)),
+    )?;
+    gauge_series(
+        enc,
+        "walshadow_snowflake_outbox_capacity_bytes",
+        "Space for outbound batches after TOAST and pending rows.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.capacity)),
+    )?;
+    gauge_series(
+        enc,
+        "walshadow_snowflake_oldest_unapplied_seconds",
+        "Age of the oldest queued or verified batch.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.oldest_seconds)),
+    )?;
+    gauge_series(
+        enc,
+        "walshadow_snowflake_merges_in_flight",
+        "MERGE operations holding a concurrency permit.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.merges)),
+    )?;
+    counter_series(
+        enc,
+        "walshadow_snowflake_receipt_readback_failures",
+        "Committed MERGE receipts missing or invalid on readback.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.receipt_failures)),
+    )?;
+    type Pick = fn(&DeliverySnapshot) -> &HistogramSnapshot;
+    const MERGES: [(&str, &str, Pick); 3] = [
+        (
+            "walshadow_snowflake_merge_seconds",
+            "Time holding a MERGE permit, including receipt readback.",
+            |s| &s.merge_seconds,
+        ),
+        (
+            "walshadow_snowflake_merge_batches",
+            "Verified batches in each MERGE.",
+            |s| &s.merge_batches,
+        ),
+        (
+            "walshadow_snowflake_merge_rows",
+            "Landing rows in each MERGE.",
+            |s| &s.merge_rows,
+        ),
+    ];
+    for (name, help, pick) in MERGES {
+        let mut family = declare(enc, name, help, MetricType::Histogram)?;
+        for &(id, ref s) in tenants {
+            let value = pick(s);
+            family
+                .encode_family(&[("tenant", id)])?
+                .encode_histogram::<NoLabelSet>(
+                    value.sum,
+                    value.count,
+                    value.encoded_buckets(),
+                    None,
+                )?;
+        }
+    }
+    const TRANSPORTS: [&str; 2] = ["streaming", "copy"];
+    let mut land = declare(
+        enc,
+        "walshadow_snowflake_land_seconds",
+        "Time from durable enqueue to verification in the landing table.",
+        MetricType::Histogram,
+    )?;
+    for &(id, ref s) in tenants {
+        for (transport, (value, _, _)) in TRANSPORTS.into_iter().zip(&s.transfers) {
+            land.encode_family(&[("tenant", id), ("transport", transport)])?
+                .encode_histogram::<NoLabelSet>(
+                    value.sum,
+                    value.count,
+                    value.encoded_buckets(),
+                    None,
+                )?;
+        }
+    }
+    let mut attempts = declare(
+        enc,
+        "walshadow_snowflake_batch_attempts",
+        "Delivery attempts by transport and result.",
+        MetricType::Counter,
+    )?;
+    for &(id, ref s) in tenants {
+        for (transport, (_, succeeded, failed)) in TRANSPORTS.into_iter().zip(&s.transfers) {
+            for (result, n) in [("success", succeeded), ("failure", failed)] {
+                attempts
+                    .encode_family(&[("tenant", id), ("transport", transport), ("result", result)])?
+                    .encode_counter::<NoLabelSet, _, u64>(n, None)?;
+            }
+        }
+    }
+    gauge_series(
+        enc,
+        "walshadow_snowflake_schema_barrier_blocked",
+        "A schema transition is waiting or has stopped on an error.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.blocked)),
+    )?;
+    gauge_series(
+        enc,
+        "walshadow_snowflake_open_snapshots",
+        "Snapshot generations still awaiting publication or replay.",
+        "tenant",
+        tenants
+            .iter()
+            .map(|(id, s)| (*id, s.generations.open_snapshots)),
+    )?;
+    counter_pairs(
+        enc,
+        "walshadow_snowflake_generation_ops",
+        "Durable generation journal transitions.",
+        ["tenant", "op", "phase"],
+        tenants.iter().flat_map(|&(id, ref s)| {
+            s.generations
+                .counts
+                .iter()
+                .map(move |(&(op, phase), &n)| ([id, op, phase], n))
+        }),
+    )?;
+    counter_pairs(
+        enc,
+        "walshadow_snowflake_maintenance_runs",
+        "Housekeeping passes by outcome.",
+        ["tenant", "result"],
+        tenants.iter().flat_map(|&(id, ref s)| {
+            [
+                ([id, "success"], s.maintenance[0]),
+                ([id, "error"], s.maintenance[1]),
+            ]
+        }),
+    )?;
+    counter_series(
+        enc,
+        "walshadow_snowflake_pruned_rows",
+        "Rows removed by Snowflake housekeeping.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.pruned_rows)),
+    )?;
+    gauge_series(
+        enc,
+        "walshadow_snowflake_credential_mtime_seconds",
+        "Modification time of the credential last read, in Unix seconds.",
+        "tenant",
+        tenants
+            .iter()
+            .map(|(id, s)| (*id, s.traffic.credential_mtime)),
+    )?;
+    gauge_series(
+        enc,
+        "walshadow_snowflake_jwt_expiry_seconds",
+        "Unix expiry of the cached signing JWT, or zero without a cached JWT.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.traffic.jwt_expiry)),
+    )?;
+    counter_series(
+        enc,
+        "walshadow_snowflake_rejected_rows",
+        "Rows reported rejected by Snowpipe Streaming.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.traffic.rejected_rows)),
+    )?;
+    counter_series(
+        enc,
+        "walshadow_snowflake_s3_put_bytes",
+        "Bytes uploaded successfully to the Snowflake stage.",
+        "tenant",
+        tenants.iter().map(|(id, s)| (*id, s.traffic.s3_bytes)),
+    )?;
+    counter_pairs(
+        enc,
+        "walshadow_snowflake_s3_errors",
+        "Failed Snowflake stage requests.",
+        ["tenant", "op"],
+        tenants.iter().flat_map(|&(id, ref s)| {
+            [
+                ([id, "put"], s.traffic.s3_put_errors),
+                ([id, "get"], s.traffic.s3_get_errors),
+            ]
+        }),
+    )?;
+    counter_pairs(
+        enc,
+        "walshadow_snowflake_http_responses",
+        "HTTP responses from Snowflake by API and status code.",
+        ["tenant", "api", "code"],
+        tenants.iter().flat_map(|&(id, ref s)| {
+            s.traffic
+                .responses
+                .iter()
+                .map(move |((api, code), n)| ([id, *api, code.as_str()], *n))
+        }),
+    )?;
+    counter_pairs(
+        enc,
+        "walshadow_snowflake_transport_retries",
+        "Retries of Snowflake requests and deliveries.",
+        ["tenant", "op", "reason"],
+        tenants.iter().flat_map(|&(id, ref s)| {
+            s.traffic
+                .retries
+                .iter()
+                .map(move |(&(op, reason), &n)| ([id, op, reason], n))
+        }),
+    )?;
+    let mut durations = declare(
+        enc,
+        "walshadow_snowflake_http_request_seconds",
+        "Snowflake request time until response headers or transport failure.",
+        MetricType::Histogram,
+    )?;
+    for &(id, ref s) in tenants {
+        for ((api, op), value) in &s.traffic.durations {
+            durations
+                .encode_family(&[("tenant", id), ("api", *api), ("op", *op)])?
+                .encode_histogram::<NoLabelSet>(
+                    value.sum,
+                    value.count,
+                    value.encoded_buckets(),
+                    None,
+                )?;
+        }
+    }
+    let mut family = declare(
+        enc,
+        "walshadow_snowflake_batches",
+        "Durable batches by journal phase.",
+        MetricType::Gauge,
+    )?;
+    for &(id, ref s) in tenants {
+        for (phase, count) in ["queued", "verified", "applied"].into_iter().zip(s.phases) {
+            family
+                .encode_family(&[("tenant", id), ("phase", phase)])?
+                .encode_gauge(&count)?;
+        }
     }
     Ok(())
 }

@@ -91,6 +91,67 @@ async fn runtime(
 }
 
 #[tokio::test]
+async fn outbox_metrics_follow_durable_phases_across_restart_and_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let batch = live(1);
+    let bytes = batch.payload.len();
+    let scrape = |runtime: &SnowflakeRuntime| {
+        render(MetricsSnapshot {
+            snowflake_retries: std::collections::BTreeMap::from([(
+                "acme".into(),
+                runtime.retry_status(),
+            )]),
+            ..Default::default()
+        })
+    };
+    let age = |body: &str| {
+        body.lines()
+            .find_map(|line| {
+                line.strip_prefix(r#"walshadow_snowflake_oldest_unapplied_seconds{tenant="acme"} "#)
+            })
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let counts =
+        |body: &str, phases: [usize; 3], held: usize| {
+            for (phase, count) in ["queued", "verified", "applied"].into_iter().zip(phases) {
+                assert!(body.lines().any(|line| line
+                    == format!(
+                        r#"walshadow_snowflake_batches{{tenant="acme",phase="{phase}"}} {count}"#
+                    )));
+            }
+            for (metric, count) in [("outbox_bytes", held), ("outbox_capacity_bytes", bytes)] {
+                assert!(body.lines().any(|line| line
+                    == format!(r#"walshadow_snowflake_{metric}{{tenant="acme"}} {count}"#)));
+            }
+        };
+    let (first, requests) = runtime(dir.path(), vec![], false).await;
+    counts(&scrape(&first), [0, 0, 0], 0);
+    first.state.enqueue(&batch).unwrap();
+    first.state.enqueue(&batch).unwrap();
+    counts(&scrape(&first), [1, 0, 0], bytes);
+    first.state.mark_verified(&batch.id).unwrap();
+    first.state.mark_verified(&batch.id).unwrap();
+    counts(&scrape(&first), [0, 1, 0], bytes);
+    drop(first);
+    assert!(requests.await.unwrap().is_empty());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (reopened, requests) = runtime(dir.path(), vec![], false).await;
+    let body = scrape(&reopened);
+    counts(&body, [0, 1, 0], bytes);
+    assert!(age(&body) >= 0.02);
+    reopened.state.mark_applied(&batch.id).unwrap();
+    reopened.state.mark_applied(&batch.id).unwrap();
+    assert_eq!(age(&scrape(&reopened)), 0.0);
+    assert_eq!(reopened.state.gc_applied().unwrap(), 0);
+    counts(&scrape(&reopened), [0, 0, 1], 0);
+    assert_eq!(reopened.state.gc_applied().unwrap(), 1);
+    counts(&scrape(&reopened), [0, 0, 0], 0);
+    assert!(requests.await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn dispatch_flushes_only_when_queued_snowflake_rows_exceed_the_tenant_share() {
     use crate::config::DestEmitter;
     use crate::emitter_config::EmitterConfig;

@@ -465,6 +465,12 @@ fn generation_operation_retries_reopen_without_new_id_and_guards_phases() {
     );
     assert!(state.mark_generation_published("snapshot-42").is_err());
     state.mark_generation_loaded("snapshot-42").unwrap();
+    state.mark_generation_loaded("snapshot-42").unwrap();
+    let journal = state.delivery.snapshot().generations;
+    assert_eq!(journal.open_snapshots, 1);
+    assert_eq!(journal.counts[&("snapshot", "prepared")], 1);
+    assert_eq!(journal.counts[&("snapshot", "loaded")], 1);
+    assert_eq!(journal.counts[&("snapshot", "published")], 0);
     drop(state);
     let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
     assert_eq!(
@@ -482,10 +488,22 @@ fn generation_operation_retries_reopen_without_new_id_and_guards_phases() {
             .generation_id,
         first.generation_id + 1
     );
+    let journal = state.delivery.snapshot().generations;
+    assert_eq!(journal.open_snapshots, 2);
+    assert_eq!(journal.counts[&("snapshot", "prepared")], 1);
+    assert_eq!(journal.counts[&("snapshot", "loaded")], 0);
     state.mark_generation_published("snapshot-42").unwrap();
     state.mark_generation_replayed("snapshot-42").unwrap();
     state.mark_generation_retired("snapshot-42").unwrap();
     assert!(state.mark_generation_loaded("snapshot-42").is_err());
+    assert_eq!(state.delivery.snapshot().generations.open_snapshots, 1);
+    state.abort_generation("snapshot-43").unwrap();
+    state.abort_generation("snapshot-43").unwrap();
+    let journal = state.delivery.snapshot().generations;
+    assert_eq!(journal.open_snapshots, 0);
+    for phase in ["published", "replayed", "retired", "aborted"] {
+        assert_eq!(journal.counts[&("snapshot", phase)], 1);
+    }
 }
 
 #[test]

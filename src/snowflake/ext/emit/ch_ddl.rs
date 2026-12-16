@@ -140,6 +140,7 @@ impl DdlApplicator {
                     return Ok(());
                 };
                 if !diff.type_changes.is_empty() {
+                    snowflake.block_schema(old.oid);
                     return Err(EmitterError::Config(format!(
                         "Snowflake schema change for {} includes unsupported type changes",
                         new.rel_name
@@ -147,6 +148,7 @@ impl DdlApplicator {
                 }
                 if renamed_table {
                     if self.mapping_for(&new.rel_name).is_some() {
+                        snowflake.block_schema(old.oid);
                         return Err(EmitterError::Config(format!(
                             "Snowflake rename target {} is already mapped",
                             new.rel_name
@@ -220,12 +222,14 @@ impl DdlApplicator {
             && mapping.contains_key(&old.rel_name)
         {
             if mapping.contains_key(&new.rel_name) {
+                runtime.block_schema(old.oid);
                 return Err(EmitterError::Config(format!(
                     "Snowflake rename target {} is already mapped",
                     new.rel_name
                 )));
             }
             if !diff.type_changes.is_empty() {
+                runtime.block_schema(old.oid);
                 return Err(EmitterError::Config(format!(
                     "Snowflake schema change for {} includes unsupported type changes",
                     new.rel_name
@@ -454,6 +458,7 @@ pub(super) fn predict_snowflake_route_effect(
     if let SchemaEvent::Changed { new, diff, .. } = event
         && !diff.type_changes.is_empty()
     {
+        runtime.block_schema(new.oid);
         return Err(EmitterError::Config(format!(
             "Snowflake schema change for {} includes unsupported type changes",
             new.rel_name

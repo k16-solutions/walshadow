@@ -1,5 +1,4 @@
 use crate::Result;
-use crate::config::Config;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,14 +42,11 @@ fn integer(text: &str) -> Result<u64> {
     text.parse().map_err(|_| INVALID)
 }
 
-pub fn read(text: &str, config: &Config, target: Option<u64>) -> Result<Reading> {
+pub fn read(text: &str, tenant_id: &str, dbname: &str, target: Option<u64>) -> Result<Reading> {
     let text = text.strip_suffix("\n# EOF\n").ok_or(INVALID)?;
-    let tenant = format!(r#"tenant="{}""#, config.tenant);
-    let database = format!(r#"database="{}","#, config.postgres.database);
-    let snowflake = format!(
-        r#"dbname="{}",phase="active",destination="snowflake""#,
-        config.postgres.database
-    );
+    let tenant = format!(r#"tenant="{tenant_id}""#);
+    let database = format!(r#"database="{dbname}","#);
+    let snowflake = format!(r#"dbname="{dbname}",phase="active",destination="snowflake""#);
     let mut samples = BTreeMap::new();
     let mut system_id = None;
     for line in text.lines() {
@@ -218,13 +214,10 @@ mod tests {
 
     #[test]
     fn require_complete_evidence_at_the_exact_wal_position() {
-        let mut config: Config = toml::from_str(include_str!("../example.toml")).unwrap();
-        config.tenant = "fixture".into();
-        config.postgres.database = "postgres".into();
         let ack = (1 << 53) + 8;
         let system = u64::MAX - 2;
         let text = quiet_scrape(system, ack, ack + 64, 23);
-        let check = |text: &str| read(text, &config, Some(ack));
+        let check = |text: &str| read(text, "fixture", "postgres", Some(ack));
         assert_eq!(
             check(&text),
             Ok(Reading::Ready(Snapshot {
@@ -243,11 +236,14 @@ mod tests {
                 })
             }))
         );
-        assert_eq!(read(&text, &config, Some(ack + 1)), Ok(Reading::Behind));
+        assert_eq!(
+            read(&text, "fixture", "postgres", Some(ack + 1)),
+            Ok(Reading::Behind)
+        );
         let paused = text.replace(r#"mode="archive"} 0"#, r#"mode="archive"} 1"#);
         assert_eq!(check(&paused), Err(BUSY));
         assert_eq!(
-            read(&paused, &config, None),
+            read(&paused, "fixture", "postgres", None),
             Ok(Reading::Ready(Snapshot {
                 system_id: system,
                 timeline: 1,
@@ -280,7 +276,6 @@ mod tests {
 
     #[test]
     fn never_round_an_ack_to_meet_the_target() {
-        let config = toml::from_str(include_str!("../example.toml")).unwrap();
         let target = (1 << 53) + 1;
         let sample = |ack| {
             format!(
@@ -288,7 +283,7 @@ mod tests {
             )
         };
         assert_eq!(
-            read(&sample("9007199254740992"), &config, Some(target)),
+            read(&sample("9007199254740992"), "test", "trial", Some(target)),
             Ok(Reading::Behind)
         );
         assert_eq!(integer("9007199254740993"), Ok(target));
@@ -301,21 +296,20 @@ mod tests {
             "+42",
             "1 2",
         ] {
-            assert!(read(&sample(bad), &config, Some(target)).is_err());
+            assert!(read(&sample(bad), "test", "trial", Some(target)).is_err());
         }
     }
 
     #[test]
     fn require_one_complete_unambiguous_scrape() {
-        let config = toml::from_str(include_str!("../example.toml")).unwrap();
         let legacy = format!(
             "{}\n# EOF\n",
             INFO.replace(r#",destination="snowflake""#, "")
         );
-        assert_eq!(read(&legacy, &config, None), Err(IDENTITY));
-        assert_eq!(read(&legacy, &config, Some(1)), Err(IDENTITY));
+        assert_eq!(read(&legacy, "test", "trial", None), Err(IDENTITY));
+        assert_eq!(read(&legacy, "test", "trial", Some(1)), Err(IDENTITY));
         assert_eq!(
-            read(&legacy.replace("} 1", "} 0"), &config, None),
+            read(&legacy.replace("} 1", "} 0"), "test", "trial", None),
             Err(IDENTITY)
         );
         for invalid in [
@@ -333,7 +327,7 @@ mod tests {
                 "{INFO}\nwalshadow_tenant_info{{dbname=\"other\",tenant=\"test\",phase=\"detached\"}} 1\n# EOF\n"
             ),
         ] {
-            assert!(read(&invalid, &config, None).is_err());
+            assert!(read(&invalid, "test", "trial", None).is_err());
         }
     }
 }

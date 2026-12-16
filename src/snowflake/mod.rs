@@ -18,6 +18,7 @@ pub mod changes;
 pub mod config;
 #[cfg(feature = "test-support")]
 pub mod crash;
+pub(crate) mod delivery_stats;
 pub mod generation;
 pub mod http;
 pub mod prewarm;
