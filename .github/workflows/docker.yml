@@ -16,6 +16,7 @@ on:
       - pgext/**
       - vendor/mimalloc
       - ci/docker/**
+      - ci/ecr-identity.sh
       - .github/workflows/docker.yml
   workflow_dispatch:
 
@@ -157,18 +158,14 @@ jobs:
           IMAGE_PUBLISH_ROLE_ARN: ${{ secrets.IMAGE_PUBLISH_ROLE_ARN }}
         run: ci/docker/target.sh
 
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ secrets.IMAGE_PUBLISH_ROLE_ARN }}
-          mask-aws-account-id: true
-          aws-region: ${{ steps.target.outputs.region }}
-          allowed-account-ids: ${{ steps.target.outputs.account }}
-          translate-env-variables: false
-          unset-current-credentials: true
-
       - name: Sign and verify multi-platform digest before tagging
         env:
+          PUBLISH_ACCOUNT: ${{ steps.target.outputs.account }}
+          AWS_REGION: ${{ steps.target.outputs.region }}
+          AWS_ROLE_ARN: ${{ secrets.IMAGE_PUBLISH_ROLE_ARN }}
           IMAGE: ${{ secrets.IMAGE_REGISTRY }}/${{ secrets.IMAGE_REPOSITORY }}
           TAGS: ${{ steps.meta.outputs.tag-names }}
-          DOCKER_CONFIG: ${{ runner.temp }}/docker
-        run: ci/docker/publish.sh "$RUNNER_TEMP/images" "${{ matrix.pg-major }}"
+        shell: bash
+        run: |
+          source "$GITHUB_WORKSPACE/ci/ecr-identity.sh"
+          ci/docker/publish.sh "$RUNNER_TEMP/images" "${{ matrix.pg-major }}"

@@ -82,7 +82,7 @@ persistence:
 nodeSelector:
   karpenter.sh/nodepool: walshadow
 tolerations:
-  - key: walshadow.k16.io/dedicated
+  - key: walshadow.example.org/dedicated
     operator: Exists
     effect: NoSchedule
 
