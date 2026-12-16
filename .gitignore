@@ -5,6 +5,11 @@ preprocessed_configs/
 /results
 /access
 /bench/results/
+/deploy/gitops/inventory/
+/deploy/values/**
+!/deploy/values/staging/
+!/deploy/values/production/
+!/deploy/values/*/.unconfigured
 /fixtures/wal/*/segments/
 pgext/out/
 pgext/log/

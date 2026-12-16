@@ -14,7 +14,8 @@ touch "$target"/{staging,production}/.unconfigured
 WALSHADOW_SHARED_STAGING='' WALSHADOW_SHARED_PRODUCTION='' ./check-values.sh "$target"
 for environment in production staging; do
   jq -es --arg env "$environment" 'map(select(.environment == $env)) | .[0]' "$tmp/outputs.jsonl" > "$tmp/$environment.json"
-  ./values.sh "$environment" "$target" < "$tmp/$environment.json"
+  (umask 022; ./values.sh "$environment" "$target" < "$tmp/$environment.json")
+  test -z "$(find "$target/$environment" -type f ! -perm 600 -print)"
   ./values.sh --check "$environment" "$target" < "$tmp/$environment.json"
 done
 jq -e '.serviceAccount.annotations["eks.amazonaws.com/role-arn"] == "arn:aws:iam::222222222222:role/ws-production-prod-east"' \
