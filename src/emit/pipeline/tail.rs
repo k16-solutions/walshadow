@@ -212,27 +212,25 @@ pub struct OwnedTail {
 /// mid-await. One dropped with stages still running aborts them and keeps
 /// the hold until each has ended
 struct Stages {
-    parts: std::mem::ManuallyDrop<TailParts>,
-    writer: Option<crate::ops::writers::WriterToken>,
+    /// Taken only by `Drop`
+    parts: Option<TailParts>,
+    writer: Option<crate::tenant::writers::WriterToken>,
 }
 
 impl Stages {
     fn new(parts: TailParts) -> Self {
         Self {
-            parts: std::mem::ManuallyDrop::new(parts),
+            parts: Some(parts),
             writer: None,
         }
-    }
-
-    fn parts(&mut self) -> &mut TailParts {
-        &mut self.parts
     }
 }
 
 impl Drop for Stages {
     fn drop(&mut self) {
-        // SAFETY: `parts` is taken once, here, and never read after
-        let parts = unsafe { std::mem::ManuallyDrop::take(&mut self.parts) };
+        let Some(parts) = self.parts.take() else {
+            return;
+        };
         let writer = self.writer.take();
         if parts.all_ended() {
             return;
@@ -291,7 +289,7 @@ impl OwnedTail {
 
     /// Count the stages as live writers of `token`'s set until every one
     /// has exited, so a teardown that joins the set waits for them too
-    pub fn counted(mut self, token: Option<crate::ops::writers::WriterToken>) -> Self {
+    pub fn counted(mut self, token: Option<crate::tenant::writers::WriterToken>) -> Self {
         self.stages.writer = token;
         self
     }
@@ -315,8 +313,10 @@ impl OwnedTail {
         } = self;
         // `stages` keeps the hold until every stage ended: here when the
         // tail finished, or reaped when this failed or was cancelled
-        stages
-            .parts()
+        let Some(parts) = stages.parts.as_mut() else {
+            return Err(format!("{context}: tail already closed"));
+        };
+        parts
             .finish_mut(msg_tx, ack, through, &fatal)
             .await
             .map_err(|m| format!("{context}: {m}"))
@@ -333,7 +333,10 @@ impl OwnedTail {
             mut stages,
             ..
         } = self;
-        stages.parts().close_mut(msg_tx, ack).await;
+        let Some(parts) = stages.parts.as_mut() else {
+            return;
+        };
+        parts.close_mut(msg_tx, ack).await;
     }
 }
 
@@ -563,7 +566,7 @@ mod tests {
         ack: AckHandle,
         parts: TailParts,
         fatal: Fatal,
-        token: crate::ops::writers::WriterToken,
+        token: crate::tenant::writers::WriterToken,
     ) -> OwnedTail {
         OwnedTail {
             msg_tx,
@@ -580,7 +583,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_completion_keeps_its_blocked_stages_counted() {
         for finish in [true, false] {
-            let set = crate::ops::writers::WriterSet::new();
+            let set = crate::tenant::writers::WriterSet::new();
             let fatal = Fatal::new();
             let (_, ack, mut parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());
             let (msg_tx, msg_rx) = mpsc::channel(16);
@@ -633,7 +636,7 @@ mod tests {
             }
         }
         let (config, closed) = crate::ch::test_support::stalled_server().await;
-        let set = crate::ops::writers::WriterSet::new();
+        let set = crate::tenant::writers::WriterSet::new();
         let fatal = Fatal::new();
         let (msg_tx, ack, mut parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());
         let (release, held) = std::sync::mpsc::channel::<()>();
@@ -684,7 +687,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_counted_tail_holds_its_owners_join_until_its_stages_end() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let set = crate::ops::writers::WriterSet::new();
+        let set = crate::tenant::writers::WriterSet::new();
         let fatal = Fatal::new();
         let (msg_tx, ack, mut parts) = spawn_null(Arc::new(Monotone::default()), fatal.clone());
         let (release, held) = std::sync::mpsc::channel::<()>();
