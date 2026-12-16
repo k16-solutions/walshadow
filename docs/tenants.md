@@ -231,10 +231,24 @@ later step failed). The diff reports `create`, `remove`, or sections added
 (`+`), changed (`~`) or removed (`-`). Reloads and unchanged or rejected
 requests report `none`. Values and error text stay out of the event.
 
+The control socket has mode `0600`. A peer normally runs as the daemon user
+or root. Its UID alone cannot identify an operator. Correlate the time and
+PID with the access logs for the session that ran `ctl`.
+
 A successful SQL mirror write records one `registry-sync` per changed tenant
 outside the command's own change. Unchanged declarations and rejected edits
-that keep the last declaration produce no sync event. Use PostgreSQL auditing
-to identify direct SQL writers.
+that keep the last declaration produce no sync event. Pending attribution
+lives in memory. If shutdown interrupts `tenant-put` after SQL commits but
+before the mirror changes, the next daemon can report the change as
+`registry-sync`.
+
+To identify direct SQL writers, give each writer a distinct PostgreSQL login.
+On a server with pgAudit, enable `pgaudit.log = 'write'` and
+`pgaudit.log_relation = on` for registry writers. Include the login, database
+and session ID (`%u %d %c`) in `log_line_prefix`. Keep
+`pgaudit.log_statement` and `pgaudit.log_parameter` off to avoid logging
+tenant specifications. Match the registry relation and time to the database
+audit trail. A shared login still requires the caller's own audit log.
 
 ## How attaching works
 
