@@ -558,7 +558,7 @@ pub(crate) async fn open_tenant(
         // a stand-in for it
         let mut primary_cfg = source_conn.to_pg_config();
         primary_cfg.database = root_db.clone();
-        let source_sql = open_sql_client_waiting(&primary_cfg, connect_budget)
+        let source_sql = open_sql_client_waiting(&id, &primary_cfg, connect_budget)
             .await
             .with_context(|| format!("tenant {id}: source SQL session on database {root_db}"))?;
         let shadow_sql = open_shadow_sql_client(
@@ -1095,6 +1095,7 @@ pub(crate) async fn open_tenant(
 /// A tenant's SQL session can race the source becoming reachable after a
 /// restart; retry within the shadow connect budget
 async fn open_sql_client_waiting(
+    tenant: &str,
     cfg: &PgConfig,
     budget: Duration,
 ) -> Result<tokio_postgres::Client> {
@@ -1105,6 +1106,7 @@ async fn open_sql_client_waiting(
             Err(e) if Instant::now() < deadline => {
                 tracing::warn!(
                     target: "walshadow::tenant",
+                    tenant,
                     database = %cfg.database,
                     error = %sanitized_detail(&format!("{e:#}")),
                     "source SQL session failed; retrying",
@@ -2456,14 +2458,6 @@ async fn prewarm_start_tables(t: &Tenant, tables: &[walshadow::tenant::StartTabl
                 runtime
                     .prepare_start_table(&desc, &mode, ready)
                     .await
-                    .inspect_err(|e| {
-                        tracing::warn!(
-                            target: "walshadow::tenant",
-                            table = %desc.rel_name,
-                            error = %sanitized_detail(&format!("{e:#}")),
-                            "start table prewarm failed; its opt-in retries",
-                        )
-                    })
                     .is_err()
             }
         })
@@ -2500,6 +2494,7 @@ fn spawn_snowflake_maintenance(
             if let Err(e) = runtime.maintain(cut.get()).await {
                 tracing::warn!(
                     target: "walshadow::snowflake",
+                    tenant = runtime.tenant(),
                     floor = %cut,
                     error = %sanitized_detail(&format!("{e:#}")),
                     "Snowflake state maintenance failed; retrying next interval",
@@ -2599,6 +2594,28 @@ mod tests {
                 .phase,
             "detached"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_failure_identifies_the_tenant_and_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(crate::tracing_setup::snowflake_fixture(dir.path()));
+        let db = rocksdb::DB::open_default(dir.path().join("index")).unwrap();
+        db.put(b"toast-truncate/00000001/0000000000000001", b"invalid")
+            .unwrap();
+        drop(db);
+        let runtime = crate::tracing_setup::snowflake_fixture(dir.path());
+        let (output, _guard) = crate::tracing_setup::capture_json();
+        let floor = Monotone::default();
+        let task = spawn_snowflake_maintenance(runtime, floor.watch());
+        tokio::task::yield_now().await;
+        floor.publish(Durable::assume_for_test(Pos::new(42)));
+        drop(floor);
+        task.await.unwrap();
+        let log = std::fs::read_to_string(output.path()).unwrap();
+        let event: serde_json::Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(event["fields"]["tenant"], "acme");
+        assert_eq!(event["fields"]["floor"], "0/2A");
     }
 
     #[tokio::test]

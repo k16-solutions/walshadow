@@ -3,7 +3,7 @@
 use super::{
     delivery_stats::Transport,
     http::{ChannelRef, QueryTag, SnowflakeHttp, StatementKind},
-    retry::{Failure, Policy, Retries},
+    retry::{BatchTable, Failure, Policy, Retries},
     slot::RuntimeSlot,
     sql::{TableSqlPlan, quote_ident, quote_qualified_ident},
     stage::{self, StageWriter},
@@ -76,7 +76,6 @@ pub struct SnowflakeRuntime {
     pub config: SnowflakeConfig,
     pub state: Arc<StateStore>,
     pub source_identity: String,
-    tenant: String,
     http: SnowflakeHttp,
     stage: OnceCell<StageWriter>,
     tables: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -113,7 +112,7 @@ impl std::fmt::Debug for SnowflakeRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SnowflakeRuntime")
             .field("source_identity", &self.source_identity)
-            .field("tenant", &self.tenant)
+            .field("tenant", &self.tenant())
             .finish_non_exhaustive()
     }
 }
@@ -173,10 +172,9 @@ impl SnowflakeRuntime {
             merge_in_flight: Semaphore::new(config.merge_concurrency),
             merge_notifies: Mutex::new(HashMap::new()),
             config,
-            retries: Arc::new(Retries::new(state.delivery.clone())),
+            retries: Arc::new(Retries::new(tenant, state.delivery.clone())),
             state,
             source_identity: format!("{source_system_id}:{source_database}"),
-            tenant: tenant.to_owned(),
             http,
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
@@ -214,6 +212,10 @@ impl SnowflakeRuntime {
         self.output
             .get_or_init(|| pool.tenant_output(pool.batch_max(), gauge))
             .clone()
+    }
+
+    pub fn tenant(&self) -> &str {
+        &self.retries.tenant
     }
 
     pub fn retry_status(&self) -> tokio::sync::watch::Receiver<super::retry::RetryStats> {
@@ -260,7 +262,7 @@ impl SnowflakeRuntime {
 
     pub(super) fn tag(&self, kind: StatementKind) -> QueryTag<'_> {
         QueryTag {
-            tenant: &self.tenant,
+            tenant: self.tenant(),
             schema: None,
             table: None,
             kind,
@@ -273,7 +275,7 @@ impl SnowflakeRuntime {
         kind: StatementKind,
     ) -> QueryTag<'a> {
         QueryTag {
-            tenant: &self.tenant,
+            tenant: self.tenant(),
             schema: Some(&plan.target_schema),
             table: Some(&plan.target_table),
             kind,
@@ -382,13 +384,25 @@ impl SnowflakeRuntime {
         initial_load: &str,
         ready: bool,
     ) -> Result<()> {
-        if initial_load != "none" {
-            self.defer_publication(desc)?;
+        async {
+            if initial_load != "none" {
+                self.defer_publication(desc)?;
+            }
+            if ready {
+                self.prewarm_table(desc).await?;
+            }
+            Ok(())
         }
-        if ready {
-            self.prewarm_table(desc).await?;
-        }
-        Ok(())
+        .await
+        .inspect_err(|_| {
+            tracing::warn!(
+                target: "walshadow::tenant",
+                tenant = self.tenant(),
+                schema = %desc.rel_name.namespace,
+                table = %desc.rel_name.name,
+                "start table prewarm failed; its opt-in retries",
+            );
+        })
     }
 
     pub async fn prewarm_table(&self, desc: &RelDescriptor) -> Result<()> {
@@ -415,7 +429,9 @@ impl SnowflakeRuntime {
 
     async fn ensure_schema(&self, schema: &TableSchema) -> Result<()> {
         self.retries
-            .run(Policy::Transport, |_| self.ensure_schema_once(schema))
+            .run(Policy::Table(&schema.table), |_| {
+                self.ensure_schema_once(schema)
+            })
             .await
     }
 
@@ -629,14 +645,14 @@ impl SnowflakeRuntime {
             }
             SchemaEvent::Changed { old, new, diff } => {
                 self.retries
-                    .run(Policy::Transport, |_| {
+                    .run(Policy::Table(&new.rel_name.name), |_| {
                         self.apply_schema_change(old, new, diff, commit_lsn)
                     })
                     .await
             }
             SchemaEvent::Dropped { oid, rel_name, .. } => {
                 self.retries
-                    .run(Policy::Transport, |_| {
+                    .run(Policy::Table(&rel_name.name), |_| {
                         self.drop_relation_at(*oid, rel_name, commit_lsn)
                     })
                     .await
@@ -680,7 +696,7 @@ impl SnowflakeRuntime {
         futures::stream::iter(ids.into_iter().map(Ok))
             .try_for_each_concurrent(self.config.max_in_flight.max(1), |id| async move {
                 self.retries
-                    .run(Policy::Transport, |_| {
+                    .run(Policy::Batch(&id), |_| {
                         self.apply_saved(&id, Replay::Recovery)
                     })
                     .await
@@ -688,6 +704,7 @@ impl SnowflakeRuntime {
             .await?;
         tracing::info!(
             target: "walshadow::snowflake",
+            tenant = self.tenant(),
             batches = total,
             elapsed_secs = started.elapsed().as_secs_f64(),
             "replayed or scheduled durable batches",
@@ -747,7 +764,7 @@ impl SnowflakeRuntime {
                     };
                     let Ok((id, fresh)) = job else { return };
                     let result = retries
-                        .run(Policy::Outbox, |first| {
+                        .run(Policy::Outbox(&id), |first| {
                             let (runtime, id) = (&runtime, &id);
                             async move {
                                 let runtime = runtime.upgrade().context(Failure::Shutdown)?;
@@ -890,12 +907,13 @@ impl SnowflakeRuntime {
             && payload.snapshot.is_none()
             && payload.pending_generation.is_none()
         {
-            drop(payload);
-            let (batch, _) = self.enqueue_durable(batch).await?;
+            let table = payload.schema.table;
+            drop(payload.rows);
+            let (batch, _) = self.enqueue_durable(batch, &table).await?;
             self.schedule(queue, batch.id.clone(), true)?;
             return Ok(batch.id);
         }
-        let (batch, _applying) = self.enqueue_durable(batch).await?;
+        let (batch, _applying) = self.enqueue_durable(batch, &payload.schema.table).await?;
         if let Some(snapshot) = &payload.snapshot {
             self.register_snapshot_batch(&snapshot.operation_id, &batch.id, &payload)
                 .await?;
@@ -903,7 +921,7 @@ impl SnowflakeRuntime {
         let id = batch.id.clone();
         let mut initial = Some((batch, payload, charge));
         self.retries
-            .run(Policy::Transport, |_| {
+            .run(Policy::Batch(&id), |_| {
                 let initial = initial.take();
                 let id = &id;
                 async move {
@@ -922,8 +940,9 @@ impl SnowflakeRuntime {
     async fn enqueue_durable(
         &self,
         mut batch: DurableBatch,
+        table: &str,
     ) -> Result<(DurableBatch, Option<super::state::ForegroundApply<'_>>)> {
-        let mut waited = std::time::Instant::now();
+        let mut waited = tokio::time::Instant::now();
         loop {
             let applying = self
                 .appliers
@@ -944,10 +963,11 @@ impl SnowflakeRuntime {
                     if waited.elapsed() >= Duration::from_secs(30) {
                         tracing::warn!(
                             target: "walshadow::snowflake",
+                            tenant = self.tenant(), table, batch = %batch.id,
                             bytes = batch.payload.len(),
                             "outbox at its byte budget; delivery waits for applied batches",
                         );
-                        waited = std::time::Instant::now();
+                        waited = tokio::time::Instant::now();
                     }
                     tokio::select! {
                         biased;
@@ -986,6 +1006,7 @@ impl SnowflakeRuntime {
         if manifests > 0 || toast > 0 {
             tracing::debug!(
                 target: "walshadow::snowflake",
+                tenant = self.tenant(),
                 manifests,
                 toast_rows = toast,
                 floor,
@@ -1027,14 +1048,14 @@ impl SnowflakeRuntime {
                 "DELETE FROM {landing} l USING {receipts_table} r WHERE l._WS_BATCH_ID = r.BATCH_ID"
             );
             let tag = QueryTag {
-                tenant: &self.tenant,
+                tenant: self.tenant(),
                 schema: Some(schema),
                 table: Some(table),
                 kind: StatementKind::Cleanup,
             };
-            if let Err(e) = self.prune_rows(&sql, tag).await {
+            if self.prune_rows(&sql, tag).await.is_err() {
                 success = false;
-                tracing::warn!(target: "walshadow::snowflake", table = %landing, error = %format!("{e:#}"), "landing cleanup failed; retried next hour");
+                tracing::warn!(target: "walshadow::snowflake", tenant = self.tenant(), schema, table, "landing cleanup failed; retried next hour");
                 self.landed
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1050,16 +1071,17 @@ impl SnowflakeRuntime {
             let sql = format!(
                 "DELETE FROM {receipts_table} WHERE APPLIED_AT < DATEADD(day, -7, CURRENT_TIMESTAMP())"
             );
-            if let Err(e) = self
+            if self
                 .prune_rows(&sql, self.tag(StatementKind::Cleanup))
                 .await
+                .is_err()
             {
                 success = false;
-                tracing::warn!(target: "walshadow::snowflake", error = %format!("{e:#}"), "receipt pruning failed");
+                tracing::warn!(target: "walshadow::snowflake", tenant = self.tenant(), "receipt pruning failed");
             }
         }
         if success && !tables.is_empty() {
-            tracing::info!(target: "walshadow::snowflake", tables = tables.len(), "landing tables pruned of applied batches");
+            tracing::info!(target: "walshadow::snowflake", tenant = self.tenant(), tables = tables.len(), "landing tables pruned of applied batches");
         }
         success
     }
@@ -1103,7 +1125,9 @@ impl SnowflakeRuntime {
         {
             return self.schedule(queue, batch.id, false);
         }
-        self.ensure_schema_once(&payload.schema).await?;
+        self.ensure_schema_once(&payload.schema)
+            .await
+            .with_context(|| BatchTable(payload.schema.table.clone()))?;
         self.apply_once(&batch, &payload, matches!(replay, Replay::Fresh))
             .await
     }
@@ -1116,7 +1140,17 @@ impl SnowflakeRuntime {
         }
         let plan = TableSqlPlan::new(&payload.schema, &self.config.internal_schema)
             .map_err(anyhow::Error::msg)?;
-        self.apply_batch(batch, payload, fresh, &plan).await?;
+        self.apply_batch(batch, payload, fresh, &plan)
+            .await
+            .with_context(|| BatchTable(payload.schema.table.clone()))?;
+        tracing::info!(
+            target: "walshadow::snowflake",
+            tenant = self.tenant(),
+            schema = %payload.schema.database,
+            table = %payload.schema.table,
+            batch = %batch.id,
+            "Snowflake batch applied",
+        );
         self.landed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1695,10 +1729,9 @@ impl SnowflakeRuntime {
         http.traffic = state.delivery.traffic.clone();
         let runtime = Self {
             config,
-            retries: Arc::new(Retries::new(state.delivery.clone())),
+            retries: Arc::new(Retries::new("acme", state.delivery.clone())),
             state,
             source_identity: "1".into(),
-            tenant: "acme".into(),
             http,
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
@@ -2459,7 +2492,7 @@ pub(crate) mod tests {
         let retries = runtime.retries.clone();
         let failure = tokio::spawn(async move {
             retries
-                .run(Policy::Outbox, |first| async move {
+                .run(Policy::Outbox("batch1"), |first| async move {
                     if first {
                         Err(Failure::ReceiptMismatch.into())
                     } else {
@@ -2600,6 +2633,29 @@ pub(crate) mod tests {
             super::super::http::tests::request_query_tag(&requests[4]),
             json!({"tenant": "acme", "kind": "cleanup"})
         );
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_retains_the_table_for_the_next_pass() {
+        let (_dir, runtime, batch, _, plan, requests) =
+            fixture(vec![(403, "denied"), (403, "denied")]).await;
+        let runtime = Arc::new(runtime);
+        runtime.state.mark_verified(&batch.id).unwrap();
+        runtime.state.mark_applied(&batch.id).unwrap();
+        runtime.maintain(1).await.unwrap();
+        let table = (
+            plan.landing_table,
+            plan.receipts_table,
+            plan.target_schema,
+            plan.target_table,
+        );
+        runtime.landed.lock().unwrap().insert(table.clone());
+        *runtime.last_cleanup.lock().unwrap() =
+            Some(std::time::Instant::now() - Duration::from_secs(7200));
+        runtime.maintain(2).await.unwrap();
+        assert!(runtime.landed.lock().unwrap().contains(&table));
+        assert!(runtime.state.phase(&batch.id).unwrap().is_none());
+        assert_eq!(requests.await.unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -87,7 +87,7 @@ tokio-rustls = { version = "0.26", default-features = false }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi", "json"] }
 url = "2"
 zstd = "0.14"
 opentelemetry = "0.33"

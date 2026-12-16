@@ -309,9 +309,9 @@ mod tests {
         .await;
         let runtime = SnowflakeRuntime {
             config,
+            retries: Arc::new(Retries::new("acme", state.delivery.clone())),
             state,
             source_identity: "1".into(),
-            tenant: "acme".into(),
             http,
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
@@ -326,7 +326,6 @@ mod tests {
             output: std::sync::OnceLock::new(),
             outstanding: std::sync::atomic::AtomicU64::new(0),
             applied: Notify::new(),
-            retries: Arc::default(),
             landed: Default::default(),
             last_cleanup: Default::default(),
         };

@@ -450,6 +450,8 @@ replicate = true
                 "DDL overtook replay"
             );
         }
+        let json_start = h.stderr().len();
+        h.args.extend(["--log-format".into(), "json".into()]);
         mock.accept_prior.store(true, Ordering::Release);
         mock.restart(&mut h, 0)?;
         ensure!(mock.receipt(true).await?.contains(&batch.id));
@@ -474,6 +476,13 @@ replicate = true
         })
         .await
         .context("missing replayed WAL")??;
+        h.wait_stderr_count(
+            |s| s.contains(r#""table":"orders""#) && s.contains("transient destination failure"),
+            2,
+            "live batch retries",
+            WAIT,
+        )
+        .await?;
         h.stop()?;
         ensure!(
             mock.orders_setup.load(Ordering::Acquire),
@@ -502,6 +511,63 @@ replicate = true
         .await?;
         h.stop()?;
         ensure!(open()?.pending_ids()?.is_empty());
+        let log = h.stderr();
+        let log = &log[json_start..];
+        for private in [
+            "app_c-51",
+            "app_c-52",
+            "app_a-after-replay",
+            "local-fixture",
+            "mock.walshadow.invalid",
+            "s3://",
+            "SELECT EXPECTED_COUNT",
+            "DESC STAGE",
+            "00000000-0000-0000-0000-000000000001",
+            "requestId",
+            "\x1b",
+        ] {
+            ensure!(!log.contains(private), "private data or ANSI in JSON log");
+        }
+        let events = log
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        for id in ["a", "b", "c"] {
+            ensure!(
+                events.iter().any(|e| {
+                    let f = &e["fields"];
+                    f["message"] == "tenant resumed"
+                        && f["tenant"] == id
+                        && f["dbname"] == format!("app_{id}")
+                }),
+                "missing resume for tenant {id}"
+            );
+        }
+        for e in &events {
+            let f = &e["fields"];
+            if e["target"] == "walshadow::snowflake" {
+                ensure!(f["tenant"] == "c", "wrong Snowflake tenant");
+            }
+            if let Some(id) = f["batch"].as_str() {
+                ensure!(f["tenant"] == "c");
+                ensure!(f["table"] == if id == batch.id { "prior" } else { "orders" });
+            }
+        }
+        for live in &pending {
+            for message in [
+                "transient destination failure, retrying",
+                "Snowflake batch applied",
+            ] {
+                ensure!(
+                    events
+                        .iter()
+                        .any(|e| e["fields"]["batch"] == live.id
+                            && e["fields"]["message"] == message),
+                    "missing {message} for {}",
+                    live.id
+                );
+            }
+        }
         mock.accept_live.store(false, Ordering::Release);
         mock.restart(&mut h, 0)?;
         for i in 0..320 {

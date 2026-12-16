@@ -56,6 +56,7 @@ mod validate;
 
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -65,31 +66,33 @@ use walshadow::metrics::MetricsRegistry;
 use walshadow::mimalloc;
 
 use crate::args::{
-    Args, InitArgs, cli_base, url_base, validate_scratch_dir, validate_transport_args,
+    Args, InitArgs, LogFormat, cli_base, url_base, validate_scratch_dir, validate_transport_args,
 };
 use crate::runtime_cfg::spawn_shutdown_signals;
 use crate::session::run_session;
 use crate::tracing_setup::init_tracing;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // `ctl` client mode is detected before daemon-arg parsing so it needn't
     // supply the daemon's required args.
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(String::as_str) == Some("ctl") {
         let rest = std::iter::once(format!("{} ctl", argv[0])).chain(argv.into_iter().skip(2));
         let (socket, command) = walshadow::ctl::Cli::parse_from(rest).into_parts()?;
-        return runtime(NonZeroUsize::new(1))?.block_on(run_ctl(&socket, command));
+        runtime(NonZeroUsize::new(1))?.block_on(run_ctl(&socket, command))?;
+        return Ok(ExitCode::SUCCESS);
     }
     if argv.get(1).map(String::as_str) == Some("init") {
         let rest = std::iter::once(format!("{} init", argv[0])).chain(argv.into_iter().skip(2));
         let opts = InitArgs::parse_from(rest).into_opts();
-        return runtime(None)?.block_on(async {
-            init_tracing(None);
+        runtime(None)?.block_on(async {
+            init_tracing(LogFormat::Text, None);
             walshadow::init::run(opts).await
-        });
+        })?;
+        return Ok(ExitCode::SUCCESS);
     }
     if let Some(r) = validate::dispatch(&argv) {
-        return r;
+        return r.map(|()| ExitCode::SUCCESS);
     }
     let args = Args::parse();
     runtime(args.worker_threads)?.block_on(daemon(args))
@@ -103,24 +106,36 @@ fn runtime(workers: Option<NonZeroUsize>) -> std::io::Result<tokio::runtime::Run
     rt.enable_all().build()
 }
 
-async fn daemon(args: Args) -> Result<()> {
+async fn daemon(args: Args) -> Result<ExitCode> {
     walshadow::trace::set_sample_ratio(args.trace_sample_ratio);
     // `--otlp-endpoint` wins; otherwise honor the conventional env var.
     let otlp_endpoint = args
         .otlp_endpoint
         .clone()
         .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok());
-    let tracer_provider = init_tracing(otlp_endpoint.as_deref());
+    let format = args.log_format;
+    let tracer_provider = init_tracing(format, otlp_endpoint.as_deref());
     let result = run(args).await;
     // The batch span processor lives on a background thread, so a bare
     // process exit drops whatever it hasn't flushed. Drain it before we
     // return (best-effort — a failed flush must not mask `run`'s result).
     if let Some(provider) = tracer_provider
-        && let Err(e) = provider.shutdown()
+        && provider.shutdown().is_err()
     {
-        tracing::warn!(target: "walshadow", error = %e, "otlp tracer shutdown");
+        tracing::warn!(target: "walshadow", "otlp tracer shutdown failed");
     }
-    result
+    let Err(error) = result else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    if format == LogFormat::Text {
+        return Err(error);
+    }
+    let message = error
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or("daemon failed");
+    tracing::error!(target: "walshadow", message);
+    Ok(ExitCode::FAILURE)
 }
 
 async fn run_ctl(socket: &Path, cmd: walshadow::ctl::Command) -> Result<()> {

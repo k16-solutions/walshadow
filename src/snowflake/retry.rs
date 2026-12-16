@@ -99,6 +99,7 @@ impl RetryStats {
 
 #[derive(Debug)]
 pub struct Retries {
+    pub(super) tenant: String,
     status: watch::Sender<RetryStats>,
     pub(super) admission_stop: CancellationToken,
     pub(super) stop: CancellationToken,
@@ -109,6 +110,7 @@ impl Default for Retries {
     fn default() -> Self {
         let stop = CancellationToken::new();
         Self {
+            tenant: String::new(),
             status: watch::Sender::default(),
             admission_stop: stop.child_token(),
             stop,
@@ -118,14 +120,24 @@ impl Default for Retries {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Policy {
+pub(super) enum Policy<'a> {
     Transport,
-    Outbox,
+    Table(&'a str),
+    Batch(&'a str),
+    Outbox(&'a str),
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Snowflake table {0}")]
+pub(super) struct BatchTable(pub String);
+
 impl Retries {
-    pub(super) fn new(delivery: std::sync::Arc<super::delivery_stats::DeliveryStats>) -> Self {
+    pub(super) fn new(
+        tenant: &str,
+        delivery: std::sync::Arc<super::delivery_stats::DeliveryStats>,
+    ) -> Self {
         Self {
+            tenant: tenant.to_owned(),
             status: watch::Sender::new(RetryStats {
                 delivery: Some(delivery),
                 ..Default::default()
@@ -159,7 +171,7 @@ impl Retries {
 
     pub(super) async fn run<T, F: Future<Output = Result<T>>>(
         &self,
-        policy: Policy,
+        policy: Policy<'_>,
         mut operation: impl FnMut(bool) -> F,
     ) -> Result<T> {
         let mut retry = Retry {
@@ -178,20 +190,20 @@ impl Retries {
                 return outcome;
             };
             let hard = !transient(&error);
-            if (hard && policy != Policy::Outbox)
+            if (hard && !matches!(policy, Policy::Outbox(_)))
                 || matches!(error.downcast_ref::<Failure>(), Some(Failure::Shutdown))
             {
                 return Err(error);
             }
             if let Some(stats) = &self.status.borrow().delivery {
-                let op = if policy == Policy::Outbox {
+                let op = if matches!(policy, Policy::Outbox(_) | Policy::Batch(_)) {
                     "batch"
                 } else {
                     "operation"
                 };
                 stats.traffic.retry(op, retry_reason(&error));
             }
-            retry.wait(hard, &error).await?;
+            retry.wait(policy, hard, &error).await?;
         }
     }
 }
@@ -209,7 +221,7 @@ fn delay_ms(attempt: u32) -> u64 {
 }
 
 impl Retry<'_> {
-    async fn wait(&mut self, hard: bool, error: &anyhow::Error) -> Result<()> {
+    async fn wait(&mut self, policy: Policy<'_>, hard: bool, error: &anyhow::Error) -> Result<()> {
         let ms = delay_ms(self.attempt);
         let wake = self.state.wake.notified();
         self.state.status.send_modify(|s| {
@@ -227,11 +239,26 @@ impl Retry<'_> {
         });
         self.delay_ms = ms;
         self.attempt = self.attempt.saturating_add(1);
+        let tenant = self.state.tenant.as_str();
+        let (table, batch) = match policy {
+            Policy::Transport => (None, None),
+            Policy::Table(table) => (Some(table), None),
+            Policy::Batch(id) | Policy::Outbox(id) => (
+                error.downcast_ref::<BatchTable>().map(|t| t.0.as_str()),
+                Some(id),
+            ),
+        };
+        let status = error.downcast_ref::<Failure>().and_then(|failure| {
+            let Failure::Http { status, .. } = failure else {
+                return None;
+            };
+            Some(status.as_u16())
+        });
         if hard {
-            tracing::error!(target: "walshadow::snowflake", error = %format!("{error:#}"), delay_ms = ms,
+            tracing::error!(target: "walshadow::snowflake", tenant, table, batch, status, delay_ms = ms,
                 "outbox apply needs attention, fix the cause and run ctl reload to retry now");
         } else {
-            tracing::warn!(target: "walshadow::snowflake", error = %format!("{error:#}"), delay_ms = ms,
+            tracing::warn!(target: "walshadow::snowflake", tenant, table, batch, status, delay_ms = ms,
                 "transient destination failure, retrying");
         }
         tokio::select! {
@@ -361,7 +388,7 @@ mod tests {
             let retries = retries.clone();
             tokio::spawn(async move {
                 retries
-                    .run(Policy::Outbox, |first| async move {
+                    .run(Policy::Outbox("queued"), |first| async move {
                         if first { Err(http(status)) } else { Ok(()) }
                     })
                     .await

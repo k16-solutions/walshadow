@@ -84,6 +84,12 @@ impl InitArgs {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum LogFormat {
+    Text,
+    Json,
+}
+
 #[derive(Parser)]
 #[command(
     name = "walshadow-stream",
@@ -275,6 +281,13 @@ pub(crate) struct Args {
     /// neither clobbers the other; lexical order decides which wins
     #[arg(long, default_value = walshadow::control::DEFAULT_FRAGMENT)]
     pub(crate) control_fragment: String,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "text",
+        help = "Format daemon logs on stderr"
+    )]
+    pub(crate) log_format: LogFormat,
     /// OTLP/gRPC endpoint for traces, e.g. `http://localhost:4317`. Absent
     /// disables tracing (zero overhead); falls back to
     /// `OTEL_EXPORTER_OTLP_ENDPOINT`. Spans emit at the `walshadow::trace`

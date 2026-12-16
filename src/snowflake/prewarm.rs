@@ -68,6 +68,7 @@ pub async fn prewarm_opt_ins<'a>(
         .await;
     tracing::info!(
         target: "walshadow::config",
+        tenant = runtime.tenant(),
         tables = total,
         failed,
         elapsed_secs = started.elapsed().as_secs_f64(),

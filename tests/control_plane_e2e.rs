@@ -1286,11 +1286,9 @@ async fn otlp_export_failures_keep_streaming() {
             h.daemon_log().contains("otlp tracer shutdown"),
             "stuck export did not time out tracer shutdown"
         );
-        h.wait_log(
-            "OTLP exporter init failed for ::not a uri::",
-            Duration::from_secs(10),
-        )
-        .await?;
+        h.wait_log("OTLP exporter init failed", Duration::from_secs(10))
+            .await?;
+        ensure!(!h.daemon_log().contains("::not a uri::"));
         h.psql("UPDATE demo.users SET email = 'untraced@x' WHERE id = 1")?;
         h.wait_ch(USER_EMAIL, "untraced@x", Duration::from_secs(15))
             .await?;
