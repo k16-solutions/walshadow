@@ -14,6 +14,7 @@ use crate::metrics::MetricsRegistry;
 use crate::snowflake::Keyed;
 
 const SQL_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MIRROR: &str = "70-registry.toml";
 
 pub(super) enum Change<'a> {
@@ -78,6 +79,26 @@ enum Committed<'a, P> {
     Edit(&'a str, Mirror),
 }
 
+impl<P: Future<Output = Result<Mirror>>> Committed<'_, P> {
+    async fn publish(self, config: &Path, metrics: &MetricsRegistry) -> Result<bool> {
+        let (mirror, changed) = match self {
+            Self::Poll(prepare) => (
+                tokio::time::timeout(POLL_VALIDATION_TIMEOUT, prepare)
+                    .await
+                    .context("tenant registry validation timed out")??,
+                None,
+            ),
+            Self::Edit(id, mirror) => (mirror, Some(id)),
+        };
+        let published = mirror.publish(config, metrics).await;
+        if let Some(id) = changed {
+            return published
+                .with_context(|| format!("tenant {id} saved in SQL, mirror update failed"));
+        }
+        published
+    }
+}
+
 pub(super) async fn sync(
     config: &Path,
     cli_base: &Table,
@@ -101,14 +122,18 @@ pub(super) async fn sync(
             ))
             .await?;
             let s = crate::pg::quote_ident(schema);
-            let privileges = tx.query_opt(
-                "SELECT EXISTS (SELECT FROM pg_catalog.aclexplode(c.relacl) a WHERE a.grantee = 0) \
+            let privileges = tx
+                .query_opt(
+                    "SELECT EXISTS (SELECT FROM pg_catalog.aclexplode(c.relacl) a \
+                                WHERE a.grantee = 0 AND a.grantor = c.relowner) \
                      OR EXISTS (SELECT FROM pg_catalog.pg_attribute col, \
                                 pg_catalog.aclexplode(col.attacl) a \
-                                WHERE col.attrelid = c.oid AND a.grantee = 0) \
+                                WHERE col.attrelid = c.oid AND a.grantee = 0 \
+                                  AND a.grantor = c.relowner) \
                  FROM pg_catalog.pg_class c WHERE c.oid = pg_catalog.to_regclass($1)",
-                &[&format!("{s}.tenant")],
-            ).await?;
+                    &[&format!("{s}.tenant")],
+                )
+                .await?;
             if privileges.is_none_or(|row| row.get::<_, bool>(0)) {
                 tx.batch_execute(&registry_ddl(schema)).await?;
             }
@@ -159,16 +184,7 @@ pub(super) async fn sync(
     let committed = tokio::time::timeout(SQL_TIMEOUT, sql)
         .await
         .context("tenant registry SQL timed out")??;
-    let (mirror, changed) = match committed {
-        Committed::Poll(prepare) => (prepare.await?, None),
-        Committed::Edit(id, mirror) => (mirror, Some(id)),
-    };
-    let published = mirror.publish(config, metrics).await;
-    if let Some(id) = changed {
-        return published
-            .with_context(|| format!("tenant {id} saved in SQL, mirror update failed"));
-    }
-    published
+    committed.publish(config, metrics).await
 }
 
 type Rejections = BTreeMap<String, &'static str>;
@@ -521,4 +537,41 @@ pub(super) fn select_rows(
         merge_tables(&mut mirror, decl.to_fragment());
     }
     Ok((mirror, rejected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_validation_has_its_own_deadline_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("source.toml");
+        let metrics = MetricsRegistry::new();
+        let poll = |delay: Duration, body: &'static str| {
+            Committed::Poll(async move {
+                tokio::time::sleep(delay).await;
+                Ok(Mirror {
+                    text: Some(body.to_owned()),
+                    rejected: Rejections::new(),
+                })
+            })
+        };
+        let extra = Duration::from_secs(1);
+        assert!(
+            poll(SQL_TIMEOUT + extra, "accepted")
+                .publish(&config, &metrics)
+                .await
+                .unwrap()
+        );
+        let err = poll(POLL_VALIDATION_TIMEOUT + extra, "too late")
+            .publish(&config, &metrics)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "tenant registry validation timed out");
+        assert_eq!(
+            std::fs::read_to_string(config.with_extension("d").join(MIRROR)).unwrap(),
+            "accepted"
+        );
+    }
 }

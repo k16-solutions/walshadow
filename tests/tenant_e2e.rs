@@ -1177,6 +1177,14 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
         anyhow::ensure!(!privileges.get::<_, bool>(0) && privileges.get::<_, bool>(1));
         let catalog_version =
             "SELECT xmin::text FROM pg_catalog.pg_class WHERE oid = 'walshadow.tenant'::regclass";
+        admin
+            .batch_execute(
+                "GRANT SELECT, UPDATE (spec) ON walshadow.tenant TO tenant_provisioner WITH GRANT OPTION; \
+                 SET ROLE tenant_provisioner; \
+                 GRANT SELECT, UPDATE (spec) ON walshadow.tenant TO PUBLIC; \
+                 RESET ROLE",
+            )
+            .await?;
         let before_detach: String = admin.query_one(catalog_version, &[]).await?.get(0);
         let listed = h.ctl(&["tenant", "list"], "")?;
         for diagnostic in ["invalid TOML", "invalid account_url", "invalid token_file"] {
@@ -1217,6 +1225,20 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
             before_detach == after_detach,
             "unchanged registry ACL rewrote pg_class"
         );
+        let delegated: bool = admin
+            .query_one(
+                "SELECT has_table_privilege('public', 'walshadow.tenant', 'SELECT') \
+                    AND has_column_privilege('public', 'walshadow.tenant', 'spec', 'UPDATE')",
+                &[],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(delegated, "lost grants from a different grantor");
+        admin
+            .batch_execute(
+                "REVOKE SELECT, UPDATE (spec) ON walshadow.tenant FROM tenant_provisioner CASCADE",
+            )
+            .await?;
         let blocked = h.frag_dir.join("70-registry.toml.tmp");
         fs::create_dir(&blocked)?;
         let failed = h
