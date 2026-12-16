@@ -2,13 +2,6 @@
 
 Tickets: T-1021-01 (the API), T-1021-06 (built-in API docs, plan file names).
 
-Status: **implemented on branch `t3/walshadow/t1021-ws-api-20261021-0846`,
-in review.** Sol plan reviews r1–r3 returned CHANGES_REQUESTED. The requester
-ruled (10/21 9:37 AM MT) that r3's fixes are binding requirements R3-M1,
-R3-M2, R3-M3 and R3-m1 (§9.9). Product decisions §18a–l were **approved as
-recommended** on 10/21. Base: `main` @ `225b45e`. Operator docs:
-[docs/api.md](../docs/api.md). Remove this plan once the PR merges.
-
 Requester goal (John, 10/21 8:45 AM MT, verbatim): "help me add an authenticated
 API that reports metrics, health checks, crash points, as well as full
 visibility into jobs/status of tenants, as well as full control over adding new
@@ -1087,135 +1080,6 @@ All phase-2 tests use only local tempdir Postgres and ClickHouse instances
 started by the harness, plus an in-process Snowflake fake. Nothing here writes
 to a real database, slot or publication.
 
-## 23. Changelog
-
-- **r1 → r2:**
-  - single reload pipeline and `ConfigRevision`
-  - SQL CAS writes; poller and SIGHUP serialized
-  - capability matrix
-  - HMAC ETag
-  - no state pruning, plus token invalidation
-  - background teardown
-  - acknowledgement on every route
-  - direct deps and CI commands
-- **r2 → r3**, each r2 finding folded into its section:
-
-  | r2 finding | Section |
-  |---|---|
-  | r1 #1 partial | §9.3, L2 held from persist to publish or rollback; §9.2, activation via revision |
-  | r1 #2 partial | §9.1, lock order for all locks; `frag_lock`/`registry_lock` subsumed by L2; socket `apply`/`unset` refactor; rank checker |
-  | r1 #3 partial | §9.4, `[ch]` pool and batch/queue rows; fail-closed unknown keys |
-  | r1 #6 partial | §9.7, writer split, abort+join, release only after join, stuck state |
-  | new 1 | §9.6, rebind fence, `identity` boot check, `Detached` persisted before floor exclusion |
-  | new 2 | §9.7, cross-id `Reservations`, deferred attach, `waiting` phase |
-  | new 3 | §9.2, `built_from`, monotonic `reload_from`, catch-up sweep before `reconciled` |
-  | new 4 | §9.4, Snowflake fingerprint Rebind only with a fresh state dir, otherwise Rejected; G11 |
-  | new 5 | §1, §4, axum is a new lockfile entry |
-  | new 6 | §8, audit wrapper for early rejections; dry-run policy |
-
-  Requester ruling (10/21 9:24 AM MT): G3 and G4 secret-exposure fixes
-  removed from this ticket (§16, §17, §18c, §18i). The plan moved from
-  `docs/plans/` to `plans/` per repo convention.
-- **Decisions (10/21 9:27 AM MT):** §18a–l approved as recommended; (h)
-  confirmed as written.
-- **Sol r3 (scoped): `VERDICT: CHANGES_REQUESTED`.** Resolved: (6) Snowflake
-  fingerprint vs `StateStore::open`, (7) `[ch]` matrix rows and fail-closed
-  keys, (8) axum lockfile, (9) rejected-mutation auditing. Open at r3, and
-  made **binding requirements R3-M1, R3-M2, R3-M3 and R3-m1 in §9.9** by the
-  requester ruling of 10/21 9:37 AM MT:
-
-  | Sev | Finding | Sol's suggested fix |
-  |---|---|---|
-  | MAJOR | §9.6: there's one `rebind.toml` per tenant, deleted on a boot mismatch. An accepted A→B rebind followed by a crash midway through B→C resumes A's state against B. | Refuse or queue another same-id Rebind while a fence is pending, or keep pending intents durably across replacement and rollback. Crash test for that sequence. |
-  | MAJOR | §9.2: monotonic `reload_from` can drop an activation. `set_activation` only stores the layer (`src/config.rs:510`). Activation between the Reloader applying N+1 and publishing it reloads with N, which is ignored, and the sweep then skips the resolver. | Track a dirty activation independently of config generation, so it always forces a recompute. Test that interleaving. |
-  | MAJOR | §9.7: the teardown writer set misses detached backfill tasks (`src/backfill/copy_backfill.rs:1090`) and the Snowflake outbox appliers (`src/destination/snowflake/runtime.rs:544`), which can write after teardown "joins". | Owned cancel/join handles for backfill passes and appliers, including their blocking descendants, in `TenantWriters`. Blocked-backfill and blocked-outbox tests. |
-  | MINOR | §9.1: the hierarchy omits locks nested under the resolver mutex (activation, Snowflake HTTP, mapping write lock; `src/config.rs:869-871,1169,1202,1224`, `src/destination/snowflake/http.rs:149-160`, `src/mapping.rs:515-516`). | Explicit sub-ranks or a refactor that removes the nesting. Rank checker on them. |
-
-- **Implementation notes (phase 2):**
-  - In-process API tests drive the real `TenantService`, `Reloader`, audit
-    log and key store over temp configs instead of a fake `ApiBackend`
-    trait: no trait was needed, and the tests exercise the real paths.
-  - The audit log and crash store live under `<spill-dir>/api` (or
-    `--api-state-dir`) whether or not `--api-bind` is set, so control-socket
-    mutations are audited and crash points recorded either way (§18c).
-  - The jobs view refreshes every 2 s, not every publish: it walks each
-    tenant's backfill ledger.
-  - Teardown always aborts and joins initial-load passes (re-attaching
-    reloads them anyway); only the pipeline drain waits out
-    `stall_timeout_secs`.
-  - G1 is fixed by letting a top-level `[stream]` hold only `paused` with
-    tenants, and by pointing the pump at the cluster resolver in tenants
-    mode: the first tenant's resolver, which it watched before, goes stale
-    once that tenant detaches or re-binds.
-  - Attaching a tenant still opens its destination inside the session loop,
-    as before this ticket. A destination that hangs during attach stalls
-    the pump until it answers; out of scope here, worth a follow-up.
-
-- **Code pass r1 (Sol, `t1021-01-code-r1`):** R3-M1, R3-M2 and R3-m1 pass;
-  R3-M3 failed (H3). Ten bounded findings were fixed in the pass; the round's
-  report is `plans/http_api_review_r1.md`. Seven core findings were held, and
-  the requester ruling of 10/21 1:22 PM MT had each fixed with its own
-  regression test:
-
-  | # | Fix | Regression test |
-  |---|---|---|
-  | H1 | A re-bind stays pending in the reloader through later revisions; reconcile re-binds every pending one, not just the newest revision's | `a_rebind_stays_pending_until_a_runtime_with_its_binding_registers`, `reconcile_rebinds_what_an_earlier_revision_asked_for` |
-  | H2 | Registration settles a pending re-bind only with the binding the published revision asks for; `tenant.toml` records the binding at attach, and boot attaches afresh on a mismatch, fenced or not | same reloader test, `boot_attaches_afresh_when_the_state_was_built_for_another_binding` |
-  | H3 | Backfill passes join before the Snowflake runtime they write through; a closed `WriterSet` refuses blocking work; abandoned backfill tails count until their stages end; shutdown fails closed when a writer outlives its wait; boot claims a resumed tenant before opening it and refuses a conflict | `producers_join_before_the_runtime_they_write_through`, `a_closed_set_refuses_blocking_writers`, `an_abandoned_counted_tail_holds_its_owners_join_until_its_stages_end`, `boot_refuses_to_resume_next_to_a_stuck_writer` |
-  | H4 | Fail closed: the service records an attached tenant as detached before any config changes; a failed write answers `503 detach_not_recorded` (socket: an error), audited as rejected, and leaves the tenant attached. In the session, a failed record aborts the detach, leaving the tenant in the floor; the next eviction check, reload or mutation asks again. No retry loop | `an_unrecordable_detach_changes_nothing` |
-  | H5 | A committed SQL-registry row whose mirror fails is put back before the fence goes; a fence stays whenever a rollback did not happen | `a_failed_registry_mirror_puts_the_committed_row_back` |
-  | H6 | Every mutation handler runs, bookkeeping included, on its own task: a dropped request or timeout cancels only the response | `a_dropped_request_still_finishes_its_mutation` |
-  | H7 | Snowflake state directories compare canonically (symlinks resolved) in reservations and validation; one resolving into, around or onto another tenant's, or among `<spill-dir>/tenants`, is refused at boot, on every publish and on every mutation | `state_directories_are_compared_through_their_symlinks` |
-
-  H7 reads "outside that tenant's own root" as: walshadow has no per-tenant
-  root setting, and adding a mandatory one would break existing configs
-  (§18c), so a tenant's own root is where its configured state directory
-  resolves, which must not be, contain or sit inside any directory the
-  daemon assigns another tenant or clears on attach.
-
-- **Code pass r2 (Sol, `t1021-01-code-r2`):** H1, H4, H5, H6 pass; F11
-  (operation records for pause/resume/reload) fixed in the pass. Four core
-  findings were held; the requester ruling of 10/21 2:47 PM MT had each
-  fixed with its own regression test, then a third round scoped to them:
-
-  | # | Fix | Regression test |
-  |---|---|---|
-  | C1 | A tail's stages and the writer hold that counts them live in one guard; `finish` and `quiesce` drive the stages by reference, so a completion that fails or is cancelled mid-await, or a leg dropped mid-way, aborts the stages and keeps the hold until every one has exited | `a_cancelled_completion_keeps_its_blocked_stages_counted`, `a_blocked_clickhouse_insert_holds_the_join_until_its_stage_exits` (an INSERT blocked on a stalling fake ClickHouse) |
-  | C2 | A session shutdown that left a writer running keeps its claim marked tearing down, so not even the same id claims it again before a daemon restart | `a_failed_shutdown_claim_refuses_a_same_id_reopen` |
-  | C3 | Snowflake state directories are made absolute when the config loads, and `canonical` makes any path absolute before resolving it; one that cannot be made absolute is refused | `relative_and_absolute_state_directories_are_one_directory` |
-  | C4 | A runtime opened, at boot or attach, for a binding a revision replaced while it opened is never routed: it is torn down off the loop holding its claim, and the tenant attaches afresh once it has joined | `a_rebind_during_resume_never_routes_the_old_runtime` (e2e: a re-bind accepted while the resume of the tenant blocks on its frozen destination) |
-
-  C4's reproducer failed on the code before the fix by routing the stale
-  runtime and then detaching it. It found no WAL rows in the old database:
-  the session reconciles revisions at the top of every loop iteration,
-  before it reads WAL, so the stale runtime was detached before a record
-  reached it. The fence makes that independent of loop order.
-
-- **Code pass r3 (Sol, `t1021-01-code-r3`, scoped to C1–C4):** C1, C2
-  and C3 pass. C4's fence passes; the round held only on the ruling's
-  reproduction wording, and the requester ruling of 10/21 3:19 PM MT
-  accepted "stale runtime routed, then detached" as C4's pre-fix
-  reproduction (on that code no WAL reached the old database, because the
-  session applies config revisions at the top of its loop). Per the same
-  ruling, C1's fix was reverted locally to the pre-fix `tail.rs` with the
-  new tests kept: both C1 tests failed there
-  (`a_cancelled_completion_keeps_its_blocked_stages_counted`: "finish=true:
-  joined while a stage was still blocked";
-  `a_blocked_clickhouse_insert_holds_the_join_until_its_stage_exits`: the
-  writer count fell to 0 while the insert's stage was still going away),
-  and both passed with the fix restored. The blocked-insert test checks
-  the count at a point the stage is held alive, with no timing waits.
-
-- **Coverage measure.** CI's gate counts `DA:` lines in the merged lcov.
-  Main's merged lcov misses 7,052 and its PG18 lcov (artifact
-  `coverage-pg18`, run 39618611443) 7,076. Two local PG18 runs of this
-  branch at `aac306f` missed 7,101 and 7,087, projecting 7,077 and 7,063
-  merged, under the 7,200 ceiling. Earlier projections in this work used
-  the llvm-cov report's TOTAL "Missed Lines", a different count that mixes
-  bases with the DA-based 7,052 and overstates (7,185–7,200 for the same
-  two runs). Run-to-run variation was about 20 DA lines, in
-  `catalog/shadow.rs`.
-
 ## 24. Built-in API docs (T-1021-06)
 
 Requester (John, 10/21 4:06 PM MT): an endpoint with built-in API docs, a
@@ -1272,13 +1136,3 @@ OpenAPI document, docs route or UI on `main` or this branch, only
   | `api_docs_prints_what_the_daemon_serves` (e2e) | The CLI prints the library's document and page for each flag set |
   | `api_tenants_apply_live_without_restart` (e2e) | A live daemon serves what the CLI prints; `/v1/tenants/{id}/tables`, which needs a source, matches its schema |
 
-  The conformance hook found two wrong references on its first run:
-  `invalid_body` was said to cover a body naming another tenant (it is
-  `invalid_id`), and `/v1/tenants/{id}/tables` was an empty open schema
-  (it is a fixed, now closed, shape).
-- **Plan files** renamed to the `plans/` convention (lowercase topic
-  names, no ticket ids): `T-1021-01.md` → `http_api.md`,
-  `T-1021-01-code-r1.md` → `http_api_review_r1.md`, `T-1021-01-code-r2.md`
-  → `http_api_review_r2.md`, `T-1021-01-code-r2-repros.patch` →
-  `http_api_review_r2_repros.patch`. `docs/plans/T-1021-WS-API.md` was
-  never committed, so there was nothing to fold in.
