@@ -864,22 +864,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tenant.toml");
         let mut state = TenantState::new("a", "db", 1);
-        for raw in [
-            "refused postgres://role:canary@host/db",
-            "db error PASSWORD = 'two words canary'",
-            "connect password=canary",
-            "Authorization: Bearer canary",
+        for (raw, expected) in [
+            (
+                "refused postgres://role:canary@host/db",
+                "refused postgres://***@host/db",
+            ),
+            (
+                "db error PASSWORD = 'two words canary'",
+                "db error PASSWORD='***'",
+            ),
+            ("connect password=canary", "connect password='***'"),
+            ("Authorization: Bearer canary", "***"),
+            (
+                "password authentication failed for user x",
+                "password authentication failed for user x",
+            ),
         ] {
             state.mark_detached(DetachReason::Open, raw.into(), 11, 0, None);
             state.store(dir.path()).await.unwrap();
             assert!(!std::fs::read_to_string(&path).unwrap().contains("canary"));
+            assert_eq!(
+                TenantState::load(dir.path())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .reason
+                    .as_deref(),
+                Some(expected)
+            );
             state.reason = Some(raw.into());
             std::fs::write(&path, toml::to_string(&state).unwrap()).unwrap();
             let loaded = TenantState::load(dir.path()).await.unwrap().unwrap();
-            assert_eq!(
-                loaded.reason.as_deref(),
-                Some("sensitive diagnostic withheld")
-            );
+            assert_eq!(loaded.reason.as_deref(), Some(expected));
         }
         let text = format!("{}\u{001b}\n{}", "x".repeat(509), "é".repeat(200));
         state.mark_detached(DetachReason::Error, text, 22, 0, None);
