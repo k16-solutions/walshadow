@@ -32,13 +32,13 @@ locals {
       dir     = "ec2-walshadow"
       name    = "walshadow-daemon"
       sg_desc = "walshadow daemon: SSH + metrics + grafana/prometheus/jaeger from my IP"
-      ingress = [
+      ingress = concat([
         { port = 22, scopes = ["my"] },
         { port = 9484, scopes = ["my", "vpc"] },
         { port = 3000, scopes = ["my"] },
         { port = 9090, scopes = ["my"] },
         { port = 16686, scopes = ["my"] },
-      ]
+      ], local.snowflake_ingress)
       aliases = []
       enabled = var.streamer == "walshadow"
     }
@@ -121,7 +121,7 @@ resource "aws_instance" "node" {
 
   # egress is a separate rule resource; booting without it breaks cloud-init
   # downloads (apt, docker pulls)
-  depends_on = [aws_vpc_security_group_egress_rule.node]
+  depends_on = [aws_vpc_security_group_egress_rule.node, aws_route_table_association.bench]
 
   ami                         = data.aws_ami.ubuntu_noble.id
   instance_type               = var.instance_type
@@ -131,7 +131,19 @@ resource "aws_instance" "node" {
   user_data                   = file("${path.module}/../${each.value.dir}/cloud-init.yaml")
   user_data_replace_on_change = true
 
+  iam_instance_profile = lookup(local.snowflake_profiles, each.key, null)
+
+  dynamic "metadata_options" {
+    for_each = contains(keys(local.snowflake_profiles), each.key) ? [1] : []
+    content {
+      http_endpoint               = "enabled"
+      http_tokens                 = "required"
+      http_put_response_hop_limit = 2
+    }
+  }
+
   root_block_device {
+    encrypted   = contains(local.snowflake_nodes, each.key) ? true : null
     volume_type = "gp3"
     volume_size = 100
   }
@@ -146,7 +158,7 @@ resource "local_file" "state_env" {
   for_each = local.nodes
 
   filename        = "${path.module}/../${each.value.dir}/state.env"
-  file_permission = "0644"
+  file_permission = "0600"
   content = join("\n", concat(
     [
       "INSTANCE_ID=${aws_instance.node[each.key].id}",
@@ -154,6 +166,7 @@ resource "local_file" "state_env" {
       "PRIVATE_IP=${aws_instance.node[each.key].private_ip}",
     ],
     [for a in each.value.aliases : "${a}=${aws_instance.node[each.key].private_ip}"],
+    lookup(local.snowflake_env, each.key, []),
     [
       "SG_ID=${aws_security_group.node[each.key].id}",
       "KEY_NAME=${aws_key_pair.bench.key_name}",

@@ -157,6 +157,8 @@ Set `DATA_VOLUME` during walshadow deployment to isolate shadow state
 ./stack.sh down --all           # remove all resources when finished
 ```
 
+See [Snowflake and matched EC2 runs](../docs/snowflake.md#snowflake-and-matched-ec2-runs).
+
 ## Compare runs
 
 Run from repository root, pass captured logs or EC2 result directories:

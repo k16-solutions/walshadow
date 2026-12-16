@@ -6,6 +6,9 @@
 
 : "${LOG_TAG:=$(basename "$PWD")}"
 
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "${BASH_SOURCE[0]}")/snowflake.sh"
+
 # Progress goes to stderr, so command substitution keeps capturing only values.
 log() { printf '[%s %s] %s\n' "$LOG_TAG" "$(date -u +%H:%M:%S)" "$*" >&2; }
 
@@ -52,6 +55,7 @@ node_ssh_setup() {
 # Preamble for anything running against one node, from that node's dir: load
 # terraform's state.env, tag logs with the node, set up SSH.
 node_init() {
+  unset BENCH_STAGE_BUCKET BENCH_STAGE_PREFIX BENCH_MATCHED
   # shellcheck source=/dev/null
   source ./state.env
   LOG_TAG="$(basename "$PWD")"
@@ -112,7 +116,7 @@ ship_image() {
     log "image $tag already on host (FORCE=1 to resend)"
   else
     log "shipping $image (docker save | ssh | docker load)"
-    docker save "$image" | gzip | "${SSH[@]}" 'gunzip | sudo docker load'
+    docker save "$image" | gzip | "${SSH[@]}" 'gunzip | sudo docker load' >&2
     tag="$(remote_image_tag "$image")"
     [ -n "$tag" ] || { echo "$image missing on host after load" >&2; return 1; }
   fi

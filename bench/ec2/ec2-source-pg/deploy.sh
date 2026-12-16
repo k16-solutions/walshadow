@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Post-boot source-PG setup: install the walshadow runtime-config overlay and
-# opt every existing table into replication by default.
+# select the benchmark tables for replication.
 #
 # Runs once the `source` container is accepting connections (stack.sh calls it
 # on every `up`, before the streamer's deploy.sh; idempotent via ON CONFLICT).
@@ -8,9 +8,9 @@
 #   1. Pipe sql/runtime_config_install.sql into the container's psql, creating
 #      walshadow.{config_global,config_namespace,config_table,config_column}
 #      with REPLICA IDENTITY FULL.
-#   2. Seed the overlay to "replicate all tables by default":
+#   2. Seed the benchmark overlay:
 #        config_namespace(auto_create=true)      — future tables auto-mirror
-#        config_table(replicate=true, initial_load='copy') — existing tables
+#        config_table(initial_load='copy') — skip keyless history in matched runs
 #      target_database is left NULL so every namespace derives the global
 #      [ch] database (which is guaranteed to exist); set REPLICA IDENTITY FULL
 #      on every user table (DELETE/UPDATE carry keys).
@@ -32,11 +32,13 @@ wait_cloud_init
 retry_remote 30 10 "the source Postgres container to accept connections" \
   'sudo docker exec source pg_isready -U postgres >/dev/null 2>&1'
 
+replicate_history="$(snowflake_seed_pgbench)"
+
 log "installing walshadow.config_* overlay from sql/runtime_config_install.sql"
 "${SSH[@]}" "${PSQL[*]}" < "$INSTALL_SQL"
 
-log "seeding overlay to replicate all tables by default"
-"${SSH[@]}" "${PSQL[*]}" <<'SQL'
+log "seeding the benchmark overlay"
+"${SSH[@]}" "${PSQL[*]} -v replicate_history=$replicate_history" <<'SQL'
 INSERT INTO walshadow.config_namespace (namespace, target_database, auto_create)
 SELECT nspname, NULL, true
   FROM pg_namespace
@@ -48,7 +50,9 @@ ON CONFLICT (namespace) DO UPDATE
        auto_create     = EXCLUDED.auto_create;
 
 INSERT INTO walshadow.config_table (namespace, relname, replicate, initial_load)
-SELECT n.nspname, c.relname, true, 'copy'
+SELECT n.nspname, c.relname,
+       :replicate_history OR n.nspname <> 'public' OR c.relname <> 'pgbench_history',
+       'copy'
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
  WHERE c.relkind = 'r'

@@ -13,3 +13,12 @@ pgext/*.bc
 *.diffs
 regression.out
 results
+bench/results
+bench/ec2
+deploy/values
+deploy/gitops/inventory
+**/.terraform
+**/*.tfstate*
+**/*.tfvars*
+**/*.pem
+**/*.p8

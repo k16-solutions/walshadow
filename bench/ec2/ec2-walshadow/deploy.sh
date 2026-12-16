@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Ships the locally-built walshadow image to the daemon host, writes a
-# ch-config.toml pointed at the ClickHouse private IP, and (re)starts the
-# container streaming from the source PG private IP into ClickHouse.
+# Ship the daemon image to the Walshadow host. Matched runs use two
+# independent state volumes and the same source PG.
 #
 # Require stack.sh setup and local `walshadow:local` image,
 # built for source PostgreSQL major version:
@@ -46,10 +45,9 @@ TRACE_SAMPLE_RATIO="${TRACE_SAMPLE_RATIO:-0.01}"
 XACT_BUFFER_MAX="${XACT_BUFFER_MAX:-1073741824}"
 
 SRC_PRIV="$(node_ip "${SOURCE_PRIVATE_IP:-}" ec2-source-pg SOURCE_PRIVATE_IP)"
-# CH host: explicit CH_HOST (e.g. Cloud endpoint) wins, else legacy
-# CH_PRIVATE_IP, else the in-VPC ec2-clickhouse node.
-CH_HOST="$(node_ip "${CH_HOST:-${CH_PRIVATE_IP:-}}" ec2-clickhouse PRIVATE_IP)"
-log "source PG: $SRC_PRIV:5432   clickhouse: $CH_HOST:$CH_PORT (secure=$CH_SECURE, db=$CH_DATABASE)"
+if clickhouse_enabled; then
+  CH_HOST="$(node_ip "${CH_HOST:-${CH_PRIVATE_IP:-}}" ec2-clickhouse PRIVATE_IP)"
+fi
 
 wait_cloud_init
 
@@ -70,12 +68,10 @@ if [ "$IMG_MAJOR" != "$SRC_MAJOR" ]; then
   exit 1
 fi
 
-# ch-config.toml: the repo config with the CH host swapped to the private IP.
-# Table scope is overlay-driven (walshadow.config_* on the source, seeded by
-# ec2-source-pg/deploy.sh) — no hardcoded [table.*] blocks, so the daemon
-# replicates whatever the overlay opts in.
-log "writing ch-config.toml (ch host=$CH_HOST:$CH_PORT secure=$CH_SECURE, flush_timeout_ms=$FLUSH_TIMEOUT_MS, runtime_config_schema='$RUNTIME_CONFIG_SCHEMA') and starting container"
-"${SSH[@]}" "sudo install -d /opt/walshadow && sudo tee /opt/walshadow/ch-config.toml >/dev/null" <<EOF
+snowflake_daemon_config
+if clickhouse_enabled; then
+  log "writing ClickHouse configuration"
+  "${SSH[@]}" "sudo install -d /opt/walshadow && sudo tee /opt/walshadow/ch-config.toml >/dev/null" <<EOF
 [ch]
 host = "$CH_HOST"
 port = $CH_PORT
@@ -89,6 +85,7 @@ flush_timeout_ms = $FLUSH_TIMEOUT_MS
 [runtime_config]
 schema = "$RUNTIME_CONFIG_SCHEMA"
 EOF
+fi
 
 # Memory-bound Jaeger (in-memory storage capped at JAEGER_MAX_TRACES, RAM at
 # JAEGER_MEMORY) on walshadow-net so the daemon ships spans to it by name.
@@ -106,22 +103,7 @@ sudo docker run -d --name jaeger --restart unless-stopped \
   "$image" >/dev/null && echo 'jaeger started'
 EOS
 
-remote_sh "$REMOTE_IMAGE" "$SRC_PRIV" "$XACT_BUFFER_MAX" "$DATA_VOLUME" "$TRACE_SAMPLE_RATIO" <<'EOS'
-image="$1" src_host="$2" xact_buffer_max="$3" data_volume="$4" trace_sample_ratio="$5"
-sudo docker rm -f walshadow >/dev/null 2>&1 || true
-sudo docker run -d --name walshadow --restart unless-stopped \
-  --network walshadow-net \
-  -e RUST_LOG='warn,walshadow=info' \
-  -e WALSHADOW_SOURCE_HOST="$src_host" \
-  -e WALSHADOW_SOURCE_PORT=5432 \
-  -e WALSHADOW_SOURCE_SSLMODE=disable \
-  -e WALSHADOW_XACT_BUFFER_MAX="$xact_buffer_max" \
-  -e OTEL_EXPORTER_OTLP_ENDPOINT='http://jaeger:4317' \
-  -v /opt/walshadow/ch-config.toml:/etc/walshadow/ch-config.toml:ro \
-  -v "$data_volume":/var/lib/walshadow \
-  -p 9484:9484 \
-  "$image" --trace-sample-ratio "$trace_sample_ratio" >/dev/null && echo started
-EOS
+start_benchmark_daemons
 
 # Grafana + Prometheus: only uploaded/recreated when FORCE_METRICS=1.
 if [ "${FORCE_METRICS:-0}" = "1" ]; then

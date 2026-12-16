@@ -24,8 +24,8 @@ variable "clickhouse" {
   default = true
 
   validation {
-    condition     = var.clickhouse || !contains(["walshadow", "peerdb"], var.streamer)
-    error_message = "CDC streamers (walshadow, peerdb) need the clickhouse node."
+    condition     = var.clickhouse || (var.streamer != "peerdb" && (var.streamer != "walshadow" || var.snowflake))
+    error_message = "PeerDB needs ClickHouse. Walshadow needs ClickHouse, Snowflake or both."
   }
 }
 
