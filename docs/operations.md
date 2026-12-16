@@ -282,3 +282,68 @@ a deployment responsibility
 | source system ID mismatch | restore correct state/source pairing or perform explicit rebuild |
 | source WAL missing | restore archive coverage or rebuild from fresh baseline |
 | unsupported source type change | migrate ClickHouse column and set type override |
+
+## Install the tenant API
+
+Use one API and journal per environment. Install External Secrets with
+`external-secrets.io/v1`, Kubernetes `ValidatingAdmissionPolicy` v1 and the
+Prometheus Operator CRDs for ServiceMonitor, PodMonitor and PrometheusRule.
+Create the daemon namespaces and `walshadow-tenant-api-<environment>`.
+Use encrypted CSI storage with ReadWriteOncePod support. Assign distinct IAM
+roles to the API and its External Secrets reader. Set the network policy
+CIDRs for Kubernetes, PostgreSQL, HTTPS and Prometheus. Set
+`networkPolicy.prometheusPort` if the Prometheus endpoint uses a port other
+than 443.
+
+1. Provision the shared infrastructure for the environment. Deploy one daemon
+   per source cluster with the SQL registry enabled. Wait for its registry
+   table and tenant key ExternalSecret before accepting requests.
+2. Use a role authorized to grant access to the registry, source tables and
+   their TOAST relations. Apply the registry grants once per cluster in the
+   admin database. Apply the preflight grants in each client database for
+   each replicated schema, and repeat after adding tables. Missing access
+   stops preflight with `copy_access`. Use the role names from the matching
+   login secrets. Set `registry_schema` to `walshadow` for the default.
+
+   ```sh
+   psql -X -d "$admin_db" -v writer="$registry_role" -v registry_schema="$registry_schema" \
+     -f deploy/tenant-api/sql/registry.sql
+   psql -X -d "$client_db" -v inspector="$inspection_role" -v schema="$replicated_schema" \
+     -f deploy/tenant-api/sql/preflight.sql
+   ```
+
+3. Pin the API image by digest. The Docker workflow builds it with the
+   matching validation and preflight binaries. When private publishing is
+   enabled, use the verified digest behind `sha-<short-sha>-tenant-api` or
+   `<version>-tenant-api` in the configured ECR repository.
+4. For a Helm-managed release, install `deploy/tenant-api/chart` as
+   `tenant-api` in the API namespace.
+   Supply the environment's values, `--set-file shared=<tenant-api.json>` from
+   Terraform and `--set-file inventory=<inventory.json>` with approved clusters,
+   database mappings, tiers and caller grants. See the [fixtures](../deploy/tenant-api/fixtures)
+   for the schema. Keep private material in the referenced Secrets.
+   The TLS Secret needs `tls.crt` and `tls.key` for
+   `tenant-api.walshadow-tenant-api-<environment>.svc`. Supply its CA in
+   `tlsCaConfigMap` (key `ca.crt`). For a private PostgreSQL CA,
+   use `sourceCaConfigMap` with the same key. Set an HTTPS Prometheus URL.
+   For private roots or authentication, set `prometheusCaConfigMap`
+   (key `ca.crt`) and `prometheusTokenSecret` (key `token`) as needed.
+   For a standalone staging install, run this from the repository root with
+   the staging context and reviewed files.
+
+   ```sh
+   helm upgrade --install tenant-api deploy/tenant-api/chart \
+     --kube-context "$context" --namespace walshadow-tenant-api-staging \
+     -f "$values" --set-file shared="$shared" --set-file inventory="$inventory" --wait
+   ```
+
+5. Confirm `/healthz` returns HTTP 204 over TLS and the ServiceMonitor
+   target is up. Project a short-lived service-account token with audience
+   `walshadow-tenant-api.<environment>` for each authorized caller.
+   Use it as a Bearer token for the
+   [tenant endpoints](../deploy/tenant-api/openapi.yaml). Confirm a staging
+   tenant reaches active and the daemon reports the applied revision.
+
+Keep the journal PVC across upgrades and rollbacks. Check jobs in progress
+before changing placements or policies. Collect audit events from stdout for
+retention beyond the latest 100,000 local events.

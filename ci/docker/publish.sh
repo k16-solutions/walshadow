@@ -2,18 +2,23 @@
 set -euo pipefail
 
 cd "$1"
-amd64=pg$2-amd64
-arm64=pg$2-arm64
+case $2 in
+  16|17|18) variant=pg$2 ;;
+  tenant-api) variant=tenant-api ;;
+  *) echo "Expected PostgreSQL major or tenant-api" >&2; exit 1 ;;
+esac
+amd64=$variant-amd64
+arm64=$variant-arm64
 case ${GITHUB_REF:?} in
-  refs/heads/main) tags=("pg$2" "sha-${GITHUB_SHA:0:7}-pg$2") ;;
+  refs/heads/main) tags=("$variant" "sha-${GITHUB_SHA:0:7}-$variant") ;;
   refs/tags/v[0-9]*)
     version=${GITHUB_REF#refs/tags/v}
-    tags=("${version%%+*}-pg$2")
+    tags=("${version%%+*}-$variant")
     ;;
   *) echo "Expected main or a version tag" >&2; exit 1 ;;
 esac
 if [[ ${TAGS:?} != "$(printf '%s\n' "${tags[@]}")" ]]; then
-  echo "Image tags do not match the Git ref and PostgreSQL major" >&2
+  echo "Image tags do not match the Git ref and image variant" >&2
   exit 1
 fi
 
