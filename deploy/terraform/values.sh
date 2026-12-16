@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 check=false
 if [[ ${1:-} == --check ]]; then
