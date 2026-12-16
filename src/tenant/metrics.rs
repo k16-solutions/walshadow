@@ -1952,6 +1952,7 @@ mod tests {
     #[test]
     fn aggregator_accounts_for_every_metrics_snapshot_field() {
         let mut snap = MetricsSnapshot {
+            tenant_registry_rejected_rows: 3,
             tenants: vec![TenantMetrics {
                 id: "stale".into(),
                 ..Default::default()
@@ -2156,6 +2157,7 @@ mod tests {
         assert_eq!(
             render(snap),
             render(MetricsSnapshot {
+                tenant_registry_rejected_rows: 3,
                 buffer_bytes: [99, 0, 0],
                 ..Default::default()
             })
