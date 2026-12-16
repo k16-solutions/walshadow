@@ -7,9 +7,10 @@ from pathlib import Path
 from pglast import Error, ast, parse_sql, scan
 from pglast.enums import AlterTableType as Alter
 from pglast.enums import ConstrType as Constraint
+from pglast.enums import DropBehavior
 from pglast.enums import ObjectType as Object
 
-GUIDE = "https://github.com/k16-solutions/walshadow/blob/main/docs/schema-changes.md#snowflake-migrations"
+GUIDE = "https://github.com/k16-solutions/walshadow/blob/main/docs/snowflake.md#snowflake-migrations"
 MESSAGES = {
     "key": "Verify the primary key and its columns. Rebuild for a key change.",
     "identity": "Verify the replica identity and plan a new baseline if it changes.",
@@ -82,6 +83,10 @@ def risks(stmt, keys):
         and stmt.objectType == Object.OBJECT_TABLE
     ):
         yield "schema"
+    elif isinstance(stmt, (ast.DropOwnedStmt, ast.DropStmt)) and (
+        stmt.behavior == DropBehavior.DROP_CASCADE
+    ):
+        yield from ("drop", "key")
     elif isinstance(stmt, ast.DropOwnedStmt):
         yield "drop"
     elif isinstance(stmt, ast.DropStmt):

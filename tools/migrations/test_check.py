@@ -37,15 +37,12 @@ class MigrationChecks(unittest.TestCase):
 
     def test_table_and_schema_operations(self):
         for sql, rule in [
-            ('DrOp TABLE IF EXISTS public.a, "MixedCase" CASCADE;', "drop"),
             ("ALTER SCHEMA public RENAME TO new_schema;", "schema"),
             ("CREATE UNLOGGED TABLE t (id integer PRIMARY KEY)", "unlogged"),
             ("CREATE UNLOGGED TABLE t AS SELECT 1 AS id", "unlogged"),
             ("SELECT 1 AS id INTO UNLOGGED t", "unlogged"),
             ("SELECT 1 AS id INTO UNLOGGED t UNION ALL SELECT 2", "unlogged"),
             ("SELECT 1 INTO UNLOGGED t UNION SELECT 2 EXCEPT SELECT 3", "unlogged"),
-            ("DROP SCHEMA archive CASCADE;", "drop"),
-            ("DROP OWNED BY app_owner CASCADE;", "drop"),
             ("DROP OWNED BY CURRENT_USER;", "drop"),
             ("TRUNCATE TABLE public.a RESTART IDENTITY;", "truncate"),
             ("DROP INDEX CONCURRENTLY IF EXISTS public.ix", "identity"),
@@ -54,6 +51,31 @@ class MigrationChecks(unittest.TestCase):
         ]:
             with self.subTest(sql=sql):
                 self.assertEqual(list(check.findings(sql, {})), [(1, rule)])
+
+    def test_cascading_drops_can_remove_key_columns(self):
+        for sql in [
+            'DrOp TABLE IF EXISTS public.a, "MixedCase" CASCADE;',
+            "DROP SCHEMA archive CASCADE;",
+            "DROP OWNED BY app_owner CASCADE;",
+            "DROP TYPE public.mood CASCADE;",
+            "DROP DOMAIN public.email CASCADE;",
+            "DROP EXTENSION citext CASCADE;",
+            "DROP FUNCTION public.f(int) CASCADE;",
+            "DROP INDEX public.ix CASCADE;",
+        ]:
+            with self.subTest(sql=sql):
+                self.assertEqual(
+                    list(check.findings(sql, {})), [(1, "drop"), (1, "key")]
+                )
+
+    def test_restricted_drops_of_column_dependencies_pass(self):
+        for sql in [
+            "DROP TYPE public.mood;",
+            "DROP DOMAIN public.email RESTRICT;",
+            "DROP EXTENSION citext;",
+        ]:
+            with self.subTest(sql=sql):
+                self.assertEqual(list(check.findings(sql, {})), [])
 
     def test_compatible_changes_and_quoted_text(self):
         sql = """
@@ -175,7 +197,7 @@ ALTER TABLE t REPLICA IDENTITY FULL, DROP CONSTRAINT pk;
         self.assertEqual(status, 1)
         self.assertIn("1.sql:2", report)
         self.assertIn("warning [drop]", report)
-        self.assertIn("docs/schema-changes.md#snowflake-migrations", report)
+        self.assertIn("docs/snowflake.md#snowflake-migrations", report)
         self.assertNotIn("canary", report)
 
     def test_incomplete_checks_take_precedence_and_never_print_sql(self):

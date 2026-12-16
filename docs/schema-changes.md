@@ -1,88 +1,9 @@
 # Handle schema changes
 
-## Snowflake migrations
-
-Before changing a replicated PostgreSQL table, check the selected schema,
-table, key and downstream readers. Wait for initial loads and pending
-visibility checks to finish. Share the proposed DDL privately with the
-replication owner. Check the [view contract](snowflake.md#read-replicated-views)
-for the effect on readers.
-
-### Safe for replication
-
-- Add a nullable column with no default or a supported constant default.
-  Test how existing rows project the default. A default that requires
-  PostgreSQL text rendering can block the change.
-- Rename or drop a non-key column after readers stop using the old name.
-  Use explicit column lists. Check streams after the view changes.
-- Create an ordinary secondary index that does not supply replica identity.
-
-### Coordinate before applying
-
-- For a table rename, check selection rules and reserve an unused target
-  name in the same destination schema. Update reader queries. Snowflake
-  renames the view and replaces its projection separately, so readers can
-  briefly see the new name with the old columns.
-- For `TRUNCATE`, agree when readers should see an empty generation and
-  how to verify later inserts. A source `DROP TABLE` retains a stale view
-  by default. The explicit drop policy removes the view. Move readers first.
-- Schedule rewrites such as `VACUUM FULL` and `CLUSTER` with the source
-  owner. They preserve rows. Budget for locks, WAL and catch-up time.
-- Check the effective key before changing `REPLICA IDENTITY`, dropping
-  a constraint or dropping a unique index. Verify routing before a schema
-  move. Keep replicated tables logged. `SET UNLOGGED` stops WAL coverage.
-
-### Plan a new baseline
-
-- Rebuild for a changed key, including a key column rename or removal,
-  a column type or nullability change, or a new `NOT NULL` column even
-  with a default.
-- Rebuild for a move across destination schemas, reuse of a prior rename
-  target, or a gap in WAL coverage. Restore logged storage first.
-- Send the replication owner the tenant, source relation, old and new
-  definitions, proposed window, reader dependencies and rollback plan.
-  Follow [reinitialization](operations.md#reinitialize-after-an-incompatible-table-change).
-  Treat the prior view as stale until the owner verifies the replacement,
-  grants and subsequent writes and authorizes cutover.
-
-### Check migration SQL in CI
-
-Use Python 3.12 and a pinned checkout of this repository at `$WALSHADOW`.
-Pass the changed UTF-8 SQL files as separate arguments.
-
-```bash
-python3 -m pip install --only-binary :all: -r "$WALSHADOW/tools/migrations/requirements.txt"
-python3 "$WALSHADOW/tools/migrations/check.py" -- migrations/012_orders.sql
-```
-
-The checker parses top-level PostgreSQL 18 SQL offline. It treats every
-table in the input as replicated. It cannot inspect stored code or dynamic
-SQL. Review those separately. It warns on anonymous blocks and possible
-key changes, including constraint and index drops. Review `DROP OWNED`
-like a table drop.
-
-For `ALTER TABLE ONLY` on a qualified table, repeat `--key public orders id`
-before `--` for every primary and replica identity column. Use exact catalog
-names without SQL quotes. These hints allow non-key column drops and
-renames. Recursive changes still warn because a child may use a different
-key. The checker discards all hints after a possible key, identity or
-routing change, a drop or an anonymous block, even with an exception.
-
-Exit 0 means no outstanding warnings. Exit 1 requires review. Exit 2 means
-the check could not finish. For a planned change, put the reviewed rule
-and reason on the line immediately before the statement. The exception
-covers only that statement and the named rule. Separate multiple rule
-names with commas.
-
-```sql
--- walshadow: allow rename Readers switch during the agreed maintenance window
-ALTER TABLE public.orders RENAME TO purchases;
-```
+walshadow observes committed PostgreSQL schema changes and orders ClickHouse
+changes after earlier rows and before later rows
 
 ## Behavior matrix
-
-The remaining sections cover ClickHouse. walshadow orders ClickHouse
-schema changes after earlier rows and before later rows.
 
 | PostgreSQL change | ClickHouse behavior |
 |---|---|
