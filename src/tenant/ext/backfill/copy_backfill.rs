@@ -44,8 +44,8 @@ impl BackfillTasks {
         }
     }
 
-    pub fn scope(&self) -> TaskScope {
-        self.scope.clone()
+    pub fn scope(&self) -> &TaskScope {
+        &self.scope
     }
 
     pub async fn shutdown(&self) {
@@ -147,7 +147,7 @@ mod tests {
     async fn failed_attach_cancels_running_and_late_backfills_before_session_exit() {
         let parent = TaskScope::default();
         let owner = BackfillTasks::new(&parent);
-        let scope = owner.scope();
+        let scope = owner.scope().clone();
         let running = Arc::new(Notify::new());
         let started = running.clone();
         scope.spawn(std::future::poll_fn(move |_| {

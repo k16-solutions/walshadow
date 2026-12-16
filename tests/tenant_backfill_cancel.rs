@@ -140,7 +140,7 @@ impl Fixture {
             .unwrap()
             .parse()
             .unwrap();
-        let scope = tasks.map_or_else(TaskScope::default, BackfillTasks::scope);
+        let scope = tasks.map_or_else(TaskScope::default, |tasks| tasks.scope().clone());
         let mut backfiller = CopyBackfiller::new(
             fx::pg_cfg(&self.source, "tenant-backfill-cancel"),
             walshadow::config::DestEmitter::new(Arc::new(self.emitter.clone()), None),

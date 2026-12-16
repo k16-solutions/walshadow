@@ -798,10 +798,11 @@ pub(crate) async fn open_tenant(
                 system_id: sysid_num,
                 pending_rows: &pending_rows,
                 tasks: tasks.as_deref_mut(),
+                backfills: backfills.scope(),
                 tenant: (!legacy).then_some(id.as_str()),
                 activation: activation.clone(),
                 copy_slots: limits.copy_slots.clone(),
-                backfills: &backfills,
+                backfill_tasks: &backfills,
             })
             .await
             .with_context(|| format!("tenant {id}: wire source database {}", conn.name))?;
