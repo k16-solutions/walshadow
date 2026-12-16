@@ -1226,10 +1226,10 @@ mod tests {
             })?,
         };
         runtime.state.enqueue(&batch)?;
-        let pool = MemoryBudget::cluster(8192);
-        runtime.output_budget(&pool, Arc::default());
+        let tenant = crate::budget::TenantOutput::new(MemoryBudget::cluster(8192));
+        let output = runtime.output_budget(&tenant, Arc::default());
         let error = runtime.recover_schema_changes().await.unwrap_err();
-        assert_eq!(pool.peak_bytes(), 0);
+        assert_eq!(output.peak_bytes(), 0);
         assert!(error.to_string().contains("unapplied batch"));
         runtime.state.mark_verified(&batch.id)?;
         runtime.state.mark_applied(&batch.id)?;
@@ -1473,7 +1473,7 @@ mod tests {
         use crate::snowflake::test_support::{attr, desc};
 
         let dir = tempfile::tempdir()?;
-        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![(200, SETUP)]).await;
+        let (runtime, _requests) = SnowflakeRuntime::for_test(dir.path(), vec![(200, SETUP)]).await;
         let mut id = attr(1, "id", 23);
         id.not_null = true;
         let table = desc("orders", vec![id], Some(vec![1]));

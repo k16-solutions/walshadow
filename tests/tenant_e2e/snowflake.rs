@@ -29,7 +29,7 @@ struct Mock {
     accept_live: Arc<AtomicBool>,
     orders_setup: Arc<AtomicBool>,
     receipts: mpsc::UnboundedReceiver<(bool, String)>,
-    server: tokio::task::JoinHandle<Result<()>>,
+    server: tokio_util::task::AbortOnDropHandle<Result<()>>,
 }
 
 impl Mock {
@@ -80,7 +80,7 @@ impl Mock {
         let live = accept_live.clone();
         let orders_setup = Arc::new(AtomicBool::new(false));
         let setup = orders_setup.clone();
-        let server = tokio::spawn(async move {
+        let server = walshadow::task_scope::spawn(async move {
             loop {
                 let (socket, _) = tokio::select! {
                     () = tx.closed() => break,

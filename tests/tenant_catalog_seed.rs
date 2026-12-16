@@ -49,9 +49,7 @@ async fn connect(sh: &Shadow) -> tokio_postgres::Client {
     let (client, conn) = tokio_postgres::connect(&conninfo, NoTls)
         .await
         .expect("connect");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    walshadow::task_scope::detach(conn);
     client
 }
 

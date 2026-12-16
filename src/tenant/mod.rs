@@ -30,6 +30,7 @@ pub mod lifecycle;
 pub mod limits;
 pub mod metrics;
 pub mod reason;
+mod registry;
 pub mod router;
 pub mod validate;
 
@@ -50,6 +51,26 @@ pub const LEGACY_TENANT: &str = "default";
 
 /// Matches WS_MAX_TENANTS in pgext/worker.c
 const MAX_TENANTS: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BootLimits {
+    copy: usize,
+    memory: Option<(NonZeroUsize, usize)>,
+}
+
+impl BootLimits {
+    pub(crate) fn new(
+        tenants: &TenantsConfig,
+        cluster: &crate::emitter_config::EmitterConfig,
+    ) -> Self {
+        Self {
+            copy: copy_concurrency(cluster.bootstrap.copy_concurrency),
+            memory: tenants
+                .max_resident_bytes
+                .map(|max| (max, tenants.capacity)),
+        }
+    }
+}
 
 pub(crate) fn copy_concurrency(configured: Option<NonZeroUsize>) -> usize {
     configured.map_or(8, NonZeroUsize::get)
@@ -385,6 +406,12 @@ impl TenantsConfig {
     pub fn get(&self, id: &str) -> Option<&TenantDecl> {
         self.decls.iter().find(|d| d.id == id)
     }
+
+    pub fn lag_limit(&self, id: &str) -> Option<u64> {
+        self.get(id)
+            .and_then(|d| d.max_lag_bytes)
+            .or(self.max_lag_bytes)
+    }
 }
 
 impl TenantDecl {
@@ -490,18 +517,23 @@ impl TenantDecl {
         out
     }
 
-    /// Declaration as a `[tenant.<id>]` fragment, the form `ctl tenant add`
-    /// writes and the SQL registry stores
-    pub fn to_fragment(&self) -> toml::Table {
+    fn spec(&self) -> toml::Table {
         let mut body = self.body.clone();
-        body.insert("dbname".into(), self.dbname.clone().into());
-        if self.desired == Desired::Detached {
-            body.insert("state".into(), "detached".into());
-        }
         if let Some(n) = self.max_lag_bytes {
             body.insert("max_lag_bytes".into(), (n as i64).into());
         }
         body.insert("initial_load".into(), self.initial_load.clone().into());
+        body
+    }
+
+    /// Declaration as a `[tenant.<id>]` fragment, the form `ctl tenant add`
+    /// writes and the SQL registry mirrors
+    pub fn to_fragment(&self) -> toml::Table {
+        let mut body = self.spec();
+        body.insert("dbname".into(), self.dbname.clone().into());
+        if self.desired == Desired::Detached {
+            body.insert("state".into(), "detached".into());
+        }
         let mut tenant = toml::Table::new();
         tenant.insert(self.id.clone(), toml::Value::Table(body));
         let mut root = toml::Table::new();
@@ -735,21 +767,24 @@ pub fn registry_ddl(schema: &str) -> String {
          \x20   spec text NOT NULL DEFAULT '',\n\
          \x20   state text NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'detached')),\n\
          \x20   updated_at timestamptz NOT NULL DEFAULT now()\n\
-         );\n"
+         );\n\
+         REVOKE ALL ON TABLE {s}.tenant FROM PUBLIC;\n"
     )
 }
 
 /// Declarations from registry rows `(id, dbname, spec, state)`
-pub fn decls_from_rows(rows: &[(String, String, String, String)]) -> Result<Vec<TenantDecl>> {
-    rows.iter()
-        .map(|(id, dbname, spec, state)| {
-            let mut body: toml::Table = toml::from_str(spec)
-                .with_context(|| format!("registry tenant {id}: spec is not TOML"))?;
-            body.insert("dbname".into(), dbname.clone().into());
-            body.insert("state".into(), state.clone().into());
-            TenantDecl::parse(id, &body)
-        })
-        .collect()
+pub fn decls_from_rows(rows: &[RegistryRow]) -> Result<Vec<TenantDecl>> {
+    rows.iter().map(decl_from_row).collect()
+}
+
+pub type RegistryRow = (String, String, String, String);
+
+fn decl_from_row((id, dbname, spec, state): &RegistryRow) -> Result<TenantDecl> {
+    let mut body: toml::Table =
+        toml::from_str(spec).map_err(|_| Keyed::new("spec", "registry spec is not TOML"))?;
+    body.insert("dbname".into(), dbname.clone().into());
+    body.insert("state".into(), state.clone().into());
+    TenantDecl::parse(id, &body)
 }
 
 #[cfg(test)]
@@ -1099,5 +1134,12 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             !old.identity_differs_across(&next, &old_root, &next_root)
                 .unwrap()
         );
+        let mut reformatted = next.clone();
+        reformatted.body["snowflake"]["account_url"] =
+            "https://ACME-TEST.snowflakecomputing.com:443/".into();
+        assert!(!old.identity_differs(&reformatted, &old_root).unwrap());
+        reformatted.body["snowflake"]["account_url"] =
+            "https://acme-test.snowflakecomputing.com:8443/".into();
+        assert!(old.identity_differs(&reformatted, &old_root).unwrap());
     }
 }

@@ -33,6 +33,7 @@ use tracing::Instrument;
 
 use crate::ops::trace::TxnSpanRegistry;
 use crate::record::{Done, Record, RecordSink, SinkError};
+use crate::task_scope;
 
 /// Records batched before a channel send. Amortises per-send overhead
 /// (atomic + alloc + wakeup).
@@ -148,7 +149,7 @@ pub struct QueueingRecordSink {
     processed: Arc<AtomicU64>,
     send_wait_nanos: u64,
     clock: Arc<WorkerClock>,
-    worker: AbortOnDropHandle<()>,
+    worker: Option<AbortOnDropHandle<()>>,
     /// Per-txn span map; `Some` only with OTLP on. `flush_buf` stamps each
     /// shipped record's ship instant (`note_shipped`).
     span_registry: Option<TxnSpanRegistry>,
@@ -233,7 +234,7 @@ impl QueueingRecordSink {
         // Unconstrained: the worker's per-record mutex awaits exhaust the coop
         // budget, and each forced yield requeues the serial stage behind every
         // other task
-        let worker = tokio::spawn(tokio::task::coop::unconstrained(async move {
+        let worker = task_scope::spawn(tokio::task::coop::unconstrained(async move {
             // Park error, drop in-flight (`n`, or 0 on idle path),
             // close+drain so `in_flight` settles. Caller breaks after.
             let park_err_and_drain =
@@ -377,7 +378,7 @@ impl QueueingRecordSink {
             processed,
             send_wait_nanos: 0,
             clock,
-            worker: AbortOnDropHandle::new(worker),
+            worker: Some(worker),
             span_registry,
             overflow,
             ready,
@@ -499,7 +500,8 @@ impl QueueingRecordSink {
         self.flush_buf().await?;
         self.tx.take();
         // Treat a worker panic as a sink error so daemon shutdown surfaces it
-        (&mut self.worker)
+        let worker = self.worker.take().expect("only close and drop take worker");
+        worker
             .await
             .map_err(SinkError::ctx("queueing sink worker"))?;
         self.take_pending_error().map_or(Ok(()), Err)

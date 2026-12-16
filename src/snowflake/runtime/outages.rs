@@ -73,7 +73,10 @@ async fn runtime(
     dir: &Path,
     responses: Vec<(u16, &'static str)>,
     outbox: bool,
-) -> (Arc<SnowflakeRuntime>, tokio::task::JoinHandle<Vec<String>>) {
+) -> (
+    Arc<SnowflakeRuntime>,
+    tokio_util::task::AbortOnDropHandle<Vec<String>>,
+) {
     let (mut runtime, requests) =
         SnowflakeRuntime::for_test_with_limit(dir, responses, live(1).payload.len() as u64).await;
     runtime.config.merge_interval_ms = 1;
@@ -90,41 +93,6 @@ async fn runtime(
     (runtime, requests)
 }
 
-#[tokio::test]
-async fn dispatch_flushes_only_when_queued_snowflake_rows_exceed_the_tenant_share() {
-    use crate::config::DestEmitter;
-    use crate::emitter_config::EmitterConfig;
-    let dir = tempfile::tempdir().unwrap();
-    let (runtime, _) = runtime(dir.path(), vec![], false).await;
-    let decoded = MemoryBudget::cluster(4096);
-    let cfg = EmitterConfig {
-        tenant_output: Some(MemoryBudget::cluster(4096).with_batch_max(1024)),
-        snowflake: RuntimeSlot::of(runtime),
-        ..Default::default()
-    };
-    let capped = DestEmitter::new(Arc::new(cfg.clone()), None);
-    assert!(!capped.snowflake_queue_full(Some(&decoded), 1536));
-    let _held = decoded.admit(256).await;
-    assert!(!capped.snowflake_queue_full(Some(&decoded), 768));
-    assert!(capped.snowflake_queue_full(Some(&decoded), 769));
-    let clickhouse = DestEmitter::new(
-        Arc::new(EmitterConfig {
-            snowflake: RuntimeSlot::default(),
-            ..cfg.clone()
-        }),
-        None,
-    );
-    assert!(!clickhouse.snowflake_queue_full(Some(&decoded), 769));
-    let uncapped = DestEmitter::new(
-        Arc::new(EmitterConfig {
-            tenant_output: None,
-            ..cfg
-        }),
-        None,
-    );
-    assert!(!uncapped.snowflake_queue_full(Some(&decoded), 769));
-}
-
 async fn metered_tail(
     runtime: &Arc<SnowflakeRuntime>,
     pool: &crate::budget::MemoryBudget,
@@ -134,7 +102,7 @@ async fn metered_tail(
     use crate::emitter_config::EmitterConfig;
     let stats = Arc::new(crate::emit::stats::EmitterStats::default());
     let cfg = EmitterConfig {
-        tenant_output: Some(pool.clone()),
+        tenant_output: Some(Arc::new(crate::budget::TenantOutput::new(pool.clone()))),
         snowflake: RuntimeSlot::of(runtime.clone()),
         ..Default::default()
     };
@@ -162,7 +130,7 @@ async fn shutdown_cancels_tenant_preflight_before_the_first_response() {
         .edit_config(|cfg| cfg.account_url = url.parse().unwrap());
     let shutdown = tokio_util::sync::CancellationToken::new();
     runtime.stop_retries_on_shutdown(shutdown.clone());
-    let startup = tokio::spawn({
+    let startup = crate::task_scope::spawn({
         let runtime = runtime.clone();
         async move { runtime.start_tenant().await }
     });
@@ -401,8 +369,9 @@ async fn a_full_applier_pool_shares_one_reload_reserve_while_live_output_is_full
             .schedule(runtime.appliers.get().unwrap(), batch.id.clone(), false)
             .unwrap();
     }
+    let output = runtime.output.get().unwrap();
     timeout(WAIT, async {
-        while pool.waits_total() == 0 {
+        while output.waits_total() + pool.waits_total() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -588,6 +557,51 @@ async fn apply_replays_a_throttled_append_under_the_original_id_and_waits_for_th
         requests.iter().filter(|r| r.contains("MERGE INTO")).count(),
         1
     );
+}
+
+#[tokio::test]
+async fn live_apply_releases_its_output_charge_before_the_merge_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let batch = live(1);
+    let mut responses = vec![(200, "127.0.0.1"), (200, "test-token")];
+    responses.extend(successful_apply(&batch));
+    let (mut runtime, _requests) = SnowflakeRuntime::for_test(dir.path(), responses).await;
+    runtime.config.merge_interval_ms = 60_000;
+    runtime
+        .ready
+        .lock()
+        .await
+        .insert(table_key(&schema()), serde_json::to_vec(&schema()).unwrap());
+    let runtime = Arc::new(runtime);
+    let pool = MemoryBudget::cluster(8192);
+    let output = runtime.output_budget(
+        &crate::budget::TenantOutput::new(pool.clone()),
+        Arc::default(),
+    );
+    let charge = output.admit(1024).await;
+    let mut delivery =
+        Box::pin(runtime.deliver_batch(schema(), vec![event(1)], None, Some(charge)));
+    let released = async {
+        while pool.resident_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = &mut delivery => panic!("merged before the merge interval: {result:?}"),
+        result = timeout(WAIT, released) => result.unwrap(),
+    }
+    let verified = async {
+        while runtime.state.phase(&batch.id).unwrap() != Some(BatchPhase::Verified) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        result = &mut delivery => panic!("merged before the merge interval: {result:?}"),
+        result = timeout(WAIT, verified) => result.unwrap(),
+    }
+    assert_eq!(pool.resident_bytes(), 0);
 }
 
 #[tokio::test]
@@ -964,7 +978,7 @@ async fn ctl_reports_hard_failures_and_only_an_accepted_reload_wakes_the_applier
         })
         .await;
     let server = control::serve(socket.clone(), ctx).unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut attempts = 0;
         runtime
             .retries

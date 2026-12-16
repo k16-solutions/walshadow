@@ -16,7 +16,9 @@ use tokio::{
     sync::{Mutex, oneshot},
 };
 use tokio_postgres::{Client, SimpleQueryMessage};
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
+use walshadow::task_scope;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
@@ -49,7 +51,10 @@ pub struct Warehouse {
 }
 
 impl Warehouse {
-    pub async fn listen(db: Client, token: String) -> Result<(u16, Arc<Mutex<Self>>)> {
+    pub async fn listen(
+        db: Client,
+        token: String,
+    ) -> Result<(u16, Arc<Mutex<Self>>, AbortOnDropHandle<()>)> {
         db.batch_execute(
             "CREATE FUNCTION to_decimal(text, int, int) RETURNS numeric LANGUAGE sql
              IMMUTABLE AS 'SELECT $1::numeric'",
@@ -69,7 +74,7 @@ impl Warehouse {
             hold_storage: None,
         }));
         let shared = warehouse.clone();
-        tokio::spawn(async move {
+        let server = task_scope::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let shared = shared.clone();
                 let bearer = format!("Bearer {token}");
@@ -103,10 +108,12 @@ impl Warehouse {
                         Ok::<_, anyhow::Error>(response)
                     }
                 });
-                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(socket), service));
+                task_scope::detach(
+                    http1::Builder::new().serve_connection(TokioIo::new(socket), service),
+                );
             }
         });
-        Ok((port, warehouse))
+        Ok((port, warehouse, server))
     }
 
     async fn request(

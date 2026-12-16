@@ -318,7 +318,10 @@ fn floats_travel_as_shortest_round_trip_text_on_both_paths() {
 
 pub(crate) async fn local_stage(
     responses: Vec<(u16, Vec<u8>)>,
-) -> (StageWriter, tokio::task::JoinHandle<Vec<String>>) {
+) -> (
+    StageWriter,
+    tokio_util::task::AbortOnDropHandle<Vec<String>>,
+) {
     use aws_sdk_s3::config::{Credentials, retry::RetryConfig};
     let (endpoint, requests) = crate::snowflake::http::tests::server_bytes(responses).await;
     let config = config();
