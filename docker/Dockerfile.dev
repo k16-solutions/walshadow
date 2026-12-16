@@ -1,0 +1,39 @@
+# Build and test shell for docker/docker-compose.dev.yml: Rust, PostgreSQL,
+# ClickHouse and the cargo tools docs/development.md uses
+ARG RUST_VERSION=1
+FROM rust:${RUST_VERSION}-trixie
+ARG PG_MAJOR=18
+
+# PGDG keeps a pre-release major in its own numbered component
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential libclang-dev cmake liblz4-dev libzstd-dev curl gnupg ca-certificates gcovr \
+ && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+      | gpg --dearmor -o /usr/share/keyrings/postgres-archive-keyring.gpg \
+ && echo "deb [signed-by=/usr/share/keyrings/postgres-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt/ $(. /etc/os-release && echo "$VERSION_CODENAME")-pgdg main $PG_MAJOR" \
+      > /etc/apt/sources.list.d/pgdg.list \
+ && curl -fsSL https://packages.clickhouse.com/rpm/lts/repodata/repomd.xml.key \
+      | gpg --dearmor -o /usr/share/keyrings/clickhouse-keyring.gpg \
+ && echo "deb [signed-by=/usr/share/keyrings/clickhouse-keyring.gpg] https://packages.clickhouse.com/deb stable main" \
+      > /etc/apt/sources.list.d/clickhouse.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      postgresql-$PG_MAJOR postgresql-client-$PG_MAJOR postgresql-server-dev-$PG_MAJOR \
+      postgresql-$PG_MAJOR-pgvector clickhouse-common-static \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN rustup component add clippy rustfmt llvm-tools-preview \
+ && arch=$(uname -m) \
+ && curl -fsSL "https://get.nexte.st/latest/linux$([ "$arch" = aarch64 ] && echo -arm)" \
+      | tar xz -C "$CARGO_HOME/bin" \
+ && curl -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-$arch-unknown-linux-gnu.tar.gz" \
+      | tar xz -C "$CARGO_HOME/bin"
+
+# PostgreSQL refuses to run as root. A new volume takes its mount point's owner
+RUN useradd -m -u 1000 dev \
+ && mkdir -p /target "$CARGO_HOME/registry" \
+ && chown dev /target "$CARGO_HOME/registry"
+ENV PATH=/usr/lib/postgresql/$PG_MAJOR/bin:$PATH \
+    CARGO_TARGET_DIR=/target
+USER dev
+WORKDIR /src
