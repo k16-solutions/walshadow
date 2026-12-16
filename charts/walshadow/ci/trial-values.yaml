@@ -68,7 +68,7 @@ nodeSelector:
   karpenter.sh/capacity-type: on-demand
   topology.kubernetes.io/zone: us-east-2a
 tolerations:
-  - key: walshadow.k16.io/dedicated
+  - key: walshadow.example.org/dedicated
     operator: Exists
     effect: NoSchedule
 podAnnotations:

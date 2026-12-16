@@ -96,6 +96,15 @@ class Chart(unittest.TestCase):
         self.assertTrue(all(e["to"] for e in policy["egress"]))
         self.assertEqual(docs["PodDisruptionBudget", "walshadow"]["spec"]["maxUnavailable"], 1)
 
+    def test_dedicated_node_toleration(self):
+        for name, kind in (("snowflake-tenants", "StatefulSet"),
+                           ("sql-registry", "StatefulSet"), ("trial", "Job")):
+            with self.subTest(name=name):
+                pod = render(name)[kind, "walshadow"]["spec"]["template"]["spec"]
+                self.assertEqual(pod["tolerations"], [{
+                    "key": "walshadow.example.org/dedicated", "operator": "Exists", "effect": "NoSchedule",
+                }])
+
     def test_copy_concurrency(self):
         root = tomllib.loads(config(render("snowflake-tenants"))["walshadow.toml"])
         self.assertNotIn("copy_concurrency", root["bootstrap"])
