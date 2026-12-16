@@ -347,3 +347,54 @@ than 443.
 Keep the journal PVC across upgrades and rollbacks. Check jobs in progress
 before changing placements or policies. Collect audit events from stdout for
 retention beyond the latest 100,000 local events.
+
+## Roll out a source cluster from Git
+
+Keep the environment inventory at `deploy/gitops/inventory/<environment>.json`.
+Review the source identity, release, namespace, slot, PostgreSQL major, capacity,
+daemon revision, API image digest and network policy before rollout. Use the
+[staging example](../deploy/gitops/fixtures/inventory/staging.json) for the
+shape only. Prepare the namespaces, controllers, certificates and network
+access in [Install the tenant API](#install-the-tenant-api). The renderer
+produces both daemon and API objects. Let one deployment pipeline manage
+them with `kubectl`. Skip the standalone Helm install.
+
+Run these steps from the repository root with the reviewed staging inventory.
+Set `tf_root` to the environment's Terraform root, `context` to the staging
+Kubernetes context and `work` to an absolute private directory. Use Bash
+with `set -euo pipefail`. Initialize Terraform for the staging backend first.
+
+```sh
+python3 deploy/gitops/render.py tfvars staging > "$work/clusters.tfvars.json"
+terraform -chdir="$tf_root" plan -var-file="$work/clusters.tfvars.json" -out="$work/staging.plan"
+```
+
+Review the plan, including changes to existing IAM and storage bindings.
+After approval, apply that plan and regenerate the matching overlays.
+
+```sh
+terraform -chdir="$tf_root" apply "$work/staging.plan"
+terraform -chdir="$tf_root" output -json shared | deploy/terraform/values.sh staging deploy/values
+python3 deploy/gitops/render.py check staging
+python3 deploy/gitops/render.py render staging > "$work/staging.yaml"
+kubectl --context "$context" diff -f "$work/staging.yaml" || test "$?" -eq 1
+```
+
+Review the inventory, generated overlays and Kubernetes diff together. A diff
+exit of 1 means changes. Stop on errors. From the approved revision, render
+again, verify the diff is unchanged and have the deployment pipeline run
+`kubectl --context "$context" apply -f "$work/staging.yaml"`. Wait for the
+ExternalSecrets, one ready daemon per cluster, fresh WAL and API health before
+onboarding tenants. Check the grants in the preceding section after registry
+creation. Add tenants through the API.
+
+To canary a daemon build, override `clusters.<id>.revision` with
+`sha-<short-sha>` or a release version. The renderer appends the PostgreSQL
+major. Confirm only that cluster's StatefulSet changes. After verifying
+replication and alerting, update `daemon.revision` and remove the override.
+
+For rollback, stop new requests and restore the last compatible inventory,
+overlays and image references together. Render, review the diff and reapply.
+Keep PVCs, slots and the API journal. Applying a previous render leaves newly
+added resources in place. Drain any new release and verify retained WAL before
+retiring it separately. Review infrastructure reversal in its own plan.
