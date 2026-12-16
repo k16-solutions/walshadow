@@ -321,6 +321,13 @@ impl Harness {
         Ok(toml::from_str(&text)?)
     }
 
+    async fn advance_after_priming(&self, id: &str, timeout: Duration) -> Result<()> {
+        self.wait_phase(id, "active", timeout).await?;
+        self.source
+            .psql_one("SELECT pg_logical_emit_message(false, 'test', 'initial load')")?;
+        Ok(())
+    }
+
     async fn wait_phase(&self, id: &str, phase: &str, timeout: Duration) -> Result<toml::Table> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -655,7 +662,7 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
 
     // First attach: existing rows arrive through each tenant's initial load
     h.wait_phase("a", "active", t).await.unwrap();
-    h.wait_phase("b", "active", t).await.unwrap();
+    h.advance_after_priming("b", t).await.unwrap();
     h.wait_rows("a", "app_a", 50, t).await.unwrap();
     h.wait_rows("b", "app_b", 50, t).await.unwrap();
     let b_state = h.state("b").unwrap();
@@ -737,7 +744,7 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     c.batch_execute("INSERT INTO app.orders VALUES (51, 'app_c-during-attach')")
         .await
         .unwrap();
-    h.wait_phase("c", "active", t).await.unwrap();
+    h.advance_after_priming("c", t).await.unwrap();
     h.wait_rows("c", "app_c", 51, t).await.unwrap();
     h.wait_rows("a", "app_a", 71, t).await.unwrap();
 
@@ -1166,7 +1173,7 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
         )
         .unwrap();
     assert_eq!(rows, "a:app_a:active");
-    h.wait_phase("a", "active", t).await.unwrap();
+    h.advance_after_priming("a", t).await.unwrap();
     h.wait_rows("a", "app_a", 50, t).await.unwrap();
 
     h.ctl(

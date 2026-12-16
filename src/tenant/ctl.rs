@@ -557,12 +557,15 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         assert!(healthy.get("detached_at").is_none());
         ctx.metrics
             .update(|s| {
-                s.tenants[0].detach_detail = Some("password=ctl-canary".into());
+                s.tenants[0].detach_detail = Some("login failed password=ctl-canary".into());
             })
             .await;
         let scrubbed = ctx.tenants().await.unwrap();
         assert!(!scrubbed.contains("ctl-canary"));
-        assert!(scrubbed.contains("sensitive diagnostic withheld"));
+        assert!(scrubbed.contains("login failed password='***'"));
+        let list = crate::ops::ctl::render("tenants", scrubbed.strip_prefix("OK\n").unwrap());
+        assert!(list.contains("login failed password='***'"));
+        assert!(!list.contains("ctl-canary"));
 
         let rendered = crate::ops::ctl::render("tenants", payload);
         for reason in DetachReason::ALL {

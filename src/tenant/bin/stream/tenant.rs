@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use foldhash::{HashMap, HashMapExt};
 use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
@@ -1067,17 +1067,6 @@ pub(crate) struct Supervisor {
 }
 
 impl Supervisor {
-    pub(crate) fn metrics_due(&mut self, now: Instant) -> bool {
-        if self
-            .last_metrics
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-        {
-            return false;
-        }
-        self.last_metrics = Some(now);
-        true
-    }
-
     pub fn queue_attach(&mut self, id: &str) {
         if !self.attach_queue.iter().any(|q| q == id) {
             self.attach_queue.push_back(id.to_string());
@@ -1439,13 +1428,26 @@ pub(crate) struct SessionRefs<'a> {
     pub shadow_lifecycle: &'a ShadowLifecycle,
 }
 
-fn resume_delays(start: tokio::time::Instant, budget: Duration) -> impl Iterator<Item = Duration> {
-    ExponentialBuilder::default()
-        .with_min_delay(Duration::from_millis(200))
-        .with_max_delay(Duration::from_secs(10))
-        .without_max_times()
-        .build()
-        .take_while(move |delay| start.elapsed().saturating_add(*delay) <= budget)
+struct ResumeRetries<'a> {
+    pending: Vec<(&'a TenantDecl, TenantState)>,
+    ready_since: Option<tokio::time::Instant>,
+    budget: Duration,
+}
+
+impl<'a> ResumeRetries<'a> {
+    fn remaining(&self) -> Duration {
+        self.ready_since.map_or(Duration::MAX, |ready| {
+            self.budget.saturating_sub(ready.elapsed())
+        })
+    }
+
+    fn requeue(&mut self, decl: &'a TenantDecl, state: TenantState, error: &anyhow::Error) -> bool {
+        if !transient_dependency(error) || self.remaining().is_zero() {
+            return false;
+        }
+        self.pending.push((decl, state));
+        true
+    }
 }
 
 fn transient_dependency(error: &anyhow::Error) -> bool {
@@ -1534,29 +1536,49 @@ impl SessionRefs<'_> {
         )
         .await?;
         let mut failed = false;
-        let started = tokio::time::Instant::now();
-        for (decl, state) in resume {
-            let result = (|| self.resume(merged, tcfg, decl, &state, raw_start, aligned))
-                .retry(resume_delays(started, tcfg.stall_timeout))
-                .when(transient_dependency)
-                .notify(|error, _| {
-                    tracing::warn!(target: "walshadow::tenant", tenant = %decl.id,
-                        error = %sanitized_detail(&format!("{error:#}")),
-                        "tenant resume waiting for a dependency");
-                })
-                .await;
-            match result {
-                Ok((t, sink, from)) => self.route(t, sink, from),
-                Err(e) => {
-                    failed = true;
-                    let ev = Eviction::new(DetachReason::Open, format!("open failed: {e:#}"));
-                    tracing::error!(target: "walshadow::tenant", tenant = %decl.id, error = %ev.detail,
-                        "tenant failed to open, other tenants continue");
-                    self.supervisor
-                        .record_detached(&self.args.spill_dir, tcfg, decl, ev)
-                        .await;
+        let mut retries = ResumeRetries {
+            pending: resume,
+            ready_since: None,
+            budget: tcfg.stall_timeout,
+        };
+        let delays = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(200))
+            .with_max_delay(Duration::from_secs(10))
+            .without_max_times()
+            .build();
+        for delay in delays {
+            for (decl, state) in std::mem::take(&mut retries.pending) {
+                match self
+                    .resume(merged, tcfg, decl, &state, raw_start, aligned)
+                    .await
+                {
+                    Ok((t, sink, from)) => {
+                        self.route(t, sink, from);
+                        retries
+                            .ready_since
+                            .get_or_insert_with(tokio::time::Instant::now);
+                    }
+                    Err(e) => {
+                        if retries.requeue(decl, state, &e) {
+                            tracing::warn!(target: "walshadow::tenant", tenant = %decl.id,
+                                error = %sanitized_detail(&format!("{e:#}")),
+                                "tenant resume waiting for a dependency");
+                            continue;
+                        }
+                        failed = true;
+                        let ev = Eviction::new(DetachReason::Open, format!("open failed: {e:#}"));
+                        tracing::error!(target: "walshadow::tenant", tenant = %decl.id, error = %ev.detail,
+                            "tenant failed to open, other tenants continue");
+                        self.supervisor
+                            .record_detached(&self.args.spill_dir, tcfg, decl, ev)
+                            .await;
+                    }
                 }
             }
+            if retries.pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(delay.min(retries.remaining())).await;
         }
         if failed {
             self.refresh_bridges().await;
@@ -2191,10 +2213,18 @@ impl Supervisor {
     pub(crate) async fn stage_metrics(
         &mut self,
         metrics: &walshadow::metrics::MetricsRegistry,
-    ) -> walshadow::metrics::MetricsRegistry {
+        now: Instant,
+    ) -> Option<walshadow::metrics::MetricsRegistry> {
+        if self
+            .last_metrics
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.last_metrics = Some(now);
         let staged = self.staged.get_or_insert_default();
         staged.set(metrics.snapshot().await).await;
-        staged.clone()
+        Some(staged.clone())
     }
 }
 
@@ -2416,18 +2446,62 @@ mod tests {
     use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
 
     #[tokio::test(start_paused = true)]
-    async fn tenant_resume_retries_share_the_startup_stall_budget() {
-        let start = tokio::time::Instant::now();
-        let budget = Duration::from_secs(1);
-        let mut first = resume_delays(start, budget);
-        let delay = first.next().unwrap();
-        assert_eq!(delay, Duration::from_millis(200));
-        tokio::time::advance(delay).await;
-        let second = first.next().unwrap();
-        assert!(second > delay && second <= budget - start.elapsed());
-        tokio::time::advance(Duration::from_millis(650)).await;
-        assert_eq!(first.next(), None);
-        assert_eq!(resume_delays(start, budget).next(), None);
+    async fn exhausted_resume_budget_requeues_original_cursors_until_a_peer_opens() {
+        use walshadow::tenant::lifecycle::BootAction;
+        use walshadow::tenant::{Phase, tenant_dir};
+
+        let root: toml::Table =
+            toml::from_str("[tenants]\n[tenant.a]\ndbname = 'a_db'\ninitial_load = 'none'\n[tenant.b]\ndbname = 'b_db'\n").unwrap();
+        let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let mut retries = ResumeRetries {
+            pending: Vec::new(),
+            ready_since: None,
+            budget: cfg.stall_timeout,
+        };
+        for decl in &cfg.decls {
+            let mut active = TenantState::new(&decl.id, &decl.dbname, 42);
+            active.phase = Phase::Active;
+            active.attached_lsn = 5;
+            active.start_lsn = 10;
+            active.eviction_count = 2;
+            active
+                .store(&tenant_dir(spill.path(), &decl.id))
+                .await
+                .unwrap();
+            retries.pending.push((decl, active));
+        }
+        let refused =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        for _ in 0..3 {
+            tokio::time::advance(cfg.stall_timeout).await;
+            for (decl, state) in std::mem::take(&mut retries.pending) {
+                assert!(retries.requeue(decl, state, &refused));
+            }
+            assert_eq!(retries.pending.len(), 2);
+        }
+        let mut restarted = Supervisor::default();
+        for (decl, state) in &retries.pending {
+            let (action, saved) = restarted
+                .tracker
+                .boot_persisted(spill.path(), decl, false, None)
+                .await;
+            assert_eq!(action, BootAction::Resume);
+            assert_eq!(saved.as_ref(), Some(state));
+            assert_eq!(restarted.tracker.pending_eviction_count(&decl.id), 2);
+        }
+        let (decl, state) = retries.pending.pop().unwrap();
+        let bad = anyhow::anyhow!("invalid destination database");
+        assert!(!retries.requeue(decl, state, &bad));
+        retries.ready_since = Some(tokio::time::Instant::now());
+        tokio::time::advance(cfg.stall_timeout - Duration::from_secs(1)).await;
+        let (decl, state) = retries.pending.pop().unwrap();
+        assert!(retries.requeue(decl, state, &refused));
+        assert_eq!(retries.remaining(), Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (decl, state) = retries.pending.pop().unwrap();
+        assert!(!retries.requeue(decl, state, &refused));
+        assert!(retries.pending.is_empty());
     }
 
     #[tokio::test]
@@ -2577,29 +2651,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tenant_staging_reuses_the_registry_without_publishing_partial_snapshots() {
+    async fn tenant_staging_publishes_a_complete_sample_once_per_second() {
         let metrics = walshadow::metrics::MetricsRegistry::new();
         let mut supervisor = Supervisor::default();
-        let first = supervisor.stage_metrics(&metrics).await;
+        let start = Instant::now();
+        let first = supervisor.stage_metrics(&metrics, start).await.unwrap();
         first.update(|s| s.emitter_rows_total = 99).await;
         assert_eq!(metrics.snapshot().await.emitter_rows_total, 0);
         metrics.update(|s| s.emitter_rows_total = 42).await;
-        let second = supervisor.stage_metrics(&metrics).await;
+        for millis in [0, 50, 250, 999] {
+            assert!(
+                supervisor
+                    .stage_metrics(&metrics, start + Duration::from_millis(millis))
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(first.snapshot().await.emitter_rows_total, 99);
+        let second = supervisor
+            .stage_metrics(&metrics, start + Duration::from_secs(1))
+            .await
+            .unwrap();
         assert_eq!(second.snapshot().await.emitter_rows_total, 42);
         assert_eq!(first.snapshot().await.emitter_rows_total, 42);
-    }
-
-    #[test]
-    fn tenant_metrics_publish_immediately_then_once_per_second() {
-        let mut supervisor = Supervisor::default();
-        let start = Instant::now();
-        assert!(supervisor.metrics_due(start));
-        for millis in [0, 50, 250, 999] {
-            assert!(!supervisor.metrics_due(start + Duration::from_millis(millis)));
-        }
-        assert!(supervisor.metrics_due(start + Duration::from_secs(1)));
-        assert!(!supervisor.metrics_due(start + Duration::from_millis(1999)));
-        assert!(supervisor.metrics_due(start + Duration::from_secs(2)));
     }
 
     #[tokio::test]
