@@ -125,8 +125,10 @@ successful or failed reload.
 On first boot, init validates the projected fragment with the startup config
 before saving it on the data volume. Each reload checks the fragment against
 both the original startup files and the current settings. Temporary control
-changes cannot mask an invalid value at restart. Subsequent starts use the last accepted
-`live/40-live.toml` from that volume. A rejected change leaves it intact.
+changes cannot mask an invalid value at restart. Later starts try the saved
+`live/40-live.toml` first. If an upgrade makes that fragment invalid, init
+checks the projected fragment once. If it passes, init saves it and starts
+the daemon. If both fail, init exits and leaves the saved file intact.
 Fix the ConfigMap and reload to apply a correction. Without the sidecar,
 retry a pending manual reload once the session starts. Registry rows reload
 through the registry poll. Use fresh state for destination changes.
@@ -225,10 +227,10 @@ The reloader reports attempts, failures, latest result and last successful
 reload time without logging replies. Match PodMonitor and PrometheusRule
 labels to the Prometheus selectors.
 
-The published chart includes the alert rules, dashboards and PostgreSQL
-queries from its release. Pull the same version you installed. In a source
-checkout that includes the monitoring bundle, set `CHART_DIR=charts/walshadow`
-and `MONITORING_DIR=monitoring` instead.
+Chart releases built from a checkout with `monitoring/` include the alert
+rules, dashboards and PostgreSQL queries. Pull the version you installed.
+For a release without these files, point `MONITORING_DIR` at the monitoring
+directory from a compatible, versioned checkout before enabling these resources.
 
 ```bash
 assets=$(mktemp -d)

@@ -155,6 +155,23 @@ class Chart(unittest.TestCase):
         self.assertEqual(dashboard["metadata"]["labels"]["grafana_dashboard"], "1")
         self.assertEqual(json.loads(dashboard["data"]["example.json"])["uid"], "reloads")
 
+    def test_package_without_monitoring(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        out = root / "out"
+        script = FIXTURES / "package.sh"
+        subprocess.run(["bash", script, out], cwd=root, check=True)
+        package, = out.glob("walshadow-*.tgz")
+        with tarfile.open(package) as archive:
+            self.assertIn("walshadow/Chart.yaml", archive.getnames())
+            self.assertFalse(any(p.startswith("walshadow/monitoring/") for p in archive.getnames()))
+        bundle = root / "monitoring"
+        explicit = subprocess.run(["bash", script, bundle, out], cwd=root, capture_output=True)
+        self.assertNotEqual(explicit.returncode, 0)
+        bundle.mkdir()
+        (bundle / "rules.yaml").write_text("groups: []\n")
+        partial = subprocess.run(["bash", script, out], cwd=root, capture_output=True)
+        self.assertNotEqual(partial.returncode, 0)
+
     def test_monitoring_files(self):
         directory = MONITORING
         if not directory.exists() and "MONITORING_DIR" not in os.environ:
@@ -166,7 +183,10 @@ class Chart(unittest.TestCase):
             for name, dashboard in metrics["dashboards"]["files"].items():
                 (directory / "dashboards" / f"{name}.json").write_text(dashboard)
         output = Path(self.enterContext(TemporaryDirectory()))
-        subprocess.run(["bash", FIXTURES / "package.sh", directory, output], check=True)
+        if directory.name == "monitoring":
+            subprocess.run(["bash", FIXTURES / "package.sh", output], cwd=directory.parent, check=True)
+        else:
+            subprocess.run(["bash", FIXTURES / "package.sh", directory, output], check=True)
         package, = output.glob("walshadow-*.tgz")
         with tarfile.open(package) as archive:
             archive.extractall(output, filter="data")
@@ -336,6 +356,21 @@ class Chart(unittest.TestCase):
             loaded.unlink()
             subprocess.run([*command[:-1], script], check=True)
             self.assertEqual(loaded.read_text(), initial)
+
+            base = chart / "walshadow.toml"
+            base.write_text(base.read_text().replace("[ch]", "[ch]\nport = 70000"))
+            self.assertIn("port = 70000", base.read_text())
+            rejected = subprocess.run([*command[:-1], script], capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(loaded.read_text(), initial)
+            replacement = "[ch]\nport = 9000\n"
+            projected.write_text(replacement)
+            subprocess.run([*command[:-1], script], check=True)
+            self.assertEqual(loaded.read_text(), replacement)
+            self.assertEqual(loaded.resolve(), root / "data/live/40-live.toml")
+            projected.write_text("invalid = [")
+            subprocess.run([*command[:-1], script], check=True)
+            self.assertEqual(loaded.read_text(), replacement)
 
     def test_rollout(self):
         before = stateful(render("legacy"))
