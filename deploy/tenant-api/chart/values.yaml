@@ -1,0 +1,19 @@
+image: ""
+shared: ""
+inventory: ""
+roleArn: ""
+secretReaderRoleArn: ""
+storageClass: ""
+storageSize: 10Gi
+tlsSecret: ""
+tlsCaConfigMap: ""
+sourceCaConfigMap: ""
+monitoringNamespace: monitoring
+prometheusCaConfigMap: ""
+prometheusTokenSecret: ""
+networkPolicy:
+  apiServerCIDRs: []
+  sourceCIDRs: []
+  httpsCIDRs: []
+  prometheusCIDRs: []
+  prometheusPort: 443

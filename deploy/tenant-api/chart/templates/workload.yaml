@@ -1,0 +1,276 @@
+{{- include "api.prepare" . -}}
+{{- $shared := mustFromJson .Values.shared -}}
+{{- $inventory := mustFromJson .Values.inventory -}}
+{{- $name := .Release.Name -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    eks.amazonaws.com/role-arn: {{ .Values.roleArn | quote }}
+automountServiceAccountToken: true
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}-reader
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    eks.amazonaws.com/role-arn: {{ .Values.secretReaderRoleArn | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  provider:
+    aws:
+      service: SecretsManager
+      region: {{ $shared.stage.region | quote }}
+      auth:
+        jwt:
+          serviceAccountRef:
+            name: {{ $name }}-reader
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $name }}-credentials
+  namespace: {{ .Release.Namespace }}
+spec:
+  refreshInterval: 5m
+  secretStoreRef:
+    name: {{ $name }}
+    kind: SecretStore
+  target:
+    name: {{ $name }}-credentials
+    creationPolicy: Owner
+    deletionPolicy: Delete
+  data:
+    - secretKey: provisioner-user
+      remoteRef:
+        key: {{ $shared.snowflake.provisioner_secret_name | quote }}
+        property: username
+    - secretKey: provisioner.p8
+      remoteRef:
+        key: {{ $shared.snowflake.provisioner_secret_name | quote }}
+        property: private_key
+    {{- range $id, $source := $inventory.clusters }}
+    - secretKey: {{ printf "%s-registry.json" $id | quote }}
+      remoteRef:
+        key: {{ $source.registry_secret_name | quote }}
+    - secretKey: {{ printf "%s-preflight.json" $id | quote }}
+      remoteRef:
+        key: {{ $source.preflight_secret_name | quote }}
+    {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+data:
+  tenant-api.json: {{ $shared | mustToJson | quote }}
+  inventory.json: {{ $inventory | mustToJson | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}-journal
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOncePod]
+  storageClassName: {{ required "Supply an encrypted CSI storage class" .Values.storageClass | quote }}
+  resources:
+    requests:
+      storage: {{ .Values.storageSize | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {{ include "api.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ include "api.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ list $shared $inventory | mustToJson | sha256sum | quote }}
+    spec:
+      serviceAccountName: {{ $name }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: {{ required "Supply the API image digest" .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: AWS_EC2_METADATA_DISABLED
+              value: "true"
+          ports:
+            - name: https
+              containerPort: 8443
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /healthz
+              port: https
+          livenessProbe:
+            httpGet:
+              scheme: HTTPS
+              path: /healthz
+              port: https
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tenant-api
+              readOnly: true
+            - name: credentials
+              mountPath: /run/secrets/tenant-api
+              readOnly: true
+            - name: journal
+              mountPath: /var/lib/tenant-api
+            - name: scratch
+              mountPath: /dev/shm
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+        - name: credentials
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ $name }}-credentials
+              {{- with .Values.sourceCaConfigMap }}
+              - configMap:
+                  name: {{ . | quote }}
+                  items:
+                    - { key: ca.crt, path: postgres-ca.crt }
+              {{- end }}
+              {{- with .Values.prometheusCaConfigMap }}
+              - configMap:
+                  name: {{ . | quote }}
+                  items:
+                    - { key: ca.crt, path: prometheus-ca.crt }
+              {{- end }}
+              {{- with .Values.prometheusTokenSecret }}
+              - secret:
+                  name: {{ . | quote }}
+                  items:
+                    - { key: token, path: prometheus-token }
+              {{- end }}
+              - secret:
+                  name: {{ required "Supply an existing TLS secret" .Values.tlsSecret | quote }}
+                  items:
+                    - { key: tls.crt, path: tls.crt }
+                    - { key: tls.key, path: tls.key }
+        - name: journal
+          persistentVolumeClaim:
+            claimName: {{ $name }}-journal
+        - name: scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{ include "api.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{ include "api.labels" . | nindent 4 }}
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels: {{ include "api.labels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    {{- $sources := dict }}
+    {{- range $source := $inventory.clusters }}
+    {{- $_ := set $sources (toString $source.port) true }}
+    {{- end }}
+    {{- $policy := .Values.networkPolicy }}
+    {{- $ports := dict "apiServerCIDRs" (list 443 6443) "sourceCIDRs" (keys $sources | sortAlpha) "httpsCIDRs" (list 443) "prometheusCIDRs" (list $policy.prometheusPort) }}
+    {{- range $field := list "apiServerCIDRs" "sourceCIDRs" "httpsCIDRs" "prometheusCIDRs" }}
+    {{- $ranges := index $policy $field }}
+    - to:
+        {{- range $cidr := $ranges }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+      ports:
+        {{- range $port := index $ports $field }}
+        {{- if or (lt (int $port) 1) (gt (int $port) 65535) }}
+        {{- fail (printf "Use a valid TCP port for %s" $field) }}
+        {{- end }}
+        - { protocol: TCP, port: {{ int $port }} }
+        {{- end }}
+    {{- end }}
+  ingress:
+    - ports:
+        - port: 8443
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.monitoringNamespace | quote }}
+        {{- $allowed := dict }}
+        {{- range $actor, $_ := $inventory.callers }}
+        {{- $part := splitList ":" $actor }}
+        {{- if or (ne (len $part) 4) (ne (index $part 0) "system") (ne (index $part 1) "serviceaccount") }}
+        {{- fail "Only allow service account identities" }}
+        {{- end }}
+        {{- $_ := set $allowed (index $part 2) true }}
+        {{- end }}
+        {{- range $ns := keys $allowed | sortAlpha }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ns | quote }}
+        {{- end }}

@@ -104,6 +104,12 @@ cosign() {
 }
 export -f aws docker oras cosign
 
+for arch in amd64 arm64; do
+  cp -R "$temp/pg17-$arch" "$temp/tenant-api-$arch"
+done
+reject env TAGS=tenant-api ci/docker/publish.sh "$temp" 17
+reject ci/docker/publish.sh "$temp" tenant-api
+reject env TAGS=$'tenant-api\nsha-0123456-tenant-api' ci/docker/publish.sh "$temp" unknown
 reject env TAGS=sha-0123456-pg17 ci/docker/publish.sh "$temp" 17
 reject env GITHUB_REF=refs/tags/v1.2.3 ci/docker/publish.sh "$temp" 17
 reject env GITHUB_REF=refs/tags/v1.2.3 TAGS=sha-0123456-pg17 ci/docker/publish.sh "$temp" 17
@@ -139,3 +145,19 @@ for version in 1.2.3 1.2.3-rc.4 1.2.3+build.7 1.2.3-rc.4+build.7; do
   check_public_output
   diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref $TAGS"
 done
+
+export GITHUB_REF=refs/heads/main
+export GITHUB_WORKFLOW_REF="example/walshadow/.github/workflows/docker.yml@$GITHUB_REF"
+export TAGS=$'tenant-api\nsha-0123456-tenant-api'
+rm "$trace"
+ci/docker/publish.sh "$temp" tenant-api >"$temp/out" 2>"$temp/err"
+check_public_output
+grep -Fxq "oras cp --from-oci-layout tenant-api-amd64@sha256:combined $IMAGE" "$trace"
+diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref tenant-api sha-0123456-tenant-api"
+export GITHUB_REF=refs/tags/v1.2.3
+export GITHUB_WORKFLOW_REF="example/walshadow/.github/workflows/docker.yml@$GITHUB_REF"
+export TAGS=1.2.3-tenant-api
+rm "$trace"
+ci/docker/publish.sh "$temp" tenant-api >"$temp/out" 2>"$temp/err"
+check_public_output
+diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref $TAGS"

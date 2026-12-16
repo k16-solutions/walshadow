@@ -611,6 +611,8 @@ impl TenantState {
     }
 }
 
+pub const REGISTRY_REVISION_SQL: &str = "xmin::text || ':' || extract(epoch FROM updated_at)::text";
+
 /// Registry table the SQL registry reads and `ctl tenant` writes, in the
 /// source's admin database (`[source] dbname`)
 pub fn registry_ddl(schema: &str) -> String {

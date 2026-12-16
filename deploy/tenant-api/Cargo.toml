@@ -1,0 +1,41 @@
+[workspace]
+
+[package]
+name = "walshadow-tenant-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[lints.clippy]
+unused_async = "warn"
+
+[dependencies]
+anyhow = "1"
+aws-config = "1"
+aws-lc-rs = "1.19"
+aws-sdk-s3 = { version = "1", default-features = false, features = ["http-1x", "default-https-client", "rt-tokio"] }
+aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+axum = "0.8"
+axum-server = { version = "0.8", features = ["tls-rustls"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+hex = "0.4"
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "signal"] }
+tokio-postgres = "0.7"
+toml = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+walshadow = { path = "../.." }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+debug = "line-tables-only"

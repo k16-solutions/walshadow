@@ -1,0 +1,12 @@
+image: example.invalid/walshadow-tenant-api@sha256:1111111111111111111111111111111111111111111111111111111111111111
+roleArn: arn:aws:iam::123456789012:role/ws-tenant-api-staging
+secretReaderRoleArn: arn:aws:iam::123456789012:role/ws-api-secrets-staging
+storageClass: encrypted-gp3
+tlsSecret: tenant-api-tls
+tlsCaConfigMap: tenant-api-ca
+sourceCaConfigMap: postgres-roots
+networkPolicy:
+  apiServerCIDRs: ["192.0.2.1/32"]
+  sourceCIDRs: ["192.0.2.16/28"]
+  httpsCIDRs: ["198.51.100.0/24"]
+  prometheusCIDRs: ["203.0.113.42/32"]

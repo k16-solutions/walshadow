@@ -1,0 +1,295 @@
+openapi: 3.1.0
+info:
+  title: Walshadow tenant API
+  version: 0.1.0
+  description: |
+    Supply a projected service account token with audience walshadow-tenant-api.<environment>.
+    TokenReview authenticates the principal. The inventory grants actions, tenant IDs and tiers.
+    Create, update and attach require access to the chosen tier. Detach and offboard
+    remain available to authorized operators after a tier is retired. A changed placement
+    cannot read, resume or redirect another client's saved work.
+    Every caller needs read access because each operation returns the current tenant view.
+    Every accepted write and its audit event commit together. Poll GET /tenants/{id} for progress.
+    The journal retains the latest 100,000 audit events. Read tenant_api_audit JSON events
+    on stdout after commit. Use the sequence number to correlate them with the journal.
+    Authentication failures increment walshadow_tenant_api_unauthenticated_total only.
+    Provider failures on stderr include safe error categories and omit SQL and response text.
+    Reuse a request UUID only with the same principal, tenant and payload. Replays return the
+    current view without scheduling more work. Use a new UUID for a new operation or explicit retry.
+    Raw registry fragments, credential paths, destination names and cluster overrides are forbidden.
+security:
+  - workload: []
+paths:
+  /tenants:
+    get:
+      operationId: listTenants
+      summary: List only tenants in the caller's read grant
+      responses:
+        '200':
+          description: Current tenant views
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tenants]
+                properties:
+                  tenants:
+                    type: array
+                    items: { $ref: '#/components/schemas/Tenant' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createTenant
+      summary: Place a client database on its unique approved cluster
+      description: |
+        Omit tables to replicate all user tables. Read the preflight report before retrying a
+        failed registration. A blocked initial preflight can be corrected by resubmitting with
+        a new request UUID. No keys, Snowflake objects or registry rows exist at that step.
+      parameters:
+        - $ref: '#/components/parameters/Key'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dbname, tier]
+              additionalProperties: false
+              properties:
+                dbname: { type: string, pattern: '^[A-Za-z0-9_-]{1,63}$' }
+                tier: { type: string }
+                tables: { $ref: '#/components/schemas/Tables' }
+            example: { dbname: finance, tier: standard }
+      responses: &write
+        '202': { $ref: '#/components/responses/Accepted' }
+        '200': { $ref: '#/components/responses/Current' }
+        default: { $ref: '#/components/responses/Error' }
+  /tenants/{id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      operationId: getTenant
+      summary: Read the operation, report and last fresh Prometheus sample
+      responses:
+        '200': { $ref: '#/components/responses/Current' }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      operationId: updateTenant
+      summary: Replace the table selection or change the warehouse tier
+      description: |
+        Omitted fields keep their last applied value. A detached row stays detached.
+        Changing durable bindings is forbidden. A tier requiring a daemon restart is rejected.
+        A failed update preflight leaves the previous registry specification in effect.
+        The previous warehouse grant stays until the daemon acknowledges the exact new
+        registry row and the API verifies that row is still current.
+      parameters:
+        - $ref: '#/components/parameters/Key'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                tier: { type: string }
+                tables: { $ref: '#/components/schemas/Tables' }
+            example:
+              tables: [{ schema: public, name: orders }]
+      responses: *write
+    delete:
+      operationId: offboardTenant
+      summary: Remove a tenant and its owned resources
+      description: |
+        Name the tenant again in confirm_offboard. The ID remains reserved as a tombstone.
+        The daemon must confirm the detached revision after drain before removal.
+        Deleting a key uses the seven-day recovery window. A scheduled deletion is still
+        offboarding. Secondary keys remain reserved until retirement verifies the old
+        Snowflake user is absent. Check volume_cleanup_required for daemon-owned state.
+      parameters:
+        - $ref: '#/components/parameters/Key'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm_offboard]
+              additionalProperties: false
+              properties:
+                confirm_offboard: { $ref: '#/components/schemas/Id' }
+            example: { confirm_offboard: acme }
+      responses: *write
+  /tenants/{id}/detach:
+    post:
+      operationId: detachTenant
+      summary: Stop replication and keep the destination
+      parameters: &named
+        - $ref: '#/components/parameters/TenantId'
+        - $ref: '#/components/parameters/Key'
+      responses: *write
+  /tenants/{id}/attach:
+    post:
+      operationId: attachTenant
+      summary: Reattach with fresh initial loads of every selected table
+      description: Name the detached tenant again in confirm_resync to authorize fresh initial loads.
+      parameters: *named
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm_resync]
+              additionalProperties: false
+              properties:
+                confirm_resync: { $ref: '#/components/schemas/Id' }
+            example: { confirm_resync: acme }
+      responses: *write
+  /tenants/{id}/retry:
+    post:
+      operationId: retryTenantOperation
+      summary: Resume the failed operation with the original operation's permissions
+      description: |
+        Automatic retries wait 5, 10, 20 and 40 seconds after transient failures.
+        Resolve permanent conflicts first. Retry rechecks scope and ownership and resumes
+        from the last checkpoint. A timed-out key sync requests another refresh.
+      parameters: *named
+      responses: *write
+components:
+  securitySchemes:
+    workload:
+      type: http
+      scheme: bearer
+      bearerFormat: Kubernetes projected service account JWT
+  parameters:
+    TenantId:
+      name: id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/Id' }
+    Key:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, format: uuid, not: { const: '00000000-0000-0000-0000-000000000000' } }
+  responses:
+    Accepted:
+      description: Operation persisted and scheduled
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Tenant' }
+    Current:
+      description: Current view, including on replay
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Tenant' }
+    Error:
+      description: |
+        400 malformed request or missing UUID. 401 missing or invalid token. 403 denied.
+        404 no matching resource. 409 conflicting operation, confirmation, capacity or UUID.
+        413 body over 64 KiB. 422 invalid selection. 503 authentication or journal unavailable.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: { type: string, pattern: '^[a-z_]+$' }
+  schemas:
+    Id:
+      type: string
+      pattern: '^[a-z0-9_-]{1,63}$'
+      not: { const: default }
+    Tables:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      items:
+        type: object
+        required: [schema, name]
+        additionalProperties: false
+        properties:
+          schema: { type: string, pattern: '^[A-Za-z0-9_]{1,63}$' }
+          name: { type: string, pattern: '^[A-Za-z0-9_]{1,63}$' }
+    Selection:
+      type: object
+      required: [tier, tables]
+      properties:
+        tier: { type: string }
+        tables:
+          oneOf:
+            - { $ref: '#/components/schemas/Tables' }
+            - { type: 'null' }
+    Report:
+      type: [object, 'null']
+      description: Read-only preflight samples up to 100 rows per table. Clean samples cannot rule out every bad row.
+      required: [selected_tables, copy_tables, sampled_tables, sampled_rows, toast_copy_tables, toast_copy_denied, findings]
+      properties:
+        selected_tables: { type: integer }
+        copy_tables: { type: integer }
+        sampled_tables: { type: integer }
+        sampled_rows: { type: integer }
+        toast_copy_tables: { type: integer }
+        toast_copy_denied: { type: integer }
+        findings:
+          type: array
+          items:
+            type: object
+            required: [severity, code, schema, table, column, fix]
+            properties:
+              severity: { enum: [blocker, warning] }
+              code: { type: string }
+              schema: { type: [string, 'null'] }
+              table: { type: [string, 'null'] }
+              column: { type: [string, 'null'] }
+              fix: { type: string }
+    Observation:
+      type: [object, 'null']
+      description: |
+        Require namespace, walshadow_release and tenant labels on every series and dbname
+        on walshadow_tenant_info. Except for pending, the same target and scrape must
+        report walshadow_tenant_registry_applied for the requested schema and revision.
+        Samples expire after 90 seconds. Missing heartbeat or reason data is null.
+      required: [phase, sampled_at, lag_bytes, backfill_copy_rows, freshness_seconds, reason]
+      properties:
+        phase: { enum: [pending, priming, active, detached] }
+        sampled_at: { type: integer, description: Unix time of the tenant_info sample }
+        lag_bytes: { type: [integer, 'null'] }
+        backfill_copy_rows: { type: [integer, 'null'] }
+        freshness_seconds: { type: [number, 'null'] }
+        reason: { enum: [stall, lag, error, open, attach, operator, null] }
+    Tenant:
+      type: object
+      additionalProperties: false
+      required: [id, dbname, cluster, selection, applied_selection, state, step, operation, error, preflight, observation, next_attempt, resync, volume_cleanup_required]
+      properties:
+        id: { $ref: '#/components/schemas/Id' }
+        dbname: { type: string }
+        cluster: { type: string }
+        selection: { $ref: '#/components/schemas/Selection' }
+        applied_selection:
+          oneOf:
+            - { $ref: '#/components/schemas/Selection' }
+            - { type: 'null' }
+        state:
+          enum: [provisioning, registered, priming, active, detached, offboarding, offboarded, failed]
+          description: |
+            Provisioning checks source, stage and keys before creating Snowflake objects.
+            Registration waits for the daemon to confirm the detached row. After an external
+            refresh and 120 seconds for mount propagation, the daemon opens the tenant and
+            verifies the mounted key against its public fingerprint. Only a fresh acknowledgment
+            of the active revision establishes priming or active. Missing observations fall
+            back to registered. Offboarding removes the confirmed row before dropping owned objects,
+            emptying versioned stage data, retiring the secret and refreshing the mount.
+            After another 120 seconds the API checks the registry, key and stage for leftovers.
+            Failed work keeps its last checkpoint and can be retried or safely retired.
+        step:
+          enum: [preflight, check_stage, write_key, provision, register, refresh, await_sync, activate, confirm_active, monitor, grant_tier, update, revoke_tier, detach, confirm_detached, remove, drop, empty_stage, delete_key, await_deletion, await_purge, retire, idle]
+        operation: { enum: [create, update, detach, attach, offboard] }
+        error: { type: [string, 'null'] }
+        preflight: { $ref: '#/components/schemas/Report' }
+        observation: { $ref: '#/components/schemas/Observation' }
+        next_attempt: { type: [integer, 'null'], description: Unix time of the next scheduled check }
+        resync: { type: boolean }
+        volume_cleanup_required: { type: boolean }
