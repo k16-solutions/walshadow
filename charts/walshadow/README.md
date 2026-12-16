@@ -159,8 +159,10 @@ restart it.
 
 ## Publishing
 
-`.github/workflows/chart.yml` lints and renders the chart on pull requests. On
-`main` it pushes the chart to ECR, at
-`oci://<CHART_REGISTRY>/charts/walshadow`, using the IAM role in the
-`CHART_PUBLISH_ROLE_ARN` repository variable. It publishes each `version` in
-`Chart.yaml` once, so bump the version with every chart change.
+Set `CHART_REGISTRY` and `CHART_PUBLISH_ROLE_ARN` as GitHub Actions
+repository secrets. Use the private ECR host and a GitHub OIDC role in the
+same account. Remove any plain variables with those names.
+
+`.github/workflows/chart.yml` lints and renders the chart on pull requests.
+On `main` it publishes each `version` to `oci://<CHART_REGISTRY>/charts/walshadow`
+once. Bump the version in `Chart.yaml` with every chart change.
