@@ -92,8 +92,10 @@ The values are TOML text, not YAML maps, because Helm turns every YAML number
 into a float and walshadow rejects `port = 5432.0`.
 
 An init container copies the config into a writable `/etc/walshadow` at every
-pod start, so `ctl apply` and `ctl tenant` keep working. Their changes last
-until the pod is recreated, so make lasting changes in the values. Any config
+pod start, so `ctl apply`, `ctl tenant` and the HTTP API's tenant changes
+keep working. Their changes last until the pod is recreated, so make lasting
+changes in the values, or keep tenants in the SQL registry
+(`[tenants] registry = "sql"`), whose rows outlive the pod. Any config
 change rolls the pod, which drains first.
 
 Keep credentials out of the config:

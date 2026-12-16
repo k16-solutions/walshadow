@@ -772,7 +772,7 @@ fn registry_read_uses_live_rows_and_never_creates_or_writes_the_mirror() {
         ),
     )
     .unwrap();
-    let mirror = walshadow::tenant::ctl::registry_mirror_path(&path);
+    let mirror = walshadow::tenant::registry::registry_mirror_path(&path);
     let report = check(&path, &[], 1);
     assert!(!mirror.exists());
     let issues = report["tenants"][0]["findings"].as_array().unwrap();

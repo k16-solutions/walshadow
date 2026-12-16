@@ -6,17 +6,22 @@ pub(super) fn validate(args: &Args, start: &ShadowStart) -> Result<()> {
         matches!(start, ShadowStart::Bootstrap(_, BootstrapAttempt::Direct)),
         "--temporary-slot requires a fresh direct bootstrap, cannot resume"
     );
+    // The API's audit log and crash records outlive runs, and the daemon
+    // opens them under the spill directory before the session starts
+    let api_state = crate::api::state_dir(args);
     for dir in [
         &args.spill_dir,
         &args.out_dir,
         &args.bootstrap_shadow_data_dir,
     ] {
         if dir.try_exists()? {
-            anyhow::ensure!(
-                dir.read_dir()?.next().transpose()?.is_none(),
-                "--temporary-slot requires an empty directory at {}",
-                dir.display()
-            );
+            for entry in dir.read_dir()? {
+                anyhow::ensure!(
+                    entry?.path() == api_state,
+                    "--temporary-slot requires an empty directory at {}",
+                    dir.display()
+                );
+            }
         }
     }
     Ok(())

@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// One job the API reports: an initial load, a priming wait, a teardown
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct JobView {
+    pub kind: &'static str,
+    pub namespace: String,
+    pub name: String,
+    pub mode: &'static str,
+    /// `queued`, `running`, `pending`, `swapping` or `done`
+    pub state: &'static str,
+    pub s_lsn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_next_block: Option<u32>,
+}
+
 /// One tenant's view: where it stands and how far it trails the pump
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TenantMetrics {
@@ -21,6 +35,11 @@ pub struct TenantMetrics {
     /// Highest acknowledged commit `xact_time` (PG epoch µs); `None` until a commit is acknowledged
     pub ack_commit_ts: Option<i64>,
     pub replication_latency: HistogramSnapshot,
+    /// Initial loads still recorded for the tenant
+    pub backfills_pending: u64,
+    /// Initial loads, for `GET /v1/jobs`; not rendered. Shared, so a publish
+    /// between refreshes copies a pointer
+    pub jobs: std::sync::Arc<[JobView]>,
 }
 
 pub(super) fn encode_tenants(

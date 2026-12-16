@@ -10,10 +10,19 @@ use crate::tenant::{Registry, TenantDecl, TenantsConfig};
 /// Every tenant parses and every tenant's effective config parses: what
 /// the daemon checks at boot, so an accepted change stays restart-safe
 pub fn validate(root: &Table) -> Result<()> {
+    validate_with(root, None)
+}
+
+/// [`validate`], and, with the daemon's spill directory, no Snowflake state
+/// directory among the tenants' spill directories
+pub fn validate_with(root: &Table, spill_dir: Option<&std::path::Path>) -> Result<()> {
     if let Some(err) = validate_all(root).1.into_iter().next() {
         return Err(err);
     }
-    Ok(())
+    let Some(tenants) = TenantsConfig::from_table(root)? else {
+        return Ok(());
+    };
+    crate::tenant::check_state_dirs(root, &tenants, spill_dir)
 }
 
 pub(crate) fn extract_error_key(err: &anyhow::Error) -> Option<String> {

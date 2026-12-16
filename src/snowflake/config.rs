@@ -4,7 +4,7 @@ use super::http::{
     validate_credential_path_lexical,
 };
 use super::{Keyed, serde_key};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -288,6 +288,15 @@ impl DestinationConfig {
         if let Some(config) = &mut dest.snowflake {
             config.policy = policy;
             config.validate()?;
+            // Absolute from here on, so every comparison between state
+            // directories, and every reservation, sees one spelling
+            config.state.directory =
+                std::path::absolute(&config.state.directory).with_context(|| {
+                    format!(
+                        "snowflake.state.directory {}: cannot make it absolute",
+                        config.state.directory.display()
+                    )
+                })?;
         }
         Ok(dest)
     }

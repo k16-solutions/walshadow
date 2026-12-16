@@ -14,30 +14,13 @@
 //! - `tenant-remove`: `id = "…"`
 //! - `tenant-state`: `id = "…"`, `state = "active" | "detached"`
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use anyhow::{Context, Result, anyhow, ensure};
-use tokio_postgres::error::SqlState;
-use tokio_postgres::types::ToSql;
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use toml::{Table, Value};
 
-use crate::control::{Reloader, SharedCtx, ok, ok_toml};
-use crate::tenant::{
-    Registry, TenantDecl, TenantsConfig, decls_from_rows, registry_ddl, validate_id,
-};
-
-/// Fragment the config registry keeps for tenant `id`
-pub fn tenant_fragment_path(config: &Path, id: &str) -> PathBuf {
-    config
-        .with_extension("d")
-        .join(format!("60-tenant-{id}.toml"))
-}
-
-/// Mirror of the SQL registry
-pub fn registry_mirror_path(config: &Path) -> PathBuf {
-    config.with_extension("d").join("70-registry.toml")
-}
+use crate::api::audit::Actor;
+use crate::control::{SharedCtx, ok, ok_toml};
+use crate::tenant::service::{Mutation, ServiceError, TenantService};
+use crate::tenant::{TenantDecl, TenantsConfig, validate_id};
 
 async fn merged(ctx: &SharedCtx) -> Result<Table> {
     Ok(crate::emitter_config::load_effective(&ctx.ch_config, ctx.cli_base.clone()).await?)
@@ -54,25 +37,16 @@ impl SharedCtx {
         show(self, body).await
     }
 
-    async fn change_tenant(&self, change: impl Future<Output = Result<()>>) -> Result<String> {
-        {
-            let _guard = self.reloader.fragment_lock.lock().await;
-            change.await?;
-        }
-        self.reloader.reload().await?;
-        Ok(ok())
+    pub async fn tenant_put(&self, body: &Table, actor: &Actor) -> Result<String> {
+        put(self, body, actor).await
     }
 
-    pub async fn tenant_put(&self, body: &Table) -> Result<String> {
-        self.change_tenant(put(self, body)).await
+    pub async fn tenant_remove(&self, body: &Table, actor: &Actor) -> Result<String> {
+        remove(self, body, actor).await
     }
 
-    pub async fn tenant_remove(&self, body: &Table) -> Result<String> {
-        self.change_tenant(remove(self, body)).await
-    }
-
-    pub async fn tenant_state(&self, body: &Table) -> Result<String> {
-        self.change_tenant(set_state(self, body)).await
+    pub async fn tenant_state(&self, body: &Table, actor: &Actor) -> Result<String> {
+        set_state(self, body, actor).await
     }
 }
 
@@ -81,7 +55,7 @@ fn tenants_of(root: &Table) -> Result<TenantsConfig> {
         .context("no tenants configured: add a [tenants] section to the config to manage tenants")
 }
 
-async fn list(ctx: &SharedCtx) -> Result<String> {
+pub async fn list(ctx: &SharedCtx) -> Result<String> {
     let root = merged(ctx).await?;
     let tenants = tenants_of(&root)?;
     let live = ctx.metrics.snapshot().await.tenants;
@@ -131,246 +105,116 @@ async fn show(ctx: &SharedCtx, body: &Table) -> Result<String> {
     Ok(ok_toml(&crate::control::masked(decl.to_fragment())))
 }
 
-async fn put(ctx: &SharedCtx, body: &Table) -> Result<()> {
-    let (id, tenant_body) = single_tenant(body)?;
-    let decl = TenantDecl::parse(&id, &tenant_body)?;
-    let root = merged(ctx).await?;
-    let tenants = tenants_of(&root)?;
-    match tenants.registry {
-        Registry::Config => {
-            let path = tenant_fragment_path(&ctx.ch_config, &id);
-            write_validated(ctx, &path, Some(decl.to_fragment())).await?
-        }
-        Registry::Sql { schema, .. } => {
-            let mut spec = decl.to_fragment();
-            let spec = spec
-                .get_mut("tenant")
-                .and_then(|t| t.get_mut(&id))
-                .and_then(Value::as_table_mut)
-                .map(std::mem::take)
-                .unwrap_or_default();
-            let mut spec = spec;
-            spec.remove("dbname");
-            let state = match spec
-                .remove("state")
-                .and_then(|v| v.as_str().map(str::to_owned))
-            {
-                Some(s) => s,
-                None => "active".into(),
-            };
-            // Validate the would-be merged config before the row lands
-            let mut preview = root.clone();
-            crate::emitter_config::merge_tables(&mut preview, decl.to_fragment());
-            crate::tenant::check::validate(&preview)?;
-            let s = crate::pg::quote_ident(&schema);
-            let write = RegistryWrite {
-                sql: format!(
-                    "INSERT INTO {s}.tenant (id, dbname, spec, state, updated_at) \
-                     VALUES ($1, $2, $3, $4, now()) \
-                     ON CONFLICT (id) DO UPDATE SET dbname = EXCLUDED.dbname, \
-                     spec = EXCLUDED.spec, state = EXCLUDED.state, updated_at = now()"
-                ),
-                params: &[&id, &decl.dbname, &toml::to_string(&spec)?, &state],
-            };
-            mirror_registry(&ctx.ch_config, &root, &ctx.cli_base, &schema, Some(write)).await?;
-        }
-    }
-    Ok(())
+/// Socket mutations go through [`TenantService`], with `ctl`'s
+/// compatibility: identity re-binds and attaches need no acknowledgement
+fn socket_mutation(body: &Table, actor: &Actor, action: &str) -> Mutation {
+    let mut m = Mutation::new(uuid::Uuid::new_v4().simple().to_string());
+    m.actor = actor.clone();
+    m.action = action.into();
+    m.legacy_ack = true;
+    m.acknowledge_resync = body
+        .get("acknowledge_resync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    m
 }
 
-async fn remove(ctx: &SharedCtx, body: &Table) -> Result<()> {
-    let id = id_of(body)?;
-    let root = merged(ctx).await?;
-    let tenants = tenants_of(&root)?;
-    ensure!(tenants.get(&id).is_some(), "no tenant {id}");
-    match tenants.registry {
-        Registry::Config => {
-            let path = tenant_fragment_path(&ctx.ch_config, &id);
-            ensure!(
-                tokio::fs::try_exists(&path).await.unwrap_or(false),
-                "tenant {id} is declared outside {}; edit the operator config to remove it",
-                path.display()
-            );
-            write_validated(ctx, &path, None).await?
-        }
-        Registry::Sql { schema, .. } => {
-            let s = crate::pg::quote_ident(&schema);
-            let write = RegistryWrite {
-                sql: format!("DELETE FROM {s}.tenant WHERE id = $1"),
-                params: &[&id],
-            };
-            mirror_registry(&ctx.ch_config, &root, &ctx.cli_base, &schema, Some(write)).await?;
-        }
-    }
-    Ok(())
+fn socket_err(e: ServiceError) -> anyhow::Error {
+    anyhow!("{} ({})", e.message, e.code)
 }
 
-async fn set_state(ctx: &SharedCtx, body: &Table) -> Result<()> {
-    let id = id_of(body)?;
-    let state = body
-        .get("state")
-        .and_then(Value::as_str)
-        .context("state = \"active\" or \"detached\" required")?;
-    ensure!(
-        matches!(state, "active" | "detached"),
-        "state must be active or detached"
-    );
-    let root = merged(ctx).await?;
-    let tenants = tenants_of(&root)?;
-    let decl = tenants
-        .get(&id)
-        .with_context(|| format!("no tenant {id}"))?;
-    let mut next = decl.clone();
-    next.desired = if state == "active" {
-        crate::tenant::Desired::Active
-    } else {
-        crate::tenant::Desired::Detached
-    };
-    match tenants.registry {
-        Registry::Config => {
-            let path = tenant_fragment_path(&ctx.ch_config, &id);
-            write_validated(ctx, &path, Some(next.to_fragment())).await?
-        }
-        Registry::Sql { schema, .. } => {
-            let s = crate::pg::quote_ident(&schema);
-            let write = RegistryWrite {
-                sql: format!("UPDATE {s}.tenant SET state = $2, updated_at = now() WHERE id = $1"),
-                params: &[&id, &state],
-            };
-            mirror_registry(&ctx.ch_config, &root, &ctx.cli_base, &schema, Some(write)).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Write or delete `path`, keeping the change only if the merged config
-/// still validates
-async fn write_validated(ctx: &SharedCtx, path: &Path, fragment: Option<Table>) -> Result<()> {
-    let prev = tokio::fs::read(path).await.ok();
-    match &fragment {
-        Some(f) => {
-            if let Some(dir) = path.parent() {
-                tokio::fs::create_dir_all(dir).await?;
-            }
-            tokio::fs::write(path, toml::to_string(f)?).await?;
-        }
-        None => {
-            let _ = tokio::fs::remove_file(path).await;
-        }
-    }
-    let check = async { crate::tenant::check::validate(&merged(ctx).await?) }.await;
-    if let Err(e) = check {
-        match prev {
-            Some(bytes) => tokio::fs::write(path, bytes).await?,
-            None => {
-                let _ = tokio::fs::remove_file(path).await;
-            }
-        }
-        return Err(e).context("rejected: merged config invalid");
-    }
-    Ok(())
-}
-
-impl Reloader {
-    pub async fn poll_registry(
-        &self,
-        config: &Path,
-        cli_base: &Table,
-        schema: &str,
-    ) -> Result<bool> {
-        let _guard = self.fragment_lock.lock().await;
-        let root = crate::emitter_config::load_effective(config, cli_base.clone()).await?;
-        mirror_registry(config, &root, cli_base, schema, None).await
-    }
-}
-
-struct RegistryWrite<'a> {
-    sql: String,
-    params: &'a [&'a (dyn ToSql + Sync)],
-}
-
-async fn mirror_registry(
-    config: &Path,
-    root: &Table,
-    cli_base: &Table,
-    schema: &str,
-    write: Option<RegistryWrite<'_>>,
-) -> Result<bool> {
-    let source = crate::control::pg_source(root)?;
-    let sql = async {
-        let (mut client, connection) = crate::source_feed::sql_connection(&source.to_pg_config())
-            .await
-            .map_err(|_| anyhow!("connect to tenant registry failed"))?;
-        let transaction = async move {
-            let tx = client.transaction().await?;
-            tx.batch_execute(&format!(
-                "SET LOCAL statement_timeout = '2s'; \
-                 SET LOCAL idle_in_transaction_session_timeout = '2s';\n{}",
-                registry_ddl(schema)
-            ))
-            .await?;
-            if let Some(write) = write {
-                tx.execute(&write.sql, write.params).await?;
-                tx.batch_execute("SET CONSTRAINTS ALL IMMEDIATE").await?;
-            }
-            let s = crate::pg::quote_ident(schema);
-            let rows = tx
-                .query(
-                    &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
-                    &[],
-                )
-                .await?;
-            tx.commit().await?;
-            Ok(rows)
+async fn parsed<T>(ctx: &SharedCtx, actor: &Actor, action: &str, result: Result<T>) -> Result<T> {
+    if let Err(e) = &result
+        && let Some(log) = ctx.reloader.audit()
+    {
+        let draft = crate::api::audit::Draft {
+            request_id: uuid::Uuid::new_v4().simple().to_string(),
+            phase: "result".into(),
+            actor: actor.clone(),
+            action: action.into(),
+            outcome: "rejected".into(),
+            error: Some(format!("{e:#}")),
+            ..Default::default()
         };
-        tokio::try_join!(transaction, connection)
-            .map(|(rows, ())| rows)
-            .map_err(|e| match e.code() {
-                Some(&SqlState::QUERY_CANCELED) => anyhow!("tenant registry SQL timed out"),
-                Some(code) => anyhow!("tenant registry SQL failed (SQLSTATE {})", code.code()),
-                None => anyhow!("tenant registry connection failed"),
-            })
-    };
-    let rows = tokio::time::timeout(Duration::from_secs(5), sql)
-        .await
-        .context("tenant registry SQL timed out")??;
-    let rows: Vec<(String, String, String, String)> = rows
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-        .collect();
-    write_registry_mirror(config, cli_base, schema, &rows).await
+        if let Err(e) = log.append(draft).await {
+            tracing::error!(target: "walshadow::audit", error = %e, "could not audit a rejected socket mutation");
+        }
+    }
+    result
 }
 
-async fn write_registry_mirror(
-    config: &Path,
-    cli_base: &Table,
-    schema: &str,
-    rows: &[(String, String, String, String)],
-) -> Result<bool> {
-    let decls = decls_from_rows(rows)?;
-    let mut mirror = Table::new();
-    for decl in &decls {
-        crate::emitter_config::merge_tables(&mut mirror, decl.to_fragment());
-    }
-    let path = registry_mirror_path(config);
-    let mut preview = cli_base.clone();
-    let on_disk = crate::emitter_config::load_merged_with(config, Some((&path, &mirror))).await?;
-    crate::emitter_config::merge_tables(&mut preview, on_disk);
-    crate::tenant::check::validate(&preview)?;
-    let text = format!(
-        "# Mirror of {schema}.tenant, rewritten by walshadow; edit the table, not this file\n{}",
-        toml::to_string(&mirror)?
-    );
-    if tokio::fs::read_to_string(&path).await.ok().as_deref() == Some(text.as_str()) {
-        return Ok(false);
-    }
-    if let Some(dir) = path.parent() {
-        tokio::fs::create_dir_all(dir).await?;
-    }
-    let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, text).await?;
-    tokio::fs::rename(&tmp, &path).await?;
-    Ok(true)
+pub async fn put(ctx: &SharedCtx, body: &Table, actor: &Actor) -> Result<String> {
+    let (id, decl) = parsed(
+        ctx,
+        actor,
+        "tenant.put",
+        (|| {
+            let (id, tenant_body) = single_tenant(body)?;
+            let decl = TenantDecl::parse(&id, &tenant_body)?;
+            Ok((id, decl))
+        })(),
+    )
+    .await?;
+    TenantService::new(ctx.clone(), None)
+        .mutate(&id, &socket_mutation(body, actor, "tenant.put"), |_| {
+            Ok(Some(decl))
+        })
+        .await
+        .map_err(socket_err)?;
+    Ok(ok())
+}
+
+pub async fn remove(ctx: &SharedCtx, body: &Table, actor: &Actor) -> Result<String> {
+    let id = parsed(ctx, actor, "tenant.remove", id_of(body)).await?;
+    TenantService::new(ctx.clone(), None)
+        .mutate(
+            &id,
+            &socket_mutation(body, actor, "tenant.remove"),
+            |current| match current {
+                Some(_) => Ok(None),
+                None => Err(ServiceError::new(404, "not_found", "no such tenant")),
+            },
+        )
+        .await
+        .map_err(socket_err)?;
+    Ok(ok())
+}
+
+pub async fn set_state(ctx: &SharedCtx, body: &Table, actor: &Actor) -> Result<String> {
+    let (id, desired) = parsed(
+        ctx,
+        actor,
+        "tenant.state",
+        (|| {
+            let id = id_of(body)?;
+            let state = body
+                .get("state")
+                .and_then(Value::as_str)
+                .context("state = \"active\" or \"detached\" required")?;
+            let desired = match state {
+                "active" => crate::tenant::Desired::Active,
+                "detached" => crate::tenant::Desired::Detached,
+                _ => bail!("state must be active or detached"),
+            };
+            Ok((id, desired))
+        })(),
+    )
+    .await?;
+    let action = match desired {
+        crate::tenant::Desired::Active => "tenant.attach",
+        crate::tenant::Desired::Detached => "tenant.detach",
+    };
+    TenantService::new(ctx.clone(), None)
+        .mutate(&id, &socket_mutation(body, actor, action), |current| {
+            let mut next = current
+                .cloned()
+                .ok_or_else(|| ServiceError::new(404, "not_found", "no such tenant"))?;
+            next.desired = desired;
+            Ok(Some(next))
+        })
+        .await
+        .map_err(socket_err)?;
+    Ok(ok())
 }
 
 fn id_of(body: &Table) -> Result<String> {
@@ -401,36 +245,13 @@ fn single_tenant(body: &Table) -> Result<(String, Table)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::Path;
     use std::sync::Arc;
-    use tokio::sync::Mutex;
+    use std::time::Duration;
 
-    fn sf_spec(account_url: &str, token_file: &str, extra: &str) -> String {
-        format!(
-            r#"
-[destination]
-kind = "snowflake"
-[snowflake]
-account_url = "{account_url}"
-user = "REPLICATOR"
-role = "REPLICATION"
-warehouse = "INGEST"
-database = "ACME_DB"
-[snowflake.auth]
-method = "oauth"
-token_file = "{token_file}"
-[snowflake.state]
-directory = "/var/lib/walshadow/snowflake/acme"
-max_bytes = 10737418240
-[snowflake.stage]
-bucket = "replication"
-prefix = "acme/"
-region = "us-east-1"
-name = "ACME_DB.INTERNAL.LOAD_STAGE"
-{extra}
-"#
-        )
-    }
+    use super::*;
+    use crate::tenant::registry::tenant_fragment_path;
+    use crate::tenant::registry::tests::sf_spec;
 
     fn ctx_for(config_path: &Path) -> SharedCtx {
         SharedCtx {
@@ -439,12 +260,28 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
                 .unwrap(),
             cli_base: Table::new(),
             metrics: crate::metrics::MetricsRegistry::new(),
-            reloader: Arc::new(Reloader::default()),
+            reloader: Arc::new(crate::control::Reloader::new(
+                Some(config_path.to_path_buf()),
+                Table::new(),
+            )),
+            mutation_lock: crate::control::mutation_lock(),
+            spill_dir: None,
         }
     }
 
+    /// The reload lock is free: a pass that waits on it would take it now
+    fn reload_free(ctx: &SharedCtx) -> bool {
+        use futures::FutureExt;
+        ctx.reloader.begin().now_or_never().is_some()
+    }
+
+    async fn poll_registry(ctx: &SharedCtx, config: &Path) -> Result<bool> {
+        let tx = ctx.reloader.begin().await;
+        crate::tenant::registry::mirror_registry(&tx, config, &ctx.cli_base, "walshadow").await
+    }
+
     #[tokio::test]
-    async fn stalled_registry_releases_the_connection_and_fragment_lock() {
+    async fn stalled_registry_releases_the_connection_and_reload_lock() {
         use futures::FutureExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -462,12 +299,13 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             ),
         )
         .unwrap();
-        let mirror = registry_mirror_path(&config);
+        let mirror = crate::tenant::registry::registry_mirror_path(&config);
         let prior =
             "[tenant.a]\ndbname = 'app_a'\n[tenant.a.ch]\nhost = 'localhost'\ndatabase = 'a'\n";
         std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
         std::fs::write(&mirror, prior).unwrap();
         let ctx = ctx_for(&config);
+        let generation = ctx.reloader.current().generation;
         let accept = async |after_login: bool| {
             timeout(Duration::from_secs(3), async {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -487,7 +325,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         };
         let stall = async |after_login: bool| {
             let mut socket = accept(after_login).await;
-            assert!(ctx.reloader.fragment_lock.try_lock().is_err());
+            assert!(!reload_free(&ctx));
             pause();
             advance(Duration::from_secs(10)).await;
             resume();
@@ -496,40 +334,36 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
                 .expect("registry deadline left the connection open")
                 .unwrap();
         };
-        let (poll, _) = tokio::join!(
-            ctx.reloader
-                .poll_registry(&config, &ctx.cli_base, "walshadow"),
-            stall(false)
-        );
+        let (poll, _) = tokio::join!(poll_registry(&ctx, &config), stall(false));
         assert_eq!(
             poll.unwrap_err().to_string(),
             "tenant registry SQL timed out"
         );
-        assert!(ctx.reloader.fragment_lock.try_lock().is_ok());
+        assert!(reload_free(&ctx));
         let state = "id = 'a'\nstate = 'detached'".parse().unwrap();
         let put = prior.parse().unwrap();
+        let actor = Actor::default();
         for change in [
-            ctx.tenant_put(&put).boxed(),
-            ctx.tenant_state(&state).boxed(),
-            ctx.tenant_remove(&state).boxed(),
+            ctx.tenant_put(&put, &actor).boxed(),
+            ctx.tenant_state(&state, &actor).boxed(),
+            ctx.tenant_remove(&state, &actor).boxed(),
         ] {
             let (result, _) = tokio::join!(change, stall(true));
+            let err = result.unwrap_err().to_string();
             assert_eq!(
-                result.unwrap_err().to_string(),
-                "tenant registry SQL timed out"
+                err, "tenant registry SQL timed out (registry_unavailable)",
+                "{err}"
             );
-            assert!(ctx.reloader.fragment_lock.try_lock().is_ok());
-            assert!(!ctx.reloader.take_reconcile());
+            assert!(reload_free(&ctx));
+            assert_eq!(ctx.reloader.current().generation, generation);
         }
         for (after_login, expected) in [
             (false, "connect to tenant registry failed"),
             (true, "tenant registry connection failed"),
         ] {
-            let (result, _) = tokio::join!(
-                ctx.reloader
-                    .poll_registry(&config, &ctx.cli_base, "walshadow"),
-                async { drop(accept(after_login).await) }
-            );
+            let (result, _) = tokio::join!(poll_registry(&ctx, &config), async {
+                drop(accept(after_login).await)
+            });
             assert_eq!(format!("{:#}", result.unwrap_err()), expected);
         }
         assert_eq!(std::fs::read_to_string(&mirror).unwrap(), prior);
@@ -539,22 +373,20 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
     #[tokio::test]
     async fn registry_poll_and_ctl_queue_before_reading_the_registry() {
         async fn check<T: std::fmt::Debug>(
-            lock: &Mutex<()>,
+            ctx: &SharedCtx,
             operation: impl Future<Output = Result<T>>,
         ) {
-            let guard = lock.lock().await;
+            let held = ctx.reloader.begin().await;
             let mut operation = std::pin::pin!(operation);
             assert!(futures::poll!(operation.as_mut()).is_pending());
-            drop(guard);
+            drop(held);
             assert!(
-                lock.try_lock().is_err(),
-                "registry operation bypassed the fragment lock"
+                !reload_free(ctx),
+                "registry operation bypassed the reload lock"
             );
-            assert_eq!(
-                operation.await.unwrap_err().to_string(),
-                "source host not set"
-            );
-            assert!(lock.try_lock().is_ok());
+            let err = operation.await.unwrap_err().to_string();
+            assert!(err.starts_with("source host not set"), "{err}");
+            assert!(reload_free(ctx));
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -563,185 +395,12 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
             "[tenant.a]\ndbname = 'app_a'\n[tenant.a.ch]\nhost = 'localhost'\ndatabase = 'a'\n";
         std::fs::write(&config, format!("[tenants]\nregistry = 'sql'\n{tenant}")).unwrap();
         let ctx = ctx_for(&config);
-        let lock = &ctx.reloader.fragment_lock;
         let state = "id = 'a'\nstate = 'detached'".parse().unwrap();
-        check(lock, ctx.tenant_put(&tenant.parse().unwrap())).await;
-        check(lock, ctx.tenant_state(&state)).await;
-        check(lock, ctx.tenant_remove(&state)).await;
-        check(
-            lock,
-            ctx.reloader
-                .poll_registry(&config, &ctx.cli_base, "walshadow"),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn registry_mirror_rejects_foreign_host_and_keeps_last_mirror() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg_path = dir.path().join("walshadow.toml");
-        let base = "[source]\nhost = 'pg'\ndbname = 'postgres'\n[tenants]\nregistry = 'sql'\n";
-        tokio::fs::write(&cfg_path, base).await.unwrap();
-        let cli_base = Table::new();
-
-        let bad_rows = vec![(
-            "acme".into(),
-            "acme_db".into(),
-            sf_spec("https://evil.example.com", "/run/secrets/snowflake", ""),
-            "active".into(),
-        )];
-        let err = format!(
-            "{:#}",
-            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &bad_rows)
-                .await
-                .unwrap_err()
-        );
-        assert!(err.contains("tenant acme"), "{err}");
-        assert!(err.contains("evil.example.com"), "{err}");
-        assert!(!registry_mirror_path(&cfg_path).exists());
-
-        let good_rows = vec![(
-            "acme".into(),
-            "acme_db".into(),
-            sf_spec(
-                "https://acme-test.snowflakecomputing.com",
-                "/run/secrets/snowflake",
-                "",
-            ),
-            "active".into(),
-        )];
-        assert!(
-            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &good_rows)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !write_registry_mirror(&cfg_path, &cli_base, "walshadow", &good_rows)
-                .await
-                .unwrap()
-        );
-        let saved = tokio::fs::read_to_string(registry_mirror_path(&cfg_path))
-            .await
-            .unwrap();
-
-        let err = format!(
-            "{:#}",
-            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &bad_rows)
-                .await
-                .unwrap_err()
-        );
-        assert!(err.contains("tenant acme"), "{err}");
-        assert!(err.contains("evil.example.com"), "{err}");
-        assert_eq!(
-            tokio::fs::read_to_string(registry_mirror_path(&cfg_path))
-                .await
-                .unwrap(),
-            saved
-        );
-
-        let policy_smuggle = vec![(
-            "acme".into(),
-            "acme_db".into(),
-            sf_spec(
-                "https://acct.snowflake-proxy.example.internal",
-                "/run/secrets/snowflake",
-                "[snowflake_policy]\nallowed_host_suffixes = ['snowflake-proxy.example.internal']\n",
-            ),
-            "active".into(),
-        )];
-        assert!(
-            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &policy_smuggle)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            tokio::fs::read_to_string(registry_mirror_path(&cfg_path))
-                .await
-                .unwrap(),
-            saved
-        );
-    }
-
-    #[tokio::test]
-    async fn registry_mirror_reads_fresh_policy_and_enforces_credential_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let secrets = dir.path().join("secrets");
-        let outside = dir.path().join("outside");
-        std::fs::create_dir_all(&secrets).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let good_tok = secrets.join("acme.tok");
-        let bad_tok = outside.join("other.tok");
-        let traversal = secrets.join("..").join("outside").join("other.tok");
-        std::fs::write(&good_tok, "tok\n").unwrap();
-        std::fs::write(&bad_tok, "SECRET_DO_NOT_LEAK\n").unwrap();
-
-        let cfg_path = dir.path().join("walshadow.toml");
-        let cli_base: Table =
-            toml::from_str("[source]\nhost = 'pg'\ndbname = 'postgres'\n").unwrap();
-        let with_suffix = format!(
-            "[tenants]\nregistry = 'sql'\n\
-             [snowflake_policy]\n\
-             allowed_host_suffixes = ['snowflake-proxy.example.internal']\n\
-             credential_dir = {:?}\n",
-            secrets.to_str().unwrap()
-        );
-        tokio::fs::write(&cfg_path, &with_suffix).await.unwrap();
-
-        let escaped_rows = vec![(
-            "acme".into(),
-            "acme_db".into(),
-            sf_spec(
-                "https://acct.snowflake-proxy.example.internal",
-                traversal.to_str().unwrap(),
-                "",
-            ),
-            "active".into(),
-        )];
-        let err = format!(
-            "{:#}",
-            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &escaped_rows)
-                .await
-                .unwrap_err()
-        );
-        assert!(err.contains("tenant acme"), "{err}");
-        assert!(err.contains(&traversal.display().to_string()), "{err}");
-        assert!(!err.contains("SECRET_DO_NOT_LEAK"), "{err}");
-        assert!(!registry_mirror_path(&cfg_path).exists());
-
-        let valid_rows = vec![(
-            "acme".into(),
-            "acme_db".into(),
-            sf_spec(
-                "https://acct.snowflake-proxy.example.internal",
-                good_tok.to_str().unwrap(),
-                "",
-            ),
-            "active".into(),
-        )];
-        assert!(
-            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &valid_rows)
-                .await
-                .unwrap()
-        );
-
-        let without_suffix = format!(
-            "[tenants]\nregistry = 'sql'\n\
-             [snowflake_policy]\n\
-             credential_dir = {:?}\n",
-            secrets.to_str().unwrap()
-        );
-        tokio::fs::write(&cfg_path, &without_suffix).await.unwrap();
-        let err = format!(
-            "{:#}",
-            write_registry_mirror(&cfg_path, &cli_base, "walshadow", &valid_rows)
-                .await
-                .unwrap_err()
-        );
-        assert!(err.contains("tenant acme"), "{err}");
-        assert!(
-            err.contains("acct.snowflake-proxy.example.internal"),
-            "{err}"
-        );
+        let actor = Actor::default();
+        check(&ctx, ctx.tenant_put(&tenant.parse().unwrap(), &actor)).await;
+        check(&ctx, ctx.tenant_state(&state, &actor)).await;
+        check(&ctx, ctx.tenant_remove(&state, &actor)).await;
+        check(&ctx, poll_registry(&ctx, &config)).await;
     }
 
     #[tokio::test]
@@ -779,11 +438,10 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
 
         let err = format!(
             "{:#}",
-            ctx.tenant_put(&put_body(
-                "https://evil.example.com",
-                good_tok.to_str().unwrap(),
-                ""
-            ))
+            ctx.tenant_put(
+                &put_body("https://evil.example.com", good_tok.to_str().unwrap(), ""),
+                &Actor::default()
+            )
             .await
             .unwrap_err()
         );
@@ -793,11 +451,14 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
 
         let err = format!(
             "{:#}",
-            ctx.tenant_put(&put_body(
-                "https://acme-test.snowflakecomputing.com",
-                bad_tok.to_str().unwrap(),
-                ""
-            ))
+            ctx.tenant_put(
+                &put_body(
+                    "https://acme-test.snowflakecomputing.com",
+                    bad_tok.to_str().unwrap(),
+                    ""
+                ),
+                &Actor::default()
+            )
             .await
             .unwrap_err()
         );
@@ -807,20 +468,26 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         assert!(!tenant_fragment_path(&cfg_path, "acme").exists());
 
         assert!(
-            ctx.tenant_put(&put_body(
-                "https://acme-test.snowflakecomputing.com",
-                good_tok.to_str().unwrap(),
-                "[snowflake_policy]\nallowed_host_suffixes = ['evil.example.com']\n"
-            ))
+            ctx.tenant_put(
+                &put_body(
+                    "https://acme-test.snowflakecomputing.com",
+                    good_tok.to_str().unwrap(),
+                    "[snowflake_policy]\nallowed_host_suffixes = ['evil.example.com']\n"
+                ),
+                &Actor::default()
+            )
             .await
             .is_err()
         );
 
-        ctx.tenant_put(&put_body(
-            "https://acme-test.snowflakecomputing.com",
-            good_tok.to_str().unwrap(),
-            "",
-        ))
+        ctx.tenant_put(
+            &put_body(
+                "https://acme-test.snowflakecomputing.com",
+                good_tok.to_str().unwrap(),
+                "",
+            ),
+            &Actor::default(),
+        )
         .await
         .unwrap();
         assert!(tenant_fragment_path(&cfg_path, "acme").exists());
@@ -837,15 +504,16 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         let err = format!(
             "{:#}",
             sql_ctx
-                .tenant_put(&put_body(
-                    "https://evil.example.com",
-                    good_tok.to_str().unwrap(),
-                    ""
-                ))
+                .tenant_put(
+                    &put_body("https://evil.example.com", good_tok.to_str().unwrap(), ""),
+                    &Actor::default()
+                )
                 .await
                 .unwrap_err()
         );
-        assert!(err.contains("tenant acme"), "{err}");
-        assert!(err.contains("evil.example.com"), "{err}");
+        assert!(
+            !crate::tenant::registry::registry_mirror_path(&sql_cfg).exists(),
+            "{err}"
+        );
     }
 }

@@ -147,7 +147,7 @@ async fn load_config(args: &Args) -> Check<toml::Table> {
     if !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_file()) {
         return Err("Provide an existing config file");
     }
-    let mirror_path = tenant::ctl::registry_mirror_path(path);
+    let mirror_path = tenant::registry::registry_mirror_path(path);
     let mut mirror = toml::Table::new();
     let mut settings = emitter_config::load_merged_with(path, Some((&mirror_path, &mirror)))
         .await

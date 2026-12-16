@@ -226,7 +226,7 @@ fn validate_merged(
     let mut notes = Vec::new();
 
     if let Some(crate::tenant::Registry::Sql { schema, .. }) = registry.as_ref() {
-        let mirror = crate::tenant::ctl::registry_mirror_path(config_path);
+        let mirror = crate::tenant::registry::registry_mirror_path(config_path);
         let note = if loaded_files.iter().any(|f| f == &mirror) {
             format!(
                 "tenants.registry = \"sql\": validated mirrored {}; live rows in \
@@ -1060,7 +1060,7 @@ name = "{database}.WALSHADOW_INTERNAL.LOAD_STAGE"
         assert!(stdout.contains("ws.tenant"), "{stdout}");
         assert!(err.is_empty());
 
-        let mirror = crate::tenant::ctl::registry_mirror_path(&base);
+        let mirror = crate::tenant::registry::registry_mirror_path(&base);
         tokio::fs::create_dir_all(mirror.parent().unwrap())
             .await
             .unwrap();
