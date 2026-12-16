@@ -1313,8 +1313,6 @@ pub(crate) async fn run_bootstrap(
     }
 
     // PG refuses to start on a data dir whose mode isn't 0700 or 0750.
-    // BASE_BACKUP tar carries no entry for the root, so extraction leaves
-    // it at the process umask (typically 0755); reassert 0700 before pg_ctl.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

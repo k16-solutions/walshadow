@@ -639,6 +639,10 @@ live boot streams those tables instead of loading them again.
 `docker/entrypoint.sh` prepares state directories and starts `walshadow-stream`.
 Subcommands `init` and `ctl` run directly without daemon flags.
 
+The daemon and its entrypoint use umask `077` for new state. Before startup,
+restrict access to existing files and directories and check default ACLs on
+state mounts. Default ACLs can override the umask.
+
 | Variable | Default | Effect |
 |---|---|---|
 | `WALSHADOW_CONFIG` | `/etc/walshadow/ch-config.toml` | Config path passed to `--config` and written by `init`. Wins over `WALSHADOW_CH_CONFIG` |

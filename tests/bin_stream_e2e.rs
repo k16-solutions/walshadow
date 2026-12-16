@@ -21,6 +21,7 @@ mod ports;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -300,7 +301,9 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
     let stderr_path = tmp.path().join("daemon.stderr.log");
     let stderr_file = fs::File::create(&stderr_path).expect("open daemon stderr log");
     let metrics_addr: SocketAddr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
-    let mut child = Command::new(bin)
+    let mut child = Command::new("sh")
+        .args(["-c", r#"umask 022; exec "$@""#, "sh"])
+        .arg(bin)
         .args([
             "--host",
             source.config().socket_dir.to_str().unwrap(),
@@ -541,9 +544,9 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
 
         // 10. Daemon side-effects: manifest + at least one filtered
         //     segment file landed under --out-dir.
-        assert!(
-            spill_dir.join("manifest.toml").exists(),
-            "manifest.toml should be written before clean exit",
+        ensure!(
+            fs::metadata(spill_dir.join("manifest.toml"))?.mode() & 0o777 == 0o600,
+            "expected private manifest"
         );
         let seg_files: Vec<_> = fs::read_dir(&shadow_filter_dir)
             .expect("read filter dir")
@@ -562,6 +565,12 @@ async fn bin_stream_replicates_segments_and_serves_metrics() {
                 .filter_map(|e| e.ok().map(|e| e.file_name()))
                 .collect::<Vec<_>>(),
         );
+        for name in seg_files {
+            ensure!(
+                fs::metadata(shadow_filter_dir.join(name))?.mode() & 0o777 == 0o600,
+                "expected private filtered segment"
+            );
+        }
 
         Ok(())
     })();

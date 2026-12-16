@@ -25,6 +25,7 @@ case "${1:-}" in
         ;;
 esac
 
+umask 077
 SHADOW_DATA="${WALSHADOW_SHADOW_DATA:-/var/lib/walshadow/shadow-data}"
 OUT_DIR="${WALSHADOW_OUT_DIR:-/var/lib/walshadow/out}"
 SPILL_DIR="${WALSHADOW_SPILL_DIR:-/var/lib/walshadow/spill}"

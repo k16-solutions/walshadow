@@ -12,7 +12,10 @@ fn run(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> Vec<String> {
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     let entrypoint = Path::new(env!("CARGO_MANIFEST_DIR")).join("docker/entrypoint.sh");
     let mut cmd = Command::new("sh");
-    cmd.arg(entrypoint).args(args).env_clear();
+    cmd.args(["-c", r#"umask 022; exec sh "$@""#, "sh"])
+        .arg(entrypoint)
+        .args(args)
+        .env_clear();
     cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
     for (k, v) in [
         ("WALSHADOW_SHADOW_DATA", "shadow"),
@@ -76,7 +79,11 @@ fn config_and_metrics_names() {
 
     let lines = run(dir.path(), &[("WALSHADOW_CH_CONFIG", old)], &[]);
     assert_eq!(flag(&lines, "--config"), Some(old));
-    assert!(dir.path().join("old.d").is_dir());
+    for name in ["out", "spill", "shadow", "old.d"] {
+        let metadata = dir.path().join(name).metadata().unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700, "{name}");
+    }
 
     let env = [
         ("WALSHADOW_CONFIG", new),

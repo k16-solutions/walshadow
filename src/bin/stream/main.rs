@@ -92,6 +92,7 @@ fn main() -> Result<()> {
         return r;
     }
     let args = Args::parse();
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     runtime(args.worker_threads)?.block_on(daemon(args))
 }
 
