@@ -1044,16 +1044,15 @@ impl PgClient {
 
 /// Open a tokio-postgres connection and spawn its protocol driver.
 async fn pg_connect(cfg: &PgConfig) -> Result<tokio_postgres::Client> {
-    let mut conninfo = format!(
-        "host={} port={} user={} dbname={}",
-        cfg.host, cfg.port, cfg.user, cfg.dbname
-    );
-    if let Some(pw) = &cfg.password {
-        conninfo.push_str(&format!(" password={pw}"));
+    let mut config = tokio_postgres::Config::new();
+    for host in cfg.host.split(',') {
+        config.host(host);
     }
-    let (client, connection) = tokio_postgres::connect(&conninfo, NoTls)
-        .await
-        .with_context(|| format!("tokio_postgres::connect ({conninfo})"))?;
+    config.port(cfg.port).user(&cfg.user).dbname(&cfg.dbname);
+    if let Some(password) = &cfg.password {
+        config.password(password);
+    }
+    let (client, connection) = config.connect(NoTls).await?;
     // The connection object drives the protocol and must be polled.
     tokio::spawn(async move {
         if let Err(e) = connection.await {
