@@ -203,7 +203,9 @@ bench_run() {
   # The suite tees each shape into its own file on the box as it goes, so a
   # dropped SSH session loses the tail, not the results already written; `bench
   # fetch <name>` collects whatever landed.
+  if [ "$dest" = snowflake ]; then snowflake_start_heartbeat; fi
   with_node ec2-bench run_suite "$out" "$name" "${remote_argv[@]}" || rc=$?
+  if [ "$dest" = snowflake ]; then snowflake_stop_heartbeat; fi
   bench_fetch "$name" || true
   [ "$rc" -eq 0 ] || { echo "suite failed (exit $rc)" >&2; exit "$rc"; }
 }

@@ -36,21 +36,43 @@ snowflake_guard_stage() {
   fi
 }
 
-start_heartbeat() {
+heartbeat_writer_start() {
   remote_sh heartbeat <<'EOS'
 set -eu
 image=$(sudo docker inspect --format '{{.Image}}' source)
 sudo docker rm -fv bench-heartbeat >/dev/null 2>&1 || true
-sudo docker run -d --name bench-heartbeat --restart unless-stopped \
+sudo docker run -d --name bench-heartbeat \
   --network container:source --user postgres "$image" \
-  sh -ec 'printf "%s\n" "$1" "\watch 15" | psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U bench_heartbeat postgres' \
+  sh -ec 'printf "%s\n" "$1" "\watch 1" | psql -q -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U bench_heartbeat postgres' \
   sh 'UPDATE ONLY public.walshadow_heartbeat SET ts = clock_timestamp() WHERE id = 1' >/dev/null
 EOS
 }
 
+heartbeat_writer_stop() {
+  remote_sh heartbeat <<'EOS'
+set -eu
+sudo docker rm -fv bench-heartbeat >/dev/null 2>&1 || true
+EOS
+}
+
+snowflake_heartbeat_active=false
+
+snowflake_start_heartbeat() {
+  snowflake_heartbeat_active=true
+  trap snowflake_stop_heartbeat EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  with_node ec2-source-pg heartbeat_writer_start
+}
+
+snowflake_stop_heartbeat() {
+  [ "$snowflake_heartbeat_active" = true ] || return 0
+  snowflake_heartbeat_active=false
+  with_node ec2-source-pg heartbeat_writer_stop || true
+}
+
 snowflake_run_hint() {
   if [ "$BENCH_PGBENCH" = true ]; then
-    with_node ec2-source-pg start_heartbeat
     echo "After the first copies, run ./stack.sh bench run <name> --dest snowflake --snowflake-table DATABASE.demo.users"
   else
     echo "✅ '$1' up — benchmark it with: ./stack.sh bench run <name>"

@@ -536,34 +536,21 @@ pub async fn run_sustained(
     dest: Arc<dyn Destination>,
     p: &SustainedParams,
 ) -> Result<()> {
-    let concurrency = p.concurrency.max(1);
-    // One Postgres connection per inserter worker so inserts run in parallel —
-    // a single connection serialises on the wire. Reuse the caller's client as
-    // worker 0; open the rest.
-    let mut conns: Vec<Arc<PgClient>> = Vec::with_capacity(concurrency as usize);
-    conns.push(pg0);
-    for w in 1..concurrency {
-        conns.push(Arc::new(
-            PgClient::connect(pg_cfg)
-                .await
-                .with_context(|| format!("connect inserter worker {w}"))?,
-        ));
-    }
-
     heartbeat::observe(
         || dest.heartbeat_ms(),
-        sustained_load(conns, dest.clone(), p),
+        sustained_load(pg_cfg, pg0, dest.clone(), p),
     )
     .await
 }
 
 async fn sustained_load(
-    conns: Vec<Arc<PgClient>>,
+    pg_cfg: &PgConfig,
+    pg0: Arc<PgClient>,
     dest: Arc<dyn Destination>,
     p: &SustainedParams,
 ) -> Result<()> {
     let base = p.id_base + 1_000_000;
-    let concurrency = conns.len() as i64;
+    let concurrency: i64 = p.concurrency.max(1) as i64;
     let probe_interval = Duration::from_millis(p.probe_interval_ms.max(1));
     let count_interval = Duration::from_millis(p.count_interval_ms.max(1));
     println!(
@@ -578,6 +565,19 @@ async fn sustained_load(
         count_interval.as_millis(),
         probe_interval.as_millis(),
     );
+
+    // One Postgres connection per inserter worker so inserts run in parallel —
+    // a single connection serialises on the wire. Reuse the caller's client as
+    // worker 0; open the rest.
+    let mut conns: Vec<Arc<PgClient>> = Vec::with_capacity(concurrency as usize);
+    conns.push(pg0);
+    for w in 1..concurrency {
+        conns.push(Arc::new(
+            PgClient::connect(pg_cfg)
+                .await
+                .with_context(|| format!("connect inserter worker {w}"))?,
+        ));
+    }
 
     // Probe channel: inserters → observer. The slot admits one probe at a time,
     // so this never holds more than one message and the observer never queues.
@@ -811,32 +811,19 @@ pub async fn run_interleaved(
     dest: Arc<dyn Destination>,
     p: &InterleavedParams,
 ) -> Result<()> {
-    let mut connecting = tokio::task::JoinSet::new();
-    for w in 0..p.threads.max(1) {
-        let pg_cfg = pg_cfg.clone();
-        connecting.spawn(async move {
-            PgClient::connect(&pg_cfg)
-                .await
-                .with_context(|| format!("connect xact worker {w}"))
-        });
-    }
-    let mut conns = Vec::with_capacity(connecting.len());
-    while let Some(worker) = connecting.join_next().await {
-        conns.push(worker.context("connect xact worker")??);
-    }
     heartbeat::observe(
         || dest.heartbeat_ms(),
-        interleaved_load(conns, dest.clone(), p),
+        interleaved_load(pg_cfg, dest.clone(), p),
     )
     .await
 }
 
 async fn interleaved_load(
-    conns: Vec<PgClient>,
+    pg_cfg: &PgConfig,
     dest: Arc<dyn Destination>,
     p: &InterleavedParams,
 ) -> Result<()> {
-    let threads = conns.len() as i64;
+    let threads = p.threads.max(1) as i64;
     let rounds = p.rounds.max(1) as i64;
     let interval_ms = p.insert_interval_ms.max(1);
     // Count-bounded (exactly M rows/xact) or time-bounded (xact_secs).
@@ -868,9 +855,13 @@ async fn interleaved_load(
     // One worker per concurrent transaction. Workers run at the same time, so
     // their INSERTs interleave on the wire.
     let mut handles = Vec::with_capacity(threads as usize);
-    for (w, pg) in (0..threads).zip(conns) {
+    for w in 0..threads {
+        let pg_cfg = pg_cfg.clone();
         let dest = dest.clone();
         let handle = tokio::spawn(async move {
+            let pg = PgClient::connect(&pg_cfg)
+                .await
+                .with_context(|| format!("connect xact worker {w}"))?;
             let mut results: Vec<(i64, Option<f64>)> = Vec::with_capacity(rounds as usize);
             for r in 0..rounds {
                 // Global xact index → disjoint id block for this transaction.

@@ -425,10 +425,12 @@ output URL, including the trailing slash, for the test integration's allowed
 location and the Parquet stage `BENCH.WALSHADOW_INTERNAL.WALSHADOW_STAGE`.
 Follow the [Snowflake prerequisites](#snowflake-prerequisites)
 for trust, permissions and key-pair authentication. Give the writer access to
-the new test database. Give the observer role USAGE on the warehouse,
-database, measured schemas and `WALSHADOW_INTERNAL` (the SQL session schema).
-Grant SELECT only on the public views it measures. The observer needs no
-access to internal tables.
+the new test database. Set `AUTO_SUSPEND` (for example `AUTO_SUSPEND = 60`
+with `AUTO_RESUME = TRUE`) on the benchmark warehouse so it suspends while
+the stack sits idle between runs. Give the observer role USAGE on the
+warehouse, database, measured schemas and `WALSHADOW_INTERNAL` (the SQL
+session schema). Grant SELECT only on the public views it measures. The
+observer needs no access to internal tables.
 
 Put two unencrypted PKCS#8 RSA private keys, `daemon.p8` and `observer.p8`,
 and the following `bench.toml` in `$BENCH_SNOWFLAKE_DIR`, outside the checkout.
@@ -488,10 +490,12 @@ Snowflake also receives branches and tellers. The history table has no key,
 so both destinations skip it in matched mode. Snowflake selects the three
 keyed pgbench tables, `demo.users` and `public.walshadow_heartbeat`.
 
-Both Snowflake setups start a writer on the disposable source. It updates
-one heartbeat row every 15 seconds as `bench_heartbeat`. The Snowflake
-suite reads the latest replicated timestamp from the same database as the
-measured view. For a direct benchmark invocation, add
+`./stack.sh bench run --dest snowflake` starts a heartbeat writer on the
+disposable source for the duration of the run and removes it when the run
+exits, so idle stacks do not keep the warehouse awake. It updates one
+heartbeat row every second as `bench_heartbeat`. The Snowflake suite reads
+the latest replicated timestamp from the same database as the measured view.
+For a direct benchmark invocation, add
 `--snowflake-heartbeat-table BENCH.public.walshadow_heartbeat` to opt in.
 The observer only reads this view.
 
