@@ -13,7 +13,7 @@ from unittest.mock import patch
 import tomllib
 import yaml
 from inventory import Invalid, load, validate
-from render import API, check_storage, daemon_values, helm
+from render import API, check_storage, daemon_values, helm, verify_images
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
@@ -57,6 +57,27 @@ def daemon_manifests(text):
 
 
 class Inventory(unittest.TestCase):
+    def test_release_variants_cover_the_deployed_majors(self):
+        root = HERE.parents[1]
+        jobs = yaml.safe_load((root / ".github/workflows/docker.yml").read_text())["jobs"]
+        chart = load(root / "charts/walshadow/values.schema.json")
+        majors = chart["properties"]["source"]["properties"]["pgMajor"]["enum"]
+        for job in ("image", "publish"):
+            variants = jobs[job]["strategy"]["matrix"]["variant"]
+            self.assertEqual(
+                {entry["name"]: entry["build"] for entry in variants},
+                {**{f"pg{major}": major for major in majors}, "tenant-api": "tenant-api"},
+            )
+
+    def test_release_canary_includes_its_prerelease_suffix(self):
+        data = load(FIXTURES / "inventory/staging.json")
+        cluster = data["clusters"]["west"]
+        cluster.update(pg_major=19, revision="0.1.7-k16.1")
+        tag = "0.1.7-k16.1-pg19"
+        data["daemon"]["digests"][tag] = "sha256:" + "9" * 64
+        validate(data, "staging")
+        self.assertEqual(daemon_values(data, "west", cluster)["image"]["tag"], tag)
+
     def test_require_digest_for_each_deployed_tag(self):
         data = load(FIXTURES / "inventory/staging.json")
         pins = data["daemon"].pop("digests")
@@ -91,7 +112,7 @@ class Inventory(unittest.TestCase):
             image = daemon_values(data, key, cluster)["image"]
             self.assertEqual(image["tag"], f"{revision}-pg{cluster['pg_major']}")
             self.assertEqual(image["digest"], data["daemon"]["digests"][image["tag"]])
-        for bad in ("", "latest", "v1:DO-NOT-PRINT", None):
+        for bad in ("", "latest", "1.2.3-", "1.2.3-rc..2", "1.2.3+build", "v1:DO-NOT-PRINT", None):
             west["revision"] = bad
             with self.subTest(bad=bad), self.assertRaisesRegex(Invalid, "revision"):
                 validate(data, "staging")
@@ -315,6 +336,108 @@ class Contract(unittest.TestCase):
         self.rejected("check", "staging", *option)
         self.rejected("check", *option)
         self.rejected("tfvars", "staging", *option)
+
+    def test_reject_substituted_images_before_verification(self):
+        inventory = load(self.inventory)
+        docs = resources((self.root / "manifests.yaml").read_text())
+        for key, group in (
+            (("Deployment", API_NS, "tenant-api"), "containers"),
+            (("StatefulSet", "walshadow", "alpha-walshadow"), "initContainers"),
+            (("StatefulSet", "walshadow", "beta-walshadow"), "containers"),
+        ):
+            with self.subTest(key=key, group=group), patch("render.subprocess.run") as cosign:
+                changed = copy.deepcopy(docs)
+                changed[key]["spec"]["template"]["spec"][group][0]["image"] = "DO-NOT-PRINT"
+                with self.assertRaisesRegex(Invalid, "^Unexpected workload image$"):
+                    verify_images(changed, inventory)
+                cosign.assert_not_called()
+
+    def test_apply_requires_approval_and_signed_workloads(self):
+        path = self.root / "storage.json"
+        storage = {
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {"name": "encrypted-gp3"},
+            "provisioner": "ebs.csi.aws.com",
+            "allowVolumeExpansion": True,
+            "reclaimPolicy": "Retain",
+            "parameters": {"type": "gp3", "encrypted": "true"},
+        }
+        path.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [storage]}))
+        approved = self.root / "manifests.yaml"
+        args = (
+            "apply",
+            "staging",
+            "--context",
+            "demo",
+            "--storage-classes",
+            path,
+            "--approved-render",
+            approved,
+        )
+        trace = self.root / "trace"
+        applied = self.root / "applied"
+        for command, body in {
+            "cosign": 'echo "$*" >> "$trace"\necho DO-NOT-PRINT >&2\ncase "$*" in *"$reject"*) exit 1;; esac',
+            "kubectl": 'echo "$*" >> "$trace"\ncat > "$applied"\necho DO-NOT-PRINT >&2\nexit "$status"',
+        }.items():
+            tool = self.root / command
+            tool.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            tool.chmod(0o700)
+        env = {
+            "PATH": f"{self.root}:{os.environ['PATH']}",
+            "trace": str(trace),
+            "applied": str(applied),
+            "reject": "unused",
+            "status": "0",
+        }
+        with patch.dict(os.environ, env):
+            original = approved.read_bytes()
+            approved.write_bytes(original + b"\n")
+            self.rejected(*args)
+            approved.write_bytes(original)
+            self.rejected(*args[:-2])
+            self.rejected(*args[:-1], self.root / "missing.yaml")
+            self.rejected("render", "staging", *args[2:])
+            self.rejected(*args[:4], *args[6:])
+            self.rejected(*args[:2], *args[4:])
+            self.assertFalse(trace.exists())
+            for variant in ("pg17", "pg18", "tenant-api"):
+                with (
+                    self.subTest(variant=variant),
+                    patch.dict(os.environ, reject="walshadow.variant=" + variant),
+                ):
+                    self.rejected(*args)
+                    self.assertFalse(applied.exists())
+            trace.write_text("")
+            result = run(self.root, *args)
+            self.assertNotIn("DO-NOT-PRINT", result.stderr)
+            self.assertEqual(applied.read_bytes(), original)
+            *verified, command = trace.read_text().splitlines()
+            self.assertEqual(command, "--context demo apply -f -")
+            self.assertEqual(len(verified), 3)
+            for line in verified:
+                self.assertIn("--certificate-oidc-issuer https://token.actions.githubusercontent.com", line)
+                identity = line.split("--certificate-identity-regexp ")[1].split()[0]
+                prefix = "https://github.com/k16-solutions/walshadow/.github/workflows/docker.yml@refs/"
+                for ref in ("heads/main", "tags/v1.2.3", "tags/v1.2.3-rc.1+build.2"):
+                    self.assertRegex(prefix + ref, identity)
+                for ref in ("heads/topic", "pull/1/merge", "heads/main-other", "tags/latest"):
+                    self.assertNotRegex(prefix + ref, identity)
+                self.assertNotRegex(prefix.replace("walshadow", "other") + "heads/main", identity)
+                self.assertNotIn("--insecure", line)
+            expected = {
+                "pg17": "example.invalid/walshadow@sha256:" + "7" * 64,
+                "pg18": "example.invalid/walshadow@sha256:" + "8" * 64,
+                "tenant-api": load(self.inventory)["api"]["image"],
+            }
+            for variant, image in expected.items():
+                (line,) = [item for item in verified if item.endswith(" " + image)]
+                self.assertIn(f"-a walshadow.variant={variant} ", line)
+                if variant != "tenant-api":
+                    self.assertIn(f"-a walshadow.tag=sha-0000000-{variant} ", line)
+            with patch.dict(os.environ, status="1"):
+                self.rejected(*args)
 
     def test_private_rollout_review(self):
         previous = self.root / "manifests.yaml"

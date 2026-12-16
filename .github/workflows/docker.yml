@@ -54,6 +54,7 @@ jobs:
           - {name: pg16, build: 16}
           - {name: pg17, build: 17}
           - {name: pg18, build: 18}
+          - {name: pg19, build: 19}
           - {name: tenant-api, build: tenant-api}
         platform:
           - {arch: amd64, runner: ubuntu-26.04}

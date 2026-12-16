@@ -106,6 +106,7 @@ export -f aws docker oras cosign
 
 for arch in amd64 arm64; do
   cp -R "$temp/pg17-$arch" "$temp/tenant-api-$arch"
+  cp -R "$temp/pg17-$arch" "$temp/pg19-$arch"
 done
 reject env TAGS=tenant-api ci/docker/publish.sh "$temp" 17
 reject ci/docker/publish.sh "$temp" tenant-api
@@ -132,27 +133,36 @@ grep -Fxq 'Verified and published sha256:combined as pg17 sha-0123456-pg17' "$GI
 ref=$IMAGE@sha256:combined
 diff -u - "$trace" <<EOF
 oras cp --from-oci-layout pg17-amd64@sha256:combined $IMAGE
-cosign sign --yes --oidc-provider github-actions $ref
-cosign verify --certificate-identity $GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha $GITHUB_SHA $ref
+cosign sign --yes --oidc-provider github-actions -a walshadow.variant=pg17 -a walshadow.tag=sha-0123456-pg17 $ref
+cosign verify --certificate-identity $GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-sha $GITHUB_SHA -a walshadow.variant=pg17 -a walshadow.tag=sha-0123456-pg17 $ref
 oras tag $ref pg17 sha-0123456-pg17
 EOF
-for version in 1.2.3 1.2.3-rc.4 1.2.3+build.7 1.2.3-rc.4+build.7; do
+for version in 1.2.3 0.1.7-k16.1 1.2.3-rc.4 1.2.3+build.7 1.2.3-rc.4+build.7; do
   export GITHUB_REF="refs/tags/v$version"
   export GITHUB_WORKFLOW_REF="example/walshadow/.github/workflows/docker.yml@$GITHUB_REF"
   export TAGS="${version%%+*}-pg17"
   rm "$trace"
   ci/docker/publish.sh "$temp" 17 >"$temp/out" 2>"$temp/err"
   check_public_output
+  test "$(grep -Fc -- "-a walshadow.variant=pg17 -a walshadow.tag=$TAGS $ref" "$trace")" = 2
   diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref $TAGS"
 done
 
 export GITHUB_REF=refs/heads/main
 export GITHUB_WORKFLOW_REF="example/walshadow/.github/workflows/docker.yml@$GITHUB_REF"
+export TAGS=$'pg19\nsha-0123456-pg19'
+rm "$trace"
+ci/docker/publish.sh "$temp" 19 >"$temp/out" 2>"$temp/err"
+check_public_output
+grep -Fxq "oras cp --from-oci-layout pg19-amd64@sha256:combined $IMAGE" "$trace"
+test "$(grep -Fc -- "-a walshadow.variant=pg19 -a walshadow.tag=sha-0123456-pg19 $ref" "$trace")" = 2
+diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref pg19 sha-0123456-pg19"
 export TAGS=$'tenant-api\nsha-0123456-tenant-api'
 rm "$trace"
 ci/docker/publish.sh "$temp" tenant-api >"$temp/out" 2>"$temp/err"
 check_public_output
 grep -Fxq "oras cp --from-oci-layout tenant-api-amd64@sha256:combined $IMAGE" "$trace"
+test "$(grep -Fc -- "-a walshadow.variant=tenant-api -a walshadow.tag=sha-0123456-tenant-api $ref" "$trace")" = 2
 diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref tenant-api sha-0123456-tenant-api"
 export GITHUB_REF=refs/tags/v1.2.3
 export GITHUB_WORKFLOW_REF="example/walshadow/.github/workflows/docker.yml@$GITHUB_REF"
@@ -160,4 +170,5 @@ export TAGS=1.2.3-tenant-api
 rm "$trace"
 ci/docker/publish.sh "$temp" tenant-api >"$temp/out" 2>"$temp/err"
 check_public_output
+test "$(grep -Fc -- "-a walshadow.variant=tenant-api -a walshadow.tag=$TAGS $ref" "$trace")" = 2
 diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref $TAGS"
