@@ -12,7 +12,7 @@ from prometheus_client.openmetrics.parser import text_string_to_metric_families
 from reconcile import METRICS, Schedule
 
 ROOT = Path(__file__).resolve().parent
-DOCS = "https://github.com/k16-solutions/walshadow/blob/main/docs/"
+RUNBOOKS = "docs/runbooks.md"
 
 
 def check_alerts():
@@ -27,8 +27,8 @@ def check_alerts():
             for alert in case["exp_alerts"]:
                 fires.add((case["alertname"], alert["exp_labels"]["severity"]))
 
-    guide = (ROOT.parent / "docs" / "operations.md").read_text()
-    if guide.count("### First checks\n") != 1:
+    guide = (ROOT.parent / RUNBOOKS).read_text()
+    if guide.count("## First checks\n") != 1:
         raise ValueError("Provide a shared First checks section for all runbooks")
     names = set()
     for group in groups:
@@ -53,10 +53,10 @@ def check_alerts():
                 )
             names.add(key)
             url = rule["annotations"]["runbook_url"]
-            expected = f"{DOCS}operations.md#{name.lower()}"
+            expected = f"https://github.com/k16-solutions/walshadow/blob/main/{RUNBOOKS}#{name.lower()}"
             if url != expected:
                 raise ValueError(f"{name}: set runbook_url to {expected}")
-            heading = f"### {name}\n"
+            heading = f"## {name}\n"
             if guide.count(heading) != 1:
                 raise ValueError(f"{name}: require exactly one dedicated runbook")
             section = guide.split(heading, 1)[1].split("\n#", 1)[0]

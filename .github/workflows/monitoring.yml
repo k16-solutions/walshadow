@@ -12,6 +12,7 @@ on:
       - build.rs
       - docs/configuration.md
       - docs/operations.md
+      - docs/runbooks.md
       - docs/snowflake.md
       - docs/tenants.md
       - Cargo.toml
