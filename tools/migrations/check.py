@@ -82,6 +82,8 @@ def risks(stmt, keys):
         and stmt.objectType == Object.OBJECT_TABLE
     ):
         yield "schema"
+    elif isinstance(stmt, ast.DropOwnedStmt):
+        yield "drop"
     elif isinstance(stmt, ast.DropStmt):
         if stmt.removeType in {Object.OBJECT_TABLE, Object.OBJECT_SCHEMA}:
             yield "drop"
@@ -119,7 +121,7 @@ def findings(sql, keys):
         relation = getattr(raw.stmt, "relation", None)
         columns = (
             keys.get((relation.schemaname, relation.relname))
-            if isinstance(relation, ast.RangeVar)
+            if isinstance(relation, ast.RangeVar) and not relation.inh
             else None
         )
         reasons = set(risks(raw.stmt, columns))
@@ -140,7 +142,7 @@ def main(argv=None):
         action="append",
         default=[],
         metavar=("SCHEMA", "TABLE", "COLUMN"),
-        help="repeat for every key column to allow other column drops and renames",
+        help="repeat for every key column to allow non-key drops and renames in ALTER TABLE ONLY",
     )
     parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args(argv)

@@ -45,6 +45,8 @@ class MigrationChecks(unittest.TestCase):
             ("SELECT 1 AS id INTO UNLOGGED t UNION ALL SELECT 2", "unlogged"),
             ("SELECT 1 INTO UNLOGGED t UNION SELECT 2 EXCEPT SELECT 3", "unlogged"),
             ("DROP SCHEMA archive CASCADE;", "drop"),
+            ("DROP OWNED BY app_owner CASCADE;", "drop"),
+            ("DROP OWNED BY CURRENT_USER;", "drop"),
             ("TRUNCATE TABLE public.a RESTART IDENTITY;", "truncate"),
             ("DROP INDEX CONCURRENTLY IF EXISTS public.ix", "identity"),
             ("DO $$ BEGIN EXECUTE 'DROP TABLE t'; END $$", "procedural"),
@@ -84,8 +86,19 @@ class MigrationChecks(unittest.TestCase):
             with self.subTest(ddl=ddl):
                 keys = {("x.y", "T"): {"ID", "shard"}}
                 self.assertEqual(
-                    list(check.findings(f"ALTER TABLE {ddl}", keys)), expected
+                    list(check.findings(f"ALTER TABLE ONLY {ddl}", keys)), expected
                 )
+
+    def test_parent_key_hints_do_not_cover_inherited_columns(self):
+        for scope in ["public.parent", "public.parent *"]:
+            for change in [
+                "RENAME COLUMN external_id TO new_id",
+                "DROP COLUMN external_id",
+            ]:
+                with self.subTest(scope=scope, change=change):
+                    sql = f"ALTER TABLE {scope} {change};"
+                    keys = {("public", "parent"): {"id"}}
+                    self.assertEqual(list(check.findings(sql, keys)), [(1, "key")])
 
     def test_primary_key_exception_keeps_independent_nullability_warnings(self):
         for definition in ["bigint NOT NULL PRIMARY KEY", "bigserial PRIMARY KEY"]:
@@ -100,7 +113,7 @@ ALTER TABLE public.a DROP CONSTRAINT old_key, ADD PRIMARY KEY (version);
 """
         status, report = self.run_check(
             migration,
-            b"ALTER TABLE public.a DROP COLUMN version;",
+            b"ALTER TABLE ONLY public.a DROP COLUMN version;",
             options=("--key", "public", "a", "id"),
         )
         self.assertEqual(status, 1)
@@ -151,7 +164,7 @@ ALTER TABLE t REPLICA IDENTITY FULL, DROP CONSTRAINT pk;
     def test_cli_exit_codes_and_no_sql_echo(self):
         self.assertEqual(
             self.run_check(
-                b"ALTER TABLE public.a DROP COLUMN b;",
+                b"ALTER TABLE ONLY public.a DROP COLUMN b;",
                 options=("--key", "public", "a", "id"),
             ),
             (0, ""),

@@ -58,12 +58,15 @@ python3 "$WALSHADOW/tools/migrations/check.py" -- migrations/012_orders.sql
 The checker parses top-level PostgreSQL 18 SQL offline. It treats every
 table in the input as replicated. It cannot inspect stored code or dynamic
 SQL. Review those separately. It warns on anonymous blocks and possible
-key changes, including constraint and index drops. To distinguish non-key
-column drops and renames on a qualified table, repeat
-`--key public orders id` before `--` for every primary and replica identity
-column. Use exact catalog names without SQL quotes. The checker discards
-all hints after a possible key, identity or routing change, a drop or an
-anonymous block, even if the statement has an exception.
+key changes, including constraint and index drops. Review `DROP OWNED`
+like a table drop.
+
+For `ALTER TABLE ONLY` on a qualified table, repeat `--key public orders id`
+before `--` for every primary and replica identity column. Use exact catalog
+names without SQL quotes. These hints allow non-key column drops and
+renames. Recursive changes still warn because a child may use a different
+key. The checker discards all hints after a possible key, identity or
+routing change, a drop or an anonymous block, even with an exception.
 
 Exit 0 means no outstanding warnings. Exit 1 requires review. Exit 2 means
 the check could not finish. For a planned change, put the reviewed rule
