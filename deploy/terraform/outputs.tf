@@ -1,5 +1,5 @@
 output "shared" {
-  description = "After each apply, store only terraform output -json shared in the WALSHADOW_SHARED_<ENVIRONMENT> repository variable and pipe the same JSON to ./values.sh <environment> ../values. Commit the generated overlays."
+  description = "Pipe terraform output -json shared to ./values.sh <environment> <private-config-root>/values. Keep generated overlays and WALSHADOW_SHARED_<ENVIRONMENT> in the private deployment repository."
   value = {
     environment = var.environment
     helm_values = {

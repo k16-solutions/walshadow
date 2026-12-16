@@ -15,8 +15,14 @@ export IMAGE_REGISTRY=123456789012.dkr.ecr.us-east-2.amazonaws.com
 export IMAGE_REPOSITORY=images/walshadow
 export IMAGE_PUBLISH_ROLE_ARN=arn:aws:iam::123456789012:role/ci/walshadow
 export IMAGE="$IMAGE_REGISTRY/$IMAGE_REPOSITORY"
-diff -u - <(ci/docker/target.sh) <<EOF
-image=$IMAGE
+export GITHUB_OUTPUT=$temp/target
+ci/docker/target.sh >"$temp/masks"
+diff -u - "$temp/masks" <<EOF
+::add-mask::123456789012
+::add-mask::us-east-2
+::add-mask::walshadow
+EOF
+diff -u - "$GITHUB_OUTPUT" <<EOF
 account=123456789012
 region=us-east-2
 EOF
@@ -63,10 +69,23 @@ export GITHUB_REF=refs/heads/main
 export GITHUB_WORKFLOW_REF=example/walshadow/.github/workflows/docker.yml@refs/heads/main
 export GITHUB_SHA=0123456789abcdef0123456789abcdef01234567
 export GITHUB_STEP_SUMMARY=$temp/summary
+touch "$GITHUB_STEP_SUMMARY"
+check_public_output() {
+  if grep -Fq -e "$IMAGE_REGISTRY" -e "$IMAGE_REPOSITORY" -e "123456789012" "$temp/out" "$temp/err" "$GITHUB_STEP_SUMMARY"; then
+    echo "Keep the private ECR target out of job logs and summaries" >&2
+    exit 1
+  fi
+}
 export TAGS=$'pg17\nsha-0123456-pg17'
 export trace=$temp/trace
-aws() { [[ $* == "ecr get-login-password" ]]; }
-docker() { [[ $* == "login --username AWS --password-stdin $IMAGE_REGISTRY" ]]; }
+aws() {
+  echo "123456789012" >&2
+  [[ $* == "ecr get-login-password" ]]
+}
+docker() {
+  echo "$IMAGE_REGISTRY"
+  [[ $* == "login --username AWS --password-stdin $IMAGE_REGISTRY" ]]
+}
 oras() {
   if [[ $1 == manifest ]]; then
     jq -e '
@@ -74,10 +93,12 @@ oras() {
       | {digest:"sha256:combined"}
     ' index.json
   else
+    echo "$IMAGE"
     echo "oras $*" >> "$trace"
   fi
 }
 cosign() {
+  echo "$IMAGE" >&2
   echo "cosign $*" >> "$trace"
   [[ $1 != "${fail:-}" ]]
 }
@@ -91,6 +112,7 @@ reject env GITHUB_REF=refs/heads/feature ci/docker/publish.sh "$temp" 17
 test ! -e "$trace"
 for fail in sign verify; do
   reject env fail="$fail" ci/docker/publish.sh "$temp" 17
+  check_public_output
   grep -q "^cosign $fail " "$trace"
   if grep -q '^oras tag ' "$trace"; then
     echo "Published after failed $fail" >&2
@@ -98,7 +120,9 @@ for fail in sign verify; do
   fi
 done
 rm "$trace"
-ci/docker/publish.sh "$temp" 17
+ci/docker/publish.sh "$temp" 17 >"$temp/out" 2>"$temp/err"
+check_public_output
+grep -Fxq 'Verified and published sha256:combined as pg17 sha-0123456-pg17' "$GITHUB_STEP_SUMMARY"
 ref=$IMAGE@sha256:combined
 diff -u - "$trace" <<EOF
 oras cp --from-oci-layout pg17-amd64@sha256:combined $IMAGE
@@ -111,6 +135,7 @@ for version in 1.2.3 1.2.3-rc.4 1.2.3+build.7 1.2.3-rc.4+build.7; do
   export GITHUB_WORKFLOW_REF="example/walshadow/.github/workflows/docker.yml@$GITHUB_REF"
   export TAGS="${version%%+*}-pg17"
   rm "$trace"
-  ci/docker/publish.sh "$temp" 17
+  ci/docker/publish.sh "$temp" 17 >"$temp/out" 2>"$temp/err"
+  check_public_output
   diff -u - <(grep '^oras tag ' "$trace") <<< "oras tag $ref $TAGS"
 done
