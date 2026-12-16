@@ -3,7 +3,7 @@
 use super::{
     delivery_stats::Transport,
     http::{ChannelRef, QueryTag, SnowflakeHttp, StatementKind},
-    retry::{BatchTable, Failure, Policy, Retries},
+    retry::{BatchTable, Failure, Policy, Retries, log_detail},
     slot::RuntimeSlot,
     sql::{TableSqlPlan, quote_ident, quote_qualified_ident},
     stage::{self, StageWriter},
@@ -394,9 +394,10 @@ impl SnowflakeRuntime {
             Ok(())
         }
         .await
-        .inspect_err(|_| {
+        .inspect_err(|error| {
             tracing::warn!(
                 target: "walshadow::tenant",
+                sanitized_error = %log_detail(error),
                 tenant = self.tenant(),
                 schema = %desc.rel_name.namespace,
                 table = %desc.rel_name.name,
@@ -1053,9 +1054,10 @@ impl SnowflakeRuntime {
                 table: Some(table),
                 kind: StatementKind::Cleanup,
             };
-            if self.prune_rows(&sql, tag).await.is_err() {
+            if let Err(error) = self.prune_rows(&sql, tag).await {
                 success = false;
-                tracing::warn!(target: "walshadow::snowflake", tenant = self.tenant(), schema, table, "landing cleanup failed; retried next hour");
+                tracing::warn!(target: "walshadow::snowflake", tenant = self.tenant(), schema, table,
+                    sanitized_error = %log_detail(&error), "landing cleanup failed; retried next hour");
                 self.landed
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1071,13 +1073,13 @@ impl SnowflakeRuntime {
             let sql = format!(
                 "DELETE FROM {receipts_table} WHERE APPLIED_AT < DATEADD(day, -7, CURRENT_TIMESTAMP())"
             );
-            if self
+            if let Err(error) = self
                 .prune_rows(&sql, self.tag(StatementKind::Cleanup))
                 .await
-                .is_err()
             {
                 success = false;
-                tracing::warn!(target: "walshadow::snowflake", tenant = self.tenant(), "receipt pruning failed");
+                tracing::warn!(target: "walshadow::snowflake", tenant = self.tenant(),
+                    sanitized_error = %log_detail(&error), "receipt pruning failed");
             }
         }
         if success && !tables.is_empty() {
@@ -1143,7 +1145,7 @@ impl SnowflakeRuntime {
         self.apply_batch(batch, payload, fresh, &plan)
             .await
             .with_context(|| BatchTable(payload.schema.table.clone()))?;
-        tracing::info!(
+        tracing::debug!(
             target: "walshadow::snowflake",
             tenant = self.tenant(),
             schema = %payload.schema.database,

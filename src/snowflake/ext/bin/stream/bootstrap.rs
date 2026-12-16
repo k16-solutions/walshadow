@@ -220,7 +220,7 @@ pub(super) async fn snowflake_build_mapping(
 #[tokio::test]
 async fn empty_bootstrap_reports_the_bound_tenant_without_requesting_credentials() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = crate::tracing_setup::snowflake_fixture(dir.path());
+    let runtime = crate::logging::snowflake_fixture(dir.path());
     assert!(!format!("{runtime:?}").contains("canary"));
     let emitter = EmitterConfig {
         snowflake: walshadow::snowflake::slot::RuntimeSlot::of(runtime.clone()),
@@ -228,7 +228,7 @@ async fn empty_bootstrap_reports_the_bound_tenant_without_requesting_credentials
     };
     let mut args = crate::args::args_from(&[]);
     args.spill_dir = dir.path().to_owned();
-    let (output, _guard) = crate::tracing_setup::capture_json();
+    let (output, _guard) = crate::logging::capture_json();
     let catalog = walshadow::backup_page_walk::CatalogMap::new();
     let (mapping, resolved) = bootstrap_build_mapping(&emitter, &catalog, &args)
         .await

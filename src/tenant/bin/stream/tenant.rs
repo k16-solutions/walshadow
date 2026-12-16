@@ -2599,13 +2599,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn maintenance_failure_identifies_the_tenant_and_floor() {
         let dir = tempfile::tempdir().unwrap();
-        drop(crate::tracing_setup::snowflake_fixture(dir.path()));
+        drop(crate::logging::snowflake_fixture(dir.path()));
         let db = rocksdb::DB::open_default(dir.path().join("index")).unwrap();
         db.put(b"toast-truncate/00000001/0000000000000001", b"invalid")
             .unwrap();
         drop(db);
-        let runtime = crate::tracing_setup::snowflake_fixture(dir.path());
-        let (output, _guard) = crate::tracing_setup::capture_json();
+        let runtime = crate::logging::snowflake_fixture(dir.path());
+        let (output, _guard) = crate::logging::capture_json();
         let floor = Monotone::default();
         let task = spawn_snowflake_maintenance(runtime, floor.watch());
         tokio::task::yield_now().await;

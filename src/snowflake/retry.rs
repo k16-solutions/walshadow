@@ -6,6 +6,8 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::tenant::reason::sanitized_detail;
+
 tokio::task_local! {
     pub(super) static DELIVERY_ATTEMPT: ();
 }
@@ -43,6 +45,19 @@ impl Failure {
         };
         *status == StatusCode::UNAUTHORIZED || matches!(code.as_deref(), Some("390144" | "390114"))
     }
+}
+
+pub(super) fn log_detail(error: &anyhow::Error) -> String {
+    let chain = error.chain().map(|cause| {
+        let Some(Failure::Http { status, code, .. }) = cause.downcast_ref::<Failure>() else {
+            return cause.to_string();
+        };
+        format!(
+            "Snowflake HTTP {status}, code {}",
+            code.as_deref().unwrap_or("unknown")
+        )
+    });
+    sanitized_detail(&chain.collect::<Vec<_>>().join(": "))
 }
 
 pub(super) fn retry_reason(error: &anyhow::Error) -> &'static str {
@@ -263,11 +278,12 @@ impl Retry<'_> {
             Some(Failure::CommitTimeout) => "commit_timeout",
             _ => retry_reason(error),
         };
+        let sanitized_error = log_detail(error);
         if hard {
-            tracing::error!(target: "walshadow::snowflake", tenant, table, batch, status, reason_class, delay_ms = ms,
+            tracing::error!(target: "walshadow::snowflake", tenant, table, batch, status, reason_class, %sanitized_error, delay_ms = ms,
                 "outbox apply needs attention, fix the cause and run ctl reload to retry now");
         } else {
-            tracing::warn!(target: "walshadow::snowflake", tenant, table, batch, status, reason_class, delay_ms = ms,
+            tracing::warn!(target: "walshadow::snowflake", tenant, table, batch, status, reason_class, %sanitized_error, delay_ms = ms,
                 "transient destination failure, retrying");
         }
         tokio::select! {
@@ -322,6 +338,20 @@ mod tests {
     }
 
     #[test]
+    fn http_logs_keep_context_and_code_without_statement_handles() {
+        let error = anyhow::Error::new(Failure::Http {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: Some("100038".into()),
+            detail: "100038 sqlState 22018 statement private-handle".into(),
+        })
+        .context("apply batch");
+        assert_eq!(
+            log_detail(&error),
+            "apply batch: Snowflake HTTP 422 Unprocessable Entity, code 100038"
+        );
+    }
+
+    #[test]
     fn only_typed_transient_failures_retry() {
         for code in [408, 429, 500, 502, 503, 504] {
             assert!(transient(&http(code)));
@@ -356,7 +386,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn delivery_logs_distinguish_failures_without_echoing_details() {
+    async fn delivery_logs_distinguish_failures_and_sanitize_diagnostics() {
         use tracing_subscriber::prelude::*;
 
         let output = tempfile::NamedTempFile::new().unwrap();
@@ -383,7 +413,7 @@ mod tests {
                 "server",
             ),
         ] {
-            let mut failure = Some(anyhow::Error::new(failure).context("context-canary"));
+            let mut failure = Some(anyhow::Error::new(failure).context("token=context-canary"));
             retries
                 .run(Policy::Outbox("test-batch"), |_| {
                     std::future::ready(failure.take().map_or(Ok(()), Err))
@@ -394,10 +424,22 @@ mod tests {
             assert!(!log.contains("canary"));
             let line = log.lines().last().unwrap();
             assert!(line.contains(&format!("reason_class=\"{kind}\"")), "{line}");
+            assert!(line.contains("sensitive diagnostic withheld"), "{line}");
             if kind == "server" {
                 assert!(line.contains("status=503"), "{line}");
             }
         }
+        let mut failure = Some(anyhow::anyhow!("disk full").context("write batch"));
+        retries
+            .run(Policy::Outbox("test-batch"), |_| {
+                std::future::ready(failure.take().map_or(Ok(()), Err))
+            })
+            .await
+            .unwrap();
+        let log = std::fs::read_to_string(output.path()).unwrap();
+        let line = log.lines().last().unwrap();
+        assert!(line.contains(r#"reason_class="hard""#), "{line}");
+        assert!(line.contains("write batch: disk full"), "{line}");
     }
 
     #[tokio::test(start_paused = true)]

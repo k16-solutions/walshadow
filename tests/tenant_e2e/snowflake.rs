@@ -185,6 +185,7 @@ impl Mock {
     fn restart(&mut self, h: &mut Harness, segments: u64) -> Result<()> {
         while self.receipts.try_recv().is_ok() {}
         let child = daemon_command(&h.bin, &h.args, &h.stderr_path)?
+            .env("RUST_LOG", "warn,walshadow=info,walshadow::snowflake=debug")
             .env("HTTPS_PROXY", format!("http://{}", self.proxy))
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("SSL_CERT_FILE", &self.cert)
@@ -548,21 +549,27 @@ replicate = true
             if e["target"] == "walshadow::snowflake" {
                 ensure!(f["tenant"] == "c", "wrong Snowflake tenant");
             }
+            if f["status"] == 503 {
+                ensure!(
+                    f["sanitized_error"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("Snowflake HTTP 503"))
+                );
+            }
             if let Some(id) = f["batch"].as_str() {
                 ensure!(f["tenant"] == "c");
                 ensure!(f["table"] == if id == batch.id { "prior" } else { "orders" });
             }
         }
         for live in &pending {
-            for message in [
-                "transient destination failure, retrying",
-                "Snowflake batch applied",
+            for (level, message) in [
+                ("WARN", "transient destination failure, retrying"),
+                ("DEBUG", "Snowflake batch applied"),
             ] {
                 ensure!(
-                    events
-                        .iter()
-                        .any(|e| e["fields"]["batch"] == live.id
-                            && e["fields"]["message"] == message),
+                    events.iter().any(|e| e["level"] == level
+                        && e["fields"]["batch"] == live.id
+                        && e["fields"]["message"] == message),
                     "missing {message} for {}",
                     live.id
                 );
