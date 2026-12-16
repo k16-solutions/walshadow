@@ -323,6 +323,15 @@ snapshot! {
         /// only once a commit has been seen
         emitter_ack_commit_timestamp_seconds: Option<i64>,
         source_last_commit_timestamp_seconds: Option<i64>,
+        emitter_rows_total: u64,
+        emitter_blocks_total: u64,
+        emitter_xacts_total: u64,
+        emitter_unsupported_relations: u64,
+        emitter_by_destination: BTreeMap<
+            crate::snowflake::config::DestinationKind,
+            DestinationEmitterMetrics,
+        >,
+        snowflake_delivery_seconds_total: f64,
     }
 
     gauge xact_active: u64 = "Active transactions buffered in memory or on spill.",
@@ -480,11 +489,6 @@ snapshot! {
     counter backfill_backup_bytes_total: u64 = "Backup body bytes handed to table backfill page walks, excluding skipped files. Cumulative across passes.",
     counter backfill_copy_rows_total: u64 = "Rows decoded from source COPY for table backfills.",
     counter backfill_copy_bytes_total: u64 = "Field payload bytes decoded from source COPY, excluding binary framing.",
-    counter emitter_rows_total: u64 = "Rows the CH emitter has handed to send_data.",
-    counter emitter_blocks_total: u64 = "Native blocks the CH emitter has written.",
-    counter emitter_xacts_total: u64 = "Xacts the CH emitter has drained.",
-    counter emitter_unsupported_relations: u64 =
-        "Tuples skipped because the source relation has no mapping in --ch-config.",
     counter emitter_deletes_discarded: u64 =
         "DELETE rows dropped because is_deleted = false leaves no marker column.",
     counter emitter_retries_attempted_total: u64 =
@@ -936,6 +940,7 @@ impl Collector for SnapshotCollector {
 fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
     encode_fields(snap, enc)?;
     tenant::encode_tenants(&snap.tenants, enc)?;
+    snowflake::encode_emitter(snap, enc)?;
 
     counter_pairs(
         enc,
@@ -2027,7 +2032,10 @@ mod tests {
     }
 }
 
-// k16 fork: per-tenant series (see FORK.md)
+// k16 fork: per-tenant series and destination-labelled emitter series (see FORK.md)
 #[path = "../tenant/ext/ops/metrics.rs"]
 mod tenant;
 pub use tenant::TenantMetrics;
+#[path = "../snowflake/ext/ops/metrics.rs"]
+mod snowflake;
+pub use snowflake::{DestinationEmitterMetrics, seed_destination};

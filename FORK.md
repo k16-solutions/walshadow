@@ -34,6 +34,7 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 | `tests/container_entrypoint.rs` | Tests of the fork's `docker/entrypoint.sh` options |
 | `bench/src/snowflake.rs`, `bench/src/qualification.rs`, `bench/src/bin/snowflake_qualify.rs` | Snowflake benchmarks |
 | `charts/walshadow/**`, `.github/workflows/chart.yml` | Helm chart |
+| `tools/reconcile/**`, `.github/workflows/reconcile.yml` | Standby to Snowflake comparison CLI and its test workspace |
 | `.github/dependabot.yml` | Digest and SHA bumps for the image's base images and builder workflow |
 | `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |
 

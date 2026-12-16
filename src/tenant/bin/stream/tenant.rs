@@ -20,7 +20,6 @@ use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
-use walshadow::atomic_stats::HistogramSnapshot;
 use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
@@ -679,6 +678,9 @@ pub(crate) async fn open_tenant(
         .emitter
         .as_ref()
         .and_then(|c| c.snowflake.get());
+    if let Some(cfg) = db_conns[primary].emitter.as_ref() {
+        emitter_stats.set_destination_from_config(cfg);
+    }
     let pcfg = if db_conns[primary].emitter.is_some() {
         // Cluster-wide knobs come off the primary's copy: every database
         // parsed the same `[ch]`, `[memory]` and `[stream]` document
@@ -1051,6 +1053,10 @@ pub(crate) struct Supervisor {
     priming: std::collections::HashMap<String, Priming>,
     /// Attaches waiting on shadow replay, not retried before their instant
     retry_at: std::collections::HashMap<String, Instant>,
+    metrics: walshadow::tenant::metrics::TenantAggregator,
+    last_metrics: Option<Instant>,
+    staged: Option<walshadow::metrics::MetricsRegistry>,
+    pub status: StatusLines,
 }
 
 impl Supervisor {
@@ -1469,20 +1475,42 @@ pub(crate) async fn detach(
     decl: Option<&walshadow::tenant::TenantDecl>,
 ) {
     let routed = router.detach(id);
+    let queue_counters = routed.as_ref().map(|r| r.sink.inner.counters());
     reloader.set_tenant_resolver(id, None).await;
     let Some(at) = tenants.iter().position(|t| t.id == id) else {
+        if let Some(counters) = &queue_counters {
+            router.retire(counters.into());
+        }
         supervisor.forget(id);
         return;
     };
+    let db_names = database_names(tenants);
     let t = tenants.remove(at);
     for db in &t.db_oids {
         stream.filter_mut().remove_target_db(*db);
     }
     let dbname = t.dbname.clone();
+    let xact_buffer = t.xact_buffer.clone();
+    let budget = t.pipeline.as_ref().map(|p| p.budget.clone());
+    let oracle = t.oracle.clone();
+    let decoder_stats = t.decoder_stats.clone();
+    let emitter_stats = t.emitter_stats.clone();
+    let boundary_hold_stats = t.boundary_hold_stats.clone();
     let sink = routed.map(|r| r.sink);
+    let deadline = tokio::time::Instant::now() + drain_limit;
+    let mut drained = false;
     if graceful {
-        match tokio::time::timeout(drain_limit, t.shutdown(sink)).await {
-            Ok(Ok(_)) => {}
+        let drain = async {
+            if let (Some(sink), Some(counters)) = (sink, queue_counters.as_ref()) {
+                sink.inner
+                    .close_reporting(counters)
+                    .await
+                    .with_context(|| format!("tenant {}: drain queueing decoder sink", t.id))?;
+            }
+            t.shutdown(None).await
+        };
+        match tokio::time::timeout_at(deadline, drain).await {
+            Ok(Ok(_)) => drained = true,
             Ok(Err(e)) => tracing::warn!(
                 target: "walshadow::tenant",
                 tenant = %id,
@@ -1498,6 +1526,32 @@ pub(crate) async fn detach(
     } else {
         drop(sink);
         t.abandon();
+    }
+    if let Some(counters) = &queue_counters {
+        router.retire(counters.into());
+    }
+    let xact_stats = if drained {
+        tokio::time::timeout_at(deadline, xact_buffer.lock())
+            .await
+            .ok()
+            .map(|b| b.stats().clone())
+    } else {
+        xact_buffer.try_lock().ok().map(|b| b.stats().clone())
+    };
+    {
+        let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
+        supervisor.metrics.retire(
+            id,
+            &walshadow::tenant::metrics::RetiredTenant {
+                xact_stats: xact_stats.as_ref(),
+                budget: budget.as_ref(),
+                oracle: oracle.as_ref().map(|o| o.stats.as_ref()),
+                decoder: decoder_stats.as_ref(),
+                emitter: emitter_stats.as_deref(),
+                boundary_hold: boundary_hold_stats.as_ref(),
+            },
+            &db_name,
+        );
     }
     let fallback;
     let decl = match decl {
@@ -1640,69 +1694,168 @@ impl Supervisor {
     }
 }
 
-/// Every declared tenant as the metrics endpoint and `ctl tenant list` see it
-pub(crate) async fn metrics_view(
+pub(crate) fn single_primary<'a>(
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
+    tenants: &'a [Tenant],
+) -> Option<&'a Tenant> {
+    if tenants_cfg.is_some() {
+        return None;
+    }
+    tenants.first()
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct StatusLines {
+    pub decoder: String,
+    pub xact: String,
+    pub oracle: String,
+    pub bridge: String,
+}
+
+impl StatusLines {
+    fn capture(
+        entries: &[walshadow::tenant::metrics::TenantMetricsEntry<'_>],
+        bridge: impl Fn(&str) -> String,
+    ) -> Self {
+        use std::cmp::Reverse;
+        use walshadow::tenant::metrics::TenantMetricsEntry;
+
+        let mut active: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| {
+                let TenantMetricsEntry::Attached(t) = entry else {
+                    return None;
+                };
+                Some(((Reverse(t.lag_bytes), Reverse(t.queue_depth), t.id), t))
+            })
+            .collect();
+        let count = active.len();
+        if count > 3 {
+            active.select_nth_unstable_by_key(3, |(key, _)| *key);
+            active.truncate(3);
+        }
+        active.sort_unstable_by_key(|(key, _)| *key);
+        let mut decoder = vec![format!("tenants={count}")];
+        let mut xact = Vec::new();
+        let mut oracle = Vec::new();
+        let mut bridges = Vec::new();
+        for (_, t) in active {
+            decoder.push(format!("{}={}", t.id, t.decoder.summary()));
+            xact.push(format!("{}={}", t.id, t.xact_stats.summary()));
+            if let Some(stats) = t.oracle {
+                oracle.push(format!("{}={}", t.id, stats.summary()));
+            }
+            bridges.push(bridge(t.id));
+        }
+        Self {
+            decoder: decoder.join(" "),
+            xact: xact.join(" "),
+            oracle: oracle.join(" "),
+            bridge: bridges.join(" "),
+        }
+    }
+}
+
+fn database_names(tenants: &[Tenant]) -> HashMap<u32, Arc<str>> {
+    tenants
+        .iter()
+        .flat_map(|tenant| {
+            let label = Arc::<str>::from(tenant.dbname.as_str());
+            tenant.db_oids.iter().map(move |&oid| (oid, label.clone()))
+        })
+        .collect()
+}
+
+impl Supervisor {
+    pub(crate) async fn stage_metrics(
+        &mut self,
+        metrics: &walshadow::metrics::MetricsRegistry,
+        now: Instant,
+    ) -> Option<walshadow::metrics::MetricsRegistry> {
+        if self
+            .last_metrics
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.last_metrics = Some(now);
+        let staged = self.staged.get_or_insert_default();
+        staged.set(metrics.snapshot().await).await;
+        Some(staged.clone())
+    }
+}
+
+pub(crate) async fn publish_metrics(
+    metrics: &walshadow::metrics::MetricsRegistry,
+    staged: Option<walshadow::metrics::MetricsRegistry>,
+    tenants_cfg: Option<&walshadow::tenant::TenantsConfig>,
     tenants: &[Tenant],
-    config: &walshadow::tenant::TenantsConfig,
-    supervisor: &Supervisor,
+    supervisor: &mut Supervisor,
     router: &walshadow::tenant::router::TenantRouter,
-) -> Vec<walshadow::metrics::TenantMetrics> {
+    bootstrap_oracle: Option<&walshadow::oracle::OracleStats>,
+) {
+    let (Some(config), Some(staged)) = (tenants_cfg, staged) else {
+        return;
+    };
+    let mut snap = staged.snapshot().await;
     let head = router.last_record_end();
-    let mut out = Vec::with_capacity(config.decls.len());
+    let by_id: HashMap<_, _> = tenants.iter().map(|t| (t.id.as_str(), t)).collect();
+    let queues: HashMap<_, _> = router
+        .tenants()
+        .iter()
+        .map(|r| (r.id.as_str(), r.sink.in_flight()))
+        .collect();
+    let mut entries = Vec::with_capacity(config.decls.len());
     for decl in &config.decls {
-        let Some(t) = tenants.iter().find(|t| t.id == decl.id) else {
-            out.push(walshadow::metrics::TenantMetrics {
-                id: decl.id.clone(),
-                dbname: decl.dbname.clone(),
+        let destination = decl
+            .destination_kind()
+            .expect("tenant destination validated on load");
+        let Some(&t) = by_id.get(decl.id.as_str()) else {
+            entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Inactive {
+                id: &decl.id,
+                dbname: &decl.dbname,
                 phase: match decl.desired {
                     walshadow::tenant::Desired::Detached => "detached",
                     walshadow::tenant::Desired::Active => "pending",
                 },
-                ..Default::default()
+                destination,
             });
             continue;
         };
-        let (xacts_active, resume_safe) = {
-            let mut b = t.xact_buffer.lock().await;
-            let safe = b.resume_safe_lsn(t.emitter_ack.get()).get();
-            (b.stats().xacts_active, safe)
-        };
-        let ack_commit_ts = t.ack_probe.borrow().ack_commit_ts;
-        let (rows_emitted, backfill_copy_rows, replication_latency) = t
-            .emitter_stats
-            .as_ref()
-            .map_or((0, 0, HistogramSnapshot::default()), |s| {
-                (
-                    s.rows_emitted.load(Ordering::Relaxed),
-                    s.backfill_copy_rows.load(Ordering::Relaxed),
-                    s.replication_latency.snapshot(1e6),
-                )
-            });
-        let queue_depth = router
-            .tenants()
-            .iter()
-            .find(|r| r.id == t.id)
-            .map_or(0, |r| r.sink.in_flight());
-        out.push(walshadow::metrics::TenantMetrics {
-            id: t.id.clone(),
-            dbname: t.dbname.clone(),
-            phase: if supervisor.is_priming(&t.id) {
-                "priming"
-            } else {
-                "active"
-            },
-            ack_lsn: t.emitter_ack.get().get(),
-            resume_safe_lsn: resume_safe,
-            lag_bytes: head.saturating_sub(resume_safe),
-            queue_depth,
-            xacts_active,
-            rows_emitted,
-            backfill_copy_rows,
-            ack_commit_ts,
-            replication_latency,
-        });
+        let sample =
+            walshadow::tenant::metrics::BufferSample::capture(&t.ack_probe, &t.xact_buffer).await;
+        let queue_depth = queues.get(t.id.as_str()).copied().unwrap_or_default();
+        entries.push(walshadow::tenant::metrics::TenantMetricsEntry::Attached(
+            Box::new(walshadow::tenant::metrics::AttachedTenantMetrics {
+                id: &t.id,
+                dbname: &t.dbname,
+                phase: if supervisor.is_priming(&t.id) {
+                    "priming"
+                } else {
+                    "active"
+                },
+                destination,
+                ack: sample.ack,
+                resume_safe_lsn: sample.resume_safe_lsn,
+                lag_bytes: head.saturating_sub(sample.resume_safe_lsn),
+                queue_depth,
+                xact_stats: sample.xact_stats,
+                drain_resident: sample.drain_resident,
+                budget: t.pipeline.as_ref().map(|p| &p.budget),
+                oracle: t.oracle.as_ref().map(|o| o.stats.as_ref()),
+                decoder: t.decoder_stats.as_ref(),
+                emitter: t.emitter_stats.as_deref(),
+                boundary_hold: t.boundary_hold_stats.as_ref(),
+            }),
+        ));
     }
-    out
+    supervisor.status = StatusLines::capture(&entries, |id| by_id[id].bridge_line());
+    let db_names = database_names(tenants);
+    let db_name = |oid: u32| db_names.get(&oid).cloned().unwrap_or_default();
+    supervisor
+        .metrics
+        .apply(&mut snap, &entries, bootstrap_oracle, &db_name);
+    metrics.set(snap).await;
 }
 
 pub(crate) async fn boot_tenants(
@@ -1866,6 +2019,72 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio::time::timeout;
+
+    #[test]
+    fn tenant_status_reports_the_three_largest_lags_from_one_sample() {
+        use walshadow::tenant::metrics::{AttachedTenantMetrics, TenantMetricsEntry};
+        let decoder = walshadow::decoder_sink::DecoderStats::default();
+        let boundary = walshadow::boundary_hold::BoundaryHoldStats::default();
+        let entries = [
+            ("first", 11),
+            ("z", 15),
+            ("a", 15),
+            ("third", 13),
+            ("last", 10),
+        ]
+        .map(|(id, lag_bytes)| {
+            TenantMetricsEntry::Attached(Box::new(AttachedTenantMetrics {
+                id,
+                dbname: id,
+                phase: "active",
+                destination: walshadow::snowflake::config::DestinationKind::ClickHouse,
+                ack: Default::default(),
+                resume_safe_lsn: 0,
+                lag_bytes,
+                queue_depth: 0,
+                xact_stats: Default::default(),
+                drain_resident: Default::default(),
+                budget: None,
+                oracle: None,
+                decoder: &decoder,
+                emitter: None,
+                boundary_hold: &boundary,
+            }))
+        });
+        let status = StatusLines::capture(&entries, |id| id.to_string());
+        assert_eq!(status.bridge, "a z third");
+        assert!(status.decoder.starts_with("tenants=5 a="));
+        assert!(status.xact.contains("third="));
+        assert!(!status.xact.contains("first="));
+        assert!(!status.decoder.contains("last="));
+        assert!(status.oracle.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tenant_staging_publishes_a_complete_sample_once_per_second() {
+        let metrics = walshadow::metrics::MetricsRegistry::new();
+        let mut supervisor = Supervisor::default();
+        let start = Instant::now();
+        let first = supervisor.stage_metrics(&metrics, start).await.unwrap();
+        first.update(|s| s.emitter_rows_total = 99).await;
+        assert_eq!(metrics.snapshot().await.emitter_rows_total, 0);
+        metrics.update(|s| s.emitter_rows_total = 42).await;
+        for millis in [0, 50, 250, 999] {
+            assert!(
+                supervisor
+                    .stage_metrics(&metrics, start + Duration::from_millis(millis))
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(first.snapshot().await.emitter_rows_total, 99);
+        let second = supervisor
+            .stage_metrics(&metrics, start + Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(second.snapshot().await.emitter_rows_total, 42);
+        assert_eq!(first.snapshot().await.emitter_rows_total, 42);
+    }
 
     #[tokio::test]
     async fn registry_boot_does_not_replace_bad_operator_input_without_a_mirror() {

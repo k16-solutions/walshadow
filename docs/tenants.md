@@ -275,11 +275,44 @@ receipt.
 Alert when `walshadow_tenant_registry_rejected_rows` is nonzero. This gauge
 counts rejected SQL rows at the last successful poll across all tenants.
 
-Every tenant reports under a `tenant` label:
+Tenant mode samples pipeline metrics at most once a second. Each tenant has
+a `tenant` label. Daemon-wide pipeline metrics aggregate across tenants.
+
+Each scrape shows up to 20 source tables by inserted rows and 20 by unmapped
+rows. Decoder skips retain up to 20 series per reason. A table can leave
+the list as rankings change. Use aggregate counters for totals.
+The status log reports the attached count and up to three tenants with the
+largest resume lag. Queue depth breaks ties, then tenant ID. Use the
+per-tenant metrics for the full list.
+
+- Counters, histograms and `walshadow_worker_seconds_total` sum attached
+  tenants plus a session baseline folded in on detach, so detaching or
+  re-attaching a tenant never resets an aggregate counter. Shared emitter
+  counters (`walshadow_emitter_rows_total`, `walshadow_emitter_blocks_total`,
+  `walshadow_emitter_xacts_total`, `walshadow_emitter_unsupported_relations_total`)
+  sum separately per `destination` label, keeping a retired baseline per
+  destination.
+- `walshadow_oracle_*_total` also includes the bootstrap oracle, so it can
+  exceed the sum of `walshadow_tenant_oracle_*_total`.
+- Gauges sum attached tenants only.
+- `walshadow_resident_payload_peak_bytes` tracks the maximum of its prior
+  value, the summed current residency across ticks and every tenant's own
+  budget peak, so it never reads below one tenant's peak.
+- `walshadow_position_lsn{at="decoder_commit"}` takes the minimum non-zero
+  drain position across attached tenants.
+- `walshadow_commit_timestamp_seconds{at="ack"}` reports the commit timestamp
+  of the attached tenant with the lowest ack LSN (taking the maximum timestamp
+  when several share that LSN), skipping tenants without an acknowledged commit
+  and idle tenants whose ack moved past their last commit on heartbeats while
+  any active or lagging tenant has a timestamp. When every attached tenant with
+  a timestamp is idle on heartbeats, it reports the newest acknowledged commit
+  timestamp among them.
+
+Every declared tenant (`priming`, `active`, `pending` or `detached`) exports:
 
 | Metric | Meaning |
 |---|---|
-| `walshadow_tenant_info{tenant,dbname,phase}` | `priming`, `active`, `pending` or `detached` |
+| `walshadow_tenant_info{tenant,dbname,phase,destination}` | `priming`, `active`, `pending` or `detached`, and `clickhouse` or `snowflake` |
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |
@@ -307,8 +340,74 @@ Snowflake apply; they can keep advancing during a Snowflake outage while the
 outbox accepts batches, and acknowledgments stall once the outbox reaches
 `state.max_bytes`.
 
+Attached tenants (`priming` and `active`) also export:
+
+| Metric | Meaning |
+|---|---|
+| `walshadow_tenant_decoder_commit_lsn` | Highest commit drained for this tenant |
+| `walshadow_tenant_xact_bytes_in_memory` | Allocated bytes across buffered transactions |
+| `walshadow_tenant_spill_xacts_active` | Buffered transactions with active spill files |
+| `walshadow_tenant_spill_bytes_active` | Bytes held in active transaction spill files |
+| `walshadow_tenant_drain_resident_bytes` | Resident bytes inside an active commit drain |
+| `walshadow_tenant_toast_xact_spool_bytes` | Bytes in transaction TOAST body spool files |
+| `walshadow_tenant_resident_payload_bytes` | Bytes held by live memory-budget permits |
+| `walshadow_tenant_memory_budget_waits_total` | Budget acquisitions that waited for release |
+| `walshadow_tenant_memory_budget_overshoots_total` | Requests admitted above a budget compartment |
+| `walshadow_tenant_buffer_bytes{tenant,buffer}` | Insert pipeline `insert_output` and `batcher_open` bytes |
+| `walshadow_tenant_oracle_blocks_total` | Oracle Native blocks returned and validated |
+| `walshadow_tenant_oracle_rows_total` | Rows carried by oracle blocks |
+| `walshadow_tenant_oracle_errors_total` | Oracle request, transport or validation failures |
+| `walshadow_tenant_oracle_conversion_errors_total` | Oracle requests failed on an unconvertible PG Datum |
+
 Alert on `walshadow_tenant_lag_bytes` approaching `max_lag_bytes`, and on
 `phase="detached"` for a tenant you expect active.
+
+## Compare a standby with Snowflake
+
+Build the reader from the repository root with
+`cargo build --locked --manifest-path tools/reconcile/Cargo.toml`.
+Copy [example.toml](../tools/reconcile/example.toml) to a private location.
+Use one config per active tenant and source namespace. Match names and
+case to the tenant's actual PostgreSQL database and Snowflake public views.
+
+1. On a physical standby use a dedicated non-superuser, with `CONNECT`,
+   schema `USAGE` and `SELECT` only on the comparison tables. Verify that it
+   can execute `pg_control_system()` and `pg_control_checkpoint()` for the
+   cluster identity check. Set `postgres.password_file` and
+   `postgres.sslrootcert` to the password and CA files. Use a DNS name
+   covered by the standby certificate.
+2. Give the Snowflake role `USAGE` on the database, public-view schema and
+   a small reader warehouse, plus `SELECT` on just the views being checked.
+   Set `snowflake.auth.private_key_file` for the configured JWT user.
+   The reader reuses a signed token for up to 14 minutes per run, then
+   rereads the key and signs a new token. For OAuth replace that section
+   with `method = "oauth"` and `token_file`. Each request reads the token file.
+   Restrict all credential files to the reader.
+3. Put a trusted HTTPS reverse proxy in front of the daemon's plain HTTP
+   `/metrics` endpoint. Restrict access to the reader and serve the raw
+   response without redirects. Set the root `metrics_url` to that URL. If
+   using private roots, `https_ca_file` at the root must contain the CAs for
+   both the proxy and Snowflake. It replaces the default HTTPS trust store.
+
+Run a small table first. The default limits per table and side are 10,000
+rows and 32 MiB. Each pass checks one extra row. Exceeding `--max-rows`
+fails the run without reporting a partial comparison. Check standby load
+and warehouse credits before increasing the limit. Use `--rows-per-second`
+to pace standby reads.
+
+```sh
+tools/reconcile/target/debug/walshadow-reconcile \
+  --config /run/secrets/reconcile.toml --tenant test \
+  --table public.orders --snowflake-database TRIAL --snowflake-schema Public \
+  --max-rows 10000 --rows-per-second 500
+```
+
+A difference is checked again after `--settle-secs` (default 30). Exit 0
+means equal, 1 confirms a difference, 2 means the comparison failed or was
+incomplete, and 3 means the reads have not settled. Check replication lag
+and retry an unsettled run. Use `--oracle` only with a quiet source, the
+matching `--metrics-url` and a `--target-lsn` covered by tenant acknowledgment
+and standby replay. Missing delivery metrics fail the check.
 
 ## Shadow
 

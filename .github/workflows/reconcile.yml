@@ -1,0 +1,48 @@
+name: Reconciliation
+
+on:
+  pull_request:
+    paths: &paths
+      - .github/workflows/reconcile.yml
+      - tools/reconcile/**
+      - tests/tenant_reconcile.rs
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      WALSHADOW_REQUIRE_TOOLS: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
+      RUSTDOCFLAGS: -D warnings
+    defaults:
+      run:
+        working-directory: tools/reconcile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and lint components
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt --no-self-update
+      - name: Install standby test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake openssl postgresql-16 postgresql-client-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Check the comparison CLI and run physical standby tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --all-targets --locked -- --test-threads 2
+          cargo doc --locked --no-deps --bins

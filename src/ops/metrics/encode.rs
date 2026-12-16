@@ -24,7 +24,7 @@ pub(crate) fn declare<'s>(
     } else {
         name
     };
-    enc.encode_descriptor(name, help, None, kind)
+    enc.encode_descriptor(name, snowflake::shared_help(name, help), None, kind)
 }
 
 pub(crate) fn counter<V: EncodeCounterValue>(
@@ -109,3 +109,6 @@ pub(crate) fn histogram(
         None,
     )
 }
+
+#[path = "../../snowflake/ext/ops/metrics/encode.rs"]
+mod snowflake;
