@@ -29,7 +29,7 @@ use crate::emit::stats::EmitterStats;
 use crate::filter::shadow_relations::ShadowHeld;
 use crate::manifest::SourceIdentity;
 use crate::pos::{Floor, Gate, Pos};
-use crate::source::source_feed::open_sql_session;
+use crate::source::source_feed::open_sql_client;
 use crate::toast::{ChunkStore, ClickHouseChunkStore, ToastResolver};
 use crate::toastdb::ToastDb;
 use crate::toastdb::migration::LocalState;
@@ -172,7 +172,7 @@ impl Migration {
         let mut through = self.from.get();
         for db in databases {
             let _slot = db.copy_slots.acquire().await;
-            let (client, _driver) = open_sql_session(&db.source)
+            let client = open_sql_client(&db.source)
                 .await
                 .context("toast migration: source sql connect")?;
             for row in client
@@ -231,6 +231,7 @@ mod tests {
     use super::*;
     use crate::emitter_config::EmitterConfig;
     use crate::pos::{Durable, Monotone};
+    use crate::task_scope;
     use crate::toast::{ChunkStore, ToastRow};
 
     fn source() -> SourceIdentity {
@@ -285,7 +286,7 @@ mod tests {
         };
         store.put(&[chunk]).await.unwrap();
         m.begin().await.unwrap();
-        let task = tokio::spawn(m.run_retrying());
+        let task = task_scope::spawn(m.run_retrying());
         while !matches!(
             store.state().unwrap(),
             LocalState::Seeded {
@@ -329,7 +330,7 @@ mod tests {
             source,
             copy_slots: crate::tenant::limits::CopySlots::new(None).unwrap(),
         };
-        let task = tokio::spawn(migration(&store, &floor, vec![seed]).run_retrying());
+        let task = task_scope::spawn(migration(&store, &floor, vec![seed]).run_retrying());
         tokio::time::sleep(RETRY * 3).await;
         assert!(!task.is_finished());
         task.abort();

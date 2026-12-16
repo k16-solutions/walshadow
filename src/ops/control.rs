@@ -13,7 +13,9 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio_postgres::Client;
+use tokio_util::task::AbortOnDropHandle;
 use toml::{Table, Value};
 
 use walrus::pg::backup::format_pg_lsn;
@@ -23,6 +25,7 @@ use crate::introspect;
 use crate::metrics::MetricsRegistry;
 use crate::schema::RelName;
 use crate::source_feed::open_sql_client;
+use crate::task_scope;
 
 /// Holds the running session's resolvers so the control socket + SIGHUP can
 /// trigger a live `reload()`. The daemon streams one session; there is no
@@ -104,7 +107,7 @@ impl Reloader {
                     target: "walshadow::control",
                     tenant = %id,
                     error = %e,
-                    "tenant reload failed; its last config stays in effect",
+                    "tenant reload failed, keeping the last routing snapshot",
                 );
                 first_err.get_or_insert(anyhow::anyhow!("reload tenant {id}: {e}"));
             }
@@ -214,8 +217,8 @@ pub(crate) fn ok_toml(t: &Table) -> String {
 // ---------------------------------------------------------------------------
 
 /// Bind the control socket (unlinking any stale one, 0600) and serve one
-/// request per connection until the runtime tears down.
-pub fn serve(path: PathBuf, ctx: SharedCtx) -> Result<tokio::task::JoinHandle<()>> {
+/// request per connection until returned handle drops
+pub fn serve(path: PathBuf, ctx: SharedCtx) -> Result<AbortOnDropHandle<()>> {
     // Bare file name: parent is "", which create_dir_all accepts
     let dir = path.parent().unwrap_or(Path::new(""));
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
@@ -227,12 +230,14 @@ pub fn serve(path: PathBuf, ctx: SharedCtx) -> Result<tokio::task::JoinHandle<()
     let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
     set_mode_600(&path)?;
     tracing::info!(target: "walshadow::control", socket = %path.display(), "control socket listening");
-    Ok(tokio::spawn(async move {
+    Ok(task_scope::spawn(async move {
+        let mut conns = JoinSet::new();
         loop {
+            while conns.try_join_next().is_some() {}
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let ctx = ctx.clone();
-                    tokio::spawn(async move {
+                    conns.spawn(async move {
                         if let Err(e) = handle_conn(stream, &ctx).await {
                             tracing::debug!(target: "walshadow::control", error = %e, "connection errored");
                         }
@@ -327,7 +332,7 @@ async fn commit(ctx: &SharedCtx, frag: &Fragment, root: &Table) -> Result<String
 }
 
 /// Matches startup validation so accepted fragments remain restart-safe
-async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
+pub(crate) async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
     let mut merged = ctx.cli_base.clone();
     crate::emitter_config::merge_tables(
         &mut merged,
@@ -336,7 +341,7 @@ async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
     crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    crate::tenant::check::validate(&merged)
+    ctx.reloader.validate_destinations(&merged).await
 }
 
 /// A request naming `tenant = "<id>"` reads through that tenant's view:

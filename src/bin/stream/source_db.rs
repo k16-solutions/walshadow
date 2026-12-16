@@ -17,6 +17,7 @@ use walshadow::pos::{Floor, Pos, RawStart};
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, SourceDb};
+use walshadow::task_scope;
 
 use crate::args::{Args, cli_base};
 use crate::runtime_cfg::{apply_toml_initial_loads, load_runtime_config, refresh_mapping};
@@ -94,7 +95,12 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             entry.initial_load.clone_from(&row.initial_load);
         }
     }
+    // Live routing map shared by DDL applicator + route planning. The
+    // refresher below rewrites it on every republished snapshot.
     let mapping = walshadow::mapping::mapping_handle(cfg.tables.clone());
+    // Resolver merges CLI over TOML and publishes ResolvedConfig on
+    // the watch substrate; SIGHUP re-reads TOML and republishes. The
+    // mapping refresher + DDL applicator subscribe.
     let cli_overrides = CliOverrides {
         drop_table_strategy: args.drop_table_strategy,
         flush_timeout: args
@@ -154,12 +160,12 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             resolver.exclude_table(&rel).await;
         }
     }
-    if cfg.snowflake.is_none() {
-        let refresher = refresh_mapping(config_rx.clone(), mapping.clone());
-        match input.tasks {
-            Some(tasks) => tasks.spawn("mapping refresher", refresher),
-            None => drop(tokio::spawn(refresher)),
-        }
+    let refresher = refresh_mapping(config_rx.clone(), mapping.clone());
+    match input.tasks {
+        _ if cfg.snowflake.is_some() => {}
+        Some(tasks) => tasks.spawn("mapping refresher", refresher),
+        // Ends once the tenant drops its resolver
+        None => task_scope::detach(refresher),
     }
     {
         let rc = config_rx.borrow();
@@ -218,6 +224,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             input.source_major,
             input.system_id,
             input.pending_rows.clone(),
+            input.backfills.scope(),
         )
         .await
         .context("load backfill ledger")?

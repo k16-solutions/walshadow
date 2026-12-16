@@ -51,9 +51,10 @@ async fn oracle_accepts_a_quiet_daemon_and_refuses_an_unfinished_snapshot() {
         source_system_id: system_id,
         destination_fingerprint: config.fingerprint(),
     };
-    let scrape = || {
-        let runtime =
-            SnowflakeRuntime::bind(config.clone(), system_id, "postgres", "fixture").unwrap();
+    let scrape = async || {
+        let runtime = SnowflakeRuntime::bind(config.clone(), system_id, "postgres", "fixture")
+            .await
+            .unwrap();
         render(MetricsSnapshot {
             source_system_id: system_id,
             source_timeline: 1,
@@ -81,7 +82,7 @@ async fn oracle_accepts_a_quiet_daemon_and_refuses_an_unfinished_snapshot() {
         })
     };
     let read = |text: &str| metrics::read(text, "fixture", "postgres", Some(ack));
-    let idle = scrape();
+    let idle = scrape().await;
     let metrics::Reading::Ready(snapshot) = read(&idle).unwrap() else {
         panic!("expected quiet daemon")
     };
@@ -92,7 +93,7 @@ async fn oracle_accepts_a_quiet_daemon_and_refuses_an_unfinished_snapshot() {
         .prepare_generation("snapshot-1", 9, ack, "schema")
         .unwrap();
     drop(state);
-    let busy = scrape();
+    let busy = scrape().await;
     assert!(busy.contains(r#"walshadow_snowflake_open_snapshots{tenant="fixture"} 1"#));
     assert_eq!(
         read(&busy),

@@ -21,23 +21,62 @@ crate::label_class! {
 }
 
 pub fn sanitized_detail(detail: &str) -> String {
-    let detail = &detail[..detail.floor_char_boundary(512)];
-    let lower = detail.to_ascii_lowercase();
-    if [
-        "://",
-        "password",
-        "passwd",
-        "authorization:",
-        "token=",
-        "secret=",
-        "-----begin ",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-    {
+    use regex_automata::meta::Regex;
+    use std::sync::LazyLock;
+
+    static FIELDS: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new_many(&[
+            r"://\S*",
+            r#"(?is)(?:password|passwd|token|secret|api[_-]?key|private[_-]?key)["']?\s*[:=]\s*(?:'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|.*)"#,
+            r#"(?is)(?:authorization["']?\s*[:=]|-----begin |bearer\s+|password\s+['"]).*"#,
+        ]).ok()
+    });
+    let Some(fields) = &*FIELDS else {
         return "sensitive diagnostic withheld".to_owned();
+    };
+    let mut rest = detail;
+    let mut out = String::new();
+    while out.len() < 512 {
+        let Some(field) = fields.find(rest) else {
+            out.push_str(rest);
+            break;
+        };
+        let (prefix, tail) = rest.split_at(field.start());
+        let (sensitive, suffix) = tail.split_at(field.len());
+        out.push_str(prefix);
+        match field.pattern().as_usize() {
+            0 => {
+                out.push_str("://");
+                let address = sensitive.trim_start_matches("://");
+                let (location, query) = address
+                    .split_once(['?', '#'])
+                    .map_or((address, None), |(l, q)| (l, Some(q)));
+                let host = location.rsplit_once('@').map_or(location, |(_, h)| h);
+                if query.is_some_and(|q| q.contains('@')) || fields.is_match(host) {
+                    out.push_str("***");
+                } else {
+                    if location != host {
+                        out.push_str("***@");
+                    }
+                    out.push_str(host);
+                    if query.is_some() {
+                        out.push_str("?***");
+                    }
+                }
+            }
+            1 => {
+                if let Some((key, _)) = sensitive.split_once(['=', ':']) {
+                    out.push_str(key.trim_end());
+                }
+                out.push_str("='***'");
+            }
+            _ => out.push_str("***"),
+        }
+        rest = suffix;
     }
-    detail.replace(char::is_control, " ")
+    let mut text = out.replace(char::is_control, " ");
+    text.truncate(text.floor_char_boundary(512));
+    text
 }
 
 impl DetachReason {
@@ -118,6 +157,82 @@ pub fn format_utc_secs(unix_secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_keep_login_errors_and_mask_only_credential_material() {
+        for (detail, expected) in [
+            (
+                r#"password authentication failed for user "loader""#,
+                r#"password authentication failed for user "loader""#,
+            ),
+            (
+                "HTTP 403 from https://tenant.example/api/v2/statements",
+                "HTTP 403 from https://tenant.example/api/v2/statements",
+            ),
+            (
+                "failed postgres://loader:canary@host/db?sslmode=require&password=canary retry",
+                "failed postgres://***@host/db?*** retry",
+            ),
+            (
+                "HTTP 503 https://warehouse.example/service?sig=canary#canary refused",
+                "HTTP 503 https://warehouse.example/service?*** refused",
+            ),
+            (
+                "login postgres://user:canary?x@host/db rejected",
+                "login postgres://*** rejected",
+            ),
+            (
+                "login postgres://user:canary#fragment@host/db",
+                "login postgres://***",
+            ),
+            (
+                "refused https://db/path/password=canary",
+                "refused https://***",
+            ),
+            (
+                "bad https://db/?key=opaque@canary blocked",
+                "bad https://*** blocked",
+            ),
+            (
+                "read https://name:canary@[::1]:443/db",
+                "read https://***@[::1]:443/db",
+            ),
+            ("denied passwd=canary with spaces", "denied passwd='***'"),
+            (
+                "failed PASSWORD = 'two words canary' host=db",
+                "failed PASSWORD='***' host=db",
+            ),
+            (
+                r#"bad password="escaped \" canary" port=5432"#,
+                "bad password='***' port=5432",
+            ),
+            (
+                "db password='can''ary' rejected",
+                "db password='***' rejected",
+            ),
+            ("db password='unterminated canary", "db password='***'"),
+            ("invalid access_token=canary", "invalid access_token='***'"),
+            (
+                "login error client_secret: canary",
+                "login error client_secret='***'",
+            ),
+            ("http 401 Authorization: Bearer canary", "http 401 ***"),
+            (
+                "invalid -----BEGIN PRIVATE KEY-----\ncanary\n-----END PRIVATE KEY-----",
+                "invalid ***",
+            ),
+            ("source\nunreachable\u{001b}", "source unreachable "),
+        ] {
+            let result = sanitized_detail(detail);
+            assert_eq!(result, expected);
+            assert_eq!(sanitized_detail(&result), result);
+        }
+        let long_url = format!("no route postgres://canary:{}@db/app", "a".repeat(600));
+        assert_eq!(
+            sanitized_detail(&long_url),
+            "no route postgres://***@db/app"
+        );
+    }
 
     #[test]
     fn detach_reason_labels_and_eviction_indices_match() {

@@ -730,42 +730,63 @@ pub async fn change_rows_ending(
     lineage: Lineage<'_>,
     oracle: Option<&crate::ops::oracle::Oracle>,
 ) -> Result<(Vec<SnowflakeRow>, Vec<usize>), String> {
+    render_chunk(schema, desc, changes, lineage, oracle, None).await
+}
+
+pub(crate) async fn render_chunk(
+    schema: &TableSchema,
+    desc: &RelDescriptor,
+    changes: &[Change<'_>],
+    lineage: Lineage<'_>,
+    oracle: Option<&crate::ops::oracle::Oracle>,
+    remaining: Option<(usize, usize)>,
+) -> Result<(Vec<SnowflakeRow>, Vec<usize>), String> {
     let at = |change: &Change<'_>, e: String| {
         format!("{} at {:#X}: {e}", desc.rel_name, change.record_lsn)
     };
-    let mut planned = Vec::with_capacity(changes.len());
-    let mut cells = Vec::with_capacity(changes.len());
-    let mut push =
-        |n: usize, change: &Change<'_>, image: Option<&[DatumRef<'_>]>, deleted: bool| {
+    let capacity = remaining.map_or(changes.len(), |(rows, bytes)| {
+        changes.len().min(rows).min(bytes / STAGED_SYSTEM_BYTES)
+    });
+    let mut planned = Vec::with_capacity(capacity);
+    let mut cells = Vec::with_capacity(capacity);
+    let mut bytes = 0;
+    let mut count = 0;
+    for (n, change) in changes.iter().enumerate() {
+        let mut push = |image: Option<&[DatumRef<'_>]>, deleted: bool| {
             let image = image.ok_or_else(|| at(change, "WAL tuple image is missing".into()))?;
-            cells.push((
-                change.record_lsn,
-                image_cells(schema, desc, image, deleted).map_err(|e| at(change, e))?,
-            ));
+            let row = image_cells(schema, desc, image, deleted).map_err(|e| at(change, e))?;
+            if remaining.is_some() {
+                bytes += STAGED_SYSTEM_BYTES + lineage.source_identity.len() + 64;
+                for cell in &row {
+                    bytes += match cell {
+                        Cell::Render(input) => input.wire_bytes(),
+                        Cell::Value(value) => value.staged_bytes(),
+                    };
+                }
+            }
+            cells.push((change.record_lsn, row));
             planned.push((n, deleted));
             Ok::<_, String>(())
         };
-    for (n, change) in changes.iter().enumerate() {
         match change.op {
-            HeapOp::Insert => push(n, change, change.new.as_deref(), false)?,
+            HeapOp::Insert => push(change.new.as_deref(), false)?,
             HeapOp::Update | HeapOp::HotUpdate => {
                 if let Some(old) = change.old.as_deref() {
-                    push(n, change, Some(old), true)?;
+                    push(Some(old), true)?;
                 }
-                push(n, change, change.new.as_deref(), false)?;
+                push(change.new.as_deref(), false)?;
             }
-            HeapOp::Delete => push(
-                n,
-                change,
-                change.old.as_deref().or(change.new.as_deref()),
-                true,
-            )?,
+            HeapOp::Delete => push(change.old.as_deref().or(change.new.as_deref()), true)?,
             HeapOp::Truncate => return Err("TRUNCATE requires a table generation barrier".into()),
+        }
+        count += 1;
+        if remaining.is_some_and(|(rows, limit)| cells.len() >= rows || bytes >= limit) {
+            break;
         }
     }
     render_cells(oracle, schema, desc, &mut cells).await?;
     let mut rows: Vec<SnowflakeRow> = Vec::with_capacity(cells.len());
-    let mut ends = vec![0; changes.len()];
+    let mut ends = vec![0; count];
     // Change and kind of `rows.last()`
     let mut last: Option<(usize, bool)> = None;
     for ((n, deleted), (_, cells)) in planned.into_iter().zip(cells) {
@@ -848,27 +869,29 @@ pub struct RowAt {
 /// Staged bytes of a row's LSNs, lineage, ordinal, flags and batch id
 const STAGED_SYSTEM_BYTES: usize = 128;
 
+impl SnowflakeValue {
+    fn staged_bytes(&self) -> usize {
+        match self {
+            SnowflakeValue::Null => 0,
+            SnowflakeValue::Boolean(_) => 1,
+            // Shortest round-trip text of a double
+            SnowflakeValue::Float(_) => 24,
+            SnowflakeValue::Binary(b) => 2 * b.len(),
+            SnowflakeValue::Number(s)
+            | SnowflakeValue::Text(s)
+            | SnowflakeValue::Date(s)
+            | SnowflakeValue::Time(s)
+            | SnowflakeValue::TimestampNtz(s)
+            | SnowflakeValue::TimestampTz(s) => s.len(),
+        }
+    }
+}
+
 impl SnowflakeRow {
     /// Uncompressed bytes the row stages as, the measure the stage caps a
     /// file at: text as is, binary as hex
     pub fn staged_bytes(&self) -> usize {
-        let values: usize = self
-            .values
-            .iter()
-            .map(|v| match v {
-                SnowflakeValue::Null => 0,
-                SnowflakeValue::Boolean(_) => 1,
-                // Shortest round-trip text of a double
-                SnowflakeValue::Float(_) => 24,
-                SnowflakeValue::Binary(b) => 2 * b.len(),
-                SnowflakeValue::Number(s)
-                | SnowflakeValue::Text(s)
-                | SnowflakeValue::Date(s)
-                | SnowflakeValue::Time(s)
-                | SnowflakeValue::TimestampNtz(s)
-                | SnowflakeValue::TimestampTz(s) => s.len(),
-            })
-            .sum();
+        let values: usize = self.values.iter().map(SnowflakeValue::staged_bytes).sum();
         values
             + self.key.len()
             + self.source_identity.len()

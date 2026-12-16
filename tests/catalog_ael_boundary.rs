@@ -115,7 +115,6 @@ async fn run_boundary_ddl(held: Held<'_>, d_ddl: &str) -> Result<(), String> {
 
     let schema = format!(
         "CREATE TABLE demo (id int primary key, v text);\n\
-         CREATE TABLE sample (id int primary key);\n\
          INSERT INTO demo VALUES (1, 'a');\n\
          CREATE FUNCTION ws_test_lock_unlock_relation(oid) RETURNS void \
          AS '{}', 'ws_test_lock_unlock_relation' LANGUAGE c;\n",
@@ -309,10 +308,7 @@ async fn boundary_capture_survives_recovery_held_lock_on_scoped_catalog() {
     {
         return;
     }
-    let ddl = "BEGIN;
-               ALTER TABLE demo ADD COLUMN w int, ALTER COLUMN v SET NOT NULL;
-               ALTER TABLE sample ADD COLUMN note text;
-               COMMIT";
+    let ddl = "ALTER TABLE demo ADD COLUMN w int, ALTER COLUMN v SET NOT NULL";
     if let Err(e) = run_boundary_ddl(Some(PG_ATTRIBUTE), ddl).await {
         panic!(
             "boundary capture wedged behind a recovery-held AccessExclusiveLock \

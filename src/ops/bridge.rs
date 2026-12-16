@@ -1260,6 +1260,7 @@ fn text(b: &[u8]) -> Result<String, BridgeError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::task_scope;
     use tokio::net::UnixListener;
 
     #[test]
@@ -1434,7 +1435,7 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("bridge.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        tokio::spawn(fake_worker(listener, script));
+        task_scope::detach(fake_worker(listener, script));
         (tmp, path)
     }
 
@@ -1675,7 +1676,7 @@ pub(crate) mod tests {
         let path = tmp.path().join("bridge.sock");
         let listener = UnixListener::bind(&path).unwrap();
         let gone = path.clone();
-        tokio::spawn(async move {
+        task_scope::detach(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut hdr = [0u8; 4];
             for answer in [Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)), None] {
@@ -1696,7 +1697,7 @@ pub(crate) mod tests {
                 tokio::task::yield_now().await;
             }
             let listener = UnixListener::bind(&path).unwrap();
-            tokio::spawn(fake_worker(
+            task_scope::detach(fake_worker(
                 listener,
                 vec![
                     Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),

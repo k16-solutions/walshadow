@@ -64,7 +64,7 @@ async fn connect(cluster: &Shadow) -> Result<Client> {
         .dbname("postgres")
         .connect(NoTls)
         .await?;
-    tokio::spawn(connection);
+    walshadow::task_scope::detach(connection);
     Ok(client)
 }
 
@@ -630,7 +630,7 @@ async fn drill(
     let token = Uuid::new_v4().to_string();
     let token_file = root.path().join("fixture");
     fs::write(&token_file, &token)?;
-    let (port, mock) = Warehouse::listen(connect(&destination).await?, token).await?;
+    let (port, mock, _server) = Warehouse::listen(connect(&destination).await?, token).await?;
     let config = root.path().join("config.toml");
     let state = root.path().join("state");
     let mode = match ack {

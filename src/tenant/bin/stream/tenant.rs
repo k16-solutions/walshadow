@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use foldhash::{HashMap, HashMapExt};
 use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
@@ -42,6 +42,7 @@ use walshadow::record::WAL_SEG_SIZE;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
+use walshadow::task_scope::{self, TaskScope};
 use walshadow::tenant::limits::LoadLimits;
 use walshadow::tenant::reason::sanitized_detail;
 use walshadow::tenant::router::{Eviction, RoutedTenant};
@@ -55,7 +56,7 @@ use crate::args::{Args, TENANT_BRIDGES, build_emitter_config, positive_usize};
 use crate::housekeeping::spawn_desc_log_gc;
 use crate::metrics_publish::DbMetricSources;
 use crate::session::{SessionTasks, temporary_slot::TenantWork};
-use crate::shadow_proc::{ShadowLifecycle, open_shadow_sql_client};
+use crate::shadow_proc::{ShadowOwner, open_shadow_sql_client};
 use crate::sinks::DecoderXactPair;
 use crate::source_db::{
     DescLogInputs, SourceDbInputs, build_source_db, metrics_only_db, open_db_desc_log,
@@ -120,12 +121,17 @@ pub(crate) struct TenantBoot<'a> {
     pub pending: PendingDatabases,
     /// Session I/O tracker, waited out before an attach restart reopens files
     pub io: tokio_util::task::TaskTracker,
+    /// Session backfill scope; each tenant takes a child scope from it
+    pub backfills: TaskScope,
     /// Registry the boundary gate publishes stalls to while the pump is parked
     pub metrics: walshadow::metrics::MetricsRegistry,
     /// Local TOAST store the session opened and the branch it resumed from,
     /// single-database layout only
     pub toastdb: Option<(ToastDb, SourceIdentity)>,
     pub limits: LoadLimits,
+    /// Spill a full queue during destination retries. Only lag eviction
+    /// bounds the spill, so this needs a lag limit
+    pub retry_spill: bool,
 }
 
 /// Session parts every tenant shares, cloned into each [`TenantBoot`]
@@ -146,6 +152,7 @@ pub(crate) struct SessionShared {
     pub decoder_queue_capacity: usize,
     pub span_tracing: bool,
     pub io: tokio_util::task::TaskTracker,
+    pub backfills: TaskScope,
     pub metrics: walshadow::metrics::MetricsRegistry,
     pub limits: LoadLimits,
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -223,9 +230,11 @@ impl SessionShared {
             activation_opt_ins: Default::default(),
             pending: PendingDatabases::default(),
             io: self.io.clone(),
+            backfills: self.backfills.clone(),
             metrics: self.metrics.clone(),
             toastdb: None,
             limits: self.limits.clone(),
+            retry_spill: false,
         }
     }
 
@@ -285,10 +294,10 @@ impl SessionShared {
 /// Name every tenant database to shadow, whose launcher starts or stops their
 /// bridge pools on reload
 pub(crate) async fn publish_tenant_bridges(
-    lifecycle: &ShadowLifecycle,
+    shadow_owner: &ShadowOwner,
     dbnames: Vec<String>,
 ) -> Result<()> {
-    let shadow = lifecycle.guard.shadow.clone();
+    let shadow = shadow_owner.shadow().clone();
     tokio::task::spawn_blocking(move || shadow.set_tenant_databases(&dbnames))
         .await
         .context("tenant bridge list task")?
@@ -504,9 +513,11 @@ pub(crate) async fn open_tenant(
         activation_opt_ins,
         pending,
         io,
+        backfills,
         metrics,
         toastdb,
         limits,
+        retry_spill,
     } = boot;
     let mut tasks = tasks;
     tokio::fs::create_dir_all(&dir)
@@ -615,7 +626,7 @@ pub(crate) async fn open_tenant(
     // pending transactions after clearing scratch at startup. Each tenant
     // clears only its own scratch, laid out like its durable dir
     let scratch = walshadow::tenant::tenant_dir(&args.scratch_dir(), &id);
-    let xact_buf_cfg = limits.xact_config(scratch, db_conns[primary].emitter.as_ref());
+    let xact_buf_cfg = limits.xact_config(scratch.clone(), db_conns[primary].emitter.as_ref());
     // Txn-span registry, shared by pump + decoder + buffer; `Some` only with OTLP on
     let span_registry = span_tracing.then(walshadow::trace::TxnSpanRegistry::new);
     let mut xact_buffer = XactBuffer::new(xact_buf_cfg)
@@ -720,7 +731,7 @@ pub(crate) async fn open_tenant(
     let mut resolvers_by_db: HashMap<Oid, Arc<ConfigResolver>> = HashMap::new();
     let mut copy_backfillers: HashMap<Oid, Arc<walshadow::copy_backfill::CopyBackfiller>> =
         HashMap::new();
-    let backfills = BackfillTasks::new(&io);
+    let backfills = BackfillTasks::new(&backfills);
 
     let snowflake = db_conns[primary]
         .emitter
@@ -975,10 +986,11 @@ pub(crate) async fn open_tenant(
         )
     }
     .with_prescan(prescan);
-    let pump_spans = if ready.is_some()
+    let pump_spans = if retry_spill
+        && ready.is_some()
         && let Some(runtime) = &snowflake
     {
-        decoder_xact.enable_retry_spill(dir.clone(), runtime.retry_status());
+        decoder_xact.enable_retry_spill(scratch, runtime.retry_status());
         None
     } else {
         span_registry
@@ -1043,7 +1055,7 @@ pub(crate) async fn open_tenant(
     // tenant's resolver
     if let Some(mut rx) = config_resolvers.first().map(|r| r.subscribe()) {
         let stats = decoder_stats_handle.clone();
-        tokio::spawn(async move {
+        task_scope::detach(async move {
             loop {
                 let on = rx.borrow_and_update().skip_attribution;
                 stats.attribute_skips.store(on, Ordering::Relaxed);
@@ -1142,17 +1154,6 @@ pub(crate) struct Supervisor {
 }
 
 impl Supervisor {
-    pub(crate) fn metrics_due(&mut self, now: Instant) -> bool {
-        if self
-            .last_metrics
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
-        {
-            return false;
-        }
-        self.last_metrics = Some(now);
-        true
-    }
-
     pub fn queue_attach(&mut self, id: &str) {
         if !self.attach_queue.iter().any(|q| q == id) {
             self.attach_queue.push_back(id.to_string());
@@ -1212,7 +1213,7 @@ impl Supervisor {
         emitter: BootDb,
         decl: &TenantDecl,
         p0: u64,
-        reloader: &walshadow::control::Reloader,
+        lag_limited: bool,
     ) -> Result<(Tenant, BoundaryHoldSink)> {
         use walshadow::tenant::{Phase, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
@@ -1228,6 +1229,7 @@ impl Supervisor {
             Pos::new(p0),
         );
         boot.priming = true;
+        boot.retry_spill = lag_limited;
         let mut cfg = boot.source_conn.to_pg_config();
         cfg.database = decl.dbname.clone();
         let (t, sink) = open_tenant(boot, None).await?;
@@ -1236,9 +1238,6 @@ impl Supervisor {
         state.attached_lsn = p0;
         state.eviction_count = self.tracker.pending_eviction_count(&decl.id);
         state.store(&dir).await?;
-        if let Some(r) = &t.config_resolver {
-            reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
-        }
         self.priming.insert(
             decl.id.clone(),
             Priming {
@@ -1344,7 +1343,7 @@ impl Supervisor {
 /// that started after routing began, so the tenant saw all of it
 fn spawn_start_resolution(cfg: PgConfig) -> tokio::sync::oneshot::Receiver<Result<u64>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    task_scope::detach(async move {
         let _ = tx.send(resolve_start_lsn(&cfg).await);
     });
     rx
@@ -1499,24 +1498,29 @@ pub(crate) async fn checkpoint_ready(
     if last.is_some_and(|at| at.elapsed() < interval) {
         return Ok(false);
     }
-    *last = Some(Instant::now());
-    for t in tenants {
-        let flush = t.mirror_resolver.flush_mirror();
-        let result = if t.snowflake.is_some() {
-            let Some(result) = tokio::task::unconstrained(flush).now_or_never() else {
-                return Ok(false);
+    for snowflake in [true, false] {
+        for t in tenants
+            .iter()
+            .filter(|t| t.snowflake.is_some() == snowflake)
+        {
+            let flush = t.mirror_resolver.flush_mirror();
+            let result = if snowflake {
+                let Some(result) = tokio::task::unconstrained(flush).now_or_never() else {
+                    return Ok(false);
+                };
+                result
+            } else {
+                flush.await
             };
-            result
-        } else {
-            flush.await
-        };
-        result.with_context(|| {
-            format!(
-                "tenant {}: flush TOAST mirror before publishing the floor",
-                t.id
-            )
-        })?;
+            result.with_context(|| {
+                format!(
+                    "tenant {}: flush TOAST mirror before publishing the floor",
+                    t.id
+                )
+            })?;
+        }
     }
+    *last = Some(Instant::now());
     Ok(true)
 }
 
@@ -1541,16 +1545,29 @@ pub(crate) struct SessionRefs<'a> {
     pub reloader: &'a walshadow::control::Reloader,
     pub args: &'a Args,
     pub shared: &'a SessionShared,
-    pub shadow_lifecycle: &'a ShadowLifecycle,
+    pub shadow_owner: &'a ShadowOwner,
 }
 
-fn resume_delays(start: tokio::time::Instant, budget: Duration) -> impl Iterator<Item = Duration> {
-    ExponentialBuilder::default()
-        .with_min_delay(Duration::from_millis(200))
-        .with_max_delay(Duration::from_secs(10))
-        .without_max_times()
-        .build()
-        .take_while(move |delay| start.elapsed().saturating_add(*delay) <= budget)
+struct ResumeRetries<'a> {
+    pending: Vec<(&'a TenantDecl, TenantState)>,
+    ready_since: Option<tokio::time::Instant>,
+    budget: Duration,
+}
+
+impl<'a> ResumeRetries<'a> {
+    fn remaining(&self) -> Duration {
+        self.ready_since.map_or(Duration::MAX, |ready| {
+            self.budget.saturating_sub(ready.elapsed())
+        })
+    }
+
+    fn requeue(&mut self, decl: &'a TenantDecl, state: TenantState, error: &anyhow::Error) -> bool {
+        if !transient_dependency(error) || self.remaining().is_zero() {
+            return false;
+        }
+        self.pending.push((decl, state));
+        true
+    }
 }
 
 fn transient_dependency(error: &anyhow::Error) -> bool {
@@ -1634,35 +1651,55 @@ impl SessionRefs<'_> {
             }
         }
         publish_tenant_bridges(
-            self.shadow_lifecycle,
+            self.shadow_owner,
             resume.iter().map(|(d, _)| d.dbname.clone()).collect(),
         )
         .await?;
         let mut failed = false;
-        let started = tokio::time::Instant::now();
-        for (decl, state) in resume {
-            let result = (|| self.resume(merged, tcfg, decl, &state, raw_start, aligned))
-                .retry(resume_delays(started, tcfg.stall_timeout))
-                .when(transient_dependency)
-                .notify(|error, _| {
-                    tracing::warn!(target: "walshadow::tenant", tenant = %decl.id,
-                        error = %sanitized_detail(&format!("{error:#}")),
-                        "tenant resume waiting for a dependency");
-                })
-                .await;
-            match result {
-                Ok((t, sink, from)) => self.route(t, sink, from),
-                Err(e) if self.shared.shutdown.is_cancelled() => return Err(e),
-                Err(e) => {
-                    failed = true;
-                    let ev = Eviction::new(DetachReason::Open, format!("open failed: {e:#}"));
-                    tracing::error!(target: "walshadow::tenant", tenant = %decl.id, error = %ev.detail,
-                        "tenant failed to open, other tenants continue");
-                    self.supervisor
-                        .record_detached(&self.args.spill_dir, tcfg, decl, ev)
-                        .await;
+        let mut retries = ResumeRetries {
+            pending: resume,
+            ready_since: None,
+            budget: tcfg.stall_timeout,
+        };
+        let delays = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(200))
+            .with_max_delay(Duration::from_secs(10))
+            .without_max_times()
+            .build();
+        for delay in delays {
+            for (decl, state) in std::mem::take(&mut retries.pending) {
+                match self
+                    .resume(merged, tcfg, decl, &state, raw_start, aligned)
+                    .await
+                {
+                    Ok((t, sink, from)) => {
+                        self.route(t, sink, from);
+                        retries
+                            .ready_since
+                            .get_or_insert_with(tokio::time::Instant::now);
+                    }
+                    Err(e) if self.shared.shutdown.is_cancelled() => return Err(e),
+                    Err(e) => {
+                        if retries.requeue(decl, state, &e) {
+                            tracing::warn!(target: "walshadow::tenant", tenant = %decl.id,
+                                error = %sanitized_detail(&format!("{e:#}")),
+                                "tenant resume waiting for a dependency");
+                            continue;
+                        }
+                        failed = true;
+                        let ev = Eviction::new(DetachReason::Open, format!("open failed: {e:#}"));
+                        tracing::error!(target: "walshadow::tenant", tenant = %decl.id, error = %ev.detail,
+                            "tenant failed to open, other tenants continue");
+                        self.supervisor
+                            .record_detached(&self.args.spill_dir, tcfg, decl, ev)
+                            .await;
+                    }
                 }
             }
+            if retries.pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(delay.min(retries.remaining())).await;
         }
         if failed {
             self.refresh_bridges().await;
@@ -1697,6 +1734,7 @@ impl SessionRefs<'_> {
         boot.expect_log = true;
         boot.min_commit_lsn = state.start_lsn;
         boot.activation_opt_ins = start_opt_ins(&state.start_tables);
+        boot.retry_spill = tenants.lag_limit(&decl.id).is_some();
         let (t, sink) = open_tenant(boot, None).await?;
         if t.db_oid != state.db_oid {
             let (id, now, was) = (t.id.clone(), t.db_oid, state.db_oid);
@@ -1742,8 +1780,7 @@ impl SessionRefs<'_> {
     }
 
     async fn refresh_bridges(&self) {
-        if let Err(e) = publish_tenant_bridges(self.shadow_lifecycle, self.bridge_databases()).await
-        {
+        if let Err(e) = publish_tenant_bridges(self.shadow_owner, self.bridge_databases()).await {
             tracing::warn!(target: "walshadow::tenant", error = %sanitized_detail(&format!("{e:#}")),
                 "publishing tenant bridges failed");
         }
@@ -1810,11 +1847,23 @@ impl SessionRefs<'_> {
             let mut names = self.bridge_databases();
             names.push(decl.dbname.clone());
             opening = true;
-            publish_tenant_bridges(self.shadow_lifecycle, names).await?;
+            publish_tenant_bridges(self.shadow_owner, names).await?;
             let (t, sink) = self
                 .supervisor
-                .attach(self.shared, self.args, emitter, decl, p0, self.reloader)
+                .attach(
+                    self.shared,
+                    self.args,
+                    emitter,
+                    decl,
+                    p0,
+                    tcfg.lag_limit(&decl.id).is_some(),
+                )
                 .await?;
+            if let Some(r) = &t.config_resolver {
+                self.reloader
+                    .set_tenant_resolver(&t.id, Some(r.clone()))
+                    .await;
+            }
             anyhow::Ok(Some((t, sink, p0)))
         });
         let result = tokio::select! {
@@ -1974,11 +2023,7 @@ pub(crate) async fn evict_tenants(
     let mut evict = ctx.router.evictions();
     let head = ctx.router.last_record_end();
     for t in ctx.tenants.iter() {
-        let limit = tcfg
-            .get(&t.id)
-            .and_then(|d| d.max_lag_bytes)
-            .or(tcfg.max_lag_bytes);
-        if let Some(limit) = limit
+        if let Some(limit) = tcfg.lag_limit(&t.id)
             && !evict.iter().any(|(id, _)| id == &t.id)
             && let Some(reason) = Eviction::lag(head, t.resume_safe().await.get(), limit)
         {
@@ -2295,10 +2340,18 @@ impl Supervisor {
     pub(crate) async fn stage_metrics(
         &mut self,
         metrics: &walshadow::metrics::MetricsRegistry,
-    ) -> walshadow::metrics::MetricsRegistry {
+        now: Instant,
+    ) -> Option<walshadow::metrics::MetricsRegistry> {
+        if self
+            .last_metrics
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.last_metrics = Some(now);
         let staged = self.staged.get_or_insert_default();
         staged.set(metrics.snapshot().await).await;
-        staged.clone()
+        Some(staged.clone())
     }
 }
 
@@ -2395,6 +2448,38 @@ pub(crate) async fn publish_metrics(
     shared.metrics.set(snap).await;
 }
 
+pub(crate) async fn boot_tenants(
+    args: &Args,
+    merged: &mut toml::Table,
+    reloader: &walshadow::control::Reloader,
+    metrics: &walshadow::metrics::MetricsRegistry,
+) -> Result<Option<walshadow::tenant::TenantsConfig>> {
+    use walshadow::tenant::{Registry, TenantsConfig, check, ctl};
+
+    let Err(error) = check::validate_async(merged).await else {
+        return TenantsConfig::from_table(merged);
+    };
+    let mut cluster = merged.clone();
+    cluster.remove("tenant");
+    let (Some(path), Some(Registry::Sql { schema, .. })) = (
+        args.ch_config.as_deref(),
+        TenantsConfig::from_table(&cluster)?.map(|t| t.registry),
+    ) else {
+        return Err(error);
+    };
+    if !tokio::fs::try_exists(ctl::registry_mirror_path(path)).await? {
+        return Err(error);
+    }
+    check::validate_async(&cluster).await?;
+    let base = crate::args::cli_base(args);
+    reloader
+        .mirror_registry(path, &base, &schema, metrics)
+        .await?;
+    let (next, tenants) = check::load_validated(path, base).await?;
+    *merged = next;
+    Ok(tenants)
+}
+
 /// Mirror the SQL registry into its config fragment every poll, reloading
 /// when rows changed, so a row written straight into the table takes effect
 pub(crate) fn spawn_registry_poller(
@@ -2403,13 +2488,17 @@ pub(crate) fn spawn_registry_poller(
     schema: String,
     poll: Duration,
     reloader: Arc<walshadow::control::Reloader>,
+    metrics: walshadow::metrics::MetricsRegistry,
     io: &tokio_util::task::TaskTracker,
 ) -> tokio_util::sync::DropGuard {
     let stop = tokio_util::sync::CancellationToken::new();
     let guard = stop.clone().drop_guard();
     io.spawn(async move {
         while !stop.is_cancelled() {
-            match reloader.poll_registry(&config, &cli_base, &schema).await {
+            match reloader
+                .mirror_registry(&config, &cli_base, &schema, &metrics)
+                .await
+            {
                 Ok(true) => {
                     if let Err(e) = reloader.reload().await {
                         tracing::warn!(target: "walshadow::tenant", error = %sanitized_detail(&format!("{e:#}")), "reload after registry change failed");
@@ -2489,7 +2578,7 @@ fn spawn_snowflake_maintenance(
     runtime: Arc<walshadow::snowflake::runtime::SnowflakeRuntime>,
     floor: Gate<Floor>,
 ) -> AbortOnDropHandle<()> {
-    AbortOnDropHandle::new(tokio::spawn(async move {
+    task_scope::spawn(async move {
         let mut cut = floor.current();
         loop {
             tokio::time::sleep(SNOWFLAKE_MAINTENANCE_INTERVAL).await;
@@ -2506,7 +2595,7 @@ fn spawn_snowflake_maintenance(
                 );
             }
         }
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -2518,18 +2607,62 @@ mod tests {
     use walshadow::tenant::lifecycle::{PersistedState, ReconcileConfig};
 
     #[tokio::test(start_paused = true)]
-    async fn tenant_resume_retries_share_the_startup_stall_budget() {
-        let start = tokio::time::Instant::now();
-        let budget = Duration::from_secs(1);
-        let mut first = resume_delays(start, budget);
-        let delay = first.next().unwrap();
-        assert_eq!(delay, Duration::from_millis(200));
-        tokio::time::advance(delay).await;
-        let second = first.next().unwrap();
-        assert!(second > delay && second <= budget - start.elapsed());
-        tokio::time::advance(Duration::from_millis(650)).await;
-        assert_eq!(first.next(), None);
-        assert_eq!(resume_delays(start, budget).next(), None);
+    async fn exhausted_resume_budget_requeues_original_cursors_until_a_peer_opens() {
+        use walshadow::tenant::lifecycle::BootAction;
+        use walshadow::tenant::{Phase, tenant_dir};
+
+        let root: toml::Table =
+            toml::from_str("[tenants]\n[tenant.a]\ndbname = 'a_db'\ninitial_load = 'none'\n[tenant.b]\ndbname = 'b_db'\n").unwrap();
+        let cfg = TenantsConfig::from_table(&root).unwrap().unwrap();
+        let spill = tempfile::tempdir().unwrap();
+        let mut retries = ResumeRetries {
+            pending: Vec::new(),
+            ready_since: None,
+            budget: cfg.stall_timeout,
+        };
+        for decl in &cfg.decls {
+            let mut active = TenantState::new(&decl.id, &decl.dbname, 42);
+            active.phase = Phase::Active;
+            active.attached_lsn = 5;
+            active.start_lsn = 10;
+            active.eviction_count = 2;
+            active
+                .store(&tenant_dir(spill.path(), &decl.id))
+                .await
+                .unwrap();
+            retries.pending.push((decl, active));
+        }
+        let refused =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        for _ in 0..3 {
+            tokio::time::advance(cfg.stall_timeout).await;
+            for (decl, state) in std::mem::take(&mut retries.pending) {
+                assert!(retries.requeue(decl, state, &refused));
+            }
+            assert_eq!(retries.pending.len(), 2);
+        }
+        let mut restarted = Supervisor::default();
+        for (decl, state) in &retries.pending {
+            let (action, saved) = restarted
+                .tracker
+                .boot_persisted(spill.path(), decl, false, None)
+                .await;
+            assert_eq!(action, BootAction::Resume);
+            assert_eq!(saved.as_ref(), Some(state));
+            assert_eq!(restarted.tracker.pending_eviction_count(&decl.id), 2);
+        }
+        let (decl, state) = retries.pending.pop().unwrap();
+        let bad = anyhow::anyhow!("invalid destination database");
+        assert!(!retries.requeue(decl, state, &bad));
+        retries.ready_since = Some(tokio::time::Instant::now());
+        tokio::time::advance(cfg.stall_timeout - Duration::from_secs(1)).await;
+        let (decl, state) = retries.pending.pop().unwrap();
+        assert!(retries.requeue(decl, state, &refused));
+        assert_eq!(retries.remaining(), Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (decl, state) = retries.pending.pop().unwrap();
+        assert!(!retries.requeue(decl, state, &refused));
+        assert!(retries.pending.is_empty());
     }
 
     #[tokio::test]
@@ -2686,29 +2819,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tenant_staging_reuses_the_registry_without_publishing_partial_snapshots() {
+    async fn tenant_staging_publishes_a_complete_sample_once_per_second() {
         let metrics = walshadow::metrics::MetricsRegistry::new();
         let mut supervisor = Supervisor::default();
-        let first = supervisor.stage_metrics(&metrics).await;
+        let start = Instant::now();
+        let first = supervisor.stage_metrics(&metrics, start).await.unwrap();
         first.update(|s| s.emitter_rows_total = 99).await;
         assert_eq!(metrics.snapshot().await.emitter_rows_total, 0);
         metrics.update(|s| s.emitter_rows_total = 42).await;
-        let second = supervisor.stage_metrics(&metrics).await;
+        for millis in [0, 50, 250, 999] {
+            assert!(
+                supervisor
+                    .stage_metrics(&metrics, start + Duration::from_millis(millis))
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(first.snapshot().await.emitter_rows_total, 99);
+        let second = supervisor
+            .stage_metrics(&metrics, start + Duration::from_secs(1))
+            .await
+            .unwrap();
         assert_eq!(second.snapshot().await.emitter_rows_total, 42);
         assert_eq!(first.snapshot().await.emitter_rows_total, 42);
     }
 
-    #[test]
-    fn tenant_metrics_publish_immediately_then_once_per_second() {
-        let mut supervisor = Supervisor::default();
-        let start = Instant::now();
-        assert!(supervisor.metrics_due(start));
-        for millis in [0, 50, 250, 999] {
-            assert!(!supervisor.metrics_due(start + Duration::from_millis(millis)));
+    #[tokio::test]
+    async fn registry_boot_does_not_replace_bad_operator_input_without_a_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("walshadow.toml");
+        let args = crate::args::args_from(&["--config", config.to_str().unwrap()]);
+        for registry in ["config", "sql"] {
+            let mut merged = toml::toml! {
+                [tenants]
+                registry = (registry)
+                [tenant.acme]
+            };
+            let original = merged.clone();
+            let error = boot_tenants(&args, &mut merged, &Default::default(), &Default::default())
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("requires dbname"),
+                "{error:#}"
+            );
+            assert_eq!(merged, original);
         }
-        assert!(supervisor.metrics_due(start + Duration::from_secs(1)));
-        assert!(!supervisor.metrics_due(start + Duration::from_millis(1999)));
-        assert!(supervisor.metrics_due(start + Duration::from_secs(2)));
     }
 
     #[tokio::test]
@@ -2725,6 +2881,7 @@ mod tests {
             "walshadow".into(),
             Duration::from_secs(60),
             Arc::default(),
+            walshadow::metrics::MetricsRegistry::new(),
             &io,
         );
         let (source, _) = timeout(Duration::from_secs(3), listener.accept())

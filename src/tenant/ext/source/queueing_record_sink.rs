@@ -209,7 +209,7 @@ mod tests {
             None,
         );
         sink.on_record(&rec(0x10)).await.unwrap();
-        let worker = sink.worker.abort_handle();
+        let worker = sink.worker.as_ref().unwrap().abort_handle();
         let counters = sink.counters();
         let mut drain = Box::pin(sink.close_reporting(&counters));
         assert!(futures::poll!(&mut drain).is_pending());

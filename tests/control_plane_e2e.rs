@@ -361,6 +361,17 @@ impl Harness {
         }
     }
 
+    async fn wait_for_pause(&self) -> Result<()> {
+        self.wait_metric(
+            "walshadow_position_lsn{at=\"pause_consumed\"}",
+            1,
+            Duration::from_secs(15),
+        )
+        .await
+        .context("pump did not publish a frozen pause frontier")?;
+        Ok(())
+    }
+
     async fn settled_metric(&self, name: &str) -> Result<u64> {
         let mut seen = self.metric(name)?;
         let mut steady = 0;
@@ -736,8 +747,7 @@ async fn pause_resume_via_ctl_and_sighup_no_restart() {
         let frag = fs::read_to_string(&h.frag_path).context("read fragment")?;
         assert!(frag.contains("paused = true"), "fragment: {frag}");
 
-        // Wait past idle tick so next write cannot race pause
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        h.wait_for_pause().await?;
         // A write made once paused has settled must not reach CH.
         h.psql("UPDATE demo.users SET email = 'while-paused@x' WHERE id = 1")?;
         h.assert_ch_stable(USER_EMAIL, "baseline@x", Duration::from_secs(5))
@@ -1051,8 +1061,13 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
         assert!(h.alive(), "daemon exited after the password rotation");
 
         // An external value dials the TOAST mirror, which is a CH connection
-        // of its own and has to carry the rotated credential too
-        h.psql("UPDATE demo.users SET name = repeat('t', 200000) WHERE id = 1")?;
+        // of its own and has to carry the rotated credential too. Incompressible,
+        // PG 19 lz4 default would keep repeat() inline
+        let puts = h.metric("walshadow_toast_chunk_puts_total")?;
+        h.psql(
+            "UPDATE demo.users SET name = (SELECT string_agg(md5(i::text), '' ORDER BY i) \
+             FROM generate_series(1, 6250) i) WHERE id = 1",
+        )?;
         h.wait_ch(
             "SELECT length(argMax(name, _lsn)) FROM demo.demo_users WHERE _is_deleted = 0 AND id = 1",
             "200000",
@@ -1060,6 +1075,11 @@ async fn ch_password_rotation_via_ctl_keeps_streaming() {
         )
         .await
         .context("TOASTed row after the password rotation never reached CH")?;
+        // Mirror flushes with floor, not with the row. Chunks still pending
+        // would flush under the bad password below, failing ahead of inserter
+        h.wait_metric("walshadow_toast_chunk_puts_total", puts + 1, Duration::from_secs(30))
+            .await
+            .context("TOAST mirror never flushed under the rotated password")?;
         assert!(h.alive(), "daemon exited on the TOAST mirror dial");
 
         // A credential the server rejects must surface as the inserter's own
@@ -1603,8 +1623,7 @@ async fn pause_move_source_endpoint_resume_no_restart() {
 
         h.ctl_body(&["apply"], "[stream]\npaused = true")?;
         assert_eq!(h.status_field("paused")?, "true");
-        // Past the idle tick so the write below cannot race the pause
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        h.wait_for_pause().await?;
         h.psql("UPDATE demo.users SET email = 'while-moved@x' WHERE id = 1")?;
 
         // Boot's endpoint must round-trip through the resolver unchanged, or
@@ -1773,8 +1792,7 @@ async fn pause_apply_resume_reroutes_backlog_whole() {
 
         h.ctl_body(&["apply"], "[stream]\npaused = true")?;
         assert_eq!(h.status_field("paused")?, "true");
-        // Wait past idle tick so the next write cannot race the pause
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        h.wait_for_pause().await?;
 
         // Backlog row frozen in WAL, unplanned; then the opt-in applies
         // while nothing is in flight.
@@ -1840,8 +1858,7 @@ async fn pause_publishes_frozen_frontier_lsns() {
 
         h.ctl_body(&["apply"], "[stream]\npaused = true")?;
         assert_eq!(h.status_field("paused")?, "true");
-        // Past the idle tick, so the pump has observed the pause and frozen
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        h.wait_for_pause().await?;
 
         let consumed = h.lsn_field("pause_consumed_lsn")?;
         let received = h.lsn_field("pause_received_lsn")?;
@@ -1938,7 +1955,7 @@ async fn pause_and_stop_writes(h: &Harness, target: &Shadow) -> Result<()> {
     // 2. Pause freezes the consumed frontier below a fork that does not exist yet
     h.ctl_body(&["apply"], "[stream]\npaused = true")?;
     assert_eq!(h.status_field("paused")?, "true");
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    h.wait_for_pause().await?;
 
     // 3. A paused walshadow sends no standby status, so its walsender only exits
     //    on `wal_sender_timeout` and fast shutdown waits for that

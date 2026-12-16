@@ -308,7 +308,7 @@ pub struct EmitterConfig {
     // k16 fork: Snowflake destination (see FORK.md)
     pub snowflake: crate::snowflake::slot::RuntimeSlot,
     pub snowflake_snapshots: Arc<HashMap<RelName, String>>,
-    pub tenant_output: Option<crate::budget::MemoryBudget>,
+    pub tenant_output: Option<Arc<crate::budget::TenantOutput>>,
 }
 
 /// Choose bootstrap source for empty shadow data dir
