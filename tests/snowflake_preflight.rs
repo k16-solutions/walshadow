@@ -21,22 +21,6 @@ fn version_names_the_preflight_executable() {
     );
 }
 
-#[test]
-fn example_key_hashes_require_a_nonzero_sample_before_reading_config() {
-    let tmp = tempfile::tempdir().unwrap();
-    let config = tmp.path().join("absent.toml");
-    for args in [
-        &["--example-key-hashes"][..],
-        &["--example-key-hashes", "--sample-rows", "0"],
-    ] {
-        let failed = check(&config, args, 2);
-        assert_eq!(
-            failed["error"],
-            "Set --sample-rows above zero to include example key hashes"
-        );
-    }
-}
-
 fn check(path: &Path, args: &[&str], code: i32) -> Value {
     let output = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-preflight").unwrap())
         .arg("--config")
@@ -596,9 +580,8 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
         CREATE DOMAIN amount AS numeric(6,2);
         CREATE DOMAIN total AS amount;
         CREATE TABLE "strange""table" (
-            "id""code" text, "a""b" float8, b float4, c total, d numeric,
-            e date, f timestamp, g timestamptz, h time, i timetz, j numeric(38,0),
-            shard integer DEFAULT 7, PRIMARY KEY (shard, "id""code")
+            id text PRIMARY KEY, "a""b" float8, b float4, c total, d numeric,
+            e date, f timestamp, g timestamptz, h time, i timetz, j numeric(38,0)
         );
         INSERT INTO "strange""table" VALUES
             ('good', 1, 0, -9999.99, NULL, '0001-01-01', '9999-12-31', '2025-01-01 00:00Z', '23:59:59.999999', '00:00+00', 1234),
@@ -643,23 +626,13 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
             if *column == "d" { "warning" } else { "blocker" }
         );
     }
-    assert!(findings.iter().all(|f| f.get("example_key").is_none()));
-    let flags = &["--sample-rows", "100", "--example-key-hashes"];
-    let keyed = check(&config, flags, 1);
-    let examples = keyed["tenants"][0]["findings"].as_array().unwrap();
-    assert_eq!(examples.len(), findings.len());
-    let digest = source
-        .psql_one(
-            "SELECT encode(sha256(record_send(ROW('hidden-value'::text, 7::integer))), 'hex')",
-        )
+    let ctid = source
+        .psql_one(r#"SELECT ctid FROM "strange""table" WHERE id = 'hidden-value'"#)
         .unwrap();
-    for (original, item) in findings.iter().zip(examples) {
-        let mut item = item.clone();
-        let example = item.as_object_mut().unwrap().remove("example_key").unwrap();
-        assert_eq!(item, *original);
-        assert_eq!(example["columns"], serde_json::json!(["id\"code", "shard"]));
-        assert_eq!(example["sha256"], digest.trim());
-    }
+    assert!(
+        findings.iter().all(|f| f["example_ctid"] == ctid.trim()),
+        "{app}"
+    );
     let limited = check(&config, &["--sample-rows", "50", "--max-tables", "0"], 1);
     assert_eq!(limited["tenants"][0]["sampled_tables"], 0);
     source
@@ -683,9 +656,6 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
         CREATE TABLE unkeyed (v float8);
         INSERT INTO unkeyed VALUES ('Infinity');
         GRANT SELECT ON unkeyed TO inspector;
-        CREATE TABLE partial_access (id integer, shard integer, v float8, PRIMARY KEY (id, shard));
-        INSERT INTO partial_access VALUES (1, 2, 'Infinity');
-        GRANT SELECT (ctid, id, v) ON partial_access TO inspector;
         CREATE TABLE repeated (id integer NOT NULL, v float8);
         CREATE UNIQUE INDEX repeated_key ON repeated (id, id);
         ALTER TABLE repeated REPLICA IDENTITY USING INDEX repeated_key;
@@ -694,23 +664,22 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
     "#,
         )
         .unwrap();
-    let report = check(&config, flags, 1);
+    let report = check(&config, &["--sample-rows", "100"], 1);
     let app = &report["tenants"][0];
-    assert_eq!(app["sampled_tables"], 4, "{app}");
+    assert_eq!(app["sampled_tables"], 3, "{app}");
     let findings = app["findings"].as_array().unwrap();
     assert!(findings.iter().any(|f| f["code"] == "missing_key"));
     assert!(findings.iter().any(|f| f["code"] == "duplicate_key_column"
         && f["column"] == "id"
         && f["table"] == "repeated"));
-    for table in ["unkeyed", "partial_access", "repeated"] {
+    for table in ["unkeyed", "repeated"] {
         assert!(
-            findings
-                .iter()
-                .any(|f| f["table"] == table && f["code"] == "nonfinite_float"),
+            findings.iter().any(|f| f["table"] == table
+                && f["code"] == "nonfinite_float"
+                && f["example_ctid"] == "(0,1)"),
             "{app}"
         );
     }
-    assert!(findings.iter().all(|f| f.get("example_key").is_none()));
 }
 
 #[test]

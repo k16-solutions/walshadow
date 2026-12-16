@@ -33,11 +33,6 @@ struct Args {
     tenant: Option<String>,
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=10000), help = "Check up to N visible rows in each table's first 128 heap blocks. Zero reads only metadata. A sample cannot prove every row is valid")]
     sample_rows: u32,
-    #[arg(
-        long,
-        help = "Include a SHA-256 fingerprint of one affected replica key per sampled finding. Keep these reports private"
-    )]
-    example_key_hashes: bool,
     #[arg(long, help = "Refuse a primary even when no replica is configured")]
     require_standby: bool,
     #[arg(long, help = "Reject a database over this table limit before sampling")]
@@ -66,13 +61,7 @@ struct Finding {
     column: Option<String>,
     fix: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    example_key: Option<KeyExample>,
-}
-
-#[derive(Serialize)]
-struct KeyExample {
-    columns: Vec<String>,
-    sha256: String,
+    example_ctid: Option<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -106,7 +95,7 @@ impl Report {
             table: rel.map(|r| r.name.to_string()),
             column: column.map(str::to_owned),
             fix: fix.into(),
-            example_key: None,
+            example_ctid: None,
         })
     }
 }
@@ -206,9 +195,6 @@ async fn load_config(args: &Args) -> Check<toml::Table> {
 }
 
 async fn run(args: &Args) -> Check<Vec<Report>> {
-    if args.example_key_hashes && args.sample_rows == 0 {
-        return Err("Set --sample-rows above zero to include example key hashes");
-    }
     let root = timeout(CHECK_TIMEOUT, load_config(args))
         .await
         .map_err(|_| "Config and SQL registry check exceeded 60 seconds")??;

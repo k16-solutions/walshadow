@@ -144,7 +144,7 @@ the check to one tenant while investigating a finding.
 
 ```sh
 walshadow-preflight --config walshadow.toml --tenant acme --require-standby \
-  --sample-rows 1000 --example-key-hashes
+  --sample-rows 1000
 ```
 
 Read each tenant's JSON findings before attaching. Exit 0 means no
@@ -155,56 +155,20 @@ Exit 2 means the command failed before it could produce reports.
 
 Without `--sample-rows`, the check reads metadata only. Sampling checks
 at most 10,000 rows in the first 128 heap blocks of each selected table.
-A clean sample cannot rule out bad values elsewhere.
+A clean sample cannot rule out bad values elsewhere. Sampling requires
+`SELECT` on `ctid` and the checked columns.
 
-`--example-key-hashes` requires a positive sample size. For each sampled
-value problem with a usable replica key, PostgreSQL returns a SHA-256
-fingerprint of one affected key. The report lists its columns in physical
-order in `example_key.columns`. Schema findings and tables without a usable
-key have no example. If the login cannot read every key column, preflight
-still checks the sampled values and omits the fingerprint. Sampling requires
-`SELECT` on `ctid` and the checked columns. Keep reports private. Someone
-can guess short or predictable keys by comparing hashes.
-
-To locate the row on the same standby, use the listed columns in order
-and the original sample limit. In psql, set the variable `sha256` to
-`example_key.sha256`. For a key with columns `shop_id` and `order_id`
-and a limit of 1,000 rows, inspect the plan first in a fresh session.
+Each sampled value finding has `example_ctid`, the lowest physical row
+address with that problem. It holds no column values and works for tables
+without a key. Look the row up on the same standby before vacuum or an
+update moves it.
 
 ```sql
-BEGIN READ ONLY;
-SET LOCAL statement_timeout = '3s';
-SET LOCAL lock_timeout = '100ms';
-SET LOCAL enable_seqscan = off;
-SET LOCAL client_encoding = 'UTF8';
-PREPARE ws_lookup AS
-SELECT ctid
-FROM (
-    SELECT ctid, shop_id, order_id
-    FROM ONLY app.orders
-    WHERE ctid <= '(127,65534)'::tid
-    LIMIT 1000
-) AS sample
-WHERE encode(sha256(record_send(ROW(shop_id, order_id))), 'hex') = :'sha256';
-EXPLAIN (COSTS OFF) EXECUTE ws_lookup;
+SELECT * FROM ONLY app.orders WHERE ctid = '(0,2)';
 ```
 
-Require a single `Tid Range Scan` on the selected table under `Limit`,
-with the `ctid` bound in `TID Cond`. Disabling sequential scans only
-discourages them. If the plan differs, run `ROLLBACK`, close the session
-and check `enable_tidscan` and the table access method. Never use
-`EXPLAIN ANALYZE` for this check because it runs the query.
-
-Only after verifying the plan, run the prepared statement in the same
-transaction.
-
-```sql
-EXECUTE ws_lookup;
-DEALLOCATE ws_lookup;
-ROLLBACK;
-```
-
-Rows can move or change between checks. Repeat the sample if there is no match.
+Rows can move or change between checks. Repeat the sample if the row no
+longer has the problem.
 
 ## Manage tenants
 
