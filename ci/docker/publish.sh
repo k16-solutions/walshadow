@@ -29,11 +29,16 @@ cp -R "$arm64/blobs" "$amd64/"
 digest=$(oras manifest push --oci-layout --descriptor "$amd64" index.json | jq -er '.digest')
 ref="${IMAGE:?}@$digest"
 
-aws ecr get-login-password | docker login --username AWS --password-stdin "${IMAGE%%/*}"
-oras cp --from-oci-layout "$amd64@$digest" "$IMAGE"
-cosign sign --yes --oidc-provider github-actions "$ref"
+echo "Log in to ECR"
+{ aws ecr get-login-password | docker login --username AWS --password-stdin "${IMAGE%%/*}"; } >/dev/null 2>&1
+echo "Push the scanned index"
+oras cp --from-oci-layout "$amd64@$digest" "$IMAGE" >/dev/null 2>&1
+echo "Sign the index"
+cosign sign --yes --oidc-provider github-actions "$ref" >/dev/null 2>&1
+echo "Verify the signature"
 cosign verify --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-github-workflow-sha "$GITHUB_SHA" "$ref"
-oras tag "$ref" "${tags[@]}"
-echo "Verified and published $ref as ${tags[*]}" >> "$GITHUB_STEP_SUMMARY"
+  --certificate-github-workflow-sha "$GITHUB_SHA" "$ref" >/dev/null 2>&1
+echo "Tag the verified index"
+oras tag "$ref" "${tags[@]}" >/dev/null 2>&1
+echo "Verified and published $digest as ${tags[*]}" >> "$GITHUB_STEP_SUMMARY"

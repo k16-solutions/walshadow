@@ -3,7 +3,7 @@ name: Chart
 # Lints and renders charts/walshadow on pull requests. On main, publishes the
 # chart to ECR as an OCI artifact, once per Chart.yaml version.
 #
-# Repository variables:
+# Repository secrets:
 #   CHART_REGISTRY          ECR registry host, eg 123456789012.dkr.ecr.us-east-2.amazonaws.com
 #   CHART_PUBLISH_ROLE_ARN  IAM role GitHub OIDC assumes to push to <registry>/charts/walshadow
 
@@ -14,6 +14,8 @@ on:
       - monitoring/rules.yaml
       - monitoring/postgres-exporter.yaml
       - monitoring/dashboards/**
+      - ci/ecr-identity.sh
+      - .github/workflows/docker.yml
       - .github/workflows/chart.yml
   push:
     branches: [main]
@@ -112,6 +114,7 @@ jobs:
           fi
           python3 -m pip install --target "$RUNNER_TEMP/chart-python" PyYAML==6.0.3
           PYTHONPATH="$RUNNER_TEMP/chart-python" python3 "$CHART_DIR/ci/check.py"
+          PYTHONPATH="$RUNNER_TEMP/chart-python" python3 "$CHART_DIR/ci/test_publish.py"
 
       - name: Validate rendered manifests
         run: |
@@ -139,50 +142,69 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      REGISTRY: ${{ vars.CHART_REGISTRY }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
         with:
           version: ${{ env.HELM_VERSION }}
 
-      - name: Read chart version
+      - name: Check publishing target and read chart version
         id: chart
+        env:
+          REGISTRY: ${{ secrets.CHART_REGISTRY }}
+          ROLE_ARN: ${{ secrets.CHART_PUBLISH_ROLE_ARN }}
+        shell: bash
         run: |
-          test -n "$REGISTRY" || { echo "CHART_REGISTRY is not set" >&2; exit 1; }
+          if [[ ! $REGISTRY =~ ^([0-9]{12})\.dkr\.ecr\.([a-z]{2}(-[a-z]+)+-[0-9]+)\.amazonaws\.com$ ]]; then
+            echo "Set CHART_REGISTRY to a private ECR registry host" >&2
+            exit 1
+          fi
+          account=${BASH_REMATCH[1]}
+          region=${BASH_REMATCH[2]}
+          if [[ ! $ROLE_ARN =~ ^arn:aws:iam::${account}:role/[a-zA-Z0-9+=,.@_/-]+$ ]]; then
+            echo "Set CHART_PUBLISH_ROLE_ARN to a role in the registry account" >&2
+            exit 1
+          fi
+          printf '::add-mask::%s\n' "$account" "$region" "${ROLE_ARN##*/}"
           # Top-level keys only: dependencies have their own name and version.
           chart=$(helm show chart "$CHART_DIR")
           version=$(awk '/^version:/ {print $2}' <<<"$chart")
           name=$(awk '/^name:/ {print $2}' <<<"$chart")
-          region=${REGISTRY#*.dkr.ecr.}
-          region=${region%%.*}
           {
             echo "version=$version"
             echo "name=$name"
             echo "region=$region"
+            echo "account=$account"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ vars.CHART_PUBLISH_ROLE_ARN }}
-          aws-region: ${{ steps.chart.outputs.region }}
-
       - name: Push unless this version exists
+        id: push
+        shell: bash
         env:
+          REGISTRY: ${{ secrets.CHART_REGISTRY }}
+          PUBLISH_ACCOUNT: ${{ steps.chart.outputs.account }}
+          AWS_REGION: ${{ steps.chart.outputs.region }}
+          AWS_ROLE_ARN: ${{ secrets.CHART_PUBLISH_ROLE_ARN }}
           VERSION: ${{ steps.chart.outputs.version }}
           NAME: ${{ steps.chart.outputs.name }}
         run: |
+          source "$GITHUB_WORKSPACE/ci/ecr-identity.sh"
           if out=$(aws ecr describe-images --repository-name "charts/$NAME" \
                 --image-ids "imageTag=$VERSION" 2>&1); then
             echo "charts/$NAME:$VERSION is already published; bump version in Chart.yaml to publish"
             exit 0
           elif ! grep -q ImageNotFoundException <<<"$out"; then
-            echo "$out" >&2
+            echo "Could not check for an existing chart in ECR" >&2
             exit 1
           fi
-          aws ecr get-login-password | helm registry login --username AWS --password-stdin "$REGISTRY"
+          if ! { aws ecr get-login-password | helm registry login --username AWS --password-stdin "$REGISTRY"; } >/dev/null 2>&1; then
+            echo "ECR login failed" >&2
+            exit 1
+          fi
           bash "$CHART_DIR/ci/package.sh" dist
-          helm push "dist/$NAME-$VERSION.tgz" "oci://$REGISTRY/charts"
-          echo "Published oci://$REGISTRY/charts/$NAME:$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          if ! helm push "dist/$NAME-$VERSION.tgz" "oci://$REGISTRY/charts" >/dev/null 2>&1; then
+            echo "Chart upload failed" >&2
+            exit 1
+          fi
+          echo "Published $NAME $VERSION to ECR" >> "$GITHUB_STEP_SUMMARY"

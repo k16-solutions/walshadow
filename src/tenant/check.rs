@@ -468,7 +468,7 @@ name = "{database}.INTERNAL.LOAD_STAGE"
             .map(|(id, body)| (id.clone(), TenantDecl::parse(id, body.as_table().unwrap())))
             .collect();
         VALIDATIONS.set(0);
-        let (mirror, rejected) = crate::tenant::registry::select_rows(
+        let (mirror, rejected, _) = crate::tenant::registry::select_rows(
             next,
             old.clone(),
             old.clone(),
