@@ -183,6 +183,48 @@ def render(inventory, generated, lint):
     return manifests
 
 
+def check_storage(manifests, catalog):
+    require(
+        catalog["apiVersion"] == "v1" and catalog["kind"] == "List",
+        "Supply kubectl get storageclasses -o json",
+    )
+    classes = {}
+    for item in catalog["items"]:
+        require(
+            item["apiVersion"] == "storage.k8s.io/v1" and item["kind"] == "StorageClass",
+            "Expected a list of StorageClass resources",
+        )
+        name = item["metadata"]["name"]
+        require(name not in classes, "Duplicate StorageClass")
+        classes[name] = item
+    for doc in manifests:
+        if doc["kind"] == "StatefulSet":
+            claims = doc["spec"]["volumeClaimTemplates"]
+        elif doc["kind"] == "PersistentVolumeClaim":
+            claims = [doc]
+        else:
+            continue
+        for claim in claims:
+            spec = claim["spec"]
+            require(spec["accessModes"] == ["ReadWriteOncePod"], "Require ReadWriteOncePod for durable state")
+            storage_class = classes.get(spec["storageClassName"])
+            require(storage_class is not None, "StorageClass missing in the target cluster")
+            require(
+                storage_class.get("provisioner") in ("ebs.csi.aws.com", "ebs.csi.eks.amazonaws.com")
+                and storage_class.get("allowVolumeExpansion") is True
+                and storage_class.get("reclaimPolicy") == "Retain",
+                "Use an expandable EBS CSI StorageClass with reclaimPolicy Retain",
+            )
+            params = storage_class.get("parameters")
+            require(isinstance(params, dict), "Supply EBS volume parameters")
+            options = {key.lower(): value for key, value in params.items()}
+            require(len(options) == len(params), "Use unique StorageClass parameters ignoring case")
+            require(
+                options.get("type") == "gp3" and options.get("encrypted") == "true",
+                "Set StorageClass type to gp3 and encrypted to true",
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Project a Git inventory into Terraform cluster variables or namespaced Helm manifests."
@@ -205,7 +247,14 @@ def main():
         default=HERE.parent / "values",
         help="Terraform overlays root (default deploy/values)",
     )
+    parser.add_argument(
+        "--storage-classes",
+        type=Path,
+        help="verify rendered claims against kubectl get storageclasses -o json before emitting output",
+    )
     args = parser.parse_args()
+    if args.storage_classes and (not args.environment or args.command == "tfvars"):
+        parser.error("--storage-classes requires check or render with one environment")
     if args.environment:
         environments = [args.environment]
     elif args.command == "check":
@@ -240,6 +289,8 @@ def main():
             print(json.dumps(variables, indent=2, sort_keys=True))
             return
         manifests = render(inventory, args.generated_dir / env, args.command == "check")
+        if args.storage_classes:
+            check_storage(manifests, load(args.storage_classes))
         if args.command == "render":
             print(yaml.safe_dump_all(manifests, explicit_start=True, width=120), end="")
         else:

@@ -13,7 +13,7 @@ from unittest.mock import patch
 import tomllib
 import yaml
 from inventory import Invalid, load, validate
-from render import API, daemon_values, helm
+from render import API, check_storage, daemon_values, helm
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
@@ -241,6 +241,58 @@ class Contract(unittest.TestCase):
         self.root = shutil.copytree(self.two, Path(temp.name) / "input")
         self.inventory = self.root / "inventory/staging.json"
         self.generated = self.root / "generated/staging"
+
+    def test_check_storage_classes_before_emitting_either_release(self):
+        inventory = load(self.inventory)
+        inventory["api"]["storageClass"] = "journal"
+        self.inventory.write_text(json.dumps(inventory))
+        daemon = inventory["daemon"]["storage_class"]
+        path = self.root / "storage.json"
+        option = ["--storage-classes", str(path)]
+        expected = run(self.root, "render", "staging").stdout
+        classes = [
+            {
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": {"name": name},
+                "provisioner": "ebs.csi.aws.com",
+                "allowVolumeExpansion": True,
+                "reclaimPolicy": "Retain",
+                "parameters": {"type": "gp3", "encrypted": "true"},
+            }
+            for name in (daemon, "journal")
+        ]
+        classes[1]["provisioner"] = "ebs.csi.eks.amazonaws.com"
+        classes[0]["parameters"] = {"Type": "gp3", "Encrypted": "true"}
+        catalog = {"apiVersion": "v1", "kind": "List", "items": classes}
+        path.write_text(json.dumps(catalog))
+        self.assertEqual(run(self.root, "render", "staging", *option).stdout, expected)
+        run(self.root, "check", "staging", *option)
+        for doc in yaml.safe_load_all(expected):
+            if doc["kind"] == "PersistentVolumeClaim":
+                doc["spec"]["accessModes"] = ["ReadWriteOnce"]
+                with self.assertRaisesRegex(Invalid, "ReadWriteOncePod"):
+                    check_storage([doc], catalog)
+        for index, change in [
+            (0, {"parameters": {"type": "gp3", "encrypted": "false"}}),
+            (1, {"parameters": {"type": "gp3"}}),
+            (0, {"parameters": {"type": "gp3", "Encrypted": "false", "encrypted": "true"}}),
+            (1, {"parameters": {"type": "gp3", "Type": "gp2", "encrypted": "true"}}),
+            (1, {"parameters": {"type": "gp2", "encrypted": "true"}}),
+            (0, {"allowVolumeExpansion": False}),
+            (0, {"reclaimPolicy": "Delete"}),
+            (1, {"provisioner": "DO-NOT-PRINT"}),
+            (1, {"metadata": {"name": "missing"}}),
+            (0, {"metadata": {"name": "journal"}}),
+        ]:
+            with self.subTest(index=index, change=change):
+                items = copy.deepcopy(classes)
+                items[index].update(change)
+                path.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": items}))
+                self.rejected("render", "staging", *option)
+        self.rejected("check", "staging", *option)
+        self.rejected("check", *option)
+        self.rejected("tfvars", "staging", *option)
 
     def test_third_cluster_preserves_existing_releases(self):
         old = daemon_manifests((self.two / "manifests.yaml").read_text())

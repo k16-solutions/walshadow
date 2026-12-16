@@ -390,10 +390,19 @@ After approval, apply that plan and regenerate the matching overlays.
 ```sh
 terraform -chdir="$tf_root" apply "$work/staging.plan"
 terraform -chdir="$tf_root" output -json shared | deploy/terraform/values.sh staging "$config/values"
+kubectl --context "$context" get storageclasses -o json > "$work/storage-classes.json"
+inputs+=(--storage-classes "$work/storage-classes.json")
 python3 deploy/gitops/render.py check staging "${inputs[@]}"
 python3 deploy/gitops/render.py render staging "${inputs[@]}" > "$work/staging.yaml"
 kubectl --context "$context" diff -f "$work/staging.yaml" || test "$?" -eq 1
 ```
+
+Use a fresh StorageClass export from the target context for each deployment.
+Keep the export private. Omitting `--storage-classes` skips the storage check.
+With the export, each daemon claim and the API journal must use
+`ReadWriteOncePod` and an expandable, encrypted gp3 EBS CSI class with
+`Retain`. Check the bound volumes and KMS keys separately. A StorageClass
+describes new allocations and cannot prove how an existing volume is encrypted.
 
 Review the inventory, generated overlays and Kubernetes diff together. A diff
 exit of 1 means changes. Stop on errors. From the approved revision, render
