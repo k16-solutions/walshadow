@@ -351,6 +351,34 @@ class Contract(unittest.TestCase):
                 with self.assertRaisesRegex(Invalid, "^Unexpected workload image$"):
                     verify_images(changed, inventory)
                 cosign.assert_not_called()
+        with patch("render.subprocess.run") as cosign:
+            changed = copy.deepcopy(docs)
+            changed["Deployment", API_NS, "tenant-api"]["spec"]["template"]["spec"]["ephemeralContainers"] = [
+                {"name": "debug", "image": "DO-NOT-PRINT"}
+            ]
+            with self.assertRaisesRegex(Invalid, "^Unexpected workload image$"):
+                verify_images(changed, inventory)
+            cosign.assert_not_called()
+        for kind in (
+            "CronJob",
+            "DaemonSet",
+            "Deployment",
+            "Job",
+            "Pod",
+            "PodTemplate",
+            "ReplicaSet",
+            "ReplicationController",
+            "StatefulSet",
+        ):
+            with self.subTest(kind=kind), patch("render.subprocess.run") as cosign:
+                changed = copy.deepcopy(docs)
+                changed[kind, "walshadow", "extra"] = {
+                    "kind": kind,
+                    "metadata": {"namespace": "walshadow", "name": "extra"},
+                }
+                with self.assertRaisesRegex(Invalid, "^Unexpected workload set$"):
+                    verify_images(changed, inventory)
+                cosign.assert_not_called()
 
     def test_apply_requires_approval_and_signed_workloads(self):
         path = self.root / "storage.json"
@@ -363,23 +391,34 @@ class Contract(unittest.TestCase):
             "reclaimPolicy": "Retain",
             "parameters": {"type": "gp3", "encrypted": "true"},
         }
-        path.write_text(json.dumps({"apiVersion": "v1", "kind": "List", "items": [storage]}))
+        catalog = {"apiVersion": "v1", "kind": "List", "items": [storage]}
+        path.write_text(json.dumps(catalog))
         approved = self.root / "manifests.yaml"
         args = (
             "apply",
             "staging",
             "--context",
             "demo",
-            "--storage-classes",
-            path,
             "--approved-render",
             approved,
         )
         trace = self.root / "trace"
         applied = self.root / "applied"
+        kubectl_body = (
+            'echo "$*" >> "$trace"\n'
+            'if [ "$3" = "get" ]; then\n'
+            '  if [ -n "$storage_err" ]; then echo "$storage_err" >&2; fi\n'
+            '  if [ "$storage_status" -ne 0 ]; then exit "$storage_status"; fi\n'
+            '  cat "$storage_file"\n'
+            "  exit 0\n"
+            "fi\n"
+            'cat > "$applied"\n'
+            'if [ -n "$apply_err" ]; then echo "$apply_err" >&2; fi\n'
+            'exit "$apply_status"'
+        )
         for command, body in {
             "cosign": 'echo "$*" >> "$trace"\necho DO-NOT-PRINT >&2\ncase "$*" in *"$reject"*) exit 1;; esac',
-            "kubectl": 'echo "$*" >> "$trace"\ncat > "$applied"\necho DO-NOT-PRINT >&2\nexit "$status"',
+            "kubectl": kubectl_body,
         }.items():
             tool = self.root / command
             tool.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
@@ -388,8 +427,12 @@ class Contract(unittest.TestCase):
             "PATH": f"{self.root}:{os.environ['PATH']}",
             "trace": str(trace),
             "applied": str(applied),
+            "storage_file": str(path),
+            "storage_err": "",
+            "storage_status": "0",
+            "apply_err": "DO-NOT-PRINT",
+            "apply_status": "0",
             "reject": "unused",
-            "status": "0",
         }
         with patch.dict(os.environ, env):
             original = approved.read_bytes()
@@ -399,7 +442,7 @@ class Contract(unittest.TestCase):
             self.rejected(*args[:-2])
             self.rejected(*args[:-1], self.root / "missing.yaml")
             self.rejected("render", "staging", *args[2:])
-            self.rejected(*args[:4], *args[6:])
+            self.rejected(*args, "--storage-classes", path)
             self.rejected(*args[:2], *args[4:])
             self.assertFalse(trace.exists())
             for variant in ("pg17", "pg18", "tenant-api"):
@@ -409,22 +452,38 @@ class Contract(unittest.TestCase):
                 ):
                     self.rejected(*args)
                     self.assertFalse(applied.exists())
+            with patch.dict(os.environ, storage_status="1", storage_err="storageclass lookup denied"):
+                result = run(self.root, *args, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("storageclass lookup denied", result.stderr)
+                self.assertIn("kubectl get storageclasses failed", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(applied.exists())
+            path.write_text("not-json")
+            self.rejected(*args)
+            self.assertFalse(applied.exists())
+            insecure = copy.deepcopy(catalog)
+            insecure["items"][0]["parameters"]["encrypted"] = "false"
+            path.write_text(json.dumps(insecure))
+            self.rejected(*args)
+            self.assertFalse(applied.exists())
+            path.write_text(json.dumps(catalog))
             trace.write_text("")
             result = run(self.root, *args)
             self.assertNotIn("DO-NOT-PRINT", result.stderr)
             self.assertEqual(applied.read_bytes(), original)
-            *verified, command = trace.read_text().splitlines()
+            *verified, get_storage, command = trace.read_text().splitlines()
+            self.assertEqual(get_storage, "--context demo get storageclasses -o json")
             self.assertEqual(command, "--context demo apply -f -")
             self.assertEqual(len(verified), 3)
+            identity = (
+                "https://github.com/k16-solutions/walshadow/.github/workflows/docker.yml@refs/heads/main"
+            )
             for line in verified:
                 self.assertIn("--certificate-oidc-issuer https://token.actions.githubusercontent.com", line)
-                identity = line.split("--certificate-identity-regexp ")[1].split()[0]
-                prefix = "https://github.com/k16-solutions/walshadow/.github/workflows/docker.yml@refs/"
-                for ref in ("heads/main", "tags/v1.2.3", "tags/v1.2.3-rc.1+build.2"):
-                    self.assertRegex(prefix + ref, identity)
-                for ref in ("heads/topic", "pull/1/merge", "heads/main-other", "tags/latest"):
-                    self.assertNotRegex(prefix + ref, identity)
-                self.assertNotRegex(prefix.replace("walshadow", "other") + "heads/main", identity)
+                self.assertIn(f"--certificate-identity {identity} ", line)
+                self.assertNotIn("--certificate-identity-regexp", line)
                 self.assertNotIn("--insecure", line)
             expected = {
                 "pg17": "example.invalid/walshadow@sha256:" + "7" * 64,
@@ -436,8 +495,13 @@ class Contract(unittest.TestCase):
                 self.assertIn(f"-a walshadow.variant={variant} ", line)
                 if variant != "tenant-api":
                     self.assertIn(f"-a walshadow.tag=sha-0000000-{variant} ", line)
-            with patch.dict(os.environ, status="1"):
-                self.rejected(*args)
+            with patch.dict(os.environ, apply_status="1", apply_err="Error from server: StatefulSet invalid"):
+                result = run(self.root, *args, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Error from server: StatefulSet invalid", result.stderr)
+                self.assertIn("kubectl apply failed, check for partially applied resources", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_private_rollout_review(self):
         previous = self.root / "manifests.yaml"

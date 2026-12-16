@@ -406,9 +406,8 @@ After approval, apply that plan and regenerate the matching overlays.
 terraform -chdir="$tf_root" apply "$work/staging.plan"
 terraform -chdir="$tf_root" output -json shared | deploy/terraform/values.sh staging "$config/values"
 kubectl --context "$context" get storageclasses -o json > "$work/storage-classes.json"
-inputs+=(--storage-classes "$work/storage-classes.json")
-python3 deploy/gitops/render.py check staging "${inputs[@]}"
-python3 deploy/gitops/render.py render staging "${inputs[@]}" > "$work/staging.yaml"
+python3 deploy/gitops/render.py check staging "${inputs[@]}" --storage-classes "$work/storage-classes.json"
+python3 deploy/gitops/render.py render staging "${inputs[@]}" --storage-classes "$work/storage-classes.json" > "$work/staging.yaml"
 kubectl --context "$context" diff -f "$work/staging.yaml" || test "$?" -eq 1
 ```
 
@@ -425,6 +424,7 @@ storage outside the proposed change. Keep both renders and the diff private.
 
 ```sh
 python3 deploy/gitops/render.py check staging "${inputs[@]}" \
+    --storage-classes "$work/storage-classes.json" \
     --previous-render "$work/approved-staging.yaml"
 ```
 
@@ -439,24 +439,22 @@ review the entire render and save the approved artifact for the next change.
 Review the inventory, generated overlays and Kubernetes diff together. A diff
 exit of 1 means changes. Stop on errors. Give the deployment pipeline the
 exact approved manifest from trusted release storage as `$work/reviewed-staging.yaml`.
-Use Cosign 3.1.6. Authenticate to the private registry with read access to
-images and signatures.
-From the approved revision, refresh the storage export and apply with the same
-inputs.
+Use Cosign 3.1.6 with network access to Sigstore's TUF root and Rekor.
+Authenticate to the private registry with read access to images and signatures.
+From the approved revision, apply with the same inventory and overlays.
 
 ```sh
-kubectl --context "$context" get storageclasses -o json > "$work/storage-classes.json"
 python3 deploy/gitops/render.py apply staging "${inputs[@]}" \
     --context "$context" --approved-render "$work/reviewed-staging.yaml"
 ```
 
-`apply` checks the rendered bytes against the approved manifest. It verifies
-each digest with GitHub's OIDC issuer and the Docker workflow on main or a
-release tag. The signed variant must match the API or PostgreSQL major.
-Daemon signatures must also match the selected revision tag. Rebuild older
-images that lack these annotations. Only after all checks pass does the
-pipeline send those bytes to `kubectl`. Restrict workload writes to this
-pipeline to prevent bypassing verification.
+`apply` checks the rendered bytes against the approved manifest and reads
+StorageClasses directly from `--context`. It verifies each digest with
+GitHub's OIDC issuer and the Docker workflow on main. The signed variant
+must match the API or PostgreSQL major. Daemon signatures must also match
+the selected revision tag. Rebuild older images that lack these annotations.
+Only after all checks pass does the pipeline send those bytes to `kubectl`.
+Restrict workload writes to this pipeline to prevent bypassing verification.
 
 Wait for ExternalSecrets, one ready daemon per cluster, fresh WAL and API health before
 onboarding tenants. Check the grants in the preceding section after registry

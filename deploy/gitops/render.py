@@ -28,10 +28,18 @@ HERE = Path(__file__).resolve().parent
 DAEMON = HERE.parents[1] / "charts/walshadow"
 API = HERE.parent / "tenant-api/chart"
 IRSA = "eks.amazonaws.com/role-arn"
-WORKFLOW_IDENTITY = (
-    r"^https://github\.com/k16-solutions/walshadow/\.github/workflows/docker\.yml@refs/"
-    r"(heads/main|tags/v[0-9]+\.[0-9]+\.[0-9]+([-+][a-zA-Z0-9.+-]+)?)$"
-)
+WORKFLOW_IDENTITY = "https://github.com/k16-solutions/walshadow/.github/workflows/docker.yml@refs/heads/main"
+WORKLOAD_KINDS = {
+    "CronJob",
+    "DaemonSet",
+    "Deployment",
+    "Job",
+    "Pod",
+    "PodTemplate",
+    "ReplicaSet",
+    "ReplicationController",
+    "StatefulSet",
+}
 
 
 def helm(chart, release, namespace, values, files, lint):
@@ -329,20 +337,20 @@ def verify_images(resources, inventory):
         key = ("StatefulSet", cluster["namespace"], fullname(cluster["release"]))
         targets[key] = (f"{repo}:{tag}@{digest}", f"{repo}@{digest}", f"pg{cluster['pg_major']}", tag)
     require(
-        {key for key in resources if key[0] in ("Deployment", "StatefulSet")} == targets.keys(),
+        {key for key in resources if key[0] in WORKLOAD_KINDS} == targets.keys(),
         "Unexpected workload set",
     )
     images = set()
     for key, (expected, reference, variant, tag) in targets.items():
         pod = resources[key]["spec"]["template"]["spec"]
-        containers = pod["containers"] + pod.get("initContainers", [])
+        containers = pod["containers"] + pod.get("initContainers", []) + pod.get("ephemeralContainers", [])
         require({c["image"] for c in containers} == {expected}, "Unexpected workload image")
         images.add((reference, variant, tag))
     for reference, variant, tag in sorted(images):
         command = [
             "cosign",
             "verify",
-            "--certificate-identity-regexp",
+            "--certificate-identity",
             WORKFLOW_IDENTITY,
             "--certificate-oidc-issuer",
             "https://token.actions.githubusercontent.com",
@@ -353,6 +361,23 @@ def verify_images(resources, inventory):
             command.extend(["-a", f"walshadow.tag={tag}"])
         result = subprocess.run([*command, "--", reference], capture_output=True, check=False)
         require(result.returncode == 0, f"Image signature verification failed for {variant}")
+
+
+def cluster_storage_classes(context):
+    result = subprocess.run(
+        ["kubectl", "--context", context, "get", "storageclasses", "-o", "json"],
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        if detail:
+            print(detail, file=sys.stderr)
+        raise Invalid("kubectl get storageclasses failed")
+    try:
+        return json.loads(result.stdout.decode("utf-8"), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, ValueError) as error:
+        raise Invalid("kubectl get storageclasses returned invalid JSON") from error
 
 
 def main():
@@ -380,7 +405,7 @@ def main():
     parser.add_argument(
         "--storage-classes",
         type=Path,
-        help="verify rendered claims against kubectl get storageclasses -o json before emitting output",
+        help="verify rendered claims against kubectl get storageclasses -o json for check or render",
     )
     parser.add_argument(
         "--previous-render",
@@ -391,14 +416,14 @@ def main():
     parser.add_argument("--approved-render", type=Path, help="exact reviewed render to install")
     args = parser.parse_args()
     if args.command == "apply":
-        if not (args.context and args.approved_render and args.storage_classes):
-            parser.error("apply requires --context, --approved-render and --storage-classes")
+        if not (args.context and args.approved_render):
+            parser.error("apply requires --context and --approved-render")
     elif args.context is not None or args.approved_render:
         parser.error("--context and --approved-render require apply")
     if args.previous_render and (not args.environment or args.command != "check"):
         parser.error("--previous-render requires check with one environment")
-    if args.storage_classes and (not args.environment or args.command == "tfvars"):
-        parser.error("--storage-classes requires check, render or apply with one environment")
+    if args.storage_classes and (not args.environment or args.command not in ("check", "render")):
+        parser.error("--storage-classes requires check or render with one environment")
     if args.environment:
         environments = [args.environment]
     elif args.command == "check":
@@ -450,13 +475,18 @@ def main():
             raise Invalid("Cannot read approved render") from error
         require(approved == manifest.encode(), "Rendered resources differ from the approved release")
         verify_images(indexed, inventory)
+        check_storage(indexed.values(), cluster_storage_classes(args.context))
         result = subprocess.run(
             ["kubectl", "--context", args.context, "apply", "-f", "-"],
             input=approved,
             capture_output=True,
             check=False,
         )
-        require(result.returncode == 0, "kubectl apply failed, check for partially applied resources")
+        if result.returncode:
+            detail = result.stderr.decode("utf-8", "replace").strip()
+            if detail:
+                print(detail, file=sys.stderr)
+            raise Invalid("kubectl apply failed, check for partially applied resources")
         print(f"Applied verified {env} release")
 
 
