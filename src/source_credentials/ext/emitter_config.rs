@@ -3,7 +3,7 @@
 
 use super::*;
 
-use crate::source_credentials::{DEFERRED_REPLICA, DEFERRED_USER, REPLICA_ROUTE, defer};
+use crate::source_credentials::{DEFERRED_REPLICA, DEFERRED_USER, REPLICA_ROUTE, file_login};
 
 /// Field parse plus the login rules, wherever `[source]` is read: alone, in
 /// `EmitterConfig`, and in `ctl apply`'s merged preview
@@ -18,7 +18,13 @@ impl<'de> serde::Deserialize<'de> for SourceConn {
 pub(super) fn de_path<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<std::path::PathBuf>, D::Error> {
-    crate::toml_de::de_nonempty(d).map(|p| p.map(Into::into))
+    let path = crate::toml_de::de_nonempty(d)?.map(std::path::PathBuf::from);
+    if path.as_ref().is_some_and(|p| p.is_relative()) {
+        return Err(serde::de::Error::custom(
+            "`credentials_file` must be an absolute path",
+        ));
+    }
+    Ok(path)
 }
 
 impl SourceConn {
@@ -78,9 +84,22 @@ impl SourceConn {
 
     /// `to_pg_config`'s login: read from `credentials_file` at each connect
     /// when set ([`crate::source_credentials`])
-    pub(super) fn defer_credentials(&self, cfg: PgConfig) -> PgConfig {
-        defer(cfg, self.credentials_file.as_deref())
+    pub(super) fn pg_login(&self) -> (String, Option<String>) {
+        self.credentials_file
+            .as_deref()
+            .map_or_else(|| (self.user.clone(), self.password.clone()), file_login)
     }
+}
+
+pub(crate) async fn load_effective_with(
+    ch_config: &std::path::Path,
+    mut root: toml::Table,
+    over: Option<(&std::path::Path, &toml::Table)>,
+) -> Result<toml::Table, EmitterError> {
+    let files = load_merged_with(ch_config, over).await?;
+    SourceConn::yield_credentials(&mut root, &files);
+    merge_tables(&mut root, files);
+    Ok(root)
 }
 
 #[cfg(test)]
@@ -214,6 +233,27 @@ mod tests {
         assert_eq!(deferred(&conn.to_pg_config()), None);
     }
 
+    #[test]
+    fn credentials_file_requires_an_absolute_path() {
+        let root = with_file(std::path::Path::new("login.json"), "");
+        let err = SourceConn::from_table(&root).unwrap_err();
+        assert!(err.contains("credentials_file") && err.contains("absolute"));
+    }
+
+    #[test]
+    fn direct_source_config_keeps_only_the_deferred_login() {
+        let path = std::path::Path::new("/run/secrets/walshadow-source/source.json");
+        let source = SourceConn {
+            credentials_file: Some(path.into()),
+            user: "discarded".into(),
+            password: Some("discarded".into()),
+            ..Default::default()
+        };
+        let cfg = source.to_pg_config();
+        assert_eq!(deferred(&cfg), Some(path));
+        assert_eq!(cfg.password, None);
+    }
+
     /// Only `credentials_file` makes a deferred login
     #[test]
     fn deferred_user_prefix_is_reserved() {
@@ -259,17 +299,16 @@ mod tests {
     async fn load_effective_yields_the_cli_login() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("ch-config.toml");
-        std::fs::write(
-            &config,
-            "[source]\ncredentials_file = \"/run/secrets/walshadow/source.json\"\n",
-        )
-        .unwrap();
-        let cli = table("[source]\nhost = \"pg\"\nuser = \"postgres\"\npassword = \"cli\"\n");
+        std::fs::write(&config, include_str!("../../../config/snowflake.toml")).unwrap();
+        let cli = table("[source]\nuser = \"postgres\"\npassword = \"cli\"\n");
         let merged = load_effective(&config, cli).await.unwrap();
         let conn = SourceConn::from_table(&merged).unwrap();
+        assert_eq!((conn.user.as_str(), conn.password), ("", None));
         assert_eq!(
-            (conn.host.as_str(), conn.user.as_str(), conn.password),
-            ("pg", "", None)
+            conn.credentials_file.as_deref(),
+            Some(std::path::Path::new(
+                "/run/secrets/walshadow-source/source.json"
+            ))
         );
     }
 }

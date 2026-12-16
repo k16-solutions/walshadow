@@ -11,7 +11,8 @@ requires a restart. To change `[source] password`, reload the config or use
 
 ## Configure
 
-Name the file in `[source]`, and leave `user` and `password` out:
+Use an absolute path for `credentials_file` and keep the JSON file at or
+below 64 KiB. Leave `user` and `password` out of `[source]`.
 
 ```toml
 [source]
@@ -19,7 +20,7 @@ host = "source.internal"
 dbname = "app"
 sslmode = "verify-full"
 slot = "walshadow"
-credentials_file = "/run/secrets/walshadow/source.json"
+credentials_file = "/run/secrets/walshadow-source/source.json"
 ```
 
 The file is a JSON object with `username` and `password`:
@@ -32,11 +33,16 @@ That is the shape AWS Secrets Manager stores database secrets in, so External
 Secrets can project the secret into the pod unchanged. Other keys, such as
 `engine`, `host` or `port`, are ignored: the endpoint comes from `[source]`.
 
-On Kubernetes, mount the secret as a volume under `/run/secrets/walshadow/`, the
-directory the Snowflake keys use. Never mount it with `subPath`: a `subPath`
-mount never receives updates. The file can't be a config fragment either,
-because walshadow writes its own fragments into `<config>.d/`, so that
-directory can't be a read-only Secret volume.
+Mount the source Secret read-only at `/run/secrets/walshadow-source` with
+a `source.json` key. Helm chart 0.1.1 and later provide this mount with
+`secrets.external.enabled`. With chart 0.1.0, supply the mount separately
+or upgrade the chart.
+
+Keep the login outside the Snowflake key directory
+(`snowflake_policy.credential_dir`, normally `/run/secrets/walshadow`).
+Mount the whole volume so Kubernetes can deliver rotations. A `subPath`
+mount never receives updates. Keep the writable `<config>.d/` directory
+separate.
 
 ## Rotate
 
