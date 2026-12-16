@@ -25,6 +25,14 @@ export WALSHADOW_PG_URL='postgres://replicator:secret@source/app?sslmode=require
 export WALSHADOW_CH_URL='clickhouses://default:secret@clickhouse.example/cdc'
 ```
 
+For a production TCP source, set `sslmode = "verify-full"` in the mounted
+`[source]` table even when a URL supplies credentials. Use hostnames covered
+by the server certificates for the primary and standby. `require` alone
+does not verify the server name. The daemon uses the bundled WebPKI roots
+for PostgreSQL by default. For a private CA, mount its PEM file read-only
+and set `PGSSLROOTCERT` to the file path. Snowflake and S3 use the Linux
+container's trust store separately.
+
 ## Config file
 
 Minimal standalone config:
@@ -36,7 +44,7 @@ port = 5432
 user = "replicator"
 password = "secret"
 dbname = "app"
-sslmode = "require"
+sslmode = "verify-full"
 slot = "walshadow"
 
 [ch]
@@ -643,6 +651,7 @@ Subcommands `init` and `ctl` run directly without daemon flags.
 |---|---|---|
 | `WALSHADOW_CONFIG` | `/etc/walshadow/ch-config.toml` | Config path passed to `--config` and written by `init`. Wins over `WALSHADOW_CH_CONFIG` |
 | `WALSHADOW_CH_CONFIG` | unset | Alias for `WALSHADOW_CONFIG` |
+| `WALSHADOW_SOURCE_SSLMODE` | `verify-full` | TLS mode for discrete `WALSHADOW_SOURCE_HOST` settings when `WALSHADOW_PG_URL` is unset. Use `disable` only for isolated, non-TLS tests |
 | `WALSHADOW_BOOTSTRAP_MODE` | unset | Sets `--bootstrap-mode`: `off`, `direct`, or `object_store`. When unset, the config's `[bootstrap] mode` applies, then `direct`; without a destination the daemon ignores `[bootstrap]`, so set this instead. After the first bootstrap completes, set `off` in production so a lost shadow volume fails startup instead of starting a full rebuild |
 | `WALSHADOW_METRICS_BIND` | `0.0.0.0:9484` | Metrics listener address passed to `--metrics-bind` |
 | `WALSHADOW_SHADOW_DATA` | `/var/lib/walshadow/shadow-data` | Managed shadow data directory |
@@ -655,3 +664,12 @@ Subcommands `init` and `ctl` run directly without daemon flags.
 | `WALSHADOW_XACT_BUFFER_MAX` | `1073741824` | In-memory transaction buffer budget in bytes |
 | `WALSHADOW_DECODER_POOL` | unset | Overrides `--decoder-pool-size` |
 | `WALSHADOW_INSERTER_POOL` | unset | Overrides `--inserter-pool-size` |
+
+An image that defaults `WALSHADOW_SOURCE_SSLMODE` to `verify-full` changes
+containers that set `WALSHADOW_SOURCE_HOST` without `WALSHADOW_SOURCE_SSLMODE`
+or `[source] sslmode`. They used `disable` before and now fail to start
+against a source without TLS, a private-CA certificate such as RDS without
+`PGSSLROOTCERT`, or a source host given as an IP address. Before upgrading,
+mount the CA and set `PGSSLROOTCERT`, connect by a hostname the certificate
+covers, or set `WALSHADOW_SOURCE_SSLMODE` to `require` for TLS without server
+name checks or to `disable` for the old behavior.

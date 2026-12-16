@@ -2,7 +2,7 @@
 # ClickHouse. One service: the daemon, plus the shadow PG it owns inside the
 # container. Walkthrough in docs/getting-started.md
 #
-#   export WALSHADOW_PG_URL=postgres://user:password@host:5432/dbname
+#   export WALSHADOW_PG_URL=postgres://user:password@host:5432/dbname?sslmode=verify-full
 #   export WALSHADOW_CH_URL=clickhouse://user:password@host:9000/database
 #   docker compose -f docker/docker-compose.yml run --rm walshadow init
 #   docker compose -f docker/docker-compose.yml up --build -d

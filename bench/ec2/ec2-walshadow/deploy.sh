@@ -114,6 +114,7 @@ sudo docker run -d --name walshadow --restart unless-stopped \
   -e RUST_LOG='warn,walshadow=info' \
   -e WALSHADOW_SOURCE_HOST="$src_host" \
   -e WALSHADOW_SOURCE_PORT=5432 \
+  -e WALSHADOW_SOURCE_SSLMODE=disable \
   -e WALSHADOW_XACT_BUFFER_MAX="$xact_buffer_max" \
   -e OTEL_EXPORTER_OTLP_ENDPOINT='http://jaeger:4317' \
   -v /opt/walshadow/ch-config.toml:/etc/walshadow/ch-config.toml:ro \

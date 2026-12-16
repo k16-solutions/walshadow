@@ -68,6 +68,28 @@ fn bootstrap_mode_is_passed_only_when_set() {
 }
 
 #[test]
+fn discrete_source_verifies_the_server_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("w.toml");
+    let mut env = vec![
+        ("WALSHADOW_CONFIG", cfg.to_str().unwrap()),
+        ("WALSHADOW_SOURCE_HOST", "source.example.org"),
+    ];
+    let url = run(dir.path(), &env, &[]);
+    assert_eq!(flag(&url, "--host"), None);
+    assert_eq!(flag(&url, "--sslmode"), None);
+    env.push(("WALSHADOW_PG_URL", ""));
+    let discrete = run(dir.path(), &env, &[]);
+    assert_eq!(flag(&discrete, "--host"), Some("source.example.org"));
+    assert_eq!(flag(&discrete, "--sslmode"), Some("verify-full"));
+    env.push(("WALSHADOW_SOURCE_SSLMODE", "disable"));
+    assert_eq!(
+        flag(&run(dir.path(), &env, &[]), "--sslmode"),
+        Some("disable")
+    );
+}
+
+#[test]
 fn config_and_metrics_names() {
     let dir = tempfile::tempdir().unwrap();
     let new = dir.path().join("new.toml");
