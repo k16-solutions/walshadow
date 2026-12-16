@@ -36,6 +36,7 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 | `charts/walshadow/**`, `.github/workflows/chart.yml` | Helm chart |
 | `monitoring/**`, `tools/heartbeat/**`, `examples/monitoring-fixture.rs`, `.github/workflows/monitoring.yml` | Tenant freshness, dashboards, alerts and monitoring checks |
 | `tools/reconcile/**`, `.github/workflows/reconcile.yml` | Standby to Snowflake comparison CLI and its test workspace |
+| `tools/migrations/**`, `.github/workflows/migrations.yml` | Migration checker for Snowflake replication risks |
 | `.github/dependabot.yml` | Digest and SHA bumps for the image's base images and builder workflow |
 | `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/runbooks.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |
 
