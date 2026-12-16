@@ -303,6 +303,7 @@ class Contract(unittest.TestCase):
             ("canary", ["Review daemon restarts (1)"]),
             ("slot", ["Review daemon restarts (1)", "Review continuity and possible resync"]),
             ("placement", ["Review tenant API restart", "Review continuity and possible resync"]),
+            ("reader", ["Review continuity and possible resync"]),
             ("storage", ["Review persistent storage migration"]),
             ("monitor", []),
         ):
@@ -315,6 +316,8 @@ class Contract(unittest.TestCase):
                     east["slot"] = "private_slot_canary"
                 elif case == "placement":
                     west["clients"]["finance"] = east["clients"].pop("finance")
+                elif case == "reader":
+                    data["api"]["secretReaderRoleArn"] += "-rotated"
                 elif case == "storage":
                     west["volume_size"] = "719Gi"
                 else:
@@ -354,7 +357,7 @@ class Contract(unittest.TestCase):
             with self.subTest(size=len(malformed)):
                 invalid(malformed)
         for secret in documents:
-            if secret["kind"] in ("ExternalSecret", "SecretStore"):
+            if secret["kind"] in ("ExternalSecret", "SecretStore", "ServiceAccount"):
                 with self.subTest(missing=secret["metadata"]["name"]):
                     invalid(yaml.safe_dump_all(d for d in documents if d is not secret))
         api = next(doc for doc in documents if doc["kind"] == "ConfigMap" and "inventory.json" in doc["data"])
@@ -367,17 +370,19 @@ class Contract(unittest.TestCase):
         previous = self.root / "manifests.yaml"
         original = resources(previous.read_text())
         for key in original:
-            if key[0] not in ("ExternalSecret", "SecretStore"):
+            if key[0] not in ("ExternalSecret", "SecretStore", "ServiceAccount"):
                 continue
             with self.subTest(changed=key):
                 docs = copy.deepcopy(original)
-                spec = docs[key]["spec"]
-                if key[0] == "SecretStore":
-                    spec["provider"]["aws"]["region"] = "DO-NOT-PRINT"
-                elif "dataFrom" in spec:
-                    spec["dataFrom"][0]["find"]["path"] = "DO-NOT-PRINT"
+                doc = docs[key]
+                if key[0] == "ServiceAccount":
+                    doc["metadata"]["annotations"]["eks.amazonaws.com/role-arn"] = "DO-NOT-PRINT"
+                elif key[0] == "SecretStore":
+                    doc["spec"]["provider"]["aws"]["region"] = "DO-NOT-PRINT"
+                elif "dataFrom" in doc["spec"]:
+                    doc["spec"]["dataFrom"][0]["find"]["path"] = "DO-NOT-PRINT"
                 else:
-                    spec["data"][0]["remoteRef"]["key"] = "DO-NOT-PRINT"
+                    doc["spec"]["data"][0]["remoteRef"]["key"] = "DO-NOT-PRINT"
                 previous.write_text(yaml.safe_dump_all(docs.values()))
                 result = run(self.root, "check", "staging", "--previous-render", previous, check=False)
                 self.assertEqual(result.returncode, 3, result.stderr)

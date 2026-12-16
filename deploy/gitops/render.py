@@ -278,6 +278,12 @@ def rollout(resources, env):
         "Expected one StatefulSet per source",
     )
     references = {key: resources[key]["spec"] for key in credentials}
+    for (ns, name), template in {**daemons, (namespace, "tenant-api"): api}.items():
+        store = references["SecretStore", ns, name]
+        reader = store["provider"]["aws"]["auth"]["jwt"]["serviceAccountRef"]["name"]
+        for account in (reader, template["spec"]["serviceAccountName"]):
+            key = ("ServiceAccount", ns, account)
+            references[key] = resources[key]["metadata"]["annotations"]
     return api, daemons, (journal, claims), (shared, bindings, inventory["tiers"], references)
 
 
