@@ -1,0 +1,46 @@
+image:
+  repository: 123456789012.dkr.ecr.us-east-2.amazonaws.com/walshadow
+  tag: sha-0000000-pg18
+source:
+  host: primary.example.internal
+  pgMajor: 18
+  slot: walshadow_test
+tenantRegistry:
+  maxLagBytes: 268435456
+secrets:
+  sourceSecretName: walshadow-source
+networkPolicy:
+  enabled: true
+  sourceCIDRs: ["192.0.2.10/32"]
+  httpsCIDRs: ["192.0.2.13/32"]
+reloader:
+  enabled: true
+metrics:
+  cluster: source-example
+  podMonitor:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+  rules:
+    enabled: true
+    labels:
+      release: kube-prometheus-stack
+    file: |
+      groups:
+        - name: walshadow-config
+          rules:
+            - alert: WalshadowReloadFailed
+              expr: |
+                (increase(walshadow_config_reload_failures_total{job="walshadow-reloader"}[10m]) > 0)
+                or ((walshadow_config_reload_failures_total{job="walshadow-reloader"} > 0)
+                    and (walshadow_config_reload_last_success_timestamp_seconds{job="walshadow-reloader"} == 0))
+              labels:
+                severity: ticket
+              annotations:
+                summary: "Live configuration rejected on {{ $labels.cluster }}"
+                runbook_url: https://example.com/runbooks/reload
+  dashboards:
+    enabled: true
+    files:
+      example: |
+        {"title":"Reloads","uid":"reloads","panels":[{"type":"timeseries","title":"Reload attempts","targets":[{"expr":"walshadow_config_reload_attempts_total"}]}]}

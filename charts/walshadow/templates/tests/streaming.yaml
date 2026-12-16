@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "walshadow.fullname" . }}-check
+  {{- if .Values.networkPolicy.enabled }}
+  namespace: {{ .Values.networkPolicy.monitoringNamespace | quote }}
+  {{- end }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 90
+  automountServiceAccountToken: false
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  containers:
+    - name: streaming
+      image: {{ include "walshadow.image" . }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+      resources:
+        {{- toYaml .Values.initContainer.resources | nindent 8 }}
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          set -o pipefail
+          url=http://{{ include "walshadow.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.metrics.port }}
+          wget -T 10 -qO /dev/null "$url/healthz"
+          wget -T 10 -qO /dev/null "$url/readyz"
+          wget -T 10 -qO - "$url/metrics" | awk '
+            $1 == "walshadow_source_mode{mode=\"streaming\"}" && $2 == 1 { streaming = 1 }
+            $1 == "walshadow_position_lsn{at=\"floor\"}" && $2 > 0 { floor_lsn = 1 }
+            END { exit !(streaming && floor_lsn) }
+          '

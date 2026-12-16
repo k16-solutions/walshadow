@@ -61,7 +61,7 @@ for release in alpha beta; do
   render=(helm template "$release" "$chart" --namespace walshadow
     -f "$chart/ci/snowflake-tenants-values.yaml" -f "$stage/helm/$release.json")
   expect_failure "${render[@]}"
-  render+=(--set-json 'secrets.sources=[]' --set-json 'env=[]')
+  render+=(--set-json 'secrets.sources=[]' --set-string 'secrets.sourceSecretName=')
   "${render[@]}" | python3 tests/secrets.py "$release"
   "${render[@]}" --set fullnameOverride=custom | python3 tests/secrets.py "$release" custom
   "${render[@]}" --set nameOverride=custom | python3 tests/secrets.py "$release" "$release-custom"

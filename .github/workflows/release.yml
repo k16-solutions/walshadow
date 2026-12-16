@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "dist/$ARCHIVE"
-          for bin in walshadow-{stream,classify,filter,preflight}; do
+          for bin in walshadow-{stream,classify,filter,preflight,reload}; do
             cp "target/$TARGET/release/$bin" "dist/$ARCHIVE/"
             version=$("dist/$ARCHIVE/$bin" --version)
             echo "$version"

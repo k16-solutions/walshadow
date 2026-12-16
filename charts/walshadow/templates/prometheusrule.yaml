@@ -1,0 +1,25 @@
+{{- if .Values.metrics.rules.enabled }}
+{{- $rules := fromYaml .Values.metrics.rules.file }}
+{{- if not (and (kindIs "slice" $rules.groups) $rules.groups) }}
+{{- fail "metrics.rules.file requires a Prometheus rule file with nonempty groups" }}
+{{- end }}
+{{- range $group := $rules.groups }}
+{{- range $rule := $group.rules }}
+{{- if and $rule.alert (not (dig "annotations" "runbook_url" "" $rule)) }}
+{{- fail (printf "alert %s requires a runbook_url annotation" $rule.alert) }}
+{{- end }}
+{{- end }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "walshadow.fullname" . }}
+  labels:
+    {{- include "walshadow.labels" . | nindent 4 }}
+    {{- with .Values.metrics.rules.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- toYaml $rules.groups | nindent 4 }}
+{{- end }}

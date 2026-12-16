@@ -1,0 +1,21 @@
+{{- if .Values.metrics.dashboards.enabled }}
+{{- if not .Values.metrics.dashboards.files }}
+{{- fail "provide each Grafana dashboard with --set-file metrics.dashboards.files.<name>=<path>" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "walshadow.fullname" . }}-dashboards
+  labels:
+    {{- include "walshadow.labels" . | nindent 4 }}
+    {{- toYaml .Values.metrics.dashboards.labels | nindent 4 }}
+data:
+  {{- range $name, $body := .Values.metrics.dashboards.files }}
+  {{- $dashboard := fromJson $body }}
+  {{- if not (and $dashboard.uid $dashboard.title $dashboard.panels) }}
+  {{- fail (printf "dashboard %s requires JSON with uid, title and panels" $name) }}
+  {{- end }}
+  {{ $name }}.json: |
+    {{- $body | nindent 4 }}
+  {{- end }}
+{{- end }}

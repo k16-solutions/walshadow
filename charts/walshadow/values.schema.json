@@ -1,0 +1,308 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "config", "source", "trial", "tenantRegistry", "secrets", "persistence", "daemon", "networkPolicy", "metrics", "resources", "serviceAccount", "tenants", "podDisruptionBudget", "initContainer", "tmp", "shm", "probes", "terminationGracePeriodSeconds", "reloader"],
+  "definitions": {
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "positive": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "bytes": {
+      "oneOf": [
+        { "$ref": "#/definitions/positive" },
+        { "type": "string", "pattern": "^[1-9][0-9]{0,17}$" }
+      ]
+    },
+    "strings": { "type": "object", "additionalProperties": { "type": "string" } },
+    "objects": { "type": "array", "items": { "type": "object" } },
+    "size": { "type": "string", "pattern": "^[1-9][0-9]*([KMGTPE]i?|[kMGTPE])?$" },
+    "scratch": {
+      "type": "object", "required": ["sizeLimit"], "additionalProperties": false,
+      "properties": { "sizeLimit": { "$ref": "#/definitions/size" } }
+    },
+    "resources": {
+      "type": "object", "required": ["requests", "limits"],
+      "properties": {
+        "requests": { "type": "object", "required": ["cpu", "memory"] },
+        "limits": { "type": "object", "required": ["cpu", "memory"] }
+      }
+    },
+    "cidrs": {
+      "type": "array", "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^(([0-9]{1,3}\\.){3}[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])|[0-9a-fA-F:]+:[0-9a-fA-F:]*/([1-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$" }
+    },
+    "host": { "type": "string", "maxLength": 253, "pattern": "^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$" },
+    "pgName": { "type": "string", "minLength": 1, "maxLength": 63, "pattern": "^[^\\x00-\\x1f\\x7f]+$" },
+    "snowflakeName": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,254}$" }
+  },
+  "if": { "properties": { "source": { "minProperties": 1 } } },
+  "then": {
+    "properties": {
+      "config": { "const": "" },
+      "source": { "required": ["host", "slot", "pgMajor"] },
+      "tenantRegistry": { "required": ["maxLagBytes"], "properties": { "maxLagBytes": { "$ref": "#/definitions/bytes" } } }
+    }
+  },
+  "else": { "properties": { "config": { "pattern": "\\S" } } },
+  "properties": {
+    "nameOverride": { "type": "string" },
+    "fullnameOverride": { "type": "string" },
+    "image": {
+      "type": "object", "required": ["repository", "tag", "pullPolicy"], "additionalProperties": false,
+      "properties": {
+        "repository": { "type": "string", "pattern": "^[a-z0-9][a-z0-9./:_-]*$" },
+        "tag": { "type": "string", "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$" },
+        "pullPolicy": { "enum": ["IfNotPresent", "Always", "Never"] }
+      }
+    },
+    "imagePullSecrets": { "$ref": "#/definitions/objects" },
+    "config": { "type": "string", "description": "Root TOML when source is empty." },
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "description": "Generate a verify-full root config with a mounted PostgreSQL login.",
+      "properties": {
+        "pgMajor": { "enum": [16, 17, 18, 19] },
+        "host": { "$ref": "#/definitions/host" },
+        "replicaHost": { "$ref": "#/definitions/host" },
+        "replicaUser": { "const": "|replica" },
+        "port": { "$ref": "#/definitions/port" },
+        "dbname": { "$ref": "#/definitions/pgName" },
+        "slot": { "type": "string", "pattern": "^[a-z0-9_]{1,63}$" }
+      }
+    },
+    "trial": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "deadlineSeconds", "tenants", "stateMaxBytes", "verifiedDestinations"],
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "required": ["runId", "bootstrapMaxRateKiB", "estimatedBackupMiB", "accountUrl", "account", "warehouse", "stage"],
+        "properties": { "tenants": { "minProperties": 1 }, "verifiedDestinations": { "minProperties": 1 } }
+      },
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "runId": { "type": "string", "pattern": "^[a-zA-Z0-9]{1,24}$" },
+        "deadlineSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "bootstrapMaxRateKiB": { "type": "integer", "minimum": 32, "maximum": 1048576 },
+        "estimatedBackupMiB": { "type": "integer", "minimum": 1 },
+        "stateMaxBytes": { "$ref": "#/definitions/bytes" },
+        "accountUrl": { "type": "string", "pattern": "^https://([a-zA-Z0-9_-]+\\.)+snowflakecomputing\\.(com|cn)(:443)?/?$" },
+        "account": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },
+        "warehouse": { "$ref": "#/definitions/snowflakeName" },
+        "stage": {
+          "type": "object", "additionalProperties": false, "required": ["bucket", "region", "prefix"],
+          "properties": {
+            "bucket": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$" },
+            "region": { "type": "string", "pattern": "^[a-z]{2}(-[a-z]+)+-[0-9]+$" },
+            "prefix": { "type": "string", "pattern": "^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$" }
+          }
+        },
+        "verifiedDestinations": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9_-]{1,63}$", "not": { "const": "default" } },
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false,
+            "required": ["dbname", "database", "role", "stageName", "stageUrl"],
+            "properties": {
+              "dbname": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,63}$" },
+              "database": { "type": "string", "pattern": "^WALSHADOW_[A-Z0-9_]+_DB$" },
+              "role": { "type": "string", "pattern": "^WALSHADOW_[A-Z0-9_]+_ACCESS$" },
+              "stageName": { "type": "string" },
+              "stageUrl": { "type": "string" }
+            }
+          }
+        },
+        "tenants": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9_-]{1,63}$", "not": { "const": "default" } },
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["dbname", "tables"],
+            "properties": {
+              "dbname": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{1,63}$" },
+              "tables": {
+                "type": "array", "uniqueItems": true, "minItems": 1,
+                "items": {
+                  "type": "object", "additionalProperties": false, "required": ["schema", "name"],
+                  "properties": {
+                    "name": { "$ref": "#/definitions/pgName" },
+                    "schema": { "const": "public" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "tenantRegistry": {
+      "type": "object", "additionalProperties": false,
+      "required": ["mode", "schema", "pollSeconds", "capacity", "bridgeWorkers", "decoderPoolSize", "inserterPoolSize", "stallTimeoutSeconds"],
+      "properties": {
+        "mode": { "enum": ["config", "sql"], "description": "sql creates and writes a registry in the source admin database." },
+        "schema": { "type": "string", "pattern": "^[a-z_][a-z0-9_]{0,62}$" },
+        "pollSeconds": { "$ref": "#/definitions/positive" },
+        "capacity": { "$ref": "#/definitions/positive" },
+        "bridgeWorkers": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "decoderPoolSize": { "$ref": "#/definitions/positive" },
+        "inserterPoolSize": { "$ref": "#/definitions/positive" },
+        "stallTimeoutSeconds": { "$ref": "#/definitions/positive" },
+        "maxLagBytes": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/bytes" }] },
+        "copyConcurrency": { "$ref": "#/definitions/positive" },
+        "residentPayloadMax": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/bytes" }] }
+      }
+    },
+    "tenants": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z0-9_-]{1,63}$", "not": { "const": "default" } },
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "extraFragments": { "$ref": "#/definitions/strings" },
+    "liveConfig": { "type": "string" },
+    "reloader": {
+      "type": "object", "required": ["enabled", "port", "resources"], "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": { "$ref": "#/definitions/port" },
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    },
+    "daemon": {
+      "type": "object", "additionalProperties": false,
+      "required": ["statusInterval", "xactBufferMax", "retentionBytes"],
+      "properties": {
+        "bootstrapMode": { "enum": ["", "off", "direct", "object_store"] },
+        "statusInterval": { "$ref": "#/definitions/bytes" },
+        "xactBufferMax": { "$ref": "#/definitions/bytes" },
+        "retentionBytes": { "oneOf": [{ "enum": ["", 0, "0"] }, { "$ref": "#/definitions/bytes" }] },
+        "workerThreads": { "oneOf": [{ "const": "" }, { "$ref": "#/definitions/bytes" }] },
+        "extraArgs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "env": { "$ref": "#/definitions/objects" },
+    "envFrom": { "$ref": "#/definitions/objects" },
+    "secrets": {
+      "type": "object", "required": ["defaultMode"], "additionalProperties": false,
+      "properties": {
+        "sources": { "$ref": "#/definitions/objects" },
+        "sourceSecretName": { "type": "string" },
+        "defaultMode": { "const": 288, "description": "0440, readable by the postgres group." },
+        "external": {
+          "type": "object", "required": ["enabled"], "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "region": { "type": "string" },
+            "environment": { "type": "string" },
+            "roleArn": { "type": "string" }
+          },
+          "if": { "properties": { "enabled": { "const": true } } },
+          "then": {
+            "required": ["environment", "region", "roleArn"],
+            "properties": {
+              "region": { "pattern": "^[a-z]{2}-[a-z]+-[1-9][0-9]*$", "not": { "pattern": "^cn-" } },
+              "environment": { "enum": ["staging", "production"] },
+              "roleArn": { "pattern": "^arn:aws:iam::[0-9]{12}:role/([A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,64}$" }
+            }
+          }
+        }
+      }
+    },
+    "persistence": {
+      "type": "object", "required": ["size", "accessModes", "retentionPolicy"], "additionalProperties": false,
+      "properties": {
+        "storageClassName": { "type": "string" },
+        "accessModes": { "enum": [["ReadWriteOncePod"], ["ReadWriteOnce"]] },
+        "size": { "$ref": "#/definitions/size" },
+        "annotations": { "$ref": "#/definitions/strings" },
+        "labels": { "$ref": "#/definitions/strings" },
+        "retentionPolicy": { "const": { "whenDeleted": "Retain", "whenScaled": "Retain" } }
+      }
+    },
+    "tmp": { "$ref": "#/definitions/scratch" },
+    "shm": { "$ref": "#/definitions/scratch" },
+    "resources": { "$ref": "#/definitions/resources" },
+    "serviceAccount": {
+      "type": "object", "required": ["create"], "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name": { "type": "string" },
+        "annotations": { "$ref": "#/definitions/strings" }
+      }
+    },
+    "automountServiceAccountToken": { "type": "boolean" },
+    "terminationGracePeriodSeconds": { "$ref": "#/definitions/positive" },
+    "podAnnotations": { "$ref": "#/definitions/strings" },
+    "podLabels": { "$ref": "#/definitions/strings" },
+    "nodeSelector": { "$ref": "#/definitions/strings" },
+    "tolerations": { "$ref": "#/definitions/objects" },
+    "affinity": { "type": "object" },
+    "topologySpreadConstraints": { "$ref": "#/definitions/objects" },
+    "priorityClassName": { "type": "string" },
+    "podDisruptionBudget": {
+      "type": "object", "required": ["enabled"], "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" } }
+    },
+    "networkPolicy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["enabled", "monitoringNamespace", "sourcePort", "sourceCIDRs", "httpsCIDRs", "podIdentity"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "monitoringNamespace": { "type": "string", "minLength": 1 },
+        "sourcePort": { "$ref": "#/definitions/port" },
+        "sourceCIDRs": { "$ref": "#/definitions/cidrs" },
+        "httpsCIDRs": { "$ref": "#/definitions/cidrs" },
+        "podIdentity": { "type": "boolean" }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": { "properties": { "sourceCIDRs": { "minItems": 1 }, "httpsCIDRs": { "minItems": 1 } } }
+    },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" },
+    "initContainer": {
+      "type": "object", "required": ["resources"], "additionalProperties": false,
+      "properties": { "resources": { "$ref": "#/definitions/resources" } }
+    },
+    "probes": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "startup": { "type": "object" },
+        "liveness": { "type": "object" },
+        "readiness": { "type": "object" }
+      }
+    },
+    "metrics": {
+      "type": "object", "additionalProperties": false, "required": ["port", "service", "podMonitor", "rules", "dashboards"],
+      "properties": {
+        "port": { "$ref": "#/definitions/port" },
+        "cluster": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]{0,128}$" },
+        "rules": {
+          "type": "object", "additionalProperties": false, "required": ["enabled", "file"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "labels": { "$ref": "#/definitions/strings" },
+            "file": { "type": "string" }
+          }
+        },
+        "dashboards": {
+          "type": "object", "additionalProperties": false, "required": ["enabled", "files", "labels"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "labels": { "$ref": "#/definitions/strings" },
+            "files": {
+              "type": "object",
+              "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,127}$" },
+              "additionalProperties": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "service": { "type": "object", "properties": { "annotations": { "$ref": "#/definitions/strings" } } },
+        "podMonitor": {
+          "type": "object", "required": ["enabled"], "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "labels": { "$ref": "#/definitions/strings" },
+            "interval": { "type": "string" },
+            "scrapeTimeout": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

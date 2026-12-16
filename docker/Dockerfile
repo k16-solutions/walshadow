@@ -54,6 +54,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --bin walshadow-stream \
     && cp /src/target/release/walshadow-stream /usr/local/bin/walshadow-stream
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release --bin walshadow-preflight --bin walshadow-reload \
+    && cp /src/target/release/walshadow-preflight /src/target/release/walshadow-reload /usr/local/bin/
 
 FROM pg-${PG_MAJOR} AS ext-builder
 RUN apk add --no-cache build-base
@@ -85,6 +90,8 @@ RUN apk add --no-cache ca-certificates libstdc++ postgis \
        fi
 
 COPY --from=rust-builder /usr/local/bin/walshadow-stream /usr/local/bin/walshadow-stream
+COPY --from=rust-builder /usr/local/bin/walshadow-preflight /usr/local/bin/walshadow-preflight
+COPY --from=rust-builder /usr/local/bin/walshadow-reload /usr/local/bin/walshadow-reload
 COPY vendor/mimalloc/LICENSE /usr/local/share/licenses/walshadow/mimalloc/LICENSE
 COPY --from=ext-builder /src/pgext/walshadow.so \
         /usr/local/lib/postgresql/walshadow.so

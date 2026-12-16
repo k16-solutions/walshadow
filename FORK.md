@@ -14,6 +14,7 @@ code:
 
 | Feature | Directory | What it holds |
 |---------|-----------|---------------|
+| Live chart config | `src/live/` | Validate and publish a projected ConfigMap before replacing the restart fragment |
 | Snowflake destination | `src/snowflake/` | Delivery, staging, durable state, recovery, destination selection (`snowflake::config`); the Snowflake branches of the tail, planner, WAL replay, DDL, COPY loads, pending visibility, snapshot generations and greenfield bootstrap |
 | Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`) and the config checks behind them (`tenant::check`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
 | Standby reads | `src/standby/` | Bulk loads read from a standby (`[source] replica_host`): the backup window's WAL leg and standby COPY reads |
@@ -32,6 +33,7 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 | `src/snowflake/**`, `src/tenant/**`, `src/standby/**` | The fork's features (see [above](#the-forks-features)) |
 | `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs` | Fork integration tests |
 | `tests/container_entrypoint.rs` | Tests of the fork's `docker/entrypoint.sh` options |
+| `src/live/**`, `src/bin/walshadow-reload/**`, `tests/reload_sidecar.rs` | ConfigMap reload, restart validation and control socket tests |
 | `bench/src/snowflake.rs`, `bench/src/qualification.rs`, `bench/src/bin/snowflake_qualify.rs` | Snowflake benchmarks |
 | `charts/walshadow/**`, `.github/workflows/chart.yml` | Helm chart |
 | `.github/dependabot.yml` | Digest and SHA bumps for the image's base images and builder workflow |

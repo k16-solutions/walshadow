@@ -1,0 +1,11 @@
+{{- if not .Values.trial.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "walshadow.fullname" . }}-live
+  labels:
+    {{- include "walshadow.labels" . | nindent 4 }}
+data:
+  40-live.toml: |
+    {{- .Values.liveConfig | nindent 4 }}
+{{- end }}

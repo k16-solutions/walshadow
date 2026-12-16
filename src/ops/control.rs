@@ -274,7 +274,7 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx) -> String {
     let res: Result<String> = match req.verb {
         "apply" => apply(ctx, &req).await,
         "unset" => unset(ctx, &req).await,
-        "reload" => ctx.reloader.reload().await.map(|dbs| ok_note(&dbs)),
+        "reload" => live::reload(ctx).await,
         "show" => config_show(ctx).await,
         "status" => stream_status(ctx).await,
         "tables" => tables_list(ctx, &req).await,
@@ -1571,3 +1571,6 @@ mod tests {
 
 #[path = "../tenant/ext/ops/control.rs"]
 mod tenant;
+
+#[path = "../live/ext/ops/control.rs"]
+mod live;
