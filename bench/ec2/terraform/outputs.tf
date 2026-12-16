@@ -17,6 +17,10 @@ output "nodes" {
   }
 }
 
+output "snowflake_stage_url" {
+  value = var.snowflake ? "s3://${aws_s3_bucket.stage[0].id}/${local.stage_prefix}/" : null
+}
+
 output "ssh_pem" {
   value = local_sensitive_file.pem.filename
 }

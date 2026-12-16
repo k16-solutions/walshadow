@@ -1,9 +1,11 @@
 # secrets / terraform-generated per-node endpoint manifests — never commit
 *.pem
+*.p8
 state.env
 
 # Local AWS profile settings
 aws.local.env
+bench.toml
 
 # copied-back perf/eBPF profiles (large)
 profiles/
@@ -11,5 +13,5 @@ profiles/
 # terraform local state (single operator, no remote backend)
 terraform/.terraform/
 terraform/*.tfstate*
-terraform/setup.auto.tfvars
+terraform/*.tfvars*
 terraform/.terraform.lock.hcl

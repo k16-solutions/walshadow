@@ -19,13 +19,33 @@ variable "streamer" {
   }
 }
 
+variable "snowflake" {
+  type    = bool
+  default = false
+
+  validation {
+    condition     = !var.snowflake || var.streamer == "walshadow"
+    error_message = "Only the walshadow streamer supports Snowflake."
+  }
+}
+
+variable "snowflake_reader_role_arn" {
+  type    = string
+  default = ""
+
+  validation {
+    condition     = !var.snowflake || can(regex("^arn:aws:iam::${var.account_id}:role/[a-zA-Z0-9+=,.@_/-]+$", var.snowflake_reader_role_arn))
+    error_message = "Set snowflake_reader_role_arn to the storage integration role in the benchmark account."
+  }
+}
+
 variable "clickhouse" {
   type    = bool
   default = true
 
   validation {
-    condition     = var.clickhouse || !contains(["walshadow", "peerdb"], var.streamer)
-    error_message = "CDC streamers (walshadow, peerdb) need the clickhouse node."
+    condition     = var.clickhouse || (var.streamer != "peerdb" && (var.streamer != "walshadow" || var.snowflake))
+    error_message = "PeerDB needs ClickHouse. Walshadow needs ClickHouse, Snowflake or both."
   }
 }
 

@@ -52,6 +52,7 @@ node_ssh_setup() {
 # Preamble for anything running against one node, from that node's dir: load
 # terraform's state.env, tag logs with the node, set up SSH.
 node_init() {
+  unset BENCH_STAGE_BUCKET BENCH_STAGE_PREFIX BENCH_MATCHED
   # shellcheck source=/dev/null
   source ./state.env
   LOG_TAG="$(basename "$PWD")"
@@ -65,6 +66,11 @@ with_node() {
   local dir="$1"
   shift
   ( cd "$dir" && node_init && "$@" )
+}
+
+send_snowflake() {
+  export BENCH_STAGE_BUCKET BENCH_STAGE_PREFIX REGION
+  python3 ../snowflake.py "$1" "$2" "$REMOTE_IMAGE" "${SSH[@]}"
 }
 
 # Run stdin as a script on the node, with the given arguments as "$@". Feed it a
@@ -112,7 +118,7 @@ ship_image() {
     log "image $tag already on host (FORCE=1 to resend)"
   else
     log "shipping $image (docker save | ssh | docker load)"
-    docker save "$image" | gzip | "${SSH[@]}" 'gunzip | sudo docker load'
+    docker save "$image" | gzip | "${SSH[@]}" 'gunzip | sudo docker load' >&2
     tag="$(remote_image_tag "$image")"
     [ -n "$tag" ] || { echo "$image missing on host after load" >&2; return 1; }
   fi

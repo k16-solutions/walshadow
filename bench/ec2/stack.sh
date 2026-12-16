@@ -1,15 +1,10 @@
 #!/usr/bin/env bash
 # Bring a replication "setup" up or down on EC2.
 #
-# A setup = a base (always the source Postgres, plus ClickHouse for the CDC
-# pipelines) plus ONE "streamer" node that does the replication. The base is
-# shared, so you can swap the streamer while keeping the same source data —
-# handy for comparing engines under benchmark_results/.
-#
-# Setups (streamer node dir in parentheses):
-#   walshadow — custom WAL→ClickHouse daemon        (ec2-walshadow)
-#   peerdb    — self-hosted PeerDB / ClickPipes     (ec2-peerdb)
-#   pg        — PG→PG physical streaming standby    (ec2-pg-standby; base = source only)
+# A setup shares a source Postgres and a bench runner with one streamer:
+#   walshadow   ClickHouse (default), Snowflake or both (matched)
+#   peerdb      self-hosted PeerDB / ClickPipes to ClickHouse
+#   pg          PG to PG physical streaming standby
 #
 # Provisioning is terraform (terraform/); the desired node set persists in
 # terraform/setup.auto.tfvars, so `terraform -chdir=terraform plan` always
@@ -21,7 +16,8 @@
 # `bench run` does the whole pass there and copies results back.
 #
 # Usage:
-#   ./stack.sh up <setup>       provision base + streamer + bench runner, then deploy
+#   ./stack.sh provision walshadow snowflake|matched    apply before Snowflake stage setup
+#   ./stack.sh up <setup> [clickhouse|snowflake|matched]    apply and deploy
 #   ./stack.sh down             tear down current streamer (shared base kept)
 #   ./stack.sh down --all       tear down everything (terraform destroy)
 #   ./stack.sh bench run <name> [flags]   run the suite on the runner → bench/results/<name>
@@ -47,7 +43,6 @@ esac
 
 TF_DIR=terraform
 TFVARS="$TF_DIR/setup.auto.tfvars"
-KNOWN_SETUPS="walshadow peerdb pg"
 
 # Setup name → streamer node directory. Add new setups here + in nodes.tf.
 streamer_dir() {
@@ -63,7 +58,7 @@ streamer_dir() {
 usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
 
 tf() {
-  [ -d "$TF_DIR/.terraform" ] || terraform -chdir="$TF_DIR" init
+  [ -d "$TF_DIR/.terraform" ] || terraform -chdir="$TF_DIR" init >&2
   terraform -chdir="$TF_DIR" "$@"
 }
 
@@ -74,12 +69,21 @@ tfvar() {
   echo "${v:-$2}"
 }
 
-# Apply the desired node set ($1=streamer $2=clickhouse $3=bench_runner),
-# persisting to setup.auto.tfvars only on success — a rejected or failed apply
-# leaves the recorded setup matching real infra (-var overrides the old file).
 apply_setup() {
-  tf apply -var "streamer=$1" -var "clickhouse=$2" -var "bench_runner=$3"
-  printf 'streamer     = "%s"\nclickhouse   = %s\nbench_runner = %s\n' "$1" "$2" "$3" > "$TFVARS"
+  local streamer="$1" ch="$2" runner="$3" sf="$4"
+  if [ "$sf" != true ]; then
+    local state_size resources=""
+    state_size="$(tf state pull | wc -c)"
+    if [ "$state_size" -gt 0 ]; then resources="$(tf state list)"; fi
+    if grep -Fxq 'aws_s3_bucket.stage[0]' <<< "$resources" || [ "$(tfvar snowflake false)" = true ]; then
+      echo "Use down --all to remove the disposable Snowflake stage before changing setups" >&2
+      exit 1
+    fi
+  fi
+  tf apply -var "streamer=$streamer" -var "clickhouse=$ch" -var "bench_runner=$runner" -var "snowflake=$sf"
+  printf 'streamer     = "%s"\nclickhouse   = %s\nbench_runner = %s\nsnowflake    = %s\n' \
+    "$streamer" "$ch" "$runner" "$sf" > "$TFVARS.tmp"
+  mv "$TFVARS.tmp" "$TFVARS"
 }
 
 # Before the current streamer node is destroyed: copy any on-CPU profiles off
@@ -94,19 +98,37 @@ pre_down() {
 }
 
 up() {
-  local setup="$1" dir ch=true
+  local setup="$1" mode="${2:-}" dir ch=true sf=false
   dir="$(streamer_dir "$setup")"
-  [ -n "$dir" ] || { echo "unknown setup '$setup' (known: $KNOWN_SETUPS)" >&2; exit 1; }
+  case "$setup:$mode" in
+    walshadow: | walshadow:clickhouse | peerdb:) ;;
+    walshadow:snowflake) ch=false; sf=true ;;
+    walshadow:matched) sf=true ;;
+    pg:) ch=false ;;
+    *) usage >&2; exit 1 ;;
+  esac
+  if [ "$cmd" = provision ] && [ "$sf" != true ]; then usage >&2; exit 1; fi
+  if [ "$cmd" = up ] && [ "$sf" = true ]; then
+    : "${BENCH_SNOWFLAKE_DIR:?Provision first, then supply the private benchmark directory}"
+  fi
   if [ "$(tfvar streamer none)" != "$setup" ]; then pre_down; fi
-  [ "$setup" = pg ] && ch=false
   log "bringing up '$setup' (streamer: $dir)"
-  apply_setup "$setup" "$ch" true
+  apply_setup "$setup" "$ch" true "$sf"
+  if [ "$cmd" = provision ]; then
+    tf output -raw snowflake_stage_url
+    echo
+    return
+  fi
   # Base source-PG post-boot setup (runtime-config overlay + replicate-all seed);
   # idempotent, runs before the streamer's deploy so the daemon seeds from it.
-  if [ -x ec2-source-pg/deploy.sh ]; then ( cd ec2-source-pg && ./deploy.sh ); fi
+  if [ -x ec2-source-pg/deploy.sh ]; then ( cd ec2-source-pg && BENCH_PGBENCH="$sf" ./deploy.sh ); fi
   if [ -x "$dir/deploy.sh" ]; then ( cd "$dir" && ./deploy.sh ); fi
   ( cd ec2-bench && ./deploy.sh )
-  echo "✅ '$setup' up — benchmark it with: ./stack.sh bench run <name>"
+  if [ "$sf" = true ]; then
+    echo "After the first copies, run ./stack.sh bench run <name> --dest snowflake --snowflake-table DATABASE.demo.users"
+  else
+    echo "✅ '$setup' up — benchmark it with: ./stack.sh bench run <name>"
+  fi
 }
 
 down() {
@@ -118,7 +140,7 @@ down() {
     rm -f "$TFVARS"
     echo "✅ everything down"
   else
-    apply_setup none "$(tfvar clickhouse true)" "$(tfvar bench_runner true)"
+    apply_setup none "$(tfvar clickhouse true)" "$(tfvar bench_runner true)" false
     echo "✅ streamer down; shared base left running (pass --all to remove it too)"
   fi
 }
@@ -128,11 +150,11 @@ bench() {
   shift || true
   case "$verb" in
     up)
-      apply_setup "$(tfvar streamer none)" "$(tfvar clickhouse true)" true
+      apply_setup "$(tfvar streamer none)" "$(tfvar clickhouse true)" true "$(tfvar snowflake false)"
       ( cd ec2-bench && ./deploy.sh )
       ;;
     down)
-      apply_setup "$(tfvar streamer none)" "$(tfvar clickhouse true)" false
+      apply_setup "$(tfvar streamer none)" "$(tfvar clickhouse true)" false "$(tfvar snowflake false)"
       ;;
     run)   bench_run suite "$@" ;;
     initial-load) bench_run initial-load "$@" ;;
@@ -179,13 +201,32 @@ bench_run() {
   [ -e "$(results_root)/$name" ] && { echo "$(results_root)/$name exists — choose another name" >&2; exit 1; }
   [ "$(tfvar streamer none)" != none ] || { echo "no streamer up — ./stack.sh up <setup> first" >&2; exit 1; }
 
+  local dest=clickhouse flag prev=""
+  for flag in "$@"; do
+    if [ "$prev" = --dest ]; then dest="$flag"; fi
+    case "$flag" in
+      --dest=*) dest="${flag#*=}" ;;
+    esac
+    prev="$flag"
+  done
+  if [ "$dest" = snowflake ]; then
+    if [ "$(tfvar snowflake false)" != true ] || [ "$shape" != suite ]; then
+      echo "Snowflake requires bench run on a Snowflake or matched setup" >&2
+      exit 1
+    fi
+    set -- "$@" --snowflake-config /run/secrets/walshadow/config.toml
+  elif [ "$(tfvar snowflake false)" = true ] && [ "$(tfvar clickhouse true)" = false ]; then
+    echo "Use --dest snowflake --snowflake-table DATABASE.demo.users" >&2
+    exit 1
+  fi
+
   if [ "${BENCH_REUSE_STACK:-0}" != 1 ]; then
-    apply_setup "$(tfvar streamer none)" "$(tfvar clickhouse true)" true
+    apply_setup "$(tfvar streamer none)" "$(tfvar clickhouse true)" true "$(tfvar snowflake false)"
     ( cd ec2-bench && ./deploy.sh )
   fi
   out="$(results_root)/$name"
   mkdir -p "$out"
-  write_provenance "$name" "$out" || return
+  write_provenance "$name" "$out" "$dest" || return
   if [ "$shape" = suite ]; then
     remote_argv=(walshadow-ec2-bench --suite "$name" "$@")
   else
@@ -230,11 +271,19 @@ EOS
 }
 
 streamer_provenance() {
-  remote_sh <<'EOS'
-sudo docker inspect walshadow --format 'daemon_image: {{.Image}}'
-sudo docker inspect walshadow --format 'daemon_revision: {{index .Config.Labels "org.opencontainers.image.revision"}}'
-sudo docker exec walshadow postgres -V
-sudo sha256sum /opt/walshadow/ch-config.toml
+  local daemon=walshadow port=9484
+  if [ "$1" = snowflake ] && [ "${BENCH_MATCHED:-false}" = true ]; then
+    daemon=walshadow-snowflake
+    port=9485
+  fi
+  echo "daemon:        $daemon"
+  echo "metrics_port:  $port"
+  remote_sh "$daemon" "$1" <<'EOS'
+set -eu
+sudo docker inspect "$1" --format 'daemon_image: {{.Image}}'
+sudo docker inspect "$1" --format 'daemon_revision: {{index .Config.Labels "org.opencontainers.image.revision"}}'
+sudo docker exec "$1" postgres -V
+if [ "$2" = clickhouse ]; then sudo sha256sum /opt/walshadow/ch-config.toml; fi
 EOS
 }
 
@@ -252,13 +301,14 @@ write_provenance() {
     echo "run:           $name"
     echo "started:       $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "setup:         $(tfvar streamer none)"
+    echo "destination:   $3"
     echo "instance_type: $(tf output -raw instance_type 2>/dev/null || echo unknown)"
     echo "az:            $(tf output -raw az 2>/dev/null || echo unknown)"
     echo "driver:        in-VPC bench runner (ec2-bench)"
     echo "repo:          $head"
     with_node ec2-bench driver_provenance
     if [ "$(tfvar streamer none)" = walshadow ]; then
-      with_node ec2-walshadow streamer_provenance
+      with_node ec2-walshadow streamer_provenance "$3" || return
     fi
   } > "$out/provenance.txt"
   if [ -n "${BENCH_EXPECTED_REVISION:-}" ]; then
@@ -283,7 +333,7 @@ status() {
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
-  up)     [ $# -ge 1 ] || { usage; exit 1; }; up "$1" ;;
+  up | provision) [ $# -ge 1 ] && [ $# -le 2 ] || { usage; exit 1; }; up "$@" ;;
   down)   down "$@" ;;
   bench)  bench "$@" ;;
   status) status ;;

@@ -62,3 +62,12 @@ jobs:
           python3 -m pip install PyYAML==6.0.4
           terraform init -backend=false -input=false -lockfile=readonly
           ./tests/values.sh
+
+      - name: Check benchmark destinations with mocked providers and SSH
+        working-directory: bench/ec2
+        run: |
+          terraform -chdir=terraform fmt -check -recursive
+          terraform -chdir=terraform init -backend=false -input=false
+          terraform -chdir=terraform validate
+          terraform -chdir=terraform test
+          python3 test_stack.py -v
