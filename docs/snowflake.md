@@ -26,22 +26,128 @@ and other PostgreSQL-rendered values remain text. Nonfinite native floats,
 nonfinite numeric values mapped to NUMBER, and out-of-range native date/time
 values stop delivery.
 
-Compatible DDL includes nullable/default column additions and non-key column
-drop/rename, plus table rename. Key/type changes require reinitialization. DDL
-stops while an initial load or unresolved pending visibility would make its
-projection unsafe. The default DROP policy retains the destination; explicit
-`drop_table_strategy = "drop"` removes the owned public view and retains internal
-history. Superseded generations, landing rows, receipts and journals currently
-have no automatic garbage collection.
+[Schema changes](#snowflake-migrations) can block delivery
+while an initial load or unresolved pending visibility makes a projection
+unsafe. The default DROP policy retains the destination. Explicit
+`drop_table_strategy = "drop"` removes the owned public view and retains
+internal history. Superseded generations, landing rows, receipts and journals
+currently have no automatic garbage collection.
 
-Table rename is journaled and recoverable, but uses separate Snowflake rename
-and view-replacement statements: readers can briefly see the new view name
-with its previous projection when both change together.
+## Read replicated views
 
-Current-state view publication explicitly enables change tracking and copies
-reader grants. Replacing a view still resets its change history and can make
-existing Snowflake streams stale; downstream refresh/reinitialization needs
-separate validation.
+Query the public view granted to your reader role. Select the business
+columns by name. The view shows one current row per live key. A delete
+removes the row from the view once applied. Internal storage retains
+tombstones, which the view filters with `_WS_DELETED = FALSE`. Keep readers
+out of the internal schema. Use a separate source for a history of changes.
+
+In Grafana, open **Walshadow · Tenant**, select the source cluster and
+tenant, and check **Heartbeat age**. The exporter reads the latest heartbeat
+from Snowflake. Require `heartbeat_probe_success == 1` and a current
+`heartbeat_freshness_seconds` sample. The supplied alerts budget 99.9% of
+active samples at 60 seconds or less. Confirm the agreed target for your
+deployment with the tenant owner. A missing probe leaves freshness unknown.
+A fresh heartbeat alone cannot prove that another table has finished loading.
+
+Check [migration guidance](#snowflake-migrations) before
+changing a reader. A table rename can expose the new name with the old
+columns briefly. A generation switch replaces the view with change tracking
+enabled and copies grants. Replacement resets change history and can make
+a stream stale. Pause affected consumers, check stream staleness and
+dynamic table refresh history, and agree a new baseline before resuming.
+Recreate stale streams from a coordinated cutover point and reconcile any
+gap. Verify a successful refresh of each dependent dynamic table or
+reinitialize it with the owner.
+
+Report [stale data](runbooks.md#freshness-breach) or
+[unexpected results](runbooks.md#confirmed-mismatch) privately to the
+tenant owner and replication on-call. Include tenant, view, UTC time,
+query ID, expected and actual counts and the last good result. Keep row
+values and credentials out of the report. Request a
+[new baseline](runbooks.md#reinitialize-after-an-incompatible-table-change)
+through the same owners. During a rebuild the old view may remain readable
+with stale data. Wait for a verified handoff before switching readers.
+
+## Snowflake migrations
+
+Before changing a replicated PostgreSQL table, check the selected schema,
+table, key and downstream readers. Wait for initial loads and pending
+visibility checks to finish. Share the proposed DDL privately with the
+replication owner. Check the [view contract](#read-replicated-views)
+for the effect on readers.
+
+### Safe for replication
+
+- Add a nullable column with no default or a supported constant default.
+  Test how existing rows project the default. A default that requires
+  PostgreSQL text rendering can block the change.
+- Rename or drop a non-key column after readers stop using the old name.
+  Use explicit column lists. Check streams after the view changes.
+- Create an ordinary secondary index that does not supply replica identity.
+
+### Coordinate before applying
+
+- For a table rename, check selection rules and reserve an unused target
+  name in the same destination schema. Update reader queries. Snowflake
+  renames the view and replaces its projection separately, so readers can
+  briefly see the new name with the old columns.
+- For `TRUNCATE`, agree when readers should see an empty generation and
+  how to verify later inserts. A source `DROP TABLE` retains a stale view
+  by default. The explicit drop policy removes the view. Move readers first.
+- Schedule rewrites such as `VACUUM FULL` and `CLUSTER` with the source
+  owner. They preserve rows. Budget for locks, WAL and catch-up time.
+- Check the effective key before changing `REPLICA IDENTITY`, dropping
+  a constraint or dropping a unique index. Verify routing before a schema
+  move. Keep replicated tables logged. `SET UNLOGGED` stops WAL coverage.
+
+### Plan a new baseline
+
+- Rebuild for a changed key, including a key column rename or removal,
+  a column type or nullability change, or a new `NOT NULL` column even
+  with a default.
+- Rebuild for a move across destination schemas, reuse of a prior rename
+  target, or a gap in WAL coverage. Restore logged storage first.
+- Send the replication owner the tenant, source relation, old and new
+  definitions, proposed window, reader dependencies and rollback plan.
+  Follow [reinitialization](runbooks.md#reinitialize-after-an-incompatible-table-change).
+  Treat the prior view as stale until the owner verifies the replacement,
+  grants and subsequent writes and authorizes cutover.
+
+### Check migration SQL in CI
+
+Use Python 3.12 and a pinned checkout of this repository at `$WALSHADOW`.
+Pass the changed UTF-8 SQL files as separate arguments.
+
+```bash
+python3 -m pip install --only-binary :all: -r "$WALSHADOW/tools/migrations/requirements.txt"
+python3 "$WALSHADOW/tools/migrations/check.py" -- migrations/012_orders.sql
+```
+
+The checker parses top-level PostgreSQL 18 SQL offline. It treats every
+table in the input as replicated. It cannot inspect stored code or dynamic
+SQL. Review those separately. It warns on anonymous blocks and possible
+key changes, including constraint and index drops. Review `DROP OWNED`
+like a table drop. `CASCADE` can remove or change key columns of other
+tables, so a cascading drop warns `drop` and `key`, and a cascading
+column or type attribute change warns `key` or `type` despite hints.
+
+For `ALTER TABLE ONLY` on a qualified table, repeat `--key public orders id`
+before `--` for every primary and replica identity column. Use exact catalog
+names without SQL quotes. These hints allow non-key column drops and
+renames. Recursive changes still warn because a child may use a different
+key. The checker discards all hints after a possible key, identity or
+routing change, a drop or an anonymous block, even with an exception.
+
+Exit 0 means no outstanding warnings. Exit 1 requires review. Exit 2 means
+the check could not finish. For a planned change, put the reviewed rule
+and reason on the line immediately before the statement. The exception
+covers only that statement and the named rule. Separate multiple rule
+names with commas.
+
+```sql
+-- walshadow: allow rename Readers switch during the agreed maintenance window
+ALTER TABLE public.orders RENAME TO purchases;
+```
 
 ## Install and configure
 
