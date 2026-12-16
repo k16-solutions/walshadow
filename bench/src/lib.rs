@@ -20,6 +20,7 @@
 //! [`run`] is the high-level entry point; the binaries are thin CLIs that build
 //! a [`PgConfig`] + [`DestSpec`] + params and call [`dispatch`].
 
+mod heartbeat;
 pub mod initial_load;
 pub mod plot;
 pub mod qualification;
@@ -153,6 +154,9 @@ pub trait Destination: Send + Sync {
     /// Count every row in the destination table — the throughput instrument.
     /// Sampled on a fixed cadence, so its cost stays independent of load.
     async fn count_all(&self) -> Result<u64>;
+    async fn heartbeat_ms(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
     /// Human-readable endpoint for the header line.
     fn endpoint(&self) -> String;
 }
@@ -185,6 +189,9 @@ pub struct CommonArgs {
     /// Three-part, case-sensitive public view name: database.schema.table.
     #[arg(long)]
     pub snowflake_table: Option<String>,
+    /// Replicated heartbeat view (database.schema.table) to sample after warmup.
+    #[arg(long, requires = "snowflake_table")]
+    pub snowflake_heartbeat_table: Option<String>,
 
     // ---- source Postgres ------------------------------------------------
     /// Source host. If unset, the binary supplies its own default.
@@ -284,6 +291,9 @@ pub struct CommonArgs {
 /// hosts already resolved by the caller) and run the selected benchmark.
 pub async fn dispatch(c: &CommonArgs, pg_host: String, dest_host: String) -> Result<()> {
     let which = c.bench.context("--bench is required")?;
+    if c.snowflake_heartbeat_table.is_some() && c.dest != DestKind::Snowflake {
+        bail!("--snowflake-heartbeat-table requires --dest snowflake");
+    }
     let pg_cfg = PgConfig {
         host: pg_host,
         port: c.pg_port,
@@ -315,6 +325,7 @@ pub async fn dispatch(c: &CommonArgs, pg_host: String, dest_host: String) -> Res
                 c.snowflake_table
                     .as_deref()
                     .context("--snowflake-table is required")?,
+                c.snowflake_heartbeat_table.as_deref(),
             )?))
         }
         DestKind::Clickhouse => DestSpec::Clickhouse(ChConfig {
@@ -428,8 +439,8 @@ pub async fn run(
 
     match which {
         Bench::SingleRow => run_single_row(&pg, dest.as_ref(), single).await?,
-        Bench::Sustained => run_sustained(pg_cfg, pg.clone(), dest.clone(), sustained).await?,
-        Bench::Interleaved => run_interleaved(pg_cfg, dest.clone(), interleaved).await?,
+        Bench::Sustained => run_sustained(pg_cfg, pg, dest, sustained).await?,
+        Bench::Interleaved => run_interleaved(pg_cfg, dest, interleaved).await?,
         Bench::InitialLoad | Bench::Bootstrap => unreachable!(),
     }
     Ok(())
@@ -455,27 +466,32 @@ pub async fn run_single_row(
     let mut samples_ms: Vec<f64> = Vec::with_capacity(p.iterations as usize);
     let mut timeouts = 0u64;
 
-    for i in 0..total {
+    let probe = async |i: u64| -> Result<Option<f64>> {
         let id = p.id_base + i as i64;
         pg.insert_row(id)
             .await
             .with_context(|| format!("insert id={id}"))?;
         let t_commit = Instant::now();
-
-        match wait_visible(dest, id, poll, timeout).await? {
-            Some(_) => {
-                if i >= p.warmup {
-                    samples_ms.push(t_commit.elapsed().as_secs_f64() * 1000.0);
-                }
-            }
-            None => {
-                if i >= p.warmup {
-                    timeouts += 1;
-                }
-                eprintln!("  id={id} did not appear within {}ms", p.row_timeout_ms);
+        if wait_visible(dest, id, poll, timeout).await?.is_some() {
+            return Ok(Some(t_commit.elapsed().as_secs_f64() * 1000.0));
+        }
+        eprintln!("  id={id} did not appear within {}ms", p.row_timeout_ms);
+        Ok(None)
+    };
+    for i in 0..p.warmup {
+        probe(i).await?;
+    }
+    heartbeat::observe(|| dest.heartbeat_ms(), async {
+        for i in p.warmup..total {
+            if let Some(elapsed) = probe(i).await? {
+                samples_ms.push(elapsed);
+            } else {
+                timeouts += 1;
             }
         }
-    }
+        Ok(())
+    })
+    .await?;
 
     println!(
         "BENCH_JSON {}",
@@ -515,6 +531,19 @@ const SLOT_BUSY: u8 = 2;
 /// find the slot busy are counted, and the reported sampled fraction is what
 /// says how much of the run the distribution actually covers.
 pub async fn run_sustained(
+    pg_cfg: &PgConfig,
+    pg0: Arc<PgClient>,
+    dest: Arc<dyn Destination>,
+    p: &SustainedParams,
+) -> Result<()> {
+    heartbeat::observe(
+        || dest.heartbeat_ms(),
+        sustained_load(pg_cfg, pg0, dest.clone(), p),
+    )
+    .await
+}
+
+async fn sustained_load(
     pg_cfg: &PgConfig,
     pg0: Arc<PgClient>,
     dest: Arc<dyn Destination>,
@@ -778,6 +807,18 @@ pub async fn run_sustained(
 // ---------------------------------------------------------------------------
 
 pub async fn run_interleaved(
+    pg_cfg: &PgConfig,
+    dest: Arc<dyn Destination>,
+    p: &InterleavedParams,
+) -> Result<()> {
+    heartbeat::observe(
+        || dest.heartbeat_ms(),
+        interleaved_load(pg_cfg, dest.clone(), p),
+    )
+    .await
+}
+
+async fn interleaved_load(
     pg_cfg: &PgConfig,
     dest: Arc<dyn Destination>,
     p: &InterleavedParams,

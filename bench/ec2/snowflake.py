@@ -74,7 +74,10 @@ bucket = "{stage['BENCH_STAGE_BUCKET']}"
 prefix = "{stage['BENCH_STAGE_PREFIX']}"
 region = "{stage['REGION']}"
 """
-    for table in ("demo.users", "public.pgbench_accounts", "public.pgbench_branches", "public.pgbench_tellers"):
+    for table in (
+        "demo.users", "public.pgbench_accounts", "public.pgbench_branches",
+        "public.pgbench_tellers", "public.walshadow_heartbeat",
+    ):
         config += f'\n[table.{table}]\nreplicate = true\ninitial_load = "copy"\n'
 
     archive = io.BytesIO()

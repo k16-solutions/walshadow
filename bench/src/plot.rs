@@ -169,8 +169,9 @@ fn chart(path: &Path, title: &str, xlabel: &str, ylabel: &str, series: &[Series]
     canvas.save(path)
 }
 
-fn read_file(path: &Path, label: &str) -> Result<Vec<Value>> {
+pub(crate) fn read_file(path: &Path, label: &str) -> Result<Vec<Value>> {
     let text = fs::read_to_string(path)?;
+    let failed = text.contains("# FAILED") || !crate::heartbeat::saved(path, &text);
     let mut records = Vec::new();
     for line in text.lines() {
         let Some(json) = line.strip_prefix("BENCH_JSON ") else {
@@ -206,7 +207,7 @@ fn read_file(path: &Path, label: &str) -> Result<Vec<Value>> {
             }
         }
         record["file"] = Value::from(path.display().to_string());
-        if text.contains("# FAILED") {
+        if failed {
             record["complete"] = Value::Bool(false);
         }
         if record["complete"] != true {

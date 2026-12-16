@@ -80,6 +80,7 @@ BENCH_MATCHED=$matched" >> "$file"
       *"-v replicate_history="*) cat > "$BOX/overlay.sql" ;;
       "bash -s -- ") echo driver_image ;;
       "bash -s -- "*"walshadow-ec2-bench "*)
+        if [ -n "${FAIL_SUITE:-}" ]; then exit 7; fi
         bash "$BOX/wrapper" "${command#*walshadow-ec2-bench }" ;;
       "bash -s -- "*) bash -c "$command" ;;
       *) cat >/dev/null ;;
@@ -158,7 +159,9 @@ role = "READ_TEST"
         self.assertEqual(config["destination"]["kind"], "snowflake")
         self.assertNotIn("source", config)
         self.assertFalse(config["stream"]["replicate_all"])
-        self.assertEqual(set(config["table"]["public"]), {"pgbench_accounts", "pgbench_branches", "pgbench_tellers"})
+        self.assertEqual(set(config["table"]["public"]), {
+            "pgbench_accounts", "pgbench_branches", "pgbench_tellers", "walshadow_heartbeat",
+        })
         self.assertEqual(config["table"]["demo"]["users"]["initial_load"], "copy")
         sf = config["snowflake"]
         self.assertEqual(sf["user"], user)
@@ -202,23 +205,60 @@ role = "READ_TEST"
             self.assertIn(f"-v walshadow-{volume}:/var/lib/walshadow", run)
             self.assertIn(f"-p {port}:9484", run)
             self.assertEqual("/run/secrets/walshadow:ro" in run, port == 9485)
+        self.assertNotIn("--name bench-heartbeat", calls)
+        before_sf = len(calls)
         calls = self.stack("bench", "run", "probe", "--dest=snowflake", "--snowflake-table", "BENCH.demo.users")
-        self.assertIn("--snowflake-config /run/secrets/walshadow/config.toml", calls)
+        sf_calls = calls[before_sf:]
+        self.assertIn("--snowflake-config /run/secrets/walshadow/config.toml", sf_calls)
+        self.assertIn("--snowflake-heartbeat-table BENCH.public.walshadow_heartbeat", sf_calls)
+        self.assertIn("--name bench-heartbeat --network container:source", sf_calls)
+        self.assertNotIn("--name bench-heartbeat --restart", sf_calls)
+        self.assertIn(r"\watch 1", sf_calls)
+        self.assertIn("-h 127.0.0.1 -U bench_heartbeat postgres", sf_calls)
+        self.assertIn("UPDATE ONLY public.walshadow_heartbeat SET ts = clock_timestamp() WHERE id = 1", sf_calls)
+        start_pos = sf_calls.index("docker run -d --name bench-heartbeat")
+        bench_pos = sf_calls.index("walshadow-ec2-bench --suite probe")
+        stop_pos = sf_calls.rindex("docker rm -fv bench-heartbeat")
+        self.assertLess(start_pos, bench_pos)
+        self.assertLess(bench_pos, stop_pos)
         self.assertIn("docker inspect walshadow-snowflake", calls)
         self.assertIn("9485", (self.ec2 / "../results/probe/provenance.txt").read_text())
         self.assertNotIn("ch-config.toml", (self.ec2 / "../results/probe/provenance.txt").read_text())
         self.assertIn("clickhouse=true -var bench_runner=true -var snowflake=true", calls)
 
-        self.stack("bench", "run", "ch", "--dest", "clickhouse", BENCH_REUSE_STACK="1")
+        before_ch = len(calls)
+        calls = self.stack("bench", "run", "ch", "--dest", "clickhouse", BENCH_REUSE_STACK="1")
+        self.assertNotIn("bench-heartbeat", calls[before_ch:])
         provenance = (self.ec2 / "../results/ch/provenance.txt").read_text()
         self.assertIn("daemon:        walshadow\n", provenance)
         self.assertIn("metrics_port:  9484", provenance)
         self.assertIn("config-hash", provenance)
 
+    def test_heartbeat_follows_the_selected_database_before_apply(self):
+        calls = self.stack("up", "walshadow", "snowflake")
+        self.assertNotIn("--name bench-heartbeat", calls)
+        applies = calls.count("terraform -chdir=terraform apply")
+        for flags in [[], ["--snowflake-table", "demo.users"]]:
+            calls = self.stack("bench", "run", "invalid", "--dest", "snowflake", *flags, success=False)
+            self.assertEqual(calls.count("terraform -chdir=terraform apply"), applies)
+        calls = self.stack("bench", "run", "valid", "--dest", "snowflake", "--snowflake-table=BENCH.demo.users")
+        self.assertIn("--snowflake-heartbeat-table BENCH.public.walshadow_heartbeat", calls)
+        before_fail = len(calls)
+        calls = self.stack(
+            "bench", "run", "broken", "--dest", "snowflake", "--snowflake-table=BENCH.demo.users",
+            BENCH_REUSE_STACK="1", FAIL_SUITE="1", success=False,
+        )
+        fail_calls = calls[before_fail:]
+        self.assertLess(
+            fail_calls.index("docker run -d --name bench-heartbeat"),
+            fail_calls.rindex("docker rm -fv bench-heartbeat"),
+        )
+
     def test_default_clickhouse(self):
         calls = self.stack("up", "walshadow", BENCH_SNOWFLAKE_DIR="")
         self.assertIn("clickhouse=true -var bench_runner=true -var snowflake=false", calls)
         self.assertIn("-v replicate_history=true", calls)
+        self.assertNotIn("--name bench-heartbeat ", calls)
         self.assertIn("-v /opt/walshadow/ch-config.toml:/etc/walshadow/ch-config.toml:ro", calls)
         self.assertNotIn("sudo tar --numeric-owner", calls)
         self.assertNotIn("/run/secrets/walshadow", (self.box / "wrapper").read_text())

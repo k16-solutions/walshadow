@@ -179,9 +179,13 @@ bench_run() {
   [ -e "$(results_root)/$name" ] && { echo "$(results_root)/$name exists — choose another name" >&2; exit 1; }
   [ "$(tfvar streamer none)" != none ] || { echo "no streamer up — ./stack.sh up <setup> first" >&2; exit 1; }
 
-  local dest
+  local dest heartbeat
   dest="$(bench_destination "$shape" "$@")"
-  if [ "$dest" = snowflake ]; then set -- "$@" --snowflake-config /run/secrets/walshadow/config.toml; fi
+  if [ "$dest" = snowflake ]; then
+    heartbeat="$(snowflake_heartbeat_table "$@")"
+    set -- "$@" --snowflake-config /run/secrets/walshadow/config.toml \
+      --snowflake-heartbeat-table "$heartbeat"
+  fi
 
   if [ "${BENCH_REUSE_STACK:-0}" != 1 ]; then
     apply_setup "$(tfvar streamer none)" "$(tfvar clickhouse true)" true
@@ -199,7 +203,9 @@ bench_run() {
   # The suite tees each shape into its own file on the box as it goes, so a
   # dropped SSH session loses the tail, not the results already written; `bench
   # fetch <name>` collects whatever landed.
+  if [ "$dest" = snowflake ]; then snowflake_start_heartbeat; fi
   with_node ec2-bench run_suite "$out" "$name" "${remote_argv[@]}" || rc=$?
+  if [ "$dest" = snowflake ]; then snowflake_stop_heartbeat; fi
   bench_fetch "$name" || true
   [ "$rc" -eq 0 ] || { echo "suite failed (exit $rc)" >&2; exit "$rc"; }
 }
