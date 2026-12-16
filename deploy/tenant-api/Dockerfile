@@ -30,7 +30,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM ${STREAM_IMAGE} AS stream
 FROM docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2
-RUN apk add --no-cache ca-certificates libstdc++
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates libstdc++ 'zlib>=1.4-r0'
 COPY --from=builder /usr/local/bin/walshadow-tenant-api /usr/local/bin/
 COPY --from=stream /usr/local/bin/walshadow-stream /usr/local/bin/walshadow-preflight /usr/local/bin/
 COPY vendor/mimalloc/LICENSE /usr/local/share/licenses/walshadow/mimalloc/LICENSE
