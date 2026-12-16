@@ -291,20 +291,25 @@ unacknowledged records from the retained WAL. Size the spill volume for this
 backlog separately from the outbox. The lag limit still applies, and a failed
 spill or a stalled tenant with a hard apply error can still cause eviction.
 
-At startup all tenants with active cursors share one `stall_timeout_secs`
-budget for retrying transient ClickHouse, source and shadow failures. A
-successful retry preserves the cursor. When another retry would exceed the
-budget, the affected tenant follows the open-failure policy below. Each
-remaining tenant still gets its first attempt. New attachments wait in the
-queue during an outage so other tenants can keep streaming. The daemon requests
-shadow bridge workers only for databases being opened or already attached.
+At startup the daemon retries transient source, shadow and destination
+failures in rounds. While no saved tenant can resume, it keeps the original
+cursors and retries with a delay of up to ten seconds. Recovery does not
+start a fresh initial load. The pump waits during this outage, so monitor
+WAL retention. Once the first saved tenant opens, the remaining tenants
+share one `stall_timeout_secs` retry budget. An isolated failure past
+that budget follows the open-failure policy below, so one unavailable
+tenant cannot indefinitely delay the tenants that recovered.
+New attachments wait in the queue during an outage so other tenants can keep
+streaming. The daemon requests shadow bridge workers only for databases
+being opened or already attached.
 It releases those workers on eviction or detach.
 
 An evicted tenant is detached and quarantined. It stops holding WAL.
 `tenant.toml` persists the reason class, sanitized detail (up to 512 bytes),
-detach time, quarantine state and next retry time. Details containing URLs
-or password assignments are withheld. Every eviction remains quarantined
-by default across config reloads, SIGHUP, registry polls and daemon restarts.
+detach time, quarantine state and next retry time. Diagnostics retain login
+errors and endpoint names while masking URL user information, query strings,
+credential assignments, authorization headers and private keys. Every eviction
+remains quarantined by default across config reloads, SIGHUP, registry polls and daemon restarts.
 Fixing the config and
 reloading does not immediately re-attach a quarantined tenant. `ctl tenant
 attach`, `ctl tenant remove` followed by `ctl tenant add`, a detach observed by
