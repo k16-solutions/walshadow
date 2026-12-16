@@ -350,7 +350,10 @@ retention beyond the latest 100,000 local events.
 
 ## Roll out a source cluster from Git
 
-Keep the environment inventory at `deploy/gitops/inventory/<environment>.json`.
+Keep environment data in a separate private Git repository. Set `config` to
+its absolute path. Store reviewed inventory in `inventory/<environment>.json`
+and generated overlays in `values/<environment>/` there. Keep both out of
+the public source repository and its Actions variables.
 Review the source identity, release, namespace, slot, PostgreSQL major, capacity,
 daemon revision, API image digest and network policy before rollout. Use the
 [staging example](../deploy/gitops/fixtures/inventory/staging.json) for the
@@ -365,7 +368,9 @@ Kubernetes context and `work` to an absolute private directory. Use Bash
 with `set -euo pipefail`. Initialize Terraform for the staging backend first.
 
 ```sh
-python3 deploy/gitops/render.py tfvars staging > "$work/clusters.tfvars.json"
+umask 077
+inputs=(--inventory-dir "$config/inventory" --generated-dir "$config/values")
+python3 deploy/gitops/render.py tfvars staging "${inputs[@]}" > "$work/clusters.tfvars.json"
 terraform -chdir="$tf_root" plan -var-file="$work/clusters.tfvars.json" -out="$work/staging.plan"
 ```
 
@@ -374,9 +379,9 @@ After approval, apply that plan and regenerate the matching overlays.
 
 ```sh
 terraform -chdir="$tf_root" apply "$work/staging.plan"
-terraform -chdir="$tf_root" output -json shared | deploy/terraform/values.sh staging deploy/values
-python3 deploy/gitops/render.py check staging
-python3 deploy/gitops/render.py render staging > "$work/staging.yaml"
+terraform -chdir="$tf_root" output -json shared | deploy/terraform/values.sh staging "$config/values"
+python3 deploy/gitops/render.py check staging "${inputs[@]}"
+python3 deploy/gitops/render.py render staging "${inputs[@]}" > "$work/staging.yaml"
 kubectl --context "$context" diff -f "$work/staging.yaml" || test "$?" -eq 1
 ```
 
