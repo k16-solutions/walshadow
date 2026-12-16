@@ -147,12 +147,15 @@ walshadow-preflight --config walshadow.toml --tenant acme --require-standby \
   --sample-rows 1000 --example-key-hashes
 ```
 
-The JSON report lists blockers and warnings by table and column. Exit 0
-means no blocker was found, 1 means a blocker was found and 2 means the
-command could not complete. Without `--sample-rows`, the check reads
-metadata only. Sampling checks at most 10,000 rows in the first 128 heap
-blocks of each selected table. A clean sample cannot rule out bad values
-elsewhere.
+Read each tenant's JSON findings before attaching. Exit 0 means no
+blocker was found. Exit 1 means at least one blocker, including an
+`incomplete` database check or a `sample_failed` sample. Treat either finding
+as a partial report. Fix the reported cause and repeat the check.
+Exit 2 means the command failed before it could produce reports.
+
+Without `--sample-rows`, the check reads metadata only. Sampling checks
+at most 10,000 rows in the first 128 heap blocks of each selected table.
+A clean sample cannot rule out bad values elsewhere.
 
 `--example-key-hashes` requires a positive sample size. For each sampled
 value problem with a usable replica key, PostgreSQL returns a SHA-256
@@ -164,13 +167,14 @@ predictable keys by comparing hashes.
 To locate the row on the same standby, use the listed columns in order
 and the original sample limit. In psql, set the variable `sha256` to
 `example_key.sha256`. For a key with columns `shop_id` and `order_id`
-and a limit of 1,000 rows, run this query.
+and a limit of 1,000 rows, inspect the plan first in a fresh session.
 
 ```sql
 BEGIN READ ONLY;
 SET LOCAL statement_timeout = '3s';
 SET LOCAL lock_timeout = '100ms';
 SET LOCAL enable_seqscan = off;
+PREPARE ws_lookup AS
 SELECT ctid
 FROM (
     SELECT ctid, shop_id, order_id
@@ -179,6 +183,21 @@ FROM (
     LIMIT 1000
 ) AS sample
 WHERE encode(sha256(record_send(ROW(shop_id, order_id))), 'hex') = :'sha256';
+EXPLAIN (COSTS OFF) EXECUTE ws_lookup;
+```
+
+Require a single `Tid Range Scan` on the selected table under `Limit`,
+with the `ctid` bound in `TID Cond`. Disabling sequential scans only
+discourages them. If the plan differs, run `ROLLBACK`, close the session
+and check `enable_tidscan` and the table access method. Never use
+`EXPLAIN ANALYZE` for this check because it runs the query.
+
+Only after verifying the plan, run the prepared statement in the same
+transaction.
+
+```sql
+EXECUTE ws_lookup;
+DEALLOCATE ws_lookup;
 ROLLBACK;
 ```
 
