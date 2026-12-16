@@ -204,6 +204,32 @@ impl<'a> Harness<'a> {
         Ok(fx::parse_metric(&body, name).unwrap_or(0))
     }
 
+    fn check_identity(&self, expected: &str) -> Result<()> {
+        let status = self.ctl(&["status"])?;
+        let parsed: toml::Table = status.parse()?;
+        ensure!(parsed["source_replication_role"].as_str() == Some(expected));
+        let metrics = fx::http_get(self.run.metrics_addr, "/metrics")?;
+        let sample = format!(r#"walshadow_source_replication_role_info{{role="{expected}"}} 1"#);
+        ensure!(
+            metrics
+                .lines()
+                .filter(|line| line.starts_with("walshadow_source_replication_role_info{"))
+                .eq([sample.as_str()])
+        );
+        for (_, password) in ROTATION_ROLES {
+            ensure!(!status.contains(password) && !metrics.contains(password));
+        }
+        for secret in [
+            "source.json",
+            "SQLSTATE 28P01",
+            "postgres://",
+            "postgresql://",
+        ] {
+            ensure!(!status.contains(secret) && !metrics.contains(secret));
+        }
+        Ok(())
+    }
+
     fn psql(&self, sql: &str) -> Result<String> {
         Ok(self.source.sh.psql_one(sql)?)
     }
@@ -314,6 +340,7 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
         h.wait_walsenders(role_a, Duration::from_secs(10))
             .await
             .context("boot streams from the file's role")?;
+        h.check_identity(role_a)?;
 
         // New role into the file, then the old role's password retired: from
         // here a dial with the old login fails
@@ -332,6 +359,7 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
             h.ctl(&["schemas"])?.lines().any(|name| name == "demo"),
             "the rotated login could not list the source schema"
         );
+        h.check_identity(role_a)?;
         let shown = h.ctl(&["show"])?;
         ensure!(
             shown.contains(&format!(
@@ -366,11 +394,13 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
             !rejected.contains(role_a) && !rejected.contains(password_a),
             "failed login disclosed the file's contents"
         );
+        write_credentials(&h.credentials, role_b, password_a)?;
         h.psql("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_replication")?;
         run.wait_for_log(
             "source cannot serve the resume point",
             Duration::from_secs(10),
         )?;
+        h.check_identity(role_a)?;
         write_credentials(&h.credentials, role_b, password_b)?;
         h.wait_walsenders(role_b, Duration::from_secs(60))
             .await
@@ -379,6 +409,7 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
         h.wait_ch(USER_EMAIL, "redialed@x", Duration::from_secs(60))
             .await
             .context("no rows after the redial")?;
+        h.check_identity(role_b)?;
 
         // A COPY initial load opens its own session, which only the new
         // role can now authenticate
@@ -436,10 +467,13 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
             "a rotated secret read as a [source] change"
         );
         for (role, password) in ROTATION_ROLES {
-            ensure!(
-                !log.contains(role) && !log.contains(password),
-                "the daemon logged the file's contents"
-            );
+            ensure!(!log.contains(password), "the daemon logged a password");
+            let mut occurrences = log.lines().filter(|line| line.contains(role));
+            let event = occurrences
+                .next()
+                .context("missing replication role change")?;
+            ensure!(event.contains("source replication role active") && event.contains("INFO"));
+            ensure!(occurrences.next().is_none(), "unexpected role disclosure");
         }
         ensure!(h.alive(), "daemon exited across the rotation");
         Ok::<_, anyhow::Error>(h.child.id())

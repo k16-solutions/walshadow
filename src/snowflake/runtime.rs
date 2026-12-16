@@ -194,6 +194,14 @@ impl SnowflakeRuntime {
         )
     }
 
+    pub fn observe_jwt(
+        &self,
+        metrics: &crate::metrics::MetricsRegistry,
+        tenant: &str,
+    ) -> Arc<super::http::JwtSource> {
+        metrics.observe_jwt(tenant, &self.http)
+    }
+
     pub(super) fn tag(&self, kind: StatementKind) -> QueryTag<'_> {
         QueryTag {
             tenant: &self.tenant,
@@ -1740,6 +1748,20 @@ mod tests {
         assert_ne!(legacy.id, first.id);
         assert_eq!(first.id, restarted.id);
         assert_ne!(first.id, next.id);
+    }
+
+    #[tokio::test]
+    async fn oauth_runtime_has_no_jwt_series() {
+        let (_dir, runtime, _, _, _, requests) = fixture(vec![(200, sql_result(json!([])))]).await;
+        let metrics = crate::metrics::MetricsRegistry::new();
+        let _source = runtime.observe_jwt(&metrics, "default");
+        runtime
+            .http
+            .execute_sql_once("SELECT 1", runtime.tag(StatementKind::Verify))
+            .await
+            .unwrap();
+        assert_eq!(requests.await.unwrap().len(), 1);
+        assert!(metrics.snapshot().await.snowflake_jwts.is_empty());
     }
 
     async fn table_setup_statements(kind: LandingTables) -> Vec<String> {

@@ -59,6 +59,12 @@ pre-flight checks and `ctl` catalog queries. To rotate:
    started with. Terminate it on the source to make walshadow reconnect with the
    new login.
 
+Check `source_replication_role` in `walshadow-stream ctl status` or
+`walshadow_source_replication_role_info{role="…"}` after reconnect. Both
+show the last role the replication feed accepted. A failed dial or a new SQL
+sidecar leaves that value unchanged. Check `walshadow_source_mode` in metrics for
+connection health.
+
 A change to the file's contents is not a `[source]` change, so it never swaps
 the replication feed. Pointing `credentials_file` at another file is a
 `[source]` change.
@@ -75,9 +81,9 @@ the replication feed. Pointing `credentials_file` at another file is a
   set `replica_user = "|replica"` and store the bare username in the file.
   Each standby connection appends the suffix after reading the current login.
   Primary connections use the bare username.
-- walshadow never logs the file's contents. A missing or malformed file fails
-  the connection. Login errors name the file and include the PostgreSQL error
-  code when available.
+- walshadow logs the active replication role at INFO on first use and change.
+  It never logs the password. A missing or malformed file fails the connection.
+  Login errors name the file and include the PostgreSQL error code when available.
 - `ctl show` prints the path, never the contents.
-- Log lines that name the source user show `credentials_file:<path>` or
+- Config log lines that name the source user show `credentials_file:<path>` or
   `replica_credentials_file:<path>`.

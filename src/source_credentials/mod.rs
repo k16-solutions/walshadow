@@ -130,7 +130,11 @@ pub async fn resolve(cfg: &PgConfig) -> Result<Cow<'_, PgConfig>> {
 
 pub(crate) async fn connect_replication(cfg: &PgConfig) -> Result<ReplicationConn> {
     let login = resolve(cfg).await?;
-    ReplicationConn::connect(&login)
+    connect_as(cfg, &login).await
+}
+
+pub(crate) async fn connect_as(cfg: &PgConfig, login: &PgConfig) -> Result<ReplicationConn> {
+    ReplicationConn::connect(login)
         .await
         .map_err(|err| connect_error(cfg, err))
 }
@@ -281,6 +285,52 @@ mod tests {
         let cfg = defer(pg("", None), Some(&path));
         let err = format!("{:#}", resolve(&cfg).await.unwrap_err());
         assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[tokio::test]
+    async fn feed_keeps_the_login_sent_before_rotation() {
+        use crate::source::source_feed::SourceFeed;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("login.json");
+        let rotate = |role: &str| {
+            let data = serde_json::json!({"username": role, "password": "only-for-test"});
+            std::fs::write(&path, data.to_string()).unwrap();
+        };
+        rotate("first_role");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = defer(pg("", None), Some(&path));
+        cfg.host = "127.0.0.1".into();
+        cfg.port = listener.local_addr().unwrap().port();
+        let accept = async |expected: &str, rotated: &str| {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let size = socket.read_u32().await.unwrap() as usize;
+            let mut startup = vec![0; size - 4];
+            socket.read_exact(&mut startup).await.unwrap();
+            let user = format!("user\0{expected}\0");
+            assert!(startup.windows(user.len()).any(|s| s == user.as_bytes()));
+            rotate(rotated);
+            for (tag, body) in [
+                (b'R', &0u32.to_be_bytes()[..]),
+                (b'S', b"server_version\x0016.3\0"),
+                (b'S', b"session_authorization\0proxy_role\0"),
+                (b'Z', b"I"),
+            ] {
+                socket.write_u8(tag).await.unwrap();
+                socket.write_u32(body.len() as u32 + 4).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+        };
+        let (feed, ()) = tokio::join!(SourceFeed::connect(&cfg), accept("first_role", "next_role"));
+        let mut feed = feed.unwrap();
+        let (sql, ()) = tokio::join!(feed.sql_client(), accept("next_role", "last_role"));
+        sql.unwrap();
+        assert_eq!(feed.take_replication_role().as_deref(), Some("first_role"));
+        assert!(feed.take_replication_role().is_none());
+        assert_eq!(resolve(feed.pg_config()).await.unwrap().user, "last_role");
+        assert!(feed.pg_config().password.is_none());
     }
 
     #[tokio::test]

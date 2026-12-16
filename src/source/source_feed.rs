@@ -269,7 +269,7 @@ fn build_start_replication_cmd(slot: Option<&str>, start_lsn: u64, timeline: u32
 /// replication-mode connection cannot serve (eg
 /// `CatalogTracker::seed_from_source`).
 pub struct SourceFeed {
-    conn: ReplicationConn,
+    conn: source_credentials::Connection,
     cfg: PgConfig,
     /// Opened on first `sql_client` call.
     sql_client: Option<Client>,
@@ -354,7 +354,7 @@ impl HorizonSampler {
 impl SourceFeed {
     pub async fn connect(cfg: &PgConfig) -> Result<Self> {
         // k16 fork: the login of `[source] credentials_file`, read now
-        let conn = crate::source_credentials::connect_replication(cfg).await?;
+        let conn = source_credentials::connect(cfg).await?;
         Ok(Self {
             conn,
             cfg: cfg.clone(),
@@ -1351,5 +1351,7 @@ mod tests {
     }
 }
 
+#[path = "../source_credentials/ext/source/source_feed.rs"]
+mod source_credentials;
 #[path = "../temporary_slot/ext/source/source_feed.rs"]
 mod temporary_slot;

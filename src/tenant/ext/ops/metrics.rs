@@ -2,6 +2,99 @@
 //! `tenant` child module. See FORK.md.
 
 use super::*;
+use crate::snowflake::http::{JwtSource, SnowflakeHttp};
+use std::sync::Weak;
+
+#[derive(Default)]
+pub(super) struct ActiveCredentials {
+    source: Option<Arc<str>>,
+    snowflake: BTreeMap<String, Weak<JwtSource>>,
+}
+
+impl fmt::Debug for MetricsRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetricsRegistry").finish_non_exhaustive()
+    }
+}
+
+impl ActiveCredentials {
+    pub(super) fn sample(&self, snap: &mut MetricsSnapshot) {
+        snap.source_role = self.source.as_deref().map(str::to_owned);
+        snap.snowflake_jwts = self
+            .snowflake
+            .iter()
+            .filter_map(|(id, source)| Some((id.clone(), source.upgrade()?.current()?)))
+            .collect();
+    }
+}
+
+impl MetricsRegistry {
+    pub fn observe_source(&self, role: Arc<str>) {
+        let mut active = self
+            .credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.source.as_ref() != Some(&role) {
+            tracing::info!(target: "walshadow::source", role = ?role, "source replication role active");
+            active.source = Some(role);
+        }
+    }
+
+    pub(crate) fn observe_jwt(&self, tenant: &str, http: &SnowflakeHttp) -> Arc<JwtSource> {
+        let source = http.jwt_source(tenant);
+        let mut active = self
+            .credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active
+            .snowflake
+            .retain(|_, source| source.strong_count() > 0);
+        active
+            .snowflake
+            .insert(tenant.into(), Arc::downgrade(&source));
+        source
+    }
+}
+
+pub(super) fn encode_credentials(
+    snap: &MetricsSnapshot,
+    enc: &mut DescriptorEncoder<'_>,
+) -> fmt::Result {
+    if let Some(role) = &snap.source_role {
+        gauge_series(
+            enc,
+            "walshadow_source_replication_role_info",
+            "Last role accepted by the source replication feed.",
+            "role",
+            [(role.as_str(), 1u64)],
+        )?;
+    }
+    if snap.snowflake_jwts.is_empty() {
+        return Ok(());
+    }
+    let mut keys = declare(
+        enc,
+        "walshadow_snowflake_jwt_key_info",
+        "Public key that signed the tenant's current Snowflake JWT.",
+        MetricType::Gauge,
+    )?;
+    for (id, jwt) in &snap.snowflake_jwts {
+        keys.encode_family(&[
+            ("tenant", id.as_str()),
+            ("fingerprint", jwt.fingerprint.as_str()),
+        ])?
+        .encode_gauge(&1u64)?;
+    }
+    gauge_series(
+        enc,
+        "walshadow_snowflake_jwt_signed_at_timestamp_seconds",
+        "Unix time when the tenant's current Snowflake JWT was signed.",
+        "tenant",
+        snap.snowflake_jwts
+            .iter()
+            .map(|(id, jwt)| (id.as_str(), jwt.signed_at_seconds)),
+    )
+}
 
 impl MetricsRegistry {
     pub(super) async fn fill_registry_metrics(&self, snapshot: &mut MetricsSnapshot) {
@@ -138,6 +231,49 @@ mod tests {
     use crate::emit::pipeline::fatal::Fatal;
     use crate::emit::stats::{EmitterStats, ReplicationLatency};
     use crate::pos::Monotone;
+
+    #[tokio::test]
+    async fn registry_debug_omits_the_active_login() {
+        let registry = MetricsRegistry::new();
+        registry.observe_source("replication-role-canary".into());
+        registry.set(registry.snapshot().await).await;
+        assert_eq!(format!("{registry:?}"), "MetricsRegistry { .. }");
+    }
+
+    #[test]
+    fn credential_series_propagate_refused_writes() {
+        struct Refuse;
+        impl fmt::Write for Refuse {
+            fn write_str(&mut self, _: &str) -> fmt::Result {
+                Err(fmt::Error)
+            }
+        }
+
+        #[derive(Debug)]
+        struct Credentials(MetricsSnapshot);
+        impl Collector for Credentials {
+            fn encode(&self, mut enc: DescriptorEncoder) -> fmt::Result {
+                encode_credentials(&self.0, &mut enc)
+            }
+        }
+
+        for len in (0..=4096).step_by(64) {
+            let mut snap = MetricsSnapshot {
+                source_role: Some("x".repeat(len)),
+                ..Default::default()
+            };
+            snap.snowflake_jwts.insert(
+                "acme".into(),
+                crate::snowflake::http::JwtIdentity {
+                    fingerprint: "SHA256:test".into(),
+                    signed_at_seconds: 1,
+                },
+            );
+            let mut registry = Registry::default();
+            registry.register_collector(Box::new(Credentials(snap)));
+            text::encode(&mut Refuse, &registry).unwrap_err();
+        }
+    }
 
     #[test]
     fn render_labels_every_tenant_series() {

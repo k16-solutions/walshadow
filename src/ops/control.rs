@@ -696,6 +696,7 @@ async fn stream_status(ctx: &SharedCtx) -> Result<String> {
     );
     let snap = ctx.metrics.snapshot().await;
     let mut out = Table::new();
+    snap.credential_status(&mut out)?;
     out.insert("paused".into(), paused.into());
     out.insert("dbname".into(), dbname(&root).to_string().into());
     out.insert("databases".into(), Value::Array(per_db));

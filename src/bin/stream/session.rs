@@ -340,6 +340,10 @@ async fn session_body(
         None => build_emitter_config(args, &merged, sysid, &source_conn.dbname, None).await?,
         Some(_) => None,
     };
+    let _legacy_jwt = ch_config
+        .as_ref()
+        .and_then(|cfg| cfg.snowflake.get())
+        .map(|runtime| runtime.observe_jwt(&metrics, walshadow::tenant::LEGACY_TENANT));
     if let Some(cfg) = ch_config.as_ref()
         && cfg.databases.len() > 1
     {
@@ -2259,6 +2263,12 @@ async fn session_body(
                     Err(e) => crossing.park(e, stream.next_lsn().get(), Some(probed.switch_lsn)),
                 }
             }
+        }
+        if matches!(path, SourcePath::Live)
+            && !crossing.pending()
+            && let Some(role) = feed.take_replication_role()
+        {
+            metrics.observe_source(role);
         }
         // Flush pump-side accumulator so partial batches don't strand
         // commits in `decoder_xact.buf` when source goes idle (kill-restart

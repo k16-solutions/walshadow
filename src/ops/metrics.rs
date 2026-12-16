@@ -246,6 +246,8 @@ snapshot! {
     custom {
         /// One entry per configured tenant, rendered `tenant=` labelled
         tenants: Vec<TenantMetrics>,
+        source_role: Option<String>,
+        snowflake_jwts: BTreeMap<String, crate::snowflake::http::JwtIdentity>,
         /// `route` is `"to_shadow"` / `"to_decoder"`
         records_by_rm_route: BTreeMap<(String, &'static str), u64>,
         /// Raw-stash records `[dirty, marker]` x op, rendered `kind=`/`op=`
@@ -744,9 +746,10 @@ db_snapshot! {
         "initial_load backfills recorded in the ledger but not yet complete.",
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
+    credentials: Arc<std::sync::Mutex<tenant::ActiveCredentials>>,
     pub(crate) registry_rejections: Arc<RwLock<BTreeMap<String, &'static str>>>,
 }
 
@@ -766,6 +769,10 @@ impl MetricsRegistry {
 
     pub async fn snapshot(&self) -> MetricsSnapshot {
         let mut snapshot = self.inner.read().await.clone();
+        self.credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sample(&mut snapshot);
         self.fill_registry_metrics(&mut snapshot).await;
         snapshot
     }
@@ -936,6 +943,7 @@ impl Collector for SnapshotCollector {
 fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
     encode_fields(snap, enc)?;
     tenant::encode_tenants(&snap.tenants, enc)?;
+    tenant::encode_credentials(snap, enc)?;
 
     counter_pairs(
         enc,

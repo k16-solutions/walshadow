@@ -137,6 +137,14 @@ Keep Snowflake credentials out of TOML. Choose one of:
   `public_key_fingerprint` only to pin an expected `SHA256:` fingerprint;
   omitting it lets the key file rotate without changing config.
 
+After rotating a key, let the tenant make a request. Compare `fingerprint` in
+`walshadow-stream ctl tenant show acme` under `[snowflake_jwt]` with Snowflake's
+public key fingerprint. `signed_at_seconds` is the JWT issue time in Unix seconds.
+`ctl status` lists these under `[snowflake_jwt.<tenant>]` (`default` for a single
+database). Metrics expose `walshadow_snowflake_jwt_key_info{tenant="…",fingerprint="…"}`
+and `walshadow_snowflake_jwt_signed_at_timestamp_seconds{tenant="…"}`. These describe
+the cached JWT. Confirm delivery separately before retiring the old key.
+
 `account_url` accepts only HTTPS hosts with at least one DNS label under
 `snowflakecomputing.com` or `snowflakecomputing.cn` by default, rejecting bare
 suffixes and IP literals. Standard PrivateLink hosts
