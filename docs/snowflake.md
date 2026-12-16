@@ -451,7 +451,8 @@ role = "BENCH_READ"
 
 ```sh
 ./stack.sh up walshadow "$mode"
-# After the initial copies, grant the observer access to BENCH."demo"."users".
+# After the initial copies, grant the observer SELECT on BENCH."demo"."users"
+# and BENCH."public"."walshadow_heartbeat".
 ./stack.sh bench run sf-users --dest snowflake --snowflake-table BENCH.demo.users
 if [ "$mode" = matched ]; then
   ./stack.sh bench run ch-users --dest clickhouse
@@ -485,7 +486,25 @@ After replication catches up, compare the source result with
 `SELECT COUNT(*), SUM("abalance") FROM BENCH."public"."pgbench_accounts"`.
 Snowflake also receives branches and tellers. The history table has no key,
 so both destinations skip it in matched mode. Snowflake selects the three
-keyed pgbench tables and `demo.users`.
+keyed pgbench tables, `demo.users` and `public.walshadow_heartbeat`.
+
+Both Snowflake setups start a writer on the disposable source. It updates
+one heartbeat row every 15 seconds as `bench_heartbeat`. The Snowflake
+suite reads the latest replicated timestamp from the same database as the
+measured view. For a direct benchmark invocation, add
+`--snowflake-heartbeat-table BENCH.public.walshadow_heartbeat` to opt in.
+The observer only reads this view.
+
+Each shape samples after warmup and every 15 seconds while it runs.
+Keep `<shape>.measurements.json` with its commit-to-visible probes in
+`<shape>.txt`. For a single `--run-name`, the shape is `bench`. To check
+the nearest-rank p95, subtract each `heartbeat_at_ms` from its
+`observed_at_ms`, floor at zero, sort and take rank `ceil(0.95 * count)`.
+A null timestamp, failed query or clock lead over one second fails the
+shape. The file records the raw `heartbeat_freshness_seconds` series and
+Snowflake p50, p95 and p99 in milliseconds. It supplies the freshness
+fields for qualification. Combine it with throughput, comparison, cost
+and backlog evidence before running the gate.
 
 Fetch results before running `./stack.sh down --all`. This destroys the
 managed nodes, network, writer profile and role, and empties and deletes

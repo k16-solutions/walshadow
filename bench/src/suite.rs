@@ -142,19 +142,54 @@ fn run_shape(exe: &Path, file: &Path, shape_flags: &[String], common: &[String])
     // read below never sees EOF.
     drop(cmd);
 
+    let mut heartbeat = None;
     for line in BufReader::new(reader).lines() {
         let line = line.context("read bench output")?;
+        if let Some(record) = line.strip_prefix("BENCH_HEARTBEAT ") {
+            heartbeat = Some(record.to_owned());
+        }
         println!("{line}");
         writeln!(sink, "{line}")?;
     }
 
     let status = child.wait().context("wait for bench")?;
     let secs = started.elapsed().as_secs_f64();
-    if !status.success() {
-        writeln!(sink, "# FAILED ({status}) after {secs:.1}s")?;
-        bail!("{status}");
+    let result = if status.success() {
+        save_measurements(file, heartbeat.as_deref(), &argv)
+    } else {
+        Err(anyhow::anyhow!("{status}"))
+    };
+    if let Err(error) = result {
+        writeln!(sink, "# FAILED ({error}) after {secs:.1}s")?;
+        return Err(error);
     }
     writeln!(sink, "# ok: {secs:.1}s")?;
+    Ok(())
+}
+
+fn save_measurements(file: &Path, record: Option<&str>, argv: &[&String]) -> Result<()> {
+    let Some(record) = record else {
+        if argv
+            .iter()
+            .any(|flag| flag.split('=').next() == Some("--snowflake-heartbeat-table"))
+        {
+            bail!("missing heartbeat measurements");
+        }
+        return Ok(());
+    };
+    let output = file.with_extension("measurements.json");
+    let mut data: serde_json::Map<String, serde_json::Value> = serde_json::from_str(record)?;
+    let run = file
+        .parent()
+        .and_then(Path::file_name)
+        .context("run directory")?;
+    let shape = file.file_stem().context("run shape")?;
+    data.insert(
+        "run_id".into(),
+        format!("{}/{}", run.to_string_lossy(), shape.to_string_lossy()).into(),
+    );
+    fs::write(&output, serde_json::to_vec_pretty(&data)?)
+        .with_context(|| format!("write {}", output.display()))?;
     Ok(())
 }
 
@@ -223,6 +258,52 @@ mod tests {
         assert!(logged.contains("from-stdout"), "missing stdout: {logged}");
         assert!(logged.contains("from-stderr"), "missing stderr: {logged}");
         assert!(logged.contains("# FAILED"), "missing footer: {logged}");
+    }
+
+    #[test]
+    fn measured_shapes_keep_their_own_observations() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("example");
+        fs::create_dir(&dir).unwrap();
+        for (shape, _) in shapes(None) {
+            let script = [
+                "-c".to_string(),
+                r#"echo 'BENCH_HEARTBEAT {"snowflake":{"p95_freshness_ms":123},"heartbeat":[{"heartbeat_at_ms":456}]}'"#.to_string(),
+            ];
+            let file = dir.join(format!("{shape}.txt"));
+            run_shape(Path::new("/bin/sh"), &file, &script, &[]).unwrap();
+            let output = fs::read(file.with_extension("measurements.json")).unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(result["run_id"], format!("example/{shape}"));
+            assert_eq!(result["snowflake"]["p95_freshness_ms"], 123);
+            assert_eq!(result["heartbeat"][0]["heartbeat_at_ms"], 456);
+        }
+    }
+
+    #[test]
+    fn missing_or_failed_observations_do_not_publish_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("out.txt");
+        for command in [
+            "true",
+            "echo 'BENCH_HEARTBEAT {'",
+            "echo 'BENCH_HEARTBEAT []'",
+            "echo 'BENCH_HEARTBEAT {}'; exit 1",
+        ] {
+            let args = [
+                "-c".to_string(),
+                format!(r#"echo 'BENCH_JSON {{"complete":true}}'; {command}"#),
+                "--snowflake-heartbeat-table=DB.public.h".to_string(),
+            ];
+            assert!(run_shape(Path::new("/bin/sh"), &file, &args, &[]).is_err());
+            assert!(!file.with_extension("measurements.json").exists());
+            assert!(fs::read_to_string(&file).unwrap().contains("# FAILED"));
+        }
+
+        fs::create_dir(file.with_extension("measurements.json")).unwrap();
+        let args = ["-c".to_string(), "echo 'BENCH_HEARTBEAT {}'".to_string()];
+        assert!(run_shape(Path::new("/bin/sh"), &file, &args, &[]).is_err());
+        assert!(fs::read_to_string(file).unwrap().contains("# FAILED"));
     }
 
     #[test]

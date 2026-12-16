@@ -36,12 +36,41 @@ snowflake_guard_stage() {
   fi
 }
 
+start_heartbeat() {
+  remote_sh heartbeat <<'EOS'
+set -eu
+image=$(sudo docker inspect --format '{{.Image}}' source)
+sudo docker rm -fv bench-heartbeat >/dev/null 2>&1 || true
+sudo docker run -d --name bench-heartbeat --restart unless-stopped \
+  --network container:source --user postgres "$image" \
+  sh -ec 'printf "%s\n" "$1" "\watch 15" | psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U bench_heartbeat postgres' \
+  sh 'UPDATE ONLY public.walshadow_heartbeat SET ts = clock_timestamp() WHERE id = 1' >/dev/null
+EOS
+}
+
 snowflake_run_hint() {
   if [ "$BENCH_PGBENCH" = true ]; then
+    with_node ec2-source-pg start_heartbeat
     echo "After the first copies, run ./stack.sh bench run <name> --dest snowflake --snowflake-table DATABASE.demo.users"
   else
     echo "✅ '$1' up — benchmark it with: ./stack.sh bench run <name>"
   fi
+}
+
+snowflake_heartbeat_table() {
+  local view="" flag prev=""
+  for flag in "$@"; do
+    if [ "$prev" = --snowflake-table ]; then view="$flag"; fi
+    case "$flag" in
+      --snowflake-table=*) view="${flag#*=}" ;;
+    esac
+    prev="$flag"
+  done
+  if [[ ! "$view" =~ ^[A-Z_][A-Z0-9_]*\.[^.]+\.[^.]+$ ]]; then
+    echo "Use --snowflake-table DATABASE.demo.users for the benchmark fixture" >&2
+    exit 1
+  fi
+  echo "${view%%.*}.public.walshadow_heartbeat"
 }
 
 bench_destination() {
@@ -96,6 +125,25 @@ snowflake_seed_pgbench() {
     if [ "$seeded" = f ]; then
       "${SSH[@]}" 'sudo docker exec source pgbench -i -I tGvp -s 1 -U postgres postgres' >&2 || return
     fi
+    "${SSH[@]}" "${PSQL[*]}" >&2 <<'SQL' || return
+BEGIN;
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'bench_heartbeat') THEN
+    CREATE ROLE bench_heartbeat LOGIN;
+  END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS public.walshadow_heartbeat (
+  id smallint PRIMARY KEY CHECK (id = 1),
+  ts timestamptz NOT NULL
+);
+INSERT INTO public.walshadow_heartbeat VALUES (1, clock_timestamp())
+ON CONFLICT (id) DO UPDATE SET ts = EXCLUDED.ts;
+REVOKE ALL ON public.walshadow_heartbeat FROM PUBLIC, bench_heartbeat;
+GRANT USAGE ON SCHEMA public TO bench_heartbeat;
+GRANT SELECT (id), UPDATE (ts) ON public.walshadow_heartbeat TO bench_heartbeat;
+COMMIT;
+SQL
     echo false
   else
     echo true

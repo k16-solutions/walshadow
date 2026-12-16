@@ -179,9 +179,13 @@ bench_run() {
   [ -e "$(results_root)/$name" ] && { echo "$(results_root)/$name exists — choose another name" >&2; exit 1; }
   [ "$(tfvar streamer none)" != none ] || { echo "no streamer up — ./stack.sh up <setup> first" >&2; exit 1; }
 
-  local dest
+  local dest heartbeat
   dest="$(bench_destination "$shape" "$@")"
-  if [ "$dest" = snowflake ]; then set -- "$@" --snowflake-config /run/secrets/walshadow/config.toml; fi
+  if [ "$dest" = snowflake ]; then
+    heartbeat="$(snowflake_heartbeat_table "$@")"
+    set -- "$@" --snowflake-config /run/secrets/walshadow/config.toml \
+      --snowflake-heartbeat-table "$heartbeat"
+  fi
 
   if [ "${BENCH_REUSE_STACK:-0}" != 1 ]; then
     apply_setup "$(tfvar streamer none)" "$(tfvar clickhouse true)" true

@@ -158,7 +158,9 @@ role = "READ_TEST"
         self.assertEqual(config["destination"]["kind"], "snowflake")
         self.assertNotIn("source", config)
         self.assertFalse(config["stream"]["replicate_all"])
-        self.assertEqual(set(config["table"]["public"]), {"pgbench_accounts", "pgbench_branches", "pgbench_tellers"})
+        self.assertEqual(set(config["table"]["public"]), {
+            "pgbench_accounts", "pgbench_branches", "pgbench_tellers", "walshadow_heartbeat",
+        })
         self.assertEqual(config["table"]["demo"]["users"]["initial_load"], "copy")
         sf = config["snowflake"]
         self.assertEqual(sf["user"], user)
@@ -204,6 +206,11 @@ role = "READ_TEST"
             self.assertEqual("/run/secrets/walshadow:ro" in run, port == 9485)
         calls = self.stack("bench", "run", "probe", "--dest=snowflake", "--snowflake-table", "BENCH.demo.users")
         self.assertIn("--snowflake-config /run/secrets/walshadow/config.toml", calls)
+        self.assertIn("--snowflake-heartbeat-table BENCH.public.walshadow_heartbeat", calls)
+        self.assertIn("--name bench-heartbeat --restart unless-stopped --network container:source", calls)
+        self.assertIn(r"\watch 15", calls)
+        self.assertIn("-h 127.0.0.1 -U bench_heartbeat postgres", calls)
+        self.assertIn("UPDATE ONLY public.walshadow_heartbeat SET ts = clock_timestamp() WHERE id = 1", calls)
         self.assertIn("docker inspect walshadow-snowflake", calls)
         self.assertIn("9485", (self.ec2 / "../results/probe/provenance.txt").read_text())
         self.assertNotIn("ch-config.toml", (self.ec2 / "../results/probe/provenance.txt").read_text())
@@ -215,10 +222,19 @@ role = "READ_TEST"
         self.assertIn("metrics_port:  9484", provenance)
         self.assertIn("config-hash", provenance)
 
+    def test_heartbeat_follows_the_selected_database_before_apply(self):
+        calls = self.stack("up", "walshadow", "snowflake")
+        applies = calls.count("terraform -chdir=terraform apply")
+        for flags in [[], ["--snowflake-table", "demo.users"]]:
+            calls = self.stack("bench", "run", "invalid", "--dest", "snowflake", *flags, success=False)
+            self.assertEqual(calls.count("terraform -chdir=terraform apply"), applies)
+        calls = self.stack("bench", "run", "valid", "--dest", "snowflake", "--snowflake-table=BENCH.demo.users")
+        self.assertIn("--snowflake-heartbeat-table BENCH.public.walshadow_heartbeat", calls)
     def test_default_clickhouse(self):
         calls = self.stack("up", "walshadow", BENCH_SNOWFLAKE_DIR="")
         self.assertIn("clickhouse=true -var bench_runner=true -var snowflake=false", calls)
         self.assertIn("-v replicate_history=true", calls)
+        self.assertNotIn("--name bench-heartbeat ", calls)
         self.assertIn("-v /opt/walshadow/ch-config.toml:/etc/walshadow/ch-config.toml:ro", calls)
         self.assertNotIn("sudo tar --numeric-owner", calls)
         self.assertNotIn("/run/secrets/walshadow", (self.box / "wrapper").read_text())

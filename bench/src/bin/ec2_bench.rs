@@ -229,6 +229,9 @@ fn suite_child_flags(c: &CommonArgs, pg_host: &str, dest_host: &str) -> Vec<Stri
     if let Some(table) = &c.snowflake_table {
         flags.extend(["--snowflake-table".into(), table.clone()]);
     }
+    if let Some(table) = &c.snowflake_heartbeat_table {
+        flags.extend(["--snowflake-heartbeat-table".into(), table.clone()]);
+    }
     flags
 }
 
@@ -250,9 +253,16 @@ mod tests {
             "/run/config.toml",
             "--snowflake-table",
             "DB.public.users",
+            "--snowflake-heartbeat-table",
+            "DB.public.walshadow_heartbeat",
         ])
         .unwrap();
         let flags = suite_child_flags(&args.common, "127.0.0.1", "");
+        assert!(flags.windows(2).any(|v| v
+            == [
+                "--snowflake-heartbeat-table",
+                "DB.public.walshadow_heartbeat"
+            ]));
         assert!(
             flags
                 .windows(2)
