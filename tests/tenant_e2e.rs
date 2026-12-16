@@ -659,7 +659,7 @@ async fn registry_validation_can_outlast_a_statement_but_not_the_transaction() -
     use anyhow::ensure;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::unix::pipe;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::{Instant, sleep, timeout, timeout_at};
 
     if fx::tools::requirements_available() {
         let ports = fx::Ports::alloc();
@@ -702,13 +702,18 @@ async fn registry_validation_can_outlast_a_statement_but_not_the_transaction() -
                 fs::remove_file(&fragment)?;
                 let mut response = String::new();
                 if stall {
-                    timeout(Duration::from_secs(7), socket.read_to_string(&mut response)).await??;
+                    let deadline = Instant::now() + Duration::from_secs(7);
+                    timeout_at(deadline, socket.read_to_string(&mut response)).await??;
                     ensure!(
                         response.starts_with("ERR tenant registry SQL timed out"),
                         "{response}"
                     );
-                    db.query_one("SELECT id FROM walshadow.tenant FOR UPDATE NOWAIT", &[])
-                        .await?;
+                    timeout_at(
+                        deadline,
+                        db.query_one("SELECT id FROM walshadow.tenant FOR UPDATE", &[]),
+                    )
+                    .await
+                    .context("timed-out registry transaction left the row locked")??;
                     ensure!(fs::read(&mirror)? == prior);
                 } else {
                     sleep(Duration::from_millis(2500)).await;
