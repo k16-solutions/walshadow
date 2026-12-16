@@ -234,7 +234,7 @@ fn json_inherits_only_delivery_identifiers_and_prefers_event_fields() {
             sql = "sql-canary"
         )
         .entered();
-        tracing::info!(target: "walshadow::snowflake", batch = "b2", status = 503, row = 123456789, "retrying");
+        tracing::info!(target: "walshadow::snowflake", batch = "b2", status = 503, reason_class = "server", row = 123456789, "retrying");
         tracing::info!(target: "walshadow_dependency", tenant = "other", "foreign-canary");
     }
     let log = std::fs::read_to_string(output.path()).unwrap();
@@ -246,7 +246,7 @@ fn json_inherits_only_delivery_identifiers_and_prefers_event_fields() {
     assert_eq!(events.len(), 2);
     assert_eq!(
         events[0]["fields"],
-        serde_json::json!({"message": "retrying", "status": 503, "tenant":"acme", "table":"orders", "batch":"b2"})
+        serde_json::json!({"message": "retrying", "status": 503, "reason_class": "server", "tenant":"acme", "table":"orders", "batch":"b2"})
     );
     assert_eq!(events[1]["fields"], serde_json::json!({}));
     assert!(

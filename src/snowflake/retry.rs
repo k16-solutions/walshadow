@@ -254,11 +254,20 @@ impl Retry<'_> {
             };
             Some(status.as_u16())
         });
+        let reason_class = match error.downcast_ref::<Failure>() {
+            Some(Failure::ReceiptMissing) => "receipt_missing",
+            Some(Failure::ReceiptMismatch) => "receipt_mismatch",
+            Some(Failure::IncompleteBatch) => "incomplete_batch",
+            Some(Failure::SchemaMismatch) => "schema_mismatch",
+            Some(Failure::RejectedRows(_)) => "rejected_rows",
+            Some(Failure::CommitTimeout) => "commit_timeout",
+            _ => retry_reason(error),
+        };
         if hard {
-            tracing::error!(target: "walshadow::snowflake", tenant, table, batch, status, delay_ms = ms,
+            tracing::error!(target: "walshadow::snowflake", tenant, table, batch, status, reason_class, delay_ms = ms,
                 "outbox apply needs attention, fix the cause and run ctl reload to retry now");
         } else {
-            tracing::warn!(target: "walshadow::snowflake", tenant, table, batch, status, delay_ms = ms,
+            tracing::warn!(target: "walshadow::snowflake", tenant, table, batch, status, reason_class, delay_ms = ms,
                 "transient destination failure, retrying");
         }
         tokio::select! {
@@ -343,6 +352,51 @@ mod tests {
             let values = (0..16).map(|_| delay_ms(attempt)).collect::<Vec<_>>();
             assert!(values.iter().all(|ms| (min..=min * 2).contains(ms)));
             assert!(values.iter().any(|ms| *ms != values[0]));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_logs_distinguish_failures_without_echoing_details() {
+        use tracing_subscriber::prelude::*;
+
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let _guard = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.reopen().unwrap())
+            .finish()
+            .set_default();
+        let retries = Retries::default();
+        for (failure, kind) in [
+            (Failure::ReceiptMissing, "receipt_missing"),
+            (Failure::ReceiptMismatch, "receipt_mismatch"),
+            (Failure::IncompleteBatch, "incomplete_batch"),
+            (Failure::SchemaMismatch, "schema_mismatch"),
+            (Failure::RejectedRows(1), "rejected_rows"),
+            (Failure::CommitTimeout, "commit_timeout"),
+            (
+                Failure::Http {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: Some("code-canary".to_owned()),
+                    detail: "detail-canary".to_owned(),
+                },
+                "server",
+            ),
+        ] {
+            let mut failure = Some(anyhow::Error::new(failure).context("context-canary"));
+            retries
+                .run(Policy::Outbox("test-batch"), |_| {
+                    std::future::ready(failure.take().map_or(Ok(()), Err))
+                })
+                .await
+                .unwrap();
+            let log = std::fs::read_to_string(output.path()).unwrap();
+            assert!(!log.contains("canary"));
+            let line = log.lines().last().unwrap();
+            assert!(line.contains(&format!("reason_class=\"{kind}\"")), "{line}");
+            if kind == "server" {
+                assert!(line.contains("status=503"), "{line}");
+            }
         }
     }
 

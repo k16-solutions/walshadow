@@ -12,8 +12,11 @@ Use `--log-format text` to select text explicitly. Both formats use
 
 Filter on `target` and `level`. Tenant lifecycle events carry `fields.tenant`.
 Snowflake delivery events add `fields.table` and `fields.batch` when known.
-Match the durable batch ID across retries and recovery. A tenant-wide
-preflight has neither a table nor a batch.
+Match the durable batch ID across retries and recovery. Retry events carry
+`fields.reason_class` and, for HTTP responses, `fields.status`. For example,
+`receipt_missing` means no apply receipt was found after commit.
+`receipt_mismatch` means the row counts disagree. A tenant-wide preflight
+has neither a table nor a batch.
 
 ```sh
 jq 'select(.fields.tenant == "acme") | [.timestamp, .level, .fields.table, .fields.batch, .fields.message]' daemon.jsonl
