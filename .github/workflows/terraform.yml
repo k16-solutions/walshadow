@@ -18,7 +18,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Keep deployment inputs out of public repositories
+        if: github.event.repository.private != true
+        run: |
+          for path in deploy/gitops/inventory/staging.json deploy/values/production/tenant-api.json \
+                      deploy/values/staging/helm/example.json; do
+            git check-ignore --no-index -q "$path" || { echo "Add $path to .gitignore" >&2; exit 1; }
+          done
+          if [[ -e deploy/gitops/inventory || -L deploy/gitops/inventory ]] ||
+             ! deploy/terraform/check-values.sh deploy/values >/dev/null; then
+            echo "Keep deployment inventories and generated overlays in a private repository" >&2
+            exit 1
+          fi
+
       - name: Compare committed overlays with the latest shared outputs
+        if: github.event.repository.private == true
         env:
           WALSHADOW_SHARED_STAGING: ${{ vars.WALSHADOW_SHARED_STAGING }}
           WALSHADOW_SHARED_PRODUCTION: ${{ vars.WALSHADOW_SHARED_PRODUCTION }}
