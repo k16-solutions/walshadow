@@ -169,8 +169,42 @@ fn chart(path: &Path, title: &str, xlabel: &str, ylabel: &str, series: &[Series]
     canvas.save(path)
 }
 
+fn heartbeat_saved(path: &Path, text: &str) -> bool {
+    let Some(raw) = text
+        .lines()
+        .find_map(|line| line.strip_prefix("BENCH_HEARTBEAT "))
+    else {
+        return !text.lines().next().is_some_and(|line| {
+            line.starts_with("# ")
+                && line
+                    .split_whitespace()
+                    .any(|arg| arg.split('=').next() == Some("--snowflake-heartbeat-table"))
+        });
+    };
+    let Ok(expected) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(path.with_extension("measurements.json")) else {
+        return false;
+    };
+    let Ok(saved) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    saved["heartbeat"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty())
+        && saved["heartbeat"] == expected["heartbeat"]
+        && ["p50_freshness_ms", "p95_freshness_ms", "p99_freshness_ms"]
+            .iter()
+            .all(|&key| {
+                saved["snowflake"][key].is_u64()
+                    && saved["snowflake"][key] == expected["snowflake"][key]
+            })
+}
+
 fn read_file(path: &Path, label: &str) -> Result<Vec<Value>> {
     let text = fs::read_to_string(path)?;
+    let failed = text.contains("# FAILED") || !heartbeat_saved(path, &text);
     let mut records = Vec::new();
     for line in text.lines() {
         let Some(json) = line.strip_prefix("BENCH_JSON ") else {
@@ -206,7 +240,7 @@ fn read_file(path: &Path, label: &str) -> Result<Vec<Value>> {
             }
         }
         record["file"] = Value::from(path.display().to_string());
-        if text.contains("# FAILED") {
+        if failed {
             record["complete"] = Value::Bool(false);
         }
         if record["complete"] != true {
@@ -750,6 +784,46 @@ mod tests {
         other["daemon_image"] = "two".into();
         validate_comparison(&[&base, &other]).unwrap();
         assert_eq!(median(&[1.0, 2.0, 90.0]), 2.0);
+    }
+
+    #[test]
+    fn copied_runs_need_the_matching_heartbeat_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("sustained.txt");
+        let output = input.with_extension("measurements.json");
+        let summary = r#"BENCH_JSON {"bench":"sustained","complete":true,"rows_per_sec":500}"#;
+        let flag = "# bench --snowflake-heartbeat-table=DB.public.heartbeat";
+        let measurements = serde_json::json!({
+            "heartbeat": [{"observed_at_ms": 500, "heartbeat_at_ms": 400, "heartbeat_freshness_seconds": 0.1}],
+            "snowflake": {"p50_freshness_ms": 100, "p95_freshness_ms": 100, "p99_freshness_ms": 100},
+        });
+        let record = || read_file(&input, "copy").unwrap().remove(0);
+        fs::write(&input, format!("{summary}\n# ok: 1s\n")).unwrap();
+        assert_eq!(record()["complete"], true);
+        fs::write(&input, format!("{flag}\n{summary}\n# ok: 1s\n")).unwrap();
+        assert_eq!(record()["complete"], false);
+        fs::write(
+            &input,
+            format!("{flag}\n{summary}\nBENCH_HEARTBEAT {measurements}\n# ok: 1s\n"),
+        )
+        .unwrap();
+        assert!(record()["rows_per_sec"].is_null());
+        for bad in ["{", "{}", "[]"] {
+            fs::write(&output, bad).unwrap();
+            assert_eq!(record()["complete"], false);
+        }
+        let mut saved = measurements.clone();
+        saved["run_id"] = "test/sustained".into();
+        saved["snowflake"]["backlog_start_rows"] = 42.into();
+        fs::write(&output, saved.to_string()).unwrap();
+        assert_eq!(record()["rows_per_sec"], 500);
+        saved["snowflake"]["p95_freshness_ms"] = 10.into();
+        fs::write(&output, saved.to_string()).unwrap();
+        assert_eq!(record()["complete"], false);
+        saved["snowflake"] = measurements["snowflake"].clone();
+        saved["heartbeat"][0]["observed_at_ms"] = 600.into();
+        fs::write(&output, saved.to_string()).unwrap();
+        assert_eq!(record()["complete"], false);
     }
 
     #[test]
