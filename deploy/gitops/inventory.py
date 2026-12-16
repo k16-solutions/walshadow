@@ -98,6 +98,10 @@ def fullname(release):
     return name[:52].removesuffix("-")
 
 
+def daemon_tag(daemon, cluster):
+    return f"{cluster.get('revision', daemon['revision'])}-pg{cluster['pg_major']}"
+
+
 def validate_source(cluster, environment):
     fields(cluster, "cluster", f"{IDENTITY} {SOURCE} {API_CLUSTER}", "revision")
     if "revision" in cluster:
@@ -272,13 +276,22 @@ def validate(inventory, environment):
     fields(
         daemon,
         "daemon",
-        "repository revision storage_class node_selector tolerations https_cidrs monitor_release",
+        "repository revision digests storage_class node_selector tolerations https_cidrs monitor_release",
     )
     require(
         matches(REVISION, daemon["revision"])
         and matches(LABEL, daemon["storage_class"])
         and matches(LABEL, daemon["monitor_release"]),
         "Supply an image revision, storage class and monitoring release",
+    )
+    digests = daemon["digests"]
+    require(
+        isinstance(digests, dict)
+        and all(
+            matches(rf"(?:{REVISION})-pg1[6-9]", tag) and matches(r"sha256:[0-9a-f]{64}", digest)
+            for tag, digest in digests.items()
+        ),
+        "Supply SHA-256 digests keyed by daemon image tag",
     )
     cidrs(daemon["https_cidrs"])
     selector = daemon["node_selector"]
@@ -311,6 +324,7 @@ def validate(inventory, environment):
     for name, cluster in clusters.items():
         require(matches(r"[a-z0-9][a-z0-9_-]{0,62}", name), "Invalid source cluster ID")
         validate_source(cluster, environment)
+        require(daemon_tag(daemon, cluster) in digests, "Missing digest for a deployed daemon tag")
         release = cluster["release"]
         require(release not in releases, "Duplicate Helm release")
         releases.add(release)

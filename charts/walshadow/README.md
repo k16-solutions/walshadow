@@ -23,7 +23,10 @@ helm install walshadow oci://<registry>/charts/walshadow --version <version> \
 ```
 
 Set `image.repository`, `image.tag` and either `source` or `config`. The image's
-PostgreSQL major must equal the source's. Start with
+PostgreSQL major must equal the source's. Set `image.digest` to the verified
+image index digest (`sha256:` and 64 lowercase hexadecimal digits) to pin
+the daemon, initializer, reloader and Helm test to the same build. Keep
+the tag for the PostgreSQL major check. Start with
 [one Snowflake tenant](ci/snowflake-tenants-values.yaml) or
 [the SQL registry](ci/sql-registry-values.yaml). Replace example hosts, AZ,
 volume size, credentials references, stage paths, role and endpoint CIDRs.

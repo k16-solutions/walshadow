@@ -51,6 +51,7 @@
       "properties": {
         "repository": { "type": "string", "pattern": "^[a-z0-9][a-z0-9./:_-]*$" },
         "tag": { "type": "string", "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$" },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
         "pullPolicy": { "enum": ["IfNotPresent", "Always", "Never"] }
       }
     },

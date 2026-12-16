@@ -57,11 +57,32 @@ def daemon_manifests(text):
 
 
 class Inventory(unittest.TestCase):
+    def test_require_digest_for_each_deployed_tag(self):
+        data = load(FIXTURES / "inventory/staging.json")
+        pins = data["daemon"].pop("digests")
+        with self.assertRaisesRegex(Invalid, "digests"):
+            validate(data, "staging")
+        for invalid in (
+            None,
+            {},
+            {"sha-0000000-pg17": "sha256:" + "1" * 64},
+            {**pins, "sha-0000000-pg18": "sha256:" + "A" * 64},
+            {**pins, "sha-0000000-pg18": "sha256:" + "8" * 63},
+            {**pins, "sha-0000000-pg18": None},
+            {**pins, "latest": "sha256:" + "1" * 64},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(Invalid, "digest"):
+                data["daemon"]["digests"] = invalid
+                validate(data, "staging")
+
     def test_canary_revision_defaults_and_validation(self):
         data = load(FIXTURES / "inventory/staging.json")
         east = data["clusters"]["east"]
         west = data["clusters"]["west"]
         west["revision"] = "sha-9999999"
+        with self.assertRaisesRegex(Invalid, "digest"):
+            validate(data, "staging")
+        data["daemon"]["digests"]["sha-9999999-pg17"] = "sha256:" + "9" * 64
         validate(data, "staging")
         for key, cluster, revision in [
             ("east", east, data["daemon"]["revision"]),
@@ -69,6 +90,7 @@ class Inventory(unittest.TestCase):
         ]:
             image = daemon_values(data, key, cluster)["image"]
             self.assertEqual(image["tag"], f"{revision}-pg{cluster['pg_major']}")
+            self.assertEqual(image["digest"], data["daemon"]["digests"][image["tag"]])
         for bad in ("", "latest", "v1:DO-NOT-PRINT", None):
             west["revision"] = bad
             with self.subTest(bad=bad), self.assertRaisesRegex(Invalid, "revision"):
@@ -301,6 +323,7 @@ class Contract(unittest.TestCase):
         run(self.root, "check", "staging", *option)
         for case, expected in (
             ("canary", ["Review daemon restarts (1)"]),
+            ("digest", ["Review daemon restarts (1)"]),
             ("slot", ["Review daemon restarts (1)", "Review continuity and possible resync"]),
             ("placement", ["Review tenant API restart", "Review continuity and possible resync"]),
             ("reader", ["Review continuity and possible resync"]),
@@ -312,6 +335,9 @@ class Contract(unittest.TestCase):
                 east, west = data["clusters"]["east"], data["clusters"]["west"]
                 if case == "canary":
                     east["revision"] = "sha-7777777"
+                    data["daemon"]["digests"]["sha-7777777-pg18"] = "sha256:" + "a" * 64
+                elif case == "digest":
+                    data["daemon"]["digests"]["sha-0000000-pg18"] = "sha256:" + "b" * 64
                 elif case == "slot":
                     east["slot"] = "private_slot_canary"
                 elif case == "placement":
@@ -407,6 +433,8 @@ class Contract(unittest.TestCase):
         before = resources((self.root / "manifests.yaml").read_text())
         data = load(self.inventory)
         data["clusters"]["west"]["revision"] = "sha-7777777"
+        digest = "sha256:" + "a" * 64
+        data["daemon"]["digests"]["sha-7777777-pg17"] = digest
         self.inventory.write_text(json.dumps(data))
         self.assertEqual(
             run(self.root, "tfvars", "staging").stdout, (self.root / "clusters.tfvars.json").read_text()
@@ -420,7 +448,7 @@ class Contract(unittest.TestCase):
         self.assertEqual(after[key]["metadata"]["labels"]["app.kubernetes.io/instance"], "beta")
         pod = after[key]["spec"]["template"]["spec"]
         for group in ("initContainers", "containers"):
-            self.assertIn("sha-7777777-pg", pod[group][0]["image"])
+            self.assertEqual(pod[group][0]["image"], f"example.invalid/walshadow:sha-7777777-pg17@{digest}")
 
     def test_adding_tenant_changes_only_api(self):
         before = (self.root / "manifests.yaml").read_text()
@@ -534,7 +562,8 @@ class Contract(unittest.TestCase):
                 self.assertFalse(pod["automountServiceAccountToken"])
                 self.assertEqual(pod["nodeSelector"], daemon["node_selector"])
                 self.assertEqual(pod["tolerations"], daemon["tolerations"])
-                image = f"{daemon['repository']}:{daemon['revision']}-pg{cluster['pg_major']}"
+                tag = f"{daemon['revision']}-pg{cluster['pg_major']}"
+                image = f"{daemon['repository']}:{tag}@{daemon['digests'][tag]}"
                 self.assertEqual(pod["containers"][0]["image"], image)
                 self.assertEqual(pod["initContainers"][0]["image"], image)
                 (claim,) = stateful["spec"]["volumeClaimTemplates"]
@@ -636,6 +665,7 @@ class Contract(unittest.TestCase):
             ("clusters/west/source_secret_name", "DO-NOT-PRINT"),
             ("api/shared", "DO-NOT-PRINT"),
             ("api/image", "DO-NOT-PRINT"),
+            ("daemon/digests/sha-0000000-pg18", "DO-NOT-PRINT"),
             ("api/secretReaderRoleArn", None),
             ("api/networkPolicy/httpsCIDRs", ["0.0.0.0/0"]),
             ("api/networkPolicy/prometheusPort", 0),

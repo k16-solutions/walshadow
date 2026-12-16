@@ -21,6 +21,11 @@
   "daemon": {
     "repository": "example.invalid/walshadow",
     "revision": "sha-0000000",
+    "digests": {
+      "sha-0000000-pg16": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "sha-0000000-pg17": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+      "sha-0000000-pg18": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+    },
     "storage_class": "encrypted-gp3",
     "node_selector": {
       "karpenter.sh/nodepool": "walshadow",
