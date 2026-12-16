@@ -1110,11 +1110,11 @@ async fn session_body(
                 args,
                 shared: &shared,
             };
-            or_signal(
-                shutdown,
-                ctx.boot_tenants(tcfg, &merged, raw_start, aligned),
-            )
-            .await?;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return Ok(()),
+                result = ctx.boot_tenants(tcfg, &merged, raw_start, aligned) => result?,
+            }
         }
     }
     // Manifest and every tenant's descriptor logs now preserve the resume

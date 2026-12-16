@@ -741,8 +741,9 @@ async fn shutdown_interrupts_locked_toast_seed_without_passing_its_barrier() {
         );
         let boundary: walshadow::pos::Pos<walshadow::pos::Snapshot> =
             pending["s_lsn"].clone().try_into()?;
-        let manifest: walshadow::manifest::Manifest =
-            toml::from_str(&fs::read_to_string(h.spill_dir.join("manifest.toml"))?)?;
+        let path = h.spill_dir.join("manifest.toml");
+        let saved = fs::read_to_string(&path)?;
+        let manifest: walshadow::manifest::Manifest = toml::from_str(&saved)?;
         ensure!(
             manifest.lsn.emitter_ack.get() <= boundary.get(),
             "ack passed {boundary}"
@@ -754,6 +755,14 @@ async fn shutdown_interrupts_locked_toast_seed_without_passing_its_barrier() {
         );
         h.start()?;
         stop_at_seed(&mut h.child, &b, locked_seed(&b, t).await?).await?;
+        ensure!(
+            !h.shadow.is_running()?,
+            "shadow survived interrupted resume"
+        );
+        ensure!(
+            fs::read_to_string(path)? == saved,
+            "resume rewrote the manifest"
+        );
         ensure!(
             h.backfill("b", "large")? == pending,
             "restart passed the blocked seed"
