@@ -219,13 +219,8 @@ impl CopyBackfiller {
         let read = read_until_outage(runtime, async move {
             let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
             let client = session.checked().await.map_err(redact)?;
-            let qtable = format!(
-                "{}.{}",
-                quote_ident(&desc.rel_name.namespace),
-                quote_ident(&desc.rel_name.name)
-            );
             let nonempty: bool = client
-                .query_one(&format!("SELECT EXISTS (SELECT 1 FROM ONLY {qtable})"), &[])
+                .query_one(&copy_probe_sql(&desc.rel_name), &[])
                 .await
                 .context("Snowflake COPY emptiness probe")
                 .map_err(redact)?

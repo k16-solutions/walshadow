@@ -611,6 +611,14 @@ fn ctid_range(range: BlockRange) -> String {
     }
 }
 
+fn copy_probe_sql(rel: &RelName) -> String {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM ONLY {}.{})",
+        quote_ident(&rel.namespace),
+        quote_ident(&rel.name),
+    )
+}
+
 /// Copy visible, detoasted rows in `range` from `desc` into `tx`, tagged `lsn`
 ///
 /// Slabs the channel: one hop per [`COPY_SLAB_BYTES`] of decoded values, not
@@ -1883,11 +1891,6 @@ impl CopyBackfiller {
         desc: &Arc<RelDescriptor>,
         s_lsn: Pos<Snapshot>,
     ) -> anyhow::Result<CopyOutcome> {
-        let qtable = format!(
-            "{}.{}",
-            quote_ident(&desc.rel_name.namespace),
-            quote_ident(&desc.rel_name.name)
-        );
         self.seed_toast(desc, s_lsn).await?;
         if let Some(runtime) = self.dest.current().snowflake.get() {
             loop {
@@ -1901,7 +1904,7 @@ impl CopyBackfiller {
         // Empty table ⇒ streaming alone suffices, skip COPY + tail entirely
         let client = &session.client;
         let nonempty: bool = client
-            .query_one(&format!("SELECT EXISTS (SELECT 1 FROM ONLY {qtable})"), &[])
+            .query_one(&copy_probe_sql(&desc.rel_name), &[])
             .await
             .context("backfill: emptiness probe")?
             .get(0);
@@ -2200,6 +2203,15 @@ mod tests {
 
     use crate::schema::{RelAttr, RelName, ReplIdent};
     use walrus::pg::walparser::RelFileNode;
+
+    #[test]
+    fn copy_probe_quotes_both_parts_of_the_relation() {
+        let rel = RelName::new("a.b", "the \"Orders\"");
+        assert_eq!(
+            copy_probe_sql(&rel),
+            r#"SELECT EXISTS (SELECT 1 FROM ONLY "a.b"."the ""Orders""")"#
+        );
+    }
 
     fn attr(attnum: i16, name: &str, type_oid: u32, dropped: bool) -> RelAttr {
         RelAttr {
