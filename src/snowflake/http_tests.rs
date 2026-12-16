@@ -1230,6 +1230,13 @@ async fn token_rechecks_credential_dir_before_reading() {
     let err = format!("{:#}", bad_jwt.token().await.unwrap_err());
     assert!(err.contains(&post_load_link.display().to_string()), "{err}");
     assert!(!err.contains("TOP_SECRET_VALUE_DO_NOT_LEAK"), "{err}");
+    assert!(err.contains("outside allowed"), "{err}");
+    std::fs::remove_file(&outside_secret).unwrap();
+    assert_eq!(err, format!("{:#}", bad_jwt.token().await.unwrap_err()));
+    assert_eq!(
+        escape_err,
+        format!("{:#}", post_load_client.token().await.unwrap_err())
+    );
 
     let dir_target = make_client(
         AuthConfig::OAuthTokenFile {
@@ -1277,14 +1284,12 @@ async fn credential_dir_with_symlinked_parent_and_dotdot_matches_load_and_read()
     std::fs::write(&real_tok, "real-token\n").unwrap();
     std::fs::write(&decoy_tok, "DECOY_SECRET_VALUE\n").unwrap();
 
-    assert_eq!(
-        resolve_credential_dir_lexical(&configured_dir).unwrap(),
-        std::fs::canonicalize(&real_secrets).unwrap()
-    );
-    validate_credential_path_lexical(&real_tok, &configured_dir).unwrap();
-    validate_credential_path_lexical(&via_configured_tok, &configured_dir).unwrap();
-    validate_credential_path_lexical(&late_tok, &configured_dir).unwrap();
-    assert!(validate_credential_path_lexical(&decoy_tok, &configured_dir).is_err());
+    let dir = credential::directory(&configured_dir).unwrap();
+    let resolve = |path: &std::path::Path| credential::resolve(path, &configured_dir, dir.as_ref());
+    assert!(resolve(&real_tok).unwrap().is_some());
+    assert!(resolve(&via_configured_tok).unwrap().is_some());
+    assert!(resolve(&late_tok).unwrap().is_none());
+    assert!(resolve(&decoy_tok).is_err());
 
     let make_client = |path: PathBuf| {
         SnowflakeHttp::for_test(HttpConfig {
@@ -1757,6 +1762,30 @@ async fn key_file_rename_rotates_jwt_and_drops_cached_ingest_token() {
 }
 
 #[tokio::test]
+async fn cached_jwt_rejects_an_outside_link_even_if_the_inode_matches() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("credentials");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("key.p8");
+    let outside = root.path().join("outside");
+    std::fs::write(&path, KEY_1_PKCS8).unwrap();
+    std::fs::hard_link(&path, &outside).unwrap();
+    let client = jwt_client(
+        "https://acct.snowflakecomputing.com".parse().unwrap(),
+        path.clone(),
+        None,
+    );
+    client.edit_config(|config| config.credential_dir = Some(dir));
+    client.token().await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    symlink(outside, &path).unwrap();
+    let err = format!("{:#}", client.token().await.unwrap_err());
+    assert!(err.contains("outside allowed"), "{err}");
+}
+
+#[tokio::test]
 async fn key_file_symlink_swap_rotates_jwt_and_ingest_token_directly() {
     use std::os::unix::fs::symlink;
 
@@ -1782,6 +1811,7 @@ async fn key_file_symlink_swap_rotates_jwt_and_ingest_token_directly() {
     ])
     .await;
     let client = jwt_client(url, key_path, None);
+    client.edit_config(|config| config.credential_dir = Some(dir.path().to_owned()));
     let channel = test_channel();
 
     client.channel_status(&channel).await.unwrap();
@@ -1873,7 +1903,7 @@ async fn key_rotation_during_scoped_token_exchange_re_exchanges_on_next_ingest()
 
 async fn seed_stale_jwt(client: &SnowflakeHttp, key_path: &std::path::Path) {
     let config = client.cfg();
-    let stamp = KeyFileStamp::read(key_path).await.unwrap();
+    let stamp = KeyFileStamp::from_metadata(&tokio::fs::metadata(key_path).await.unwrap());
     *client.cache.jwt.lock().unwrap() = Some(CachedJwt {
         token: "stale-jwt".into(),
         minted: std::time::Instant::now(),
