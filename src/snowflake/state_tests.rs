@@ -72,6 +72,22 @@ fn candidates(state: &StateStore, channel: &str, min: u64, budget: usize) -> (Ve
 }
 
 #[test]
+fn pending_header_scan_reports_poisoned_state() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    let mutation = &state.mutation;
+    let failed = std::panic::catch_unwind(|| {
+        let _guard = mutation.lock().unwrap();
+        panic!("interrupted state mutation");
+    });
+    assert!(failed.is_err());
+    let error = state
+        .visit_pending_headers::<serde::de::IgnoredAny>(|_| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Snowflake state lock poisoned");
+}
+
+#[test]
 fn verified_candidates_are_channel_ordered_and_payload_bounded() {
     let dir = tempdir().unwrap();
     let state = StateStore::open(dir.path(), identity(), 4096).unwrap();

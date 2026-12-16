@@ -461,7 +461,10 @@ impl StateStore {
         &self,
         mut visit: impl FnMut(H) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let _guard = self.mutation.lock().unwrap();
+        let _guard = self
+            .mutation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Snowflake state lock poisoned"))?;
         for m in self.manifests()? {
             if m.phase != BatchPhase::Applied {
                 visit(self.payload_header(&m)?)?;
