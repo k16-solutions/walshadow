@@ -2556,9 +2556,14 @@ async fn session_body(
             metrics
                 .update(|snap| {
                     if !with_jobs {
+                        let old: std::collections::HashMap<&str, &Arc<[_]>> = snap
+                            .tenants
+                            .iter()
+                            .map(|o| (o.id.as_str(), &o.jobs))
+                            .collect();
                         for t in &mut view {
-                            if let Some(old) = snap.tenants.iter().find(|o| o.id == t.id) {
-                                t.jobs.clone_from(&old.jobs);
+                            if let Some(jobs) = old.get(t.id.as_str()) {
+                                t.jobs = Arc::clone(jobs);
                             }
                         }
                     }

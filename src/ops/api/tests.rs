@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
@@ -97,7 +97,8 @@ impl Api {
                         state: "running",
                         s_lsn: "0/10".into(),
                         copy_next_block: Some(3),
-                    }],
+                    }]
+                    .into(),
                     ..Default::default()
                 }],
                 ..MetricsSnapshot::default()
@@ -1054,6 +1055,57 @@ async fn serves_over_tcp_and_tls() {
     server.abort();
 }
 
+/// HTTP/2 has no header timeout: an idle connection of either protocol is
+/// closed, and one address cannot take every connection slot
+#[tokio::test]
+async fn idle_and_crowding_connections_are_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    let api = Api::new(false, generous()).await;
+    let (addr, server) = serve(api.state.clone()).await.unwrap();
+
+    // A client speaking HTTP/2 that never sends a request
+    let mut h2 = TcpStream::connect(addr).await.unwrap();
+    h2.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+        .await
+        .unwrap();
+    tokio::time::pause();
+    let closed = tokio::time::timeout(Duration::from_secs(120), h2.read_to_end(&mut Vec::new()))
+        .await
+        .expect("an idle HTTP/2 connection stayed open");
+    assert!(closed.is_ok());
+    tokio::time::resume();
+
+    let mut held = Vec::new();
+    for _ in 0..super::PER_PEER_CONNECTIONS {
+        held.push(TcpStream::connect(addr).await.unwrap());
+    }
+    let mut crowding = TcpStream::connect(addr).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(5), crowding.read(&mut [0; 16]))
+        .await
+        .expect("a connection past the per-address cap stayed open");
+    assert_eq!(read.unwrap(), 0);
+    // A slot comes back once one of the address's connections closes
+    drop(held.pop());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/whoami"))
+            .bearer_auth(&api.admin)
+            .send()
+            .await;
+        if resp.is_ok_and(|r| r.status() == 200) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the address never got a slot back"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.abort();
+}
+
 /// A throwaway CA, and a `localhost` leaf it signed: `(ca, leaf, key)`
 fn self_signed(dir: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
     let run = |args: &[&str]| -> Option<()> {
@@ -1452,6 +1504,25 @@ async fn trusted_proxy_preauth_and_busy_limits_are_enforced() {
     assert_eq!(
         client_ip(&api.state, "10.0.0.5:4".parse().unwrap(), &bad),
         "10.0.0.5".parse::<std::net::IpAddr>().unwrap()
+    );
+    // Two trusted proxies: the client is the hop the outer one saw, and a
+    // second header continues the list
+    let chained = Request::builder()
+        .header("x-forwarded-for", "192.0.2.9, 192.0.2.1")
+        .header("x-forwarded-for", "10.1.0.1")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        client_ip(&api.state, "10.0.0.5:4".parse().unwrap(), &chained),
+        "192.0.2.1".parse::<std::net::IpAddr>().unwrap()
+    );
+    let all_trusted = Request::builder()
+        .header("x-forwarded-for", "10.2.0.1, 10.1.0.1")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        client_ip(&api.state, "10.0.0.5:4".parse().unwrap(), &all_trusted),
+        "10.2.0.1".parse::<std::net::IpAddr>().unwrap()
     );
     assert!(
         !Cidr::parse("10.0.0.0/8")

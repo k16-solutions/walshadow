@@ -56,22 +56,32 @@ fn too_many(wait: Duration, request_id: &str, class: &'static str) -> Response {
     resp
 }
 
+/// The peer, or behind trusted proxies the hop the innermost of them saw:
+/// `X-Forwarded-For` read from the right, past every trusted address. An
+/// unparsable hop ends the walk at the last trusted one
 fn client_ip(state: &ApiState, peer: SocketAddr, req: &Request) -> IpAddr {
-    let peer_ip = peer.ip();
-    if !state
-        .cfg
-        .trusted_proxies
-        .iter()
-        .any(|c| c.contains(peer_ip))
-    {
-        return peer_ip;
+    let trusted = |ip: IpAddr| state.cfg.trusted_proxies.iter().any(|c| c.contains(ip));
+    let mut client = peer.ip();
+    if !trusted(client) {
+        return client;
     }
-    req.headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next_back())
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(peer_ip)
+    let hops: Vec<&str> = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .collect();
+    for hop in hops.into_iter().rev() {
+        let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+            break;
+        };
+        client = ip;
+        if !trusted(ip) {
+            break;
+        }
+    }
+    client
 }
 
 /// Authenticate, rate-limit and authorize every request, in that order
@@ -311,6 +321,148 @@ fn tls_acceptor(cert: &PathBuf, key: &PathBuf) -> Result<tokio_rustls::TlsAccept
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 
+/// Connections one address may hold at once. A client opening more is
+/// refused at accept, so idle sockets from one source cannot take every slot
+const PER_PEER_CONNECTIONS: usize = 32;
+
+/// A connection with no request in flight for this long is closed, whatever
+/// its protocol: one that sends nothing holds no slot for longer
+const IDLE_CONNECTION: Duration = Duration::from_secs(30);
+
+/// Open connections per peer address
+#[derive(Default)]
+struct Peers(std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>);
+
+/// One connection's place in [`Peers`], given back when it closes
+struct Seat {
+    peers: Arc<Peers>,
+    ip: Option<IpAddr>,
+}
+
+impl Peers {
+    /// A seat for `ip`, or `None` once it holds [`PER_PEER_CONNECTIONS`].
+    /// A trusted proxy is counted against the global cap only
+    fn seat(self: &Arc<Self>, ip: IpAddr, proxied: bool) -> Option<Seat> {
+        if proxied {
+            return Some(Seat {
+                peers: self.clone(),
+                ip: None,
+            });
+        }
+        let mut open = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = open.entry(ip).or_default();
+        if *held >= PER_PEER_CONNECTIONS {
+            return None;
+        }
+        *held += 1;
+        Some(Seat {
+            peers: self.clone(),
+            ip: Some(ip),
+        })
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let Some(ip) = self.ip else {
+            return;
+        };
+        let mut open = self
+            .peers
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::hash_map::Entry::Occupied(mut held) = open.entry(ip) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+}
+
+/// Requests in flight on one connection, and when the last one ended
+struct Activity {
+    in_flight: std::sync::atomic::AtomicUsize,
+    last: std::sync::Mutex<tokio::time::Instant>,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Self {
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            last: std::sync::Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+}
+
+/// A request in flight; ending it marks the connection active now
+struct Busy(Arc<Activity>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        *self
+            .0
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tokio::time::Instant::now();
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl Activity {
+    fn start(self: &Arc<Self>) -> Busy {
+        self.in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Busy(self.clone())
+    }
+
+    /// When the connection goes idle, or `None` while a request runs
+    fn idle_until(&self) -> Option<tokio::time::Instant> {
+        if self.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return None;
+        }
+        Some(
+            *self
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                + IDLE_CONNECTION,
+        )
+    }
+
+    /// Serve `conn`, shutting it down gracefully once idle for
+    /// [`IDLE_CONNECTION`]; a connection that then still lingers is dropped
+    async fn watch<C>(&self, conn: C) -> Result<(), C::Error>
+    where
+        C: hyper_util::server::graceful::GracefulConnection,
+    {
+        let mut conn = std::pin::pin!(conn);
+        loop {
+            let wake = self
+                .idle_until()
+                .unwrap_or_else(|| tokio::time::Instant::now() + IDLE_CONNECTION);
+            tokio::select! {
+                out = conn.as_mut() => return out,
+                () = tokio::time::sleep_until(wake) => {
+                    if self.idle_until().is_some_and(|at| at <= tokio::time::Instant::now()) {
+                        conn.as_mut().graceful_shutdown();
+                        // Past the grace period the connection is dropped
+                        return tokio::time::timeout(Duration::from_secs(5), conn)
+                            .await
+                            .unwrap_or(Ok(()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Bind and serve until the runtime ends. Returns the bound address
 pub async fn serve(state: ApiState) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     state.cfg.check()?;
@@ -325,8 +477,10 @@ pub async fn serve(state: ApiState) -> Result<(SocketAddr, tokio::task::JoinHand
     let connections = Arc::new(tokio::sync::Semaphore::new(
         state.cfg.max_connections.max(1),
     ));
+    let peers = Arc::new(Peers::default());
     let app = router(state.clone());
     state.health.spawn_sampler(state.ctx.metrics.clone());
+    let cfg = state.cfg.clone();
     let handle = tokio::spawn(async move {
         loop {
             let (stream, peer) = match listener.accept().await {
@@ -337,6 +491,12 @@ pub async fn serve(state: ApiState) -> Result<(SocketAddr, tokio::task::JoinHand
                     continue;
                 }
             };
+            // Every client behind a trusted proxy shares its address
+            let proxied = cfg.trusted_proxies.iter().any(|c| c.contains(peer.ip()));
+            let Some(seat) = peers.seat(peer.ip(), proxied) else {
+                drop(stream);
+                continue;
+            };
             let Ok(permit) = connections.clone().try_acquire_owned() else {
                 drop(stream);
                 continue;
@@ -344,12 +504,20 @@ pub async fn serve(state: ApiState) -> Result<(SocketAddr, tokio::task::JoinHand
             let app = app.clone();
             let tls = tls.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let _held = (permit, seat);
+                let activity = Arc::new(Activity::default());
+                let tracked = activity.clone();
                 let service = hyper::service::service_fn(
                     move |req: hyper::Request<hyper::body::Incoming>| {
                         let mut req = req.map(Body::new);
                         req.extensions_mut().insert(ConnectInfo(peer));
-                        tower::ServiceExt::oneshot(app.clone(), req)
+                        let busy = tracked.start();
+                        let response = tower::ServiceExt::oneshot(app.clone(), req);
+                        async move {
+                            let out = response.await;
+                            drop(busy);
+                            out
+                        }
                     },
                 );
                 let mut builder = hyper_util::server::conn::auto::Builder::new(
@@ -365,17 +533,19 @@ pub async fn serve(state: ApiState) -> Result<(SocketAddr, tokio::task::JoinHand
                             .await
                         {
                             Ok(Ok(stream)) => {
-                                builder
-                                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                                    .await
+                                let conn = builder.serve_connection(
+                                    hyper_util::rt::TokioIo::new(stream),
+                                    service,
+                                );
+                                activity.watch(conn).await
                             }
                             _ => return,
                         }
                     }
                     None => {
-                        builder
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await
+                        let conn =
+                            builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+                        activity.watch(conn).await
                     }
                 };
                 if let Err(e) = served {

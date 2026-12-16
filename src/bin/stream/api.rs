@@ -58,13 +58,13 @@ pub(crate) fn config(args: &Args) -> Result<Option<ApiConfig>> {
 pub(crate) async fn start(
     cfg: ApiConfig,
     ctx: walshadow::control::SharedCtx,
-    crashes: Arc<walshadow::ops::crash::CrashStore>,
+    crashes: Option<Arc<walshadow::ops::crash::CrashStore>>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     let keys = walshadow::ops::api::keys::KeyStore::open(&cfg.keys_file)
         .context("load --api-keys-file")?;
     keys.spawn_watcher(Duration::from_secs(5));
     let reloader = ctx.reloader.clone();
-    let state = walshadow::ops::api::ApiState::new(cfg, ctx, keys, Some(crashes)).await?;
+    let state = walshadow::ops::api::ApiState::new(cfg, ctx, keys, crashes).await?;
     state.deletes.spawn_invalidator(reloader);
     let (_, handle) = walshadow::ops::api::serve(state).await?;
     Ok(handle)

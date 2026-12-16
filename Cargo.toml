@@ -107,7 +107,7 @@ getrandom = "0.3"
 # already resolve through reqwest and tonic
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "http2", "json", "query", "matched-path"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "server-graceful", "tokio"] }
 tower = { version = "0.5", features = ["util", "limit"] }
 tower-http = { version = "0.6", features = ["limit", "timeout", "catch-panic"] }
 # OpenAPI schemas for the HTTP API docs, derived from the types it serves

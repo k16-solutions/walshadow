@@ -440,7 +440,12 @@ async fn errors(Query(q): Query<ErrorsQuery>) -> Json<Value> {
 }
 
 async fn crashes(State(st): State<ApiState>) -> Json<Value> {
-    let records = st.crashes.as_ref().map(|c| c.list()).unwrap_or_default();
+    let records = match st.crashes.clone() {
+        Some(store) => tokio::task::spawn_blocking(move || store.list())
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     // The list carries no backtraces; one record does
     let records: Vec<Value> = records
         .into_iter()
@@ -457,9 +462,13 @@ async fn crash(
     Extension(ctx): Extension<RequestCtx>,
     Path(id): Path<String>,
 ) -> Reply {
-    st.crashes
-        .as_ref()
-        .and_then(|c| c.get(&id))
+    let record = match st.crashes.clone() {
+        Some(store) => tokio::task::spawn_blocking(move || store.get(&id))
+            .await
+            .map_err(|e| internal(&ctx, e))?,
+        None => None,
+    };
+    record
         .map(|r| Json(r).into_response())
         .ok_or_else(|| fail(&ctx, 404, "not_found", "no such crash record"))
 }
@@ -470,7 +479,7 @@ fn tenant_jobs_json(snap: &crate::metrics::MetricsSnapshot, id: &str) -> Vec<Val
         if t.phase == "priming" {
             out.push(json!({"kind": "priming", "tenant": id, "state": "running"}));
         }
-        for j in &t.jobs {
+        for j in t.jobs.iter() {
             let mut v = serde_json::to_value(j).unwrap_or_default();
             v["tenant"] = id.into();
             out.push(v);

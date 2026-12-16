@@ -33,7 +33,9 @@ disabled = false                      # optional
 description = "deployer"              # optional
 ```
 
-The daemon refuses a key file readable by group or others. It reloads the
+The daemon refuses a key file its group can write or anyone else can open;
+group read is accepted, as a Kubernetes secret volume with `fsGroup` mounts
+it. It reloads the
 file on SIGHUP and when its modification time changes (checked every 5 s), so
 adding, rotating or revoking a key needs no restart. A reload that fails
 rejects every key until the file is fixed: a botched edit never leaves a
@@ -214,6 +216,12 @@ curl -s -X POST https://walshadow:9485/v1/tenants -H "Authorization: Bearer $TOK
   }'
 ```
 
+Tenant changes land where the registry keeps tenants: with the config
+registry, in `<config>.d/60-tenant-<id>.toml`; with `[tenants] registry =
+"sql"`, in the registry table. A config directory that does not persist, as
+the Helm chart's does not, loses config-registry changes when the pod is
+recreated; use the SQL registry there.
+
 An inline password is accepted, as with `ctl tenant add`, and masked in every
 response, audit record and log line. Snowflake credentials are file
 references only (`token_file`, `private_key_file`).
@@ -349,8 +357,12 @@ detach and eviction reasons are on `/v1/tenants/{id}` and
 
 ## Audit log
 
-Every control-plane mutation, from the API and the control socket alike, is
-appended to `<api-state-dir>/audit/audit.jsonl` (0600):
+With `--api-bind`, every control-plane mutation, from the API and the control
+socket alike, is appended to `<api-state-dir>/audit/audit.jsonl` (0600). A
+log that cannot be written, a full or read-only volume, refuses the mutation
+with `audit_unavailable`, `ctl apply`, `unset` and `reload` included, and
+changes nothing. Without the API nothing is audited and nothing is kept under
+the state directory:
 
 ```json
 {"v": 1, "seq": 42, "ts": "2026-10-21T15:04:05.123Z", "request_id": "…", "phase": "result",
@@ -367,8 +379,11 @@ with `outcome: rejected`; a key without the scope gets one `denied`. Dry runs
 are not recorded. Changes nobody made through the API or the socket, a hand
 edit and SIGHUP or a row written into the SQL registry, are recorded as
 `tenant_set.external_change`. Secrets are masked; a changed one reads
-`***(changed)`. Each record carries the hash of the one before it, so an edited
-or dropped record breaks the chain `GET /v1/audit` reports as `chain_ok`.
+`***(changed)`. Each record carries the hash of the one before it, so a
+corrupted or dropped record breaks the chain `GET /v1/audit` reports as
+`chain_ok`. The hash is unkeyed: it detects corruption, not tampering by
+someone who can write the file. Keep the state directory writable only by the
+daemon.
 Files rotate at 64 MiB, ten kept. Records also go to the log under the
 `walshadow::audit` target.
 
@@ -379,7 +394,7 @@ Files rotate at 64 MiB, ten kept. Records also go to the log under the
 | `preauth` | client address, before authentication | 50/s, burst 100 |
 | `auth_failure` | client address, after a failed authentication | 10/min, burst 10 |
 | `read` | key | 20/s, burst 40 |
-| `expensive` | key (`/tables`) | 1/s, burst 3 |
+| `expensive` | key (`/tables`, `/audit`) | 1/s, burst 3 |
 | `mutate` | key | 1/s, burst 5 |
 
 Over a limit answers `429` with `Retry-After`. Mutations also run one at a

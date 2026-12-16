@@ -116,7 +116,14 @@ pub const ROUTES: &[Route] = &[
     read("GET", "/v1/openapi.json", d::OPENAPI),
     read("GET", "/v1/docs", d::DOCS),
     admin_read("/v1/config", d::CONFIG),
-    admin_read("/v1/audit", d::AUDIT),
+    Route {
+        method: "GET",
+        path: "/v1/audit",
+        scope: Scope::Admin,
+        class: Class::Expensive,
+        action: None,
+        doc: d::AUDIT,
+    },
     admin_read("/v1/operations/{request_id}", d::OPERATION),
     admin_read("/v1/tenants-deleted", d::DELETED),
     admin_read("/v1/tenants-deleted/{id}", d::DELETED_ONE),
@@ -183,7 +190,10 @@ mod tests {
                     continue;
                 }
                 Class::Expensive => {
-                    assert_eq!(route.scope, Scope::Read);
+                    assert!(matches!(
+                        (route.path, route.scope),
+                        ("/v1/tenants/{id}/tables", Scope::Read) | ("/v1/audit", Scope::Admin)
+                    ));
                     assert!(route.action.is_none());
                     continue;
                 }

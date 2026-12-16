@@ -131,7 +131,7 @@ pub struct ApiConfig {
     pub rates: Rates,
     pub deleted_retention: Duration,
     pub ready_grace: Duration,
-    /// Requests served at once; more wait for a free slot, then 503
+    /// Requests served at once; past that the guard answers 503
     pub max_in_flight: usize,
     pub max_connections: usize,
 }

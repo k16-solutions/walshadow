@@ -5,8 +5,11 @@
 //! changes anything, then a `result` record; one refused before it ran
 //! writes a single `result`. Each record carries the hash of the one before
 //! it (`prev_hash`) and its own (`hash`, SHA-256 over `prev_hash` and the
-//! record with `hash` empty), so an edited or dropped record breaks the
-//! chain. Files rotate by size; the chain carries across them. Each record
+//! record with `hash` empty), so a corrupted or dropped record breaks the
+//! chain. It detects corruption, not tampering: the hash is unkeyed, so
+//! whoever can write the file can rewrite a record and every hash after it,
+//! and dropping the newest records leaves a valid chain. Files rotate by
+//! size; the chain carries across them. Each record
 //! is also emitted on the `walshadow::audit` tracing target.
 
 use std::io::{BufRead, Write};
@@ -330,6 +333,8 @@ impl AuditLog {
 
     /// Matching records, oldest first, from every retained file, and
     /// whether the chain over everything retained holds
+    /// Every retained record, oldest first, read line by line: the chain is
+    /// checked across all of them, while only up to `limit` matches are kept
     pub fn read(&self, filter: &Filter) -> Result<Page> {
         let mut files: Vec<PathBuf> = (1..=self.keep)
             .rev()
@@ -337,39 +342,40 @@ impl AuditLog {
             .filter(|p| p.exists())
             .collect();
         files.push(self.dir.join(FILE));
-        let mut all = Vec::new();
-        for path in files {
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            for line in text.lines() {
-                all.push(
-                    serde_json::from_str::<Record>(line)
-                        .with_context(|| format!("parse {}", path.display()))?,
-                );
-            }
-        }
-        let chain_ok = all
-            .windows(2)
-            .all(|w| w[1].prev_hash == w[0].hash && w[1].seq == w[0].seq + 1)
-            && all.iter().all(|r| r.hash == r.digest());
         let limit = if filter.limit == 0 {
             100
         } else {
             filter.limit.min(1000)
         };
-        let records = all
-            .into_iter()
-            .filter(|r| filter.since_seq.is_none_or(|s| r.seq > s))
-            .filter(|r| {
-                filter
+        let wanted = |r: &Record| {
+            filter.since_seq.is_none_or(|s| r.seq > s)
+                && filter
                     .tenant
                     .as_deref()
                     .is_none_or(|t| r.draft.tenant.as_deref() == Some(t))
-            })
-            .filter(|r| filter.action.as_deref().is_none_or(|a| r.draft.action == a))
-            .take(limit)
-            .collect();
+                && filter.action.as_deref().is_none_or(|a| r.draft.action == a)
+        };
+        let mut chain_ok = true;
+        let mut prev: Option<(u64, String)> = None;
+        let mut records = Vec::new();
+        for path in files {
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            for line in std::io::BufReader::new(file).lines() {
+                let line = line.with_context(|| format!("read {}", path.display()))?;
+                let record = serde_json::from_str::<Record>(&line)
+                    .with_context(|| format!("parse {}", path.display()))?;
+                chain_ok &= record.hash == record.digest()
+                    && prev.as_ref().is_none_or(|(seq, hash)| {
+                        record.prev_hash == *hash && record.seq == seq + 1
+                    });
+                prev = Some((record.seq, record.hash.clone()));
+                if records.len() < limit && wanted(&record) {
+                    records.push(record);
+                }
+            }
+        }
         Ok(Page { records, chain_ok })
     }
 }

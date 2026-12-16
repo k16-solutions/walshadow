@@ -37,8 +37,9 @@ pub struct TenantMetrics {
     pub replication_latency: HistogramSnapshot,
     /// Initial loads still recorded for the tenant
     pub backfills_pending: u64,
-    /// Initial loads, for `GET /v1/jobs`; not rendered
-    pub jobs: Vec<JobView>,
+    /// Initial loads, for `GET /v1/jobs`; not rendered. Shared, so a publish
+    /// between refreshes copies a pointer
+    pub jobs: std::sync::Arc<[JobView]>,
 }
 
 pub(super) fn encode_tenants(
