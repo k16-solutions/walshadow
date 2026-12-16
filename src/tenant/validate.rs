@@ -212,7 +212,12 @@ pub async fn validate_config(path: &Path) -> ValidationReport {
         };
     }
 
-    validate_merged(&root, &sources, &loaded_files, path)
+    let config_path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        validate_merged(&root, &sources, &loaded_files, &config_path)
+    })
+    .await
+    .expect("config validation task failed")
 }
 
 fn validate_merged(
@@ -221,9 +226,8 @@ fn validate_merged(
     loaded_files: &[PathBuf],
     config_path: &Path,
 ) -> ValidationReport {
-    let (tenants, check_errors) =
+    let (registry, check_errors) =
         crate::tenant::check::validate_all(merged, crate::xact_buffer::DEFAULT_XACT_BUFFER_MAX);
-    let registry = tenants.map(|t| t.registry);
     let errors: Vec<ValidationError> = check_errors.iter().map(|e| sources.error_from(e)).collect();
     let mut notes = Vec::new();
 

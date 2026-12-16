@@ -104,7 +104,7 @@ impl Reloader {
                     target: "walshadow::control",
                     tenant = %id,
                     error = %e,
-                    "tenant reload failed; its last config stays in effect",
+                    "tenant reload failed, keeping the last routing snapshot",
                 );
                 first_err.get_or_insert(anyhow::anyhow!("reload tenant {id}: {e}"));
             }
@@ -327,7 +327,7 @@ async fn commit(ctx: &SharedCtx, frag: &Fragment, root: &Table) -> Result<String
 }
 
 /// Matches startup validation so accepted fragments remain restart-safe
-async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
+pub(crate) async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
     let mut merged = ctx.cli_base.clone();
     crate::emitter_config::merge_tables(
         &mut merged,
@@ -336,7 +336,7 @@ async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
     crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    crate::tenant::check::validate(&merged)
+    ctx.reloader.validate_destinations(&merged).await
 }
 
 /// A request naming `tenant = "<id>"` reads through that tenant's view:

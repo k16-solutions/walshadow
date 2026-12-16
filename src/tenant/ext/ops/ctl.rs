@@ -106,7 +106,7 @@ impl TenantCommand {
 
 pub(super) fn render_tenants(root: &Table) -> Option<String> {
     let rows = root.get("tenants")?.as_array()?;
-    let cells: Vec<[String; 8]> = rows
+    let cells: Vec<[String; 9]> = rows
         .iter()
         .filter_map(Value::as_table)
         .map(|t| {
@@ -135,6 +135,7 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
                 str_of(t, "ack_lsn"),
                 str_of(t, "detached_at"),
                 reason,
+                str_of(t, "registry_error"),
             ]
         })
         .collect();
@@ -147,6 +148,11 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
         "ACK_LSN",
         "DETACHED_AT",
         "REASON",
+        if cells.iter().any(|row| !row[8].is_empty()) {
+            "REGISTRY_ERROR"
+        } else {
+            ""
+        },
     ];
     let mut widths = header.map(str::len);
     for row in &cells {
@@ -154,7 +160,7 @@ pub(super) fn render_tenants(root: &Table) -> Option<String> {
             *w = (*w).max(c.len());
         }
     }
-    let line = |cols: [&str; 8]| {
+    let line = |cols: [&str; 9]| {
         cols.iter()
             .zip(widths)
             .map(|(c, w)| format!("{c:<w$}"))
@@ -191,11 +197,38 @@ mod tests {
         let out = render("tenants", payload);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 5, "{out}");
+        assert!(!lines[0].contains("REGISTRY_ERROR"), "{out}");
         assert!(lines[0].contains("DETACHED_AT") && lines[0].contains("REASON"));
         assert!(lines[1].ends_with("0/10"), "{}", lines[1]);
         assert!(lines[2].contains("2023-11-14T22:13:20Z"), "{}", lines[2]);
         assert!(lines[2].ends_with("lag: line1 line2"), "{}", lines[2]);
         assert!(lines[3].ends_with("operator"), "{}", lines[3]);
         assert!(lines[4].ends_with("legacy detail"), "{}", lines[4]);
+    }
+
+    #[test]
+    fn tenant_listing_shows_detach_and_registry_failure_together() {
+        let out = render(
+            "tenants",
+            r#"
+            [[tenants]]
+            id = "a"
+            phase = "detached"
+            detach_reason = "lag"
+            detached_at = "2023-11-14T22:13:20Z"
+            registry_error = "invalid declaration"
+            [[tenants]]
+            id = "b"
+            phase = "rejected"
+            registry_error = "destination collision"
+        "#,
+        );
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].ends_with("REGISTRY_ERROR"), "{out}");
+        assert!(lines[1].contains("2023-11-14T22:13:20Z  lag"), "{out}");
+        assert!(lines[1].ends_with("invalid declaration"), "{out}");
+        assert!(lines[2].contains("rejected"), "{out}");
+        assert!(lines[2].ends_with("destination collision"), "{out}");
     }
 }
