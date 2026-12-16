@@ -310,6 +310,13 @@ impl Harness {
         Ok(toml::from_str(&text)?)
     }
 
+    async fn advance_after_priming(&self, id: &str, timeout: Duration) -> Result<()> {
+        self.wait_phase(id, "active", timeout).await?;
+        self.source
+            .psql_one("SELECT pg_logical_emit_message(false, 'test', 'initial load')")?;
+        Ok(())
+    }
+
     async fn wait_phase(&self, id: &str, phase: &str, timeout: Duration) -> Result<toml::Table> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -431,7 +438,7 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
 
     // First attach: existing rows arrive through each tenant's initial load
     h.wait_phase("a", "active", t).await.unwrap();
-    h.wait_phase("b", "active", t).await.unwrap();
+    h.advance_after_priming("b", t).await.unwrap();
     h.wait_rows("a", "app_a", 50, t).await.unwrap();
     h.wait_rows("b", "app_b", 50, t).await.unwrap();
     let b_state = h.state("b").unwrap();
@@ -519,7 +526,7 @@ async fn tenants_share_one_slot_attach_live_detach_and_resume() {
     c.batch_execute("INSERT INTO app.orders VALUES (51, 'app_c-during-attach')")
         .await
         .unwrap();
-    h.wait_phase("c", "active", t).await.unwrap();
+    h.advance_after_priming("c", t).await.unwrap();
     h.wait_rows("c", "app_c", 51, t).await.unwrap();
     h.wait_rows("a", "app_a", 71, t).await.unwrap();
 
@@ -907,7 +914,7 @@ async fn sql_registry_manages_tenants_and_a_broken_tenant_stays_isolated() {
         )
         .unwrap();
     assert_eq!(rows, "a:app_a:active");
-    h.wait_phase("a", "active", t).await.unwrap();
+    h.advance_after_priming("a", t).await.unwrap();
     h.wait_rows("a", "app_a", 50, t).await.unwrap();
 
     // A tenant whose destination is unreachable fails alone
@@ -1182,6 +1189,14 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
         anyhow::ensure!(!privileges.get::<_, bool>(0) && privileges.get::<_, bool>(1));
         let catalog_version =
             "SELECT xmin::text FROM pg_catalog.pg_class WHERE oid = 'walshadow.tenant'::regclass";
+        admin
+            .batch_execute(
+                "GRANT SELECT, UPDATE (spec) ON walshadow.tenant TO tenant_provisioner WITH GRANT OPTION; \
+                 SET ROLE tenant_provisioner; \
+                 GRANT SELECT, UPDATE (spec) ON walshadow.tenant TO PUBLIC; \
+                 RESET ROLE",
+            )
+            .await?;
         let before_detach: String = admin.query_one(catalog_version, &[]).await?.get(0);
         let listed = h.ctl(&["tenant", "list"], "")?;
         for diagnostic in ["invalid TOML", "invalid account_url", "invalid token_file"] {
@@ -1222,6 +1237,20 @@ async fn rejected_registry_rows_do_not_block_changes_or_restart() {
             before_detach == after_detach,
             "unchanged registry ACL rewrote pg_class"
         );
+        let delegated: bool = admin
+            .query_one(
+                "SELECT has_table_privilege('public', 'walshadow.tenant', 'SELECT') \
+                    AND has_column_privilege('public', 'walshadow.tenant', 'spec', 'UPDATE')",
+                &[],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(delegated, "lost grants from a different grantor");
+        admin
+            .batch_execute(
+                "REVOKE SELECT, UPDATE (spec) ON walshadow.tenant FROM tenant_provisioner CASCADE",
+            )
+            .await?;
         let blocked = h.frag_dir.join("70-registry.toml.tmp");
         fs::create_dir(&blocked)?;
         let failed = h
