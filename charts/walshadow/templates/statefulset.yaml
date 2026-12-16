@@ -104,12 +104,6 @@ spec:
               accepted={{ $data }}/live/40-live.toml
               fragment={{ include "walshadow.fragmentDir" . }}/40-live.toml
               ln -sfn /etc/walshadow-live/40-live.toml /etc/walshadow/walshadow.live
-              if [ -f "$accepted" ]; then
-                ln -sfn "$accepted" "$fragment"
-              else
-                cp -L /etc/walshadow/walshadow.live "$accepted.tmp"
-                ln -sfn "$accepted.tmp" "$fragment"
-              fi
               {{- end }}
               for f in /etc/walshadow-chart/*.toml; do
                 [ "${f##*/}" = walshadow.toml ] && continue
@@ -129,15 +123,24 @@ spec:
                 esac
                 printf 'tenant.%s.snowflake.user = "%s"\n' "$id" "$user" >> {{ include "walshadow.fragmentDir" . }}/65-users.toml
               done
-              {{- end }}
               walshadow-stream validate --config {{ include "walshadow.configPath" . }}
-              {{- if .Values.trial.enabled }}
               walshadow-preflight --require-standby --config {{ include "walshadow.configPath" . }}
               {{- else }}
-              if [ ! -f "$accepted" ]; then
-                mv "$accepted.tmp" "$accepted"
+              if [ -f "$accepted" ]; then
                 ln -sfn "$accepted" "$fragment"
+                if walshadow-stream validate --config {{ include "walshadow.configPath" . }}; then
+                  exit 0
+                fi
               fi
+              cp -L /etc/walshadow/walshadow.live "$accepted.tmp"
+              ln -sfn "$accepted.tmp" "$fragment"
+              if ! walshadow-stream validate --config {{ include "walshadow.configPath" . }}; then
+                rm -f "$accepted.tmp"
+                ln -sfn "$accepted" "$fragment"
+                exit 1
+              fi
+              mv "$accepted.tmp" "$accepted"
+              ln -sfn "$accepted" "$fragment"
               {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}

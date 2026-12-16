@@ -11,7 +11,7 @@ use walshadow::emitter_config::{SourceConn, merge_tables};
 use walshadow::pg::quote_ident;
 use walshadow::snowflake::config::{Authentication, DestinationConfig};
 use walshadow::source_feed::open_sql_client;
-use walshadow::tenant::{check, decls_from_rows};
+use walshadow::tenant::{REGISTRY_REVISION_SQL, check, decls_from_rows};
 
 use crate::config::{Placement, Selection};
 use crate::model::{Failure, Job, Plan, Report};
@@ -215,8 +215,6 @@ pub enum Change {
     VerifyAbsent,
 }
 
-const REVISION: &str = "xmin::text || ':' || extract(epoch FROM updated_at)::text";
-
 fn source_failure(p: &Placement<'_>, operation: &str, error: &anyhow::Error) {
     let state = error
         .downcast_ref::<tokio_postgres::Error>()
@@ -323,7 +321,7 @@ async fn apply(
     }
     let entries = tx
         .query(
-            &format!("SELECT id, dbname, spec, state, {REVISION} FROM {schema}.tenant ORDER BY id LIMIT $1"),
+            &format!("SELECT id, dbname, spec, state, {REGISTRY_REVISION_SQL} FROM {schema}.tenant ORDER BY id LIMIT $1"),
             &[&(p.source.capacity as i64 + 1)],
         )
         .await?;
@@ -442,7 +440,7 @@ async fn apply(
             &format!(
                 "UPDATE {schema}.tenant SET spec=$1,state=$2,updated_at=now()
                 WHERE id=$3 AND dbname=$4 AND spec=$5 AND state=$6
-                RETURNING {REVISION}, id, dbname, spec, state"
+                RETURNING {REGISTRY_REVISION_SQL}, id, dbname, spec, state"
             ),
             &[&next.2, &next.3, &p.id, &p.dbname, &old_spec, &old_state],
         )
@@ -451,7 +449,7 @@ async fn apply(
         tx.query_opt(
             &format!(
                 "INSERT INTO {schema}.tenant (id,dbname,spec,state) VALUES ($1,$2,$3,'detached')
-                RETURNING {REVISION}, id, dbname, spec, state"
+                RETURNING {REGISTRY_REVISION_SQL}, id, dbname, spec, state"
             ),
             &[&p.id, &p.dbname, &next.2],
         )

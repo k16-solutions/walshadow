@@ -1516,6 +1516,12 @@ pub async fn load_merged_with(
     ch_config: &std::path::Path,
     over: Option<(&std::path::Path, &toml::Table)>,
 ) -> Result<toml::Table, EmitterError> {
+    let projected = live::projection(ch_config);
+    let over = over.or_else(|| {
+        projected
+            .as_deref()
+            .map(|(path, table)| (path.as_path(), table))
+    });
     let mut root: toml::Table = match tokio::fs::read_to_string(ch_config).await {
         Ok(s) => toml::from_str(&s).map_err(|e| {
             EmitterError::Config(format!(
@@ -1588,21 +1594,15 @@ pub async fn load_effective(
     ch_config: &std::path::Path,
     base: toml::Table,
 ) -> Result<toml::Table, EmitterError> {
-    load_effective_with(ch_config, base, None).await
-}
-
-pub(crate) async fn load_effective_with(
-    ch_config: &std::path::Path,
-    mut root: toml::Table,
-    over: Option<(&std::path::Path, &toml::Table)>,
-) -> Result<toml::Table, EmitterError> {
-    let files = load_merged_with(ch_config, over).await?;
-    merge_tables(&mut root, files);
+    let mut root = base;
+    merge_tables(&mut root, load_merged(ch_config).await?);
     Ok(root)
 }
 
 #[path = "hardening/ext/emitter_config.rs"]
 mod hardening;
+#[path = "live/ext/config.rs"]
+pub(crate) mod live;
 
 #[cfg(test)]
 mod tests {

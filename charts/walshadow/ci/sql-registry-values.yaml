@@ -37,7 +37,7 @@ nodeSelector:
   karpenter.sh/nodepool: walshadow
   karpenter.sh/capacity-type: on-demand
 tolerations:
-  - key: walshadow.k16.io/dedicated
+  - key: walshadow.example.org/dedicated
     operator: Exists
     effect: NoSchedule
 
