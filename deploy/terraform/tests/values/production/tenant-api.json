@@ -1,0 +1,28 @@
+{
+  "clusters": {
+    "east": {
+      "namespace": "replication",
+      "prefix": "staged/parquet/prod-east",
+      "release": "prod-east"
+    }
+  },
+  "environment": "production",
+  "snowflake": {
+    "account": "PRODUCTION",
+    "network_policy": "WALSHADOW_PRODUCTION_SERVICE_USERS",
+    "organization": "EXAMPLE",
+    "provisioner_role": "WALSHADOW_PRODUCTION_PROVISIONER",
+    "provisioner_secret_name": "walshadow/production/provisioner",
+    "storage_integration": "WALSHADOW_PRODUCTION_S3",
+    "warehouses": {
+      "standard": "WALSHADOW_PRODUCTION_STANDARD_WH"
+    }
+  },
+  "stage": {
+    "bucket": "walshadow-production-222222222222-us-east-2",
+    "kms_key_arn": "arn:aws:kms:us-east-2:222222222222:key/22222222-2222-2222-2222-222222222222",
+    "region": "us-east-2",
+    "root_prefix": "staged/parquet"
+  },
+  "tenant_key_arn": "arn:aws:kms:us-east-2:222222222222:key/22222222-2222-2222-2222-999999999999"
+}

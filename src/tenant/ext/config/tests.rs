@@ -194,11 +194,32 @@ async fn tenant_reload_rejects_shared_destinations_before_publishing() {
         ResolverBoot::default(),
     );
     resolver.bind_tenant("a");
+    let mut scopes = crate::tenant::clickhouse_scopes(&base);
+    scopes.insert(crate::tenant::ch_scope(
+        &base.conn,
+        "reserved_at_attachment",
+    ));
+    resolver.reserve_destinations(Arc::new(scopes)).unwrap();
     tokio::fs::write(&path, config("b")).await.unwrap();
     resolver.reload().await.unwrap();
     let prior = rx.borrow().clone();
-    tokio::fs::write(&path, config("a")).await.unwrap();
-    let err = resolver.reload().await.unwrap_err().to_string();
-    assert!(err.contains("both reach ClickHouse database"), "{err}");
-    assert!(Arc::ptr_eq(&prior, &rx.borrow()));
+    for database in ["a", "reserved_at_attachment"] {
+        tokio::fs::write(&path, config(database)).await.unwrap();
+        let err = resolver.reload().await.unwrap_err().to_string();
+        assert!(err.contains("both reach ClickHouse database"), "{err}");
+        assert!(Arc::ptr_eq(&prior, &rx.borrow()));
+    }
+    let reloader = crate::control::Reloader::default();
+    reloader.set_tenant_resolver("a", Some(resolver)).await;
+    assert!(
+        reloader
+            .load_tenants(&path, toml::Table::new())
+            .await
+            .is_err()
+    );
+    reloader.set_tenant_resolver("a", None).await;
+    reloader
+        .load_tenants(&path, toml::Table::new())
+        .await
+        .unwrap();
 }

@@ -1,0 +1,64 @@
+name: Terraform values
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Keep deployment inputs out of public repositories
+        if: github.event.repository.private != true
+        run: |
+          for path in deploy/gitops/inventory/staging.json deploy/values/production/tenant-api.json \
+                      deploy/values/staging/helm/example.json; do
+            git check-ignore --no-index -q "$path" || { echo "Add $path to .gitignore" >&2; exit 1; }
+          done
+          if [[ -e deploy/gitops/inventory || -L deploy/gitops/inventory ]] ||
+             ! deploy/terraform/check-values.sh deploy/values >/dev/null; then
+            echo "Keep deployment inventories and generated overlays in a private repository" >&2
+            exit 1
+          fi
+
+      - name: Compare committed overlays with the latest shared outputs
+        if: github.event.repository.private == true
+        env:
+          WALSHADOW_SHARED_STAGING: ${{ vars.WALSHADOW_SHARED_STAGING }}
+          WALSHADOW_SHARED_PRODUCTION: ${{ vars.WALSHADOW_SHARED_PRODUCTION }}
+        run: deploy/terraform/check-values.sh deploy/values
+
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+
+      - name: Check both environments against mocked plans
+        working-directory: deploy/terraform
+        run: |
+          python3 -m pip install PyYAML==6.0.4
+          terraform init -backend=false -input=false -lockfile=readonly
+          ./tests/values.sh

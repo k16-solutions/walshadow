@@ -96,6 +96,12 @@ pub(super) fn encode_credentials(
     )
 }
 
+impl MetricsRegistry {
+    pub(super) async fn fill_registry_metrics(&self, snapshot: &mut MetricsSnapshot) {
+        snapshot.tenant_registry_rejected_rows = self.registry_rejections.read().await.len() as u64;
+    }
+}
+
 /// One tenant's view: where it stands and how far it trails the pump
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TenantMetrics {

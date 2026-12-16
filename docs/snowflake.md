@@ -81,6 +81,13 @@ warehouse, user, credential file paths, `statement_timeout_secs` and
 and `landing_tables` settings apply on restart. Credential file contents can rotate without restarting. Source
 endpoint changes retain the existing planned-switchover checks.
 
+The account identity is the HTTPS origin. Changing host case, a trailing
+`/` or an explicit `:443` keeps the same state. A different port changes the
+identity. When upgrading from a version that hashes the literal URL, keep
+`account_url` spelled exactly as before for the first start. The daemon
+checks the source and destination ownership record and pending data before
+updating the record in place. Subsequent starts accept equivalent spellings.
+
 Reads and idempotent DDL (receipt probes, batch completeness checks, view
 listings, `CREATE … IF NOT EXISTS`) run synchronously: Snowflake answers one
 that finishes within 45 seconds in the submission itself, and the daemon
@@ -145,6 +152,13 @@ suffixes and IP literals. Standard PrivateLink hosts
 default; add `allowed_host_suffixes` only for custom DNS or proxies; Snowpipe
 Streaming ingest-host discovery requires the ingest host to sit under the same
 suffix that `account_url` matched.
+
+Allow only suffixes whose subdomains you control. A registry writer can
+choose any host under an allowed suffix and send credentials to it. Config
+validation rejects public suffixes in the bundled Public Suffix List, including
+private entries such as `cloudfront.net`, and the shared `amazonaws.com` and
+`amazonaws.com.cn` domains. The list cannot identify every shared domain.
+
 `[snowflake_policy]` can be set only from operator config files and the control
 socket (which is operator-trusted, like the files), never from tenant specs
 (`[tenant.<id>]`, `ctl tenant`) or SQL registry rows:
@@ -155,12 +169,18 @@ allowed_host_suffixes = ["snowflake-proxy.example.internal"] # extra DNS suffixe
 credential_dir = "/run/secrets/walshadow"                    # confine token_file and private_key_file
 ```
 
-When `credential_dir` is set, both `credential_dir` and each `token_file` or
-`private_key_file` must be absolute paths. Config load checks path shape
-lexically after resolving `.` and `..` without requiring credential files to
-exist yet; each credential read canonicalizes the target and requires a regular
-file inside the canonical `credential_dir`. Leaving `credential_dir` unset is
-opt-in and allows any path; production deployments set it.
+Set `credential_dir` in production. Without it, credential paths are
+unrestricted. With it, the directory, `token_file` and `private_key_file`
+must be absolute paths. Config validation and reads walk existing components
+under the configured directory, following symlinks before processing `..`.
+Each step must stay inside the directory. Validation allows a missing mount or
+file, but rejects `..` after a missing component and existing targets other
+than regular files. Validation does not read credential contents.
+
+Each read repeats the check, including before reusing a cached JWT. The
+daemon opens the checked file through Linux `/proc/self/fd` and reads that
+same file even if Kubernetes replaces the Secret symlink and removes the old
+version. A missing file during lookup gets one retry. Keep procfs mounted.
 
 Use the AWS SDK's renewable credential chain (instance/task role, web identity,
 or configured profile) for S3; no AWS access key belongs in the Snowflake

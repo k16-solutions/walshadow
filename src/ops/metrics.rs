@@ -590,6 +590,8 @@ snapshot! {
         "Catalog-boundary holds interrupted by decoder worker failure.",
     counter catalog_boundary_hold_seconds_total: f64 =
         "Cumulative seconds the pump parked in released catalog-boundary holds.",
+    gauge tenant_registry_rejected_rows: u64 =
+        "Rows rejected in the latest successful tenant registry poll.",
 }
 
 /// `TimestampTz` (microseconds since 2000-01-01) as Unix seconds
@@ -748,6 +750,7 @@ db_snapshot! {
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
     credentials: Arc<std::sync::Mutex<tenant::ActiveCredentials>>,
+    pub(crate) registry_rejections: Arc<RwLock<BTreeMap<String, &'static str>>>,
 }
 
 impl MetricsRegistry {
@@ -765,12 +768,13 @@ impl MetricsRegistry {
     }
 
     pub async fn snapshot(&self) -> MetricsSnapshot {
-        let mut snap = self.inner.read().await.clone();
+        let mut snapshot = self.inner.read().await.clone();
         self.credentials
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sample(&mut snap);
-        snap
+            .sample(&mut snapshot);
+        self.fill_registry_metrics(&mut snapshot).await;
+        snapshot
     }
 }
 

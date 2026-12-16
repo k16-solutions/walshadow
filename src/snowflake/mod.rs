@@ -7,6 +7,7 @@
 //! module; see FORK.md.
 pub mod changes;
 pub mod config;
+mod credential;
 pub mod generation;
 pub mod http;
 pub mod prewarm;
