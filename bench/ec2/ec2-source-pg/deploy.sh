@@ -32,14 +32,7 @@ wait_cloud_init
 retry_remote 30 10 "the source Postgres container to accept connections" \
   'sudo docker exec source pg_isready -U postgres >/dev/null 2>&1'
 
-replicate_history=true
-if [ "${BENCH_PGBENCH:-false}" = true ]; then
-  replicate_history=false
-  seeded="$("${SSH[@]}" "${PSQL[*]} -Atc \"SELECT to_regclass('public.pgbench_accounts') IS NOT NULL\"")"
-  if [ "$seeded" = f ]; then
-    "${SSH[@]}" 'sudo docker exec source pgbench -i -I tGvp -s 1 -U postgres postgres'
-  fi
-fi
+replicate_history="$(snowflake_seed_pgbench)"
 
 log "installing walshadow.config_* overlay from sql/runtime_config_install.sql"
 "${SSH[@]}" "${PSQL[*]}" < "$INSTALL_SQL"

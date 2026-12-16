@@ -38,7 +38,7 @@ locals {
         { port = 3000, scopes = ["my"] },
         { port = 9090, scopes = ["my"] },
         { port = 16686, scopes = ["my"] },
-      ], var.snowflake && var.clickhouse ? [{ port = 9485, scopes = ["my", "vpc"] }] : [])
+      ], local.snowflake_ingress)
       aliases = []
       enabled = var.streamer == "walshadow"
     }
@@ -131,10 +131,10 @@ resource "aws_instance" "node" {
   user_data                   = file("${path.module}/../${each.value.dir}/cloud-init.yaml")
   user_data_replace_on_change = true
 
-  iam_instance_profile = each.key == "walshadow" && var.snowflake ? aws_iam_instance_profile.writer[0].name : null
+  iam_instance_profile = lookup(local.snowflake_profiles, each.key, null)
 
   dynamic "metadata_options" {
-    for_each = each.key == "walshadow" && var.snowflake ? [1] : []
+    for_each = contains(keys(local.snowflake_profiles), each.key) ? [1] : []
     content {
       http_endpoint               = "enabled"
       http_tokens                 = "required"
@@ -143,7 +143,7 @@ resource "aws_instance" "node" {
   }
 
   root_block_device {
-    encrypted   = var.snowflake && contains(["bench", "walshadow"], each.key) ? true : null
+    encrypted   = contains(local.snowflake_nodes, each.key) ? true : null
     volume_type = "gp3"
     volume_size = 100
   }
@@ -166,11 +166,7 @@ resource "local_file" "state_env" {
       "PRIVATE_IP=${aws_instance.node[each.key].private_ip}",
     ],
     [for a in each.value.aliases : "${a}=${aws_instance.node[each.key].private_ip}"],
-    var.snowflake && contains(["bench", "walshadow"], each.key) ? [
-      "BENCH_STAGE_BUCKET=${aws_s3_bucket.stage[0].id}",
-      "BENCH_STAGE_PREFIX=${local.stage_prefix}",
-      "BENCH_MATCHED=${var.clickhouse}",
-    ] : [],
+    lookup(local.snowflake_env, each.key, []),
     [
       "SG_ID=${aws_security_group.node[each.key].id}",
       "KEY_NAME=${aws_key_pair.bench.key_name}",

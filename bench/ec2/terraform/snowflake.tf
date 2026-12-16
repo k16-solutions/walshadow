@@ -1,5 +1,37 @@
+variable "snowflake" {
+  type    = bool
+  default = false
+
+  validation {
+    condition     = !var.snowflake || var.streamer == "walshadow"
+    error_message = "Only the walshadow streamer supports Snowflake."
+  }
+}
+
+variable "snowflake_reader_role_arn" {
+  type    = string
+  default = ""
+
+  validation {
+    condition     = !var.snowflake || can(regex("^arn:aws:iam::${var.account_id}:role/[a-zA-Z0-9+=,.@_/-]+$", var.snowflake_reader_role_arn))
+    error_message = "Set snowflake_reader_role_arn to the storage integration role in the benchmark account."
+  }
+}
+
+output "snowflake_stage_url" {
+  value = var.snowflake ? "s3://${aws_s3_bucket.stage[0].id}/${local.stage_prefix}/" : null
+}
+
 locals {
-  stage_prefix = "walshadow/bench"
+  stage_prefix       = "walshadow/bench"
+  snowflake_ingress  = var.snowflake && var.clickhouse ? [{ port = 9485, scopes = ["my", "vpc"] }] : []
+  snowflake_profiles = var.snowflake ? { walshadow = aws_iam_instance_profile.writer[0].name } : {}
+  snowflake_nodes    = var.snowflake ? toset(["bench", "walshadow"]) : toset([])
+  snowflake_env = { for node in local.snowflake_nodes : node => [
+    "BENCH_STAGE_BUCKET=${aws_s3_bucket.stage[0].id}",
+    "BENCH_STAGE_PREFIX=${local.stage_prefix}",
+    "BENCH_MATCHED=${var.clickhouse}",
+  ] }
 }
 
 resource "aws_s3_bucket" "stage" {

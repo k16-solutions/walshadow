@@ -6,6 +6,9 @@
 
 : "${LOG_TAG:=$(basename "$PWD")}"
 
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "${BASH_SOURCE[0]}")/snowflake.sh"
+
 # Progress goes to stderr, so command substitution keeps capturing only values.
 log() { printf '[%s %s] %s\n' "$LOG_TAG" "$(date -u +%H:%M:%S)" "$*" >&2; }
 
@@ -66,11 +69,6 @@ with_node() {
   local dir="$1"
   shift
   ( cd "$dir" && node_init && "$@" )
-}
-
-send_snowflake() {
-  export BENCH_STAGE_BUCKET BENCH_STAGE_PREFIX REGION
-  python3 ../snowflake.py "$1" "$2" "$REMOTE_IMAGE" "${SSH[@]}"
 }
 
 # Run stdin as a script on the node, with the given arguments as "$@". Feed it a

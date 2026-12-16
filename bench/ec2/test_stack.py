@@ -66,6 +66,7 @@ BENCH_MATCHED=$matched" >> "$file"
       *"sudo tar --numeric-owner"*)
         node="${@: -2:1}"
         target="$BOX/$node"
+        if [[ "$node" = ubuntu@bench && -n "${FAIL_OBSERVER:-}" ]]; then exit 1; fi
         mkdir -p "$target"
         cat > "$target.tar"
         if [ -n "${CUT_TRANSFER:-}" ]; then truncate -s 650 "$target.tar"; fi
@@ -75,6 +76,7 @@ BENCH_MATCHED=$matched" >> "$file"
       *"--entrypoint postgres "*) echo 'postgres (PostgreSQL) 17.8' ;;
       *"SHOW server_version_num"*) echo 170008 ;;
       *"to_regclass"*) echo "${SEEDED:-f}" ;;
+      *"pgbench -i"*) [ -z "${FAIL_SEED:-}" ] ;;
       *"-v replicate_history="*) cat > "$BOX/overlay.sql" ;;
       "bash -s -- ") echo driver_image ;;
       "bash -s -- "*"walshadow-ec2-bench "*)
@@ -207,6 +209,12 @@ role = "READ_TEST"
         self.assertNotIn("ch-config.toml", (self.ec2 / "../results/probe/provenance.txt").read_text())
         self.assertIn("clickhouse=true -var bench_runner=true -var snowflake=true", calls)
 
+        self.stack("bench", "run", "ch", "--dest", "clickhouse", BENCH_REUSE_STACK="1")
+        provenance = (self.ec2 / "../results/ch/provenance.txt").read_text()
+        self.assertIn("daemon:        walshadow\n", provenance)
+        self.assertIn("metrics_port:  9484", provenance)
+        self.assertIn("config-hash", provenance)
+
     def test_default_clickhouse(self):
         calls = self.stack("up", "walshadow", BENCH_SNOWFLAKE_DIR="")
         self.assertIn("clickhouse=true -var bench_runner=true -var snowflake=false", calls)
@@ -260,6 +268,15 @@ role = "READ_TEST"
             self.assertEqual(list(path.parent.iterdir()), [path])
         self.stack("up", "walshadow", "snowflake")
         self.assertEqual((path / "key.p8").read_bytes(), (self.private / "daemon.p8").read_bytes())
+
+    def test_failed_seed_stops_before_replication(self):
+        calls = self.stack("up", "walshadow", "matched", FAIL_SEED="1", success=False)
+        self.assertNotIn("replicate_history=", calls)
+        self.assertNotIn("docker run -d", calls)
+
+    def test_failed_observer_transfer_stops_wrapper_install(self):
+        self.stack("up", "walshadow", "snowflake", FAIL_OBSERVER="1", success=False)
+        self.assertFalse((self.box / "wrapper").exists())
 
     def test_rejected_config_stops_before_restart(self):
         calls = self.stack("up", "walshadow", "matched", FAIL_VALIDATE="1", success=False)

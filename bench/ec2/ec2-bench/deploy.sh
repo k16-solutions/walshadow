@@ -37,11 +37,7 @@ for n in ec2-source-pg ec2-clickhouse ec2-pg-standby ec2-walshadow; do
   fi
 done
 
-observer_mount=""
-if [ -n "${BENCH_STAGE_BUCKET:-}" ]; then
-  send_snowflake observer "$("${SSH[@]}" 'id -u')"
-  observer_mount="-v /opt/walshadow-snowflake:/run/secrets/walshadow:ro"
-fi
+observer_mount="$(snowflake_observer_mount)"
 
 # Install a wrapper: `walshadow-ec2-bench …` → runs the image with host
 # networking and /opt/bench mounted at the same path, carrying the on-box
