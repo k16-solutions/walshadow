@@ -52,7 +52,19 @@ def added_column_risks(column):
         yield "nullability"
 
 
+def cascade_risks(stmt):
+    if isinstance(stmt, ast.AlterTableStmt):
+        for cmd in stmt.cmds:
+            if cmd.behavior == DropBehavior.DROP_CASCADE:
+                yield "type" if cmd.subtype == Alter.AT_AlterColumnType else "key"
+    elif (
+        isinstance(stmt, ast.RenameStmt) and stmt.behavior == DropBehavior.DROP_CASCADE
+    ):
+        yield "key"
+
+
 def risks(stmt, keys):
+    yield from cascade_risks(stmt)
     if isinstance(stmt, ast.AlterTableStmt) and stmt.objtype == Object.OBJECT_TABLE:
         for cmd in stmt.cmds:
             kind = cmd.subtype

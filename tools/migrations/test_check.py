@@ -68,6 +68,27 @@ class MigrationChecks(unittest.TestCase):
                     list(check.findings(sql, {})), [(1, "drop"), (1, "key")]
                 )
 
+    def test_cascading_column_changes_ignore_key_hints(self):
+        keys = {("public", "g"): {"id", "k"}}
+        for sql, rule in [
+            ("ALTER TABLE ONLY public.g DROP COLUMN a CASCADE", "key"),
+            ("ALTER TYPE public.addr DROP ATTRIBUTE zip CASCADE", "key"),
+            ("ALTER TYPE public.addr ALTER ATTRIBUTE zip TYPE text CASCADE", "type"),
+            ("ALTER TYPE public.addr RENAME ATTRIBUTE zip TO z CASCADE", "key"),
+        ]:
+            with self.subTest(sql=sql):
+                self.assertEqual(list(check.findings(sql, dict(keys))), [(1, rule)])
+
+    def test_restricted_type_attribute_changes_pass(self):
+        for sql in [
+            "ALTER TYPE public.addr DROP ATTRIBUTE zip",
+            "ALTER TYPE public.addr ALTER ATTRIBUTE zip TYPE text RESTRICT",
+            "ALTER TYPE public.addr RENAME ATTRIBUTE zip TO z",
+            "ALTER TYPE public.addr ADD ATTRIBUTE x int",
+        ]:
+            with self.subTest(sql=sql):
+                self.assertEqual(list(check.findings(sql, {})), [])
+
     def test_restricted_drops_of_column_dependencies_pass(self):
         for sql in [
             "DROP TYPE public.mood;",

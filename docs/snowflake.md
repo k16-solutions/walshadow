@@ -127,8 +127,9 @@ The checker parses top-level PostgreSQL 18 SQL offline. It treats every
 table in the input as replicated. It cannot inspect stored code or dynamic
 SQL. Review those separately. It warns on anonymous blocks and possible
 key changes, including constraint and index drops. Review `DROP OWNED`
-like a table drop. Any `CASCADE` drop can remove key columns, so it
-warns for both rules.
+like a table drop. `CASCADE` can remove or change key columns of other
+tables, so a cascading drop warns `drop` and `key`, and a cascading
+column or type attribute change warns `key` or `type` despite hints.
 
 For `ALTER TABLE ONLY` on a qualified table, repeat `--key public orders id`
 before `--` for every primary and replica identity column. Use exact catalog
