@@ -430,13 +430,22 @@ the reason and the result. Check for a controller that could undo the change.
    evict a tenant. On releases with continuous retries, monitor spill,
    the lag limit and retained WAL even when healthy tenants still advance.
    Escalate before the shortest storage or eviction deadline.
-3. Correct access, endpoint, warehouse or storage failures with the
-   service owner. For a hard apply error, verify the cause is fixed before
-   requesting `walshadow-stream ctl reload` on a release that wakes retries.
-   Confirm delivery resumes from durable work, receipts match, backlog
-   shrinks and acknowledgments advance. Inspect quarantine before
-   authorizing any reattachment.
-4. Check public views and compare settled rows. Escalate missing receipts,
+3. Fix access, endpoint, warehouse or storage failures with the service
+   owner. Resolve receipt mismatches before replay. Check
+   `walshadow-stream ctl tenant list` for eviction in tenant mode.
+4. For an attached tenant or single database with a latched apply error,
+   [restart the daemon safely](#restart-safely). Keep the same volume,
+   Snowflake state directory, outbox and journals. Startup replays pending
+   batches. In this release `ctl reload` changes settings and leaves the
+   error latched. On versions that explicitly support waking retries,
+   use `walshadow-stream ctl reload` first and check for progress.
+5. A quarantined tenant stays quarantined across restart. Check the saved
+   reason and next retry time. After fixing the cause, confirm capacity
+   for fresh initial loads with the owner. Wait for a scheduled retry or
+   use the approved [reattachment procedure](tenants.md#isolation-and-wal-retention).
+   Leave intentionally detached tenants alone.
+6. Confirm receipts match, backlog shrinks and acknowledgments advance.
+   Check public views and compare settled rows. Escalate missing receipts,
    divergent generations or recurring rejection to the fork maintainers
    with sanitized batch and query IDs. Involve Snowflake or AWS support
    for an unresolved service fault.
