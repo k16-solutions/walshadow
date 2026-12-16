@@ -17,6 +17,8 @@ if [[ ! $IMAGE_PUBLISH_ROLE_ARN =~ ^arn:aws:iam::${account}:role/[a-zA-Z0-9+=,.@
   exit 1
 fi
 
-echo "image=$IMAGE_REGISTRY/$IMAGE_REPOSITORY"
-echo "account=$account"
-echo "region=$region"
+printf '::add-mask::%s\n' "$account" "$region" "${IMAGE_PUBLISH_ROLE_ARN##*/}"
+{
+  echo "account=$account"
+  echo "region=$region"
+} >> "$GITHUB_OUTPUT"
