@@ -1024,7 +1024,7 @@ async fn session_body(
                 metrics: metrics.clone(),
                 toastdb: toastdb.clone().map(|db| (db, resume_source.clone())),
                 limits: shared.limits.clone(),
-                retry_spill: false,
+                retry_spill: None,
             };
             let Some(opened) = shutdown
                 .run_until_cancelled(tenant::open_tenant(boot, Some(&mut tasks)))

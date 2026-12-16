@@ -295,7 +295,8 @@ async fn recovery_does_not_stop_live_attach_resume_or_segment_shutdown() {
         fs::write(&fixture, "local-fixture")?;
         let policy = "[snowflake_policy]\nallowed_host_suffixes = ['walshadow.invalid']\n";
         let root = fs::read_to_string(&h.config_path)?;
-        let root = format!("{root}max_resident_bytes = 201326592\n{policy}");
+        let root =
+            format!("{root}max_resident_bytes = 201326592\nmax_lag_bytes = 134217728\n{policy}");
         fs::write(&h.config_path, root)?;
         let spec = format!(
             r#"
