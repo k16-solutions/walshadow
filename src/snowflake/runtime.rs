@@ -50,6 +50,27 @@ enum Replay {
     Retry,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct GenerationFloor {
+    min_commit_lsn: Option<u64>,
+    min_record_lsn: Option<u64>,
+}
+
+#[derive(Default)]
+struct RecoveredRelation {
+    schema_commit: u64,
+    drop_commit: u64,
+    truncate_record: u64,
+    schema_seen: std::sync::atomic::AtomicBool,
+}
+
+impl RecoveredRelation {
+    fn before(&self, commit_lsn: u64, record_lsn: u64) -> bool {
+        (commit_lsn != 0 && commit_lsn < self.schema_commit.max(self.drop_commit))
+            || (record_lsn != 0 && record_lsn < self.truncate_record)
+    }
+}
+
 pub struct SnowflakeRuntime {
     pub config: SnowflakeConfig,
     pub state: Arc<StateStore>,
@@ -62,6 +83,7 @@ pub struct SnowflakeRuntime {
     /// append this process made while every earlier append on it committed
     channels: Mutex<HashMap<String, Arc<Mutex<Option<String>>>>>,
     ready: Mutex<HashMap<String, Vec<u8>>>,
+    recovered: std::sync::OnceLock<HashMap<u32, RecoveredRelation>>,
     /// Idempotent DDL shared by many tables (schemas, receipts), run once.
     shared_ddl: Mutex<std::collections::HashSet<String>>,
     in_flight: Semaphore,
@@ -157,6 +179,7 @@ impl SnowflakeRuntime {
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             ready: Mutex::new(HashMap::new()),
+            recovered: Default::default(),
             shared_ddl: Mutex::new(std::collections::HashSet::new()),
             appliers: std::sync::OnceLock::new(),
             output: std::sync::OnceLock::new(),
@@ -367,6 +390,9 @@ impl SnowflakeRuntime {
     }
 
     pub async fn prewarm_table(&self, desc: &RelDescriptor) -> Result<()> {
+        if self.defer_truncate_setup(desc)? {
+            return Ok(());
+        }
         self.lineage(desc)?;
         super::retry::DELIVERY_ATTEMPT
             .scope((), self.ensure_schema_once(&self.schema(desc)?))
@@ -528,7 +554,7 @@ impl SnowflakeRuntime {
             }
         }
         if !storage_verified {
-            self.state.put_metadata(&verified_key, &schema_digest)?;
+            self.record_digest(&verified_key, &schema_digest)?;
         }
         self.ready.lock().await.insert(key, bytes);
         Ok(())
@@ -537,10 +563,22 @@ impl SnowflakeRuntime {
     /// Remember the view text now live, so a restart does not replace an
     /// unchanged view and reset its change tracking
     fn record_published_view(&self, schema: &TableSchema, view_sql: &str) -> Result<()> {
-        self.state.put_metadata(
+        self.record_digest(
             &format!("view-published/{}", table_key(schema)),
             &Sha256::digest(view_sql.as_bytes()),
         )
+    }
+
+    fn record_digest(&self, key: &str, digest: &[u8]) -> Result<()> {
+        let previous = self.state.get_metadata(key)?;
+        if previous.as_deref() != Some(digest) {
+            ensure!(
+                self.state
+                    .compare_exchange_metadata(key, previous.as_deref(), digest)?,
+                "Snowflake table digest changed concurrently"
+            );
+        }
+        Ok(())
     }
 
     async fn shared_ddl(&self, sql: String) -> Result<()> {
@@ -986,12 +1024,19 @@ impl SnowflakeRuntime {
         }
     }
 
-    async fn apply_saved(&self, id: &str, replay: Replay) -> Result<()> {
+    async fn load_pending_batch(
+        &self,
+        id: &str,
+    ) -> Result<Option<(DurableBatch, Option<MemoryPermit>)>> {
         let Some(bytes) = self.state.pending_payload_len(id)? else {
-            return Ok(());
+            return Ok(None);
         };
-        let _charge = acquire_opt(self.output.get(), bytes.saturating_mul(2)).await;
-        let Some(batch) = self.state.get_batch(id)? else {
+        let charge = acquire_opt(self.output.get(), bytes.saturating_mul(2)).await;
+        Ok(self.state.get_batch(id)?.map(|batch| (batch, charge)))
+    }
+
+    async fn apply_saved(&self, id: &str, replay: Replay) -> Result<()> {
+        let Some((batch, _charge)) = self.load_pending_batch(id).await? else {
             return Ok(());
         };
         let payload: Payload = decode_payload("batch", &batch.id, &batch.payload)?;
@@ -1045,6 +1090,7 @@ impl SnowflakeRuntime {
                 )
                 .await?;
             if receipt_exists(&receipt.rows, batch.expected_rows)? {
+                crash_at!(ReceiptRead);
                 self.mark_verified_or_applied(&batch.id)?;
                 self.state.mark_applied(&batch.id)?;
                 return Ok(());
@@ -1069,6 +1115,7 @@ impl SnowflakeRuntime {
             let file = stage
                 .stage_batch(&batch.id, &payload.schema, &payload.rows)
                 .await?;
+            crash_at!(Staged);
             let sql = plan
                 .copy_into_sql(
                     &payload.schema,
@@ -1154,6 +1201,7 @@ impl SnowflakeRuntime {
     /// Verify a batch whose rows reached the landing table, then merge it
     /// into the state its kind targets
     async fn materialize_landed(&self, batch: &DurableBatch, payload: &Payload) -> Result<()> {
+        crash_at!(Landed);
         if payload.snapshot.is_none() && payload.pending_generation.is_none() {
             let landing_plan = TableSqlPlan::new(&payload.schema, &self.config.internal_schema)
                 .map_err(anyhow::Error::msg)?;
@@ -1219,6 +1267,7 @@ impl SnowflakeRuntime {
                 self.plan_tag(plan, StatementKind::Merge),
             )
             .await?;
+        crash_at!(Merged);
         let receipt = self
             .http
             .execute_sql_once(
@@ -1230,6 +1279,7 @@ impl SnowflakeRuntime {
             receipt_exists(&receipt.rows, batch.expected_rows)?,
             Failure::ReceiptMissing
         );
+        crash_at!(ReceiptRead);
         self.state.mark_applied(&batch.id)?;
         Ok(())
     }
@@ -1281,6 +1331,7 @@ impl SnowflakeRuntime {
             )
             .await?;
         if receipt_exists(&receipt.rows, first.expected_rows)? {
+            crash_at!(ReceiptRead);
             self.state.mark_applied(&first.id)?;
             return Ok(());
         }
@@ -1337,6 +1388,7 @@ impl SnowflakeRuntime {
     /// Read every receipt of a committed group back in one statement before
     /// any batch is marked applied.
     async fn read_back_group(&self, plan: &TableSqlPlan, selected: &[VerifiedBatch]) -> Result<()> {
+        crash_at!(Merged);
         let ids = selected.iter().map(|b| b.id.clone()).collect::<Vec<_>>();
         let result = self
             .http
@@ -1352,6 +1404,7 @@ impl SnowflakeRuntime {
                 .context(Failure::ReceiptMissing)?;
             ensure!(*count == batch.expected_rows, Failure::ReceiptMismatch);
         }
+        crash_at!(ReceiptRead);
         for batch in selected {
             self.state.mark_applied(&batch.id)?;
         }
@@ -1523,6 +1576,7 @@ impl SnowflakeRuntime {
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             ready: Mutex::new(HashMap::new()),
+            recovered: Default::default(),
             shared_ddl: Mutex::new(std::collections::HashSet::new()),
             in_flight: Semaphore::new(1),
             merge_in_flight: Semaphore::new(4),
@@ -1590,9 +1644,14 @@ pub(crate) mod tests {
     }
 
     pub(super) fn sql_result(rows: serde_json::Value) -> &'static str {
+        statement(&["COUNT"], rows)
+    }
+
+    pub(super) fn statement(columns: &[&str], rows: serde_json::Value) -> &'static str {
+        let fields: Vec<_> = columns.iter().map(|name| json!({"name":name})).collect();
         Box::leak(
             json!({"statementHandle":"00000000-0000-0000-0000-000000000001",
-            "resultSetMetaData":{"rowType":[{"name":"COUNT"}],"partitionInfo":[{}]},"data":rows})
+            "resultSetMetaData":{"rowType":fields,"partitionInfo":[{}]},"data":rows})
             .to_string()
             .into_boxed_str(),
         )
@@ -1898,6 +1957,24 @@ pub(crate) mod tests {
         runtime.state.enqueue(&batch).unwrap();
         runtime.state.mark_verified(id).unwrap();
         batch
+    }
+
+    #[tokio::test]
+    async fn verified_batch_with_receipt_skips_the_live_merge() {
+        let (_dir, runtime, _, schema, _, requests) =
+            fixture(vec![(200, sql_result(json!([["1"]])))]).await;
+        let batch = live_batch(&runtime, &schema, "replayed", 2);
+        runtime
+            .materialize_live_group(&batch, &schema, &Notify::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.state.phase(&batch.id).unwrap(),
+            Some(super::super::state::BatchPhase::Applied)
+        );
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("SELECT EXPECTED_COUNT"));
     }
 
     #[tokio::test]

@@ -19,6 +19,91 @@ struct SnapshotLoadSeal {
 }
 
 impl SnowflakeRuntime {
+    pub(super) async fn recover_unrouted_snapshots(&self) -> Result<()> {
+        for record in self.state.prepared_generations() {
+            let record = record?;
+            let id = &record.operation_id;
+            if self
+                .state
+                .get_metadata(&snapshot_route_key(record.relation_oid))?
+                .as_deref()
+                == Some(id.as_bytes())
+            {
+                continue;
+            }
+            let Some(logical) = self.state.get_metadata(&snapshot_logical_key(id))? else {
+                continue;
+            };
+            let digest = hex::encode(Sha256::digest(&logical));
+            let generation = record.generation_id;
+            if logical.is_empty()
+                || !id
+                    .strip_prefix(&format!("snap_{}_", &digest[..24]))
+                    .is_some_and(|suffix| {
+                        suffix
+                            .parse::<u64>()
+                            .is_ok_and(|n| n != 0 && n.to_string() == suffix)
+                    })
+                || self.state.get_metadata(&snapshot_load_key(id))?.is_some()
+                || self
+                    .state
+                    .get_metadata(&generation_floor_key(generation))?
+                    .is_some()
+                || self
+                    .state
+                    .get_metadata(&snapshot_batches_key(id))?
+                    .is_some()
+                || self
+                    .state
+                    .metadata_references("snapshot-route", id.as_bytes())?
+                || self
+                    .state
+                    .metadata_references("active-generation", &generation.to_le_bytes())?
+                || self
+                    .state
+                    .metadata_references("snapshot-batch", &generation.to_le_bytes())?
+            {
+                continue;
+            }
+            if let Some(bytes) = self.state.get_metadata(&generation_index_key(generation))? {
+                let binding: GenerationBinding = serde_json::from_slice(&bytes)?;
+                ensure!(
+                    binding.operation_id == *id
+                        && binding.relation_oid == record.relation_oid
+                        && binding.schema_fingerprint == record.schema_fingerprint,
+                    "unrouted snapshot generation index mismatch"
+                );
+            }
+            for batch_id in self.state.pending_ids()? {
+                let (batch, _charge) = self
+                    .load_pending_batch(&batch_id)
+                    .await?
+                    .context("unapplied batch missing during snapshot recovery")?;
+                let payload: merge_queue::PayloadHeader =
+                    decode_payload("batch", &batch.id, &batch.payload)?;
+                ensure!(
+                    payload.pending_generation != Some(generation)
+                        && payload
+                            .snapshot
+                            .is_none_or(|s| s.operation_id != *id && s.generation_id != generation),
+                    "unrouted snapshot has an unapplied batch"
+                );
+            }
+            for pending in self.state.pending_for_relation(record.relation_oid)? {
+                if pending.phase != crate::snowflake::state::PendingPhase::Retired {
+                    let row: pending::PendingPayload =
+                        decode_payload("pending row", &pending.row.id, &pending.row.payload)?;
+                    ensure!(
+                        row.captured_generation != generation,
+                        "unrouted snapshot has pending visibility rows"
+                    );
+                }
+            }
+            self.state.abort_generation(id)?;
+        }
+        Ok(())
+    }
+
     pub fn registered_snapshot_batch_ids(&self, operation_id: &str) -> Result<Vec<String>> {
         self.state
             .generation(operation_id)?
@@ -39,8 +124,18 @@ impl SnowflakeRuntime {
         snapshot_lsn: u64,
         operation_id: &str,
     ) -> Result<GenerationRecord> {
-        self.ensure_table(desc).await?;
+        self.lineage(desc)?;
+        self.prepare_storage(desc, snapshot_lsn, operation_id).await
+    }
+
+    pub(super) async fn prepare_storage(
+        &self,
+        desc: &RelDescriptor,
+        snapshot_lsn: u64,
+        operation_id: &str,
+    ) -> Result<GenerationRecord> {
         let schema = self.schema(desc)?;
+        self.ensure_schema(&schema).await?;
         let lock = self.table_lock(&schema).await;
         let _guard = lock.lock().await;
         let record = self.prepare_generation_journal(&schema, snapshot_lsn, operation_id)?;
@@ -67,8 +162,9 @@ impl SnowflakeRuntime {
         let fingerprint = schema_fingerprint(schema)?;
         let route_key = snapshot_route_key(schema.relation_oid);
         let existing = self.state.generation(operation_id)?;
-        if let Some(previous) = self.state.get_metadata(&route_key)? {
-            let prior_id = std::str::from_utf8(&previous).context("snapshot route is not UTF-8")?;
+        let expected = self.state.get_metadata(&route_key)?;
+        if let Some(previous) = &expected {
+            let prior_id = std::str::from_utf8(previous).context("snapshot route is not UTF-8")?;
             if prior_id != operation_id {
                 let prior = self
                     .state
@@ -92,11 +188,12 @@ impl SnowflakeRuntime {
                 }
             }
         }
-        let record = self.state.prepare_generation(
+        let record = self.state.prepare_with_route(
             operation_id,
             schema.relation_oid,
             snapshot_lsn,
             &fingerprint,
+            Some((&route_key, expected.as_deref())),
         )?;
         ensure!(
             record.phase != GenerationPhase::Aborted,
@@ -111,17 +208,6 @@ impl SnowflakeRuntime {
             &generation_index_key(record.generation_id),
             &serde_json::to_vec(&binding)?,
         )?;
-        let expected = self.state.get_metadata(&route_key)?;
-        if expected.as_deref() != Some(operation_id.as_bytes()) {
-            ensure!(
-                self.state.compare_exchange_metadata(
-                    &route_key,
-                    expected.as_deref(),
-                    operation_id.as_bytes()
-                )?,
-                "snapshot route changed while preparing generation"
-            );
-        }
         Ok(record)
     }
 
@@ -172,6 +258,7 @@ impl SnowflakeRuntime {
             &snapshot_batch_key(operation_id, batch_id),
             &generation.generation_id.to_le_bytes(),
         )?;
+        crash_at!(SnapshotBound);
         let list_key = snapshot_batches_key(operation_id);
         loop {
             let old = self.state.get_metadata(&list_key)?;
@@ -190,6 +277,7 @@ impl SnowflakeRuntime {
                 old.as_deref(),
                 &serde_json::to_vec(&ids)?,
             )? {
+                crash_at!(SnapshotRegistered);
                 return Ok(());
             }
         }
@@ -413,6 +501,7 @@ impl SnowflakeRuntime {
             &snapshot_load_key(operation_id),
             &serde_json::to_vec(&seal)?,
         )?;
+        crash_at!(SnapshotSealed);
         self.state.mark_generation_loaded(operation_id)?;
         Ok(())
     }
@@ -421,6 +510,14 @@ impl SnowflakeRuntime {
         // Live rows written into the hidden generation must land first
         self.quiesce().await?;
         self.ensure_table(desc).await?;
+        self.publish_loaded(desc, operation_id).await
+    }
+
+    pub(super) async fn publish_loaded(
+        &self,
+        desc: &RelDescriptor,
+        operation_id: &str,
+    ) -> Result<()> {
         self.retries
             .run(Policy::Transport, |_| {
                 self.publish_generation(desc, operation_id)
@@ -503,6 +600,7 @@ impl SnowflakeRuntime {
             self.http
                 .execute_sql(&sql, request_id(operation_id, "replay-live"), tag)
                 .await?;
+            crash_at!(LiveReplayed);
             self.switch_view(operation_id, &schema, &plan).await?;
         }
         self.finish_publication(&schema, operation_id, active, &record, &plan)
@@ -540,13 +638,11 @@ impl SnowflakeRuntime {
                     "snapshot route schema differs without a published schema generation"
                 );
             } else {
-                if record.generation_id != active
-                    && matches!(
-                        record.phase,
-                        GenerationPhase::Loaded
-                            | GenerationPhase::Published
-                            | GenerationPhase::Replayed
-                    )
+                if matches!(
+                    record.phase,
+                    GenerationPhase::Loaded | GenerationPhase::Published
+                ) || (record.phase == GenerationPhase::Replayed
+                    && record.generation_id != active)
                 {
                     let plan = self.generation_sql_plan(schema, record.generation_id)?;
                     if self.view_comment(schema, &plan).await?.as_deref() == Some(&plan.view_marker)
@@ -734,11 +830,12 @@ impl SnowflakeRuntime {
         {
             return Err(error.context("Snowflake view publication failed or outcome is ambiguous"));
         }
+        crash_at!(ViewSwitched);
         ensure!(
             self.view_comment(schema, plan).await?.as_deref() == Some(plan.view_marker.as_str()),
             "Snowflake view marker missing after publication"
         );
-        self.record_published_view(schema, &plan.view_switch_sql)
+        Ok(())
     }
 
     /// Caller holds the table lock and has already observed the generation
@@ -749,8 +846,9 @@ impl SnowflakeRuntime {
         operation_id: &str,
         old_active: u64,
         record: &GenerationRecord,
-        _plan: &GenerationSqlPlan,
+        plan: &GenerationSqlPlan,
     ) -> Result<()> {
+        self.record_published_view(schema, &plan.view_switch_sql)?;
         let key = active_key(schema);
         let previous = if old_active == 0 {
             None
@@ -769,11 +867,15 @@ impl SnowflakeRuntime {
                     "active generation changed during publication"
                 );
             }
+            crash_at!(PointerAdvanced);
         }
         if record.phase == GenerationPhase::Loaded {
             self.state.mark_generation_published(operation_id)?;
         }
-        self.state.mark_generation_replayed(operation_id)
+        if record.phase != GenerationPhase::Replayed {
+            self.state.mark_generation_replayed(operation_id)?;
+        }
+        Ok(())
     }
 
     pub(super) async fn view_comment(
@@ -866,11 +968,6 @@ pub(super) fn generation_floor_key(id: u64) -> String {
     format!("generation-floor/{id}")
 }
 
-#[derive(Serialize, Deserialize)]
-pub(super) struct GenerationFloor {
-    pub min_commit_lsn: Option<u64>,
-    pub min_record_lsn: Option<u64>,
-}
 fn base_view_marker(source_identity: &str, schema: &TableSchema) -> String {
     format!(
         "walshadow:source:{source_identity}:table:{}",
@@ -886,6 +983,240 @@ mod tests {
         types::{SnowflakeColumn, SnowflakeType},
     };
     use serde_json::json;
+
+    fn legacy_attempt(
+        runtime: &SnowflakeRuntime,
+        schema: &TableSchema,
+        sequence: u64,
+    ) -> Result<GenerationRecord> {
+        let digest = hex::encode(Sha256::digest("backup"));
+        let id = format!("snap_{}_{sequence}", &digest[..24]);
+        runtime
+            .state
+            .put_metadata(&snapshot_logical_key(&id), b"backup")?;
+        runtime.state.prepare_generation(
+            &id,
+            schema.relation_oid,
+            100,
+            &schema_fingerprint(schema)?,
+        )
+    }
+
+    #[tokio::test]
+    async fn reopen_abandons_only_unrouted_snapshot_attempts_and_unblocks_maintenance() -> Result<()>
+    {
+        use super::super::tests::statement;
+        use crate::snowflake::test_support::{attr, desc};
+        let dir = tempfile::tempdir()?;
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let mut id = attr(1, "id", 23);
+        id.not_null = true;
+        let desc = desc("records", vec![id], Some(vec![1]));
+        let schema = runtime.schema(&desc)?;
+        let orphan = legacy_attempt(&runtime, &schema, 1)?;
+        assert!(runtime.state.generation_loading()?);
+        let plan = runtime.generation_sql_plan(&schema, 2)?;
+        let storage = plan
+            .storage_table
+            .rsplit_once('.')
+            .unwrap()
+            .1
+            .trim_matches('"');
+        let empty = statement(&["NAME", "COMMENT"], json!([]));
+        let found = statement(&["NAME"], json!([[storage]]));
+        let visible = statement(
+            &["NAME", "COMMENT"],
+            json!([[schema.table, plan.view_marker]]),
+        );
+        drop(runtime);
+
+        let (runtime, requests) = SnowflakeRuntime::for_test(
+            dir.path(),
+            [empty, found, empty, empty, empty, visible]
+                .map(|body| (200, body))
+                .to_vec(),
+        )
+        .await;
+        let runtime = Arc::new(runtime);
+        runtime.recover_schema_changes().await?;
+        runtime.defer_publication(&desc)?;
+        runtime
+            .ready
+            .lock()
+            .await
+            .insert(table_key(&schema), serde_json::to_vec(&schema)?);
+        let fresh = runtime.begin_snapshot_attempt(&desc, 100, "backup").await?;
+        assert_eq!(
+            fresh.operation_id,
+            format!("snap_{}_2", &hex::encode(Sha256::digest("backup"))[..24])
+        );
+        assert!(runtime.state.generation_loading()?);
+        runtime
+            .mark_snapshot_loaded(&desc, &fresh.operation_id, &[], true)
+            .await?;
+        runtime.publish_snapshot(&desc, &fresh.operation_id).await?;
+        assert_eq!(runtime.active_generation(&schema)?, fresh.generation_id);
+        assert_eq!(
+            runtime
+                .state
+                .generation(&fresh.operation_id)?
+                .unwrap()
+                .phase,
+            GenerationPhase::Replayed
+        );
+        assert!(!runtime.state.generation_loading()?);
+        assert_eq!(
+            runtime
+                .state
+                .generation(&orphan.operation_id)?
+                .unwrap()
+                .phase,
+            GenerationPhase::Aborted
+        );
+        let batch = DurableBatch {
+            id: "applied".into(),
+            channel: "live".into(),
+            sequence: 1,
+            expected_rows: 1,
+            payload: vec![1],
+        };
+        runtime.state.enqueue(&batch)?;
+        runtime.state.mark_verified(&batch.id)?;
+        runtime.state.mark_applied(&batch.id)?;
+        runtime.maintain(100).await?;
+        assert_eq!(runtime.state.phase(&batch.id)?, Some(BatchPhase::Applied));
+        runtime.maintain(100).await?;
+        assert_eq!(runtime.state.phase(&batch.id)?, None);
+        assert_eq!(requests.await?.len(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_prepared_operations_with_durable_references() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let schema = crate::snowflake::stage::tests::schema();
+        let state = &runtime.state;
+        let routed = legacy_attempt(&runtime, &schema, 1)?;
+        state.put_metadata(
+            &snapshot_route_key(schema.relation_oid),
+            routed.operation_id.as_bytes(),
+        )?;
+        let visible = legacy_attempt(&runtime, &schema, 2)?;
+        state.put_metadata(&active_key(&schema), &visible.generation_id.to_le_bytes())?;
+        let sealed = legacy_attempt(&runtime, &schema, 3)?;
+        state.put_metadata(&snapshot_load_key(&sealed.operation_id), b"sealed")?;
+        let bound = legacy_attempt(&runtime, &schema, 4)?;
+        state.put_metadata(
+            &snapshot_batch_key(&bound.operation_id, "batch"),
+            &bound.generation_id.to_le_bytes(),
+        )?;
+        let registered = legacy_attempt(&runtime, &schema, 5)?;
+        state.put_metadata(
+            &snapshot_batches_key(&registered.operation_id),
+            br#"["batch"]"#,
+        )?;
+        let other = state.prepare_generation("schema_7", 7, 200, "schema")?;
+        let unknown = legacy_attempt(&runtime, &schema, 0)?;
+        let alias = legacy_attempt(&runtime, &schema, 8)?;
+        state.put_metadata(&snapshot_route_key(99), alias.operation_id.as_bytes())?;
+        let projected = legacy_attempt(&runtime, &schema, 9)?;
+        state.put_metadata(&generation_floor_key(projected.generation_id), b"{}")?;
+        let orphan = legacy_attempt(&runtime, &schema, 6)?;
+        let binding = serde_json::to_vec(&GenerationBinding {
+            operation_id: orphan.operation_id.clone(),
+            relation_oid: schema.relation_oid,
+            schema_fingerprint: orphan.schema_fingerprint.clone(),
+        })?;
+        state.put_metadata(&generation_index_key(orphan.generation_id), &binding)?;
+        runtime.recover_unrouted_snapshots().await?;
+        for record in [
+            routed, visible, sealed, bound, registered, other, unknown, alias, projected,
+        ] {
+            assert_eq!(state.generation(&record.operation_id)?.unwrap(), record);
+        }
+        assert_eq!(
+            state.generation(&orphan.operation_id)?.unwrap().phase,
+            GenerationPhase::Aborted
+        );
+        let conflicting = legacy_attempt(&runtime, &schema, 7)?;
+        state.put_metadata(&generation_index_key(conflicting.generation_id), &binding)?;
+        let error = runtime.recover_unrouted_snapshots().await.unwrap_err();
+        assert!(error.to_string().contains("generation index mismatch"));
+        assert_eq!(
+            state.generation(&conflicting.operation_id)?.unwrap(),
+            conflicting
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_does_not_abandon_snapshots_with_unapplied_or_pending_rows() -> Result<()> {
+        use crate::snowflake::stage::tests::{row, schema};
+        let dir = tempfile::tempdir()?;
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let record = legacy_attempt(&runtime, &schema(), 1)?;
+        let generation_id = record.generation_id;
+        let mut row = row();
+        row.source_identity.clone_from(&runtime.source_identity);
+        let batch = DurableBatch {
+            id: "unapplied".into(),
+            channel: "snapshot".into(),
+            sequence: 1,
+            expected_rows: 1,
+            payload: serde_json::to_vec(&Payload {
+                schema: schema(),
+                rows: vec![row.clone()],
+                snapshot: Some(SnapshotTarget {
+                    operation_id: record.operation_id.clone(),
+                    generation_id,
+                }),
+                pending_generation: None,
+            })?,
+        };
+        runtime.state.enqueue(&batch)?;
+        let pool = MemoryBudget::cluster(8192);
+        runtime.output_budget(&pool, Arc::default());
+        let admission = pool.admit(pool.admission_max()).await;
+        let reserve = pool.acquire(pool.leaf_max()).await;
+        let mut recovery = Box::pin(runtime.recover_schema_changes());
+        assert!(futures::poll!(&mut recovery).is_pending());
+        assert_eq!(pool.waits_total(), 1);
+        drop(reserve);
+        let error = recovery.await.unwrap_err();
+        drop(admission);
+        assert_eq!(pool.resident_bytes(), 0);
+        assert!(error.to_string().contains("unapplied batch"));
+        runtime.state.mark_verified(&batch.id)?;
+        runtime.state.mark_applied(&batch.id)?;
+        let mut unrelated = row.clone();
+        unrelated.event_id = "other".into();
+        for (row, xid, captured) in [(row, 10, generation_id), (unrelated, 11, 0)] {
+            let id = row.event_id.clone();
+            runtime.capture_pending("public", "records", schema(), row, id, xid, 0, captured)?;
+        }
+        let error = runtime.recover_unrouted_snapshots().await.unwrap_err();
+        assert!(error.to_string().contains("pending visibility rows"));
+        assert_eq!(
+            runtime.state.generation(&record.operation_id)?.unwrap(),
+            record
+        );
+        let settled = runtime
+            .settle_pending_relation(record.relation_oid, &[], &[10])
+            .await?;
+        assert_eq!(settled, 1);
+        runtime.recover_unrouted_snapshots().await?;
+        assert_eq!(
+            runtime
+                .state
+                .generation(&record.operation_id)?
+                .unwrap()
+                .phase,
+            GenerationPhase::Aborted
+        );
+        assert_eq!(runtime.pending_manifests()?[0].xids, [11]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn active_pointer_and_aborted_generation_fail_closed() {
@@ -917,6 +1248,7 @@ mod tests {
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             ready: Mutex::new(HashMap::new()),
+            recovered: Default::default(),
             shared_ddl: Mutex::new(std::collections::HashSet::new()),
             in_flight: Semaphore::new(1),
             merge_in_flight: Semaphore::new(1),

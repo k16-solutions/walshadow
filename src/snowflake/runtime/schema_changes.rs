@@ -2,8 +2,7 @@
 //! projected copy of the previous generation before the public view changes.
 
 use super::publication::{
-    GenerationBinding, GenerationFloor, active_key, generation_floor_key, generation_index_key,
-    schema_fingerprint,
+    GenerationBinding, active_key, generation_floor_key, generation_index_key, schema_fingerprint,
 };
 use super::*;
 use crate::decode::datum::DatumRef;
@@ -40,6 +39,14 @@ struct DropRecord {
 }
 
 impl SnowflakeRuntime {
+    fn ddl_operation_id(&self, kind: &str, oid: u32, commit_lsn: u64) -> String {
+        let digest = Sha256::digest(format!(
+            "{kind}/{}/{oid}/{commit_lsn}",
+            self.source_identity
+        ));
+        format!("{kind}_{}", &hex::encode(digest)[..40])
+    }
+
     pub async fn apply_schema_change(
         &self,
         old_desc: &RelDescriptor,
@@ -55,11 +62,7 @@ impl SnowflakeRuntime {
         let new = self.schema(new_desc)?;
         let projection = SchemaProjection::new(&old, &new, new_desc, diff)?;
         self.ensure_no_open_snapshot(old.relation_oid)?;
-        let digest = Sha256::digest(format!(
-            "schema/{}/{}/{commit_lsn}",
-            self.source_identity, old.relation_oid
-        ));
-        let operation_id = format!("schema_{}", &hex::encode(digest)[..40]);
+        let operation_id = self.ddl_operation_id("schema", old.relation_oid, commit_lsn);
         if let Some(bytes) = self
             .state
             .get_metadata(&schema_change_key(old.relation_oid))?
@@ -75,6 +78,12 @@ impl SnowflakeRuntime {
                     .generation(&operation_id)?
                     .is_some_and(|generation| generation.phase == GenerationPhase::Replayed)
                 {
+                    if let Some(barrier) =
+                        self.recovered.get().and_then(|b| b.get(&old.relation_oid))
+                        && barrier.schema_commit == commit_lsn
+                    {
+                        barrier.schema_seen.store(true, Ordering::Release);
+                    }
                     return Ok(());
                 }
                 let _guards = self.lock_schema_pair(&old, &new).await;
@@ -101,34 +110,81 @@ impl SnowflakeRuntime {
             projection,
         };
         let record = self.register_schema_change(record)?;
+        crash_at!(SchemaRegistered);
         self.run_schema_change(&record).await
     }
 
+    pub(crate) fn recovered_descriptor(&self, oid: u32, lsn: u64) -> bool {
+        lsn != 0
+            && self
+                .recovered
+                .get()
+                .and_then(|barriers| barriers.get(&oid))
+                .is_some_and(|barrier| {
+                    lsn <= barrier
+                        .schema_commit
+                        .max(barrier.drop_commit)
+                        .max(barrier.truncate_record)
+                })
+    }
+
+    pub(crate) fn before_recovered_barrier(
+        &self,
+        oid: u32,
+        commit_lsn: u64,
+        record_lsn: u64,
+    ) -> bool {
+        self.recovered
+            .get()
+            .and_then(|barriers| barriers.get(&oid))
+            .is_some_and(|barrier| barrier.before(commit_lsn, record_lsn))
+    }
+
+    pub(crate) fn covers_replayed_row(&self, oid: u32, commit_lsn: u64, record_lsn: u64) -> bool {
+        self.recovered
+            .get()
+            .and_then(|barriers| barriers.get(&oid))
+            .is_some_and(|barrier| {
+                barrier.before(commit_lsn, record_lsn)
+                    || (commit_lsn != 0
+                        && (commit_lsn == barrier.drop_commit
+                            || (commit_lsn == barrier.schema_commit
+                                && !barrier.schema_seen.load(Ordering::Acquire))))
+            })
+    }
+
     pub async fn recover_schema_changes(&self) -> Result<()> {
-        let relations: Vec<u32> = self
-            .state
-            .get_metadata("schema-change-relations")?
-            .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()?
-            .unwrap_or_default();
-        for oid in relations {
-            let bytes = self
-                .state
-                .get_metadata(&schema_change_key(oid))?
-                .context("schema change journal index is incomplete")?;
-            let record: SchemaChangeRecord = serde_json::from_slice(&bytes)?;
+        self.recover_unrouted_snapshots().await?;
+        let mut recovered = self.recovered_truncates()?;
+        for (oid, record) in self.state.indexed_relation_journals(
+            "schema-change",
+            "schema-change-relations",
+            |oid, record: &SchemaChangeRecord| {
+                record.old.relation_oid == oid
+                    && record.new.relation_oid == oid
+                    && record.commit_lsn != 0
+                    && record.operation_id
+                        == self.ddl_operation_id("schema", oid, record.commit_lsn)
+            },
+        )? {
+            recovered.entry(oid).or_default().schema_commit = record.commit_lsn;
             let generation = self.state.generation(&record.operation_id)?;
-            if generation
-                .as_ref()
-                .is_some_and(|g| g.phase == GenerationPhase::Replayed)
+            if let Some(generation) = generation
+                && generation.phase == GenerationPhase::Replayed
             {
+                ensure!(
+                    generation.relation_oid == oid
+                        && generation.snapshot_lsn == record.commit_lsn
+                        && generation.schema_fingerprint == schema_fingerprint(&record.new)?,
+                    "schema change generation mismatch"
+                );
                 continue;
             }
             let _guards = self.lock_schema_pair(&record.old, &record.new).await;
             self.run_schema_change(&record).await?;
         }
-        self.recover_dropped_relations().await?;
+        self.recover_dropped_relations(&mut recovered).await?;
+        self.recovered.get_or_init(|| recovered);
         Ok(())
     }
 
@@ -171,8 +227,7 @@ impl SnowflakeRuntime {
         );
         let lock = self.table_lock(&schema).await;
         let _guard = lock.lock().await;
-        let digest = Sha256::digest(format!("drop/{}/{oid}/{commit_lsn}", self.source_identity));
-        let operation_id = format!("drop_{}", &hex::encode(digest)[..40]);
+        let operation_id = self.ddl_operation_id("drop", oid, commit_lsn);
         let active = self.active_generation(&schema)?;
         let marker = if active == 0 {
             format!(
@@ -197,23 +252,24 @@ impl SnowflakeRuntime {
             expected_marker: marker,
         };
         let record = self.register_drop(record)?;
+        crash_at!(DropRegistered);
         self.run_drop(&record).await
     }
 
-    async fn recover_dropped_relations(&self) -> Result<()> {
-        let relations: Vec<u32> = self
-            .state
-            .get_metadata("drop-relations")?
-            .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()?
-            .unwrap_or_default();
-        for oid in relations {
-            let bytes = self
-                .state
-                .get_metadata(&drop_key(oid))?
-                .context("DROP journal index is incomplete")?;
-            let record: DropRecord = serde_json::from_slice(&bytes)?;
+    async fn recover_dropped_relations(
+        &self,
+        recovered: &mut StdHashMap<u32, RecoveredRelation>,
+    ) -> Result<()> {
+        for (oid, record) in self.state.indexed_relation_journals(
+            "drop-relation",
+            "drop-relations",
+            |oid, record: &DropRecord| {
+                record.schema.relation_oid == oid
+                    && record.commit_lsn != 0
+                    && record.operation_id == self.ddl_operation_id("drop", oid, record.commit_lsn)
+            },
+        )? {
+            recovered.entry(oid).or_default().drop_commit = record.commit_lsn;
             if self
                 .state
                 .get_metadata(&drop_complete_key(&record.operation_id))?
@@ -242,30 +298,16 @@ impl SnowflakeRuntime {
             return Ok(old);
         }
         ensure!(
-            self.state
-                .compare_exchange_metadata(&key, None, &serde_json::to_vec(&candidate)?)?,
+            self.state.register_relation_journal(
+                "drop-relations",
+                candidate.schema.relation_oid,
+                &key,
+                None,
+                &serde_json::to_vec(&candidate)?,
+            )?,
             "DROP journal changed concurrently"
         );
-        loop {
-            let previous = self.state.get_metadata("drop-relations")?;
-            let mut relations: Vec<u32> = previous
-                .as_deref()
-                .map(serde_json::from_slice)
-                .transpose()?
-                .unwrap_or_default();
-            if relations.contains(&candidate.schema.relation_oid) {
-                return Ok(candidate);
-            }
-            relations.push(candidate.schema.relation_oid);
-            relations.sort_unstable();
-            if self.state.compare_exchange_metadata(
-                "drop-relations",
-                previous.as_deref(),
-                &serde_json::to_vec(&relations)?,
-            )? {
-                return Ok(candidate);
-            }
-        }
+        Ok(candidate)
     }
 
     async fn run_drop(&self, record: &DropRecord) -> Result<()> {
@@ -313,6 +355,7 @@ impl SnowflakeRuntime {
             {
                 return Err(error.context("DROP view failed or was ambiguous"));
             }
+            crash_at!(ViewDropped);
         }
         ensure!(
             self.view_comment(&record.schema, &plan).await?.is_none(),
@@ -322,8 +365,10 @@ impl SnowflakeRuntime {
             &format!("schema-retired/{}", table_key(&record.schema)),
             &record.commit_lsn.to_le_bytes(),
         )?;
+        crash_at!(DropRetired);
         self.state
             .put_metadata(&drop_complete_key(&record.operation_id), b"1")?;
+        crash_at!(DropComplete);
         self.ready.lock().await.remove(&table_key(&record.schema));
         Ok(())
     }
@@ -383,30 +428,12 @@ impl SnowflakeRuntime {
                     "previous schema change is incomplete or WAL order regressed"
                 );
             }
-            if self.state.compare_exchange_metadata(
+            if self.state.register_relation_journal(
+                "schema-change-relations",
+                candidate.old.relation_oid,
                 &key,
                 previous.as_deref(),
                 &serde_json::to_vec(&candidate)?,
-            )? {
-                break;
-            }
-        }
-        loop {
-            let previous = self.state.get_metadata("schema-change-relations")?;
-            let mut relations: Vec<u32> = previous
-                .as_deref()
-                .map(serde_json::from_slice)
-                .transpose()?
-                .unwrap_or_default();
-            if relations.contains(&candidate.old.relation_oid) {
-                return Ok(candidate);
-            }
-            relations.push(candidate.old.relation_oid);
-            relations.sort_unstable();
-            if self.state.compare_exchange_metadata(
-                "schema-change-relations",
-                previous.as_deref(),
-                &serde_json::to_vec(&relations)?,
             )? {
                 return Ok(candidate);
             }
@@ -490,7 +517,9 @@ impl SnowflakeRuntime {
             == GenerationPhase::Loaded
         {
             self.switch_schema_view(record, &plan).await?;
+            self.record_published_view(&record.new, &plan.view_switch_sql)?;
             self.advance_schema_active(record, generation.generation_id)?;
+            crash_at!(SchemaPointerAdvanced);
             self.state.mark_generation_published(&record.operation_id)?;
         }
         ensure!(
@@ -505,6 +534,7 @@ impl SnowflakeRuntime {
         );
         self.finish_schema_metadata(record, generation.generation_id)
             .await?;
+        crash_at!(SchemaRecorded);
         self.state.mark_generation_replayed(&record.operation_id)?;
         Ok(())
     }
@@ -550,6 +580,7 @@ impl SnowflakeRuntime {
                 merge_tag,
             )
             .await?;
+        crash_at!(SchemaProjected);
         let old_count = self.count_rows(&old_plan.state_table, old_plan).await?;
         let new_count = self.count_rows(&plan.storage_table, &plan.base).await?;
         ensure!(
@@ -633,6 +664,7 @@ impl SnowflakeRuntime {
                     {
                         return Err(error.context("view rename failed or was ambiguous"));
                     }
+                    crash_at!(ViewRenamed);
                 }
                 (None, Some(marker)) if marker == old_marker => {}
                 _ => bail!("schema rename view ownership is ambiguous"),
@@ -656,12 +688,13 @@ impl SnowflakeRuntime {
         {
             return Err(error.context("schema view replacement failed or was ambiguous"));
         }
+        crash_at!(SchemaViewSwitched);
         ensure!(
             self.view_comment(&record.new, plan).await?.as_deref()
                 == Some(plan.view_marker.as_str()),
             "schema view marker missing after replacement"
         );
-        self.record_published_view(&record.new, &plan.view_switch_sql)
+        Ok(())
     }
 
     fn advance_schema_active(&self, record: &SchemaChangeRecord, next: u64) -> Result<()> {
@@ -701,6 +734,7 @@ impl SnowflakeRuntime {
             }
         } else {
             self.state.put_metadata(&new_key, &new_bytes)?;
+            crash_at!(RenameTargetRecorded);
             self.state.put_metadata(
                 &format!("schema-retired/{}", table_key(&record.old)),
                 &next.to_le_bytes(),
@@ -936,6 +970,7 @@ fn default_expression(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::statement;
     use super::*;
     use crate::schema::{MissingDefault, RelName, ReplIdent};
     use crate::snowflake::state::{PendingRow, StateIdentity};
@@ -1063,6 +1098,7 @@ mod tests {
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             ready: Mutex::new(HashMap::new()),
+            recovered: Default::default(),
             shared_ddl: Mutex::new(std::collections::HashSet::new()),
             in_flight: Semaphore::new(1),
             merge_in_flight: Semaphore::new(1),
@@ -1104,15 +1140,203 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_drop_index_cannot_leave_an_unrecoverable_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        runtime.state.put_metadata("drop-relations", b"[").unwrap();
+        let candidate = DropRecord {
+            operation_id: "drop_test".into(),
+            commit_lsn: 100,
+            schema: schema(vec![(1, "id")]),
+            expected_marker: "owned".into(),
+        };
+        assert!(runtime.register_drop(candidate).is_err());
+        assert!(runtime.state.get_metadata(&drop_key(7)).unwrap().is_none());
+        assert!(requests.await.unwrap().is_empty());
+    }
+
+    fn reply(rows: serde_json::Value) -> &'static str {
+        statement(&["NAME", "COMMENT"], rows)
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_unbound_or_missing_journals_before_repair() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let state = &runtime.state;
+        let record = DropRecord {
+            operation_id: runtime.ddl_operation_id("drop", 7, 100),
+            commit_lsn: 100,
+            expected_marker: "owned".into(),
+            schema: schema(vec![(1, "id")]),
+        };
+        let bytes = serde_json::to_vec(&record)?;
+        state.put_metadata("drop-relation/8", &bytes)?;
+        let error = runtime.recover_schema_changes().await.unwrap_err();
+        assert!(error.to_string().contains("identity mismatch"));
+        assert!(state.get_metadata("drop-relations")?.is_none());
+        state.put_metadata("drop-relation/07", &bytes)?;
+        let error = runtime.recover_schema_changes().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("invalid drop-relation relation key")
+        );
+        state.put_metadata("schema-change-relations", b"[7]")?;
+        let error = runtime.recover_schema_changes().await.unwrap_err();
+        assert!(error.to_string().contains("missing relation"));
+        let schema = record.schema;
+        let change = SchemaChangeRecord {
+            operation_id: runtime.ddl_operation_id("schema", 7, 99),
+            commit_lsn: 100,
+            old_active: 0,
+            projection: SchemaProjection::new(&schema, &schema, &desc(), &SchemaDiff::default())?,
+            old: schema.clone(),
+            new: schema,
+        };
+        state.put_metadata("schema-change/7", &serde_json::to_vec(&change)?)?;
+        let error = runtime.recover_schema_changes().await.unwrap_err();
+        assert!(error.to_string().contains("identity mismatch"));
+        assert!(requests.await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reopen_recovers_drop_written_before_its_relation_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let schema = schema(vec![(1, "id")]);
+        let record = DropRecord {
+            operation_id: format!(
+                "drop_{}",
+                &hex::encode(Sha256::digest("drop/1/7/100"))[..40]
+            ),
+            commit_lsn: 100,
+            expected_marker: format!("walshadow:source:1:table:{}", table_key(&schema)),
+            schema,
+        };
+        runtime
+            .state
+            .put_metadata("drop-relation/7", &serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        drop(runtime);
+
+        let owned = reply(json!([["T", record.expected_marker]]));
+        let empty = reply(json!([]));
+        let (runtime, requests) =
+            SnowflakeRuntime::for_test(dir.path(), vec![(200, owned), (200, empty), (200, empty)])
+                .await;
+        runtime.recover_schema_changes().await.unwrap();
+        assert_eq!(
+            runtime
+                .state
+                .get_metadata("drop-relations")
+                .unwrap()
+                .unwrap(),
+            b"[7]"
+        );
+        assert!(runtime.covers_replayed_row(7, 100, 98));
+        assert!(
+            runtime
+                .state
+                .get_metadata(&drop_complete_key(&record.operation_id))
+                .unwrap()
+                .is_some()
+        );
+        assert!(requests.await.unwrap()[1].contains("DROP VIEW IF EXISTS"));
+    }
+
+    #[tokio::test]
+    async fn reopen_recovers_schema_change_written_before_its_relation_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let old = schema(vec![(1, "id"), (2, "old")]);
+        let new = schema(vec![(1, "id"), (2, "renamed")]);
+        let record = SchemaChangeRecord {
+            operation_id: format!(
+                "schema_{}",
+                &hex::encode(Sha256::digest("schema/1/7/100"))[..40]
+            ),
+            commit_lsn: 100,
+            old_active: 0,
+            projection: SchemaProjection::new(&old, &new, &desc(), &SchemaDiff::default()).unwrap(),
+            old,
+            new,
+        };
+        let table = table_key(&record.old);
+        runtime
+            .state
+            .put_metadata(
+                &format!("table-schema/{table}"),
+                &serde_json::to_vec(&record.old).unwrap(),
+            )
+            .unwrap();
+        runtime
+            .state
+            .put_metadata("schema-change/7", &serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        runtime
+            .state
+            .put_metadata("schema-change-relations", b"[]")
+            .unwrap();
+        let plan = GenerationSqlPlan::new(
+            &record.new,
+            &runtime.config.internal_schema,
+            1,
+            &runtime.source_identity,
+        )
+        .unwrap();
+        drop(runtime);
+
+        let empty = reply(json!([]));
+        let count = statement(&["C"], json!([["2"]]));
+        let storage = statement(
+            &["NAME"],
+            json!([[plan
+                .storage_table
+                .rsplit_once('.')
+                .unwrap()
+                .1
+                .trim_matches('"')]]),
+        );
+        let owned = reply(json!([["T", format!("walshadow:source:1:table:{table}")]]));
+        let published = reply(json!([["T", plan.view_marker]]));
+        let mut responses = vec![(200, empty); 5];
+        responses.extend(
+            [
+                count, count, storage, owned, empty, published, storage, published,
+            ]
+            .map(|body| (200, body)),
+        );
+        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), responses).await;
+        runtime.recover_schema_changes().await.unwrap();
+        assert_eq!(
+            runtime
+                .state
+                .get_metadata("schema-change-relations")
+                .unwrap()
+                .unwrap(),
+            b"[7]"
+        );
+        assert!(runtime.covers_replayed_row(7, 100, 98));
+        assert_eq!(
+            runtime
+                .state
+                .generation(&record.operation_id)
+                .unwrap()
+                .unwrap()
+                .phase,
+            GenerationPhase::Replayed
+        );
+        assert_eq!(runtime.active_generation(&record.new).unwrap(), 1);
+        assert!(requests.await.unwrap()[4].contains("MERGE INTO"));
+    }
+
+    #[tokio::test]
     async fn drop_deletes_only_an_exactly_owned_view_and_journals_completion() {
         let dir = tempfile::tempdir().unwrap();
         let schema = schema(vec![(1, "id")]);
         let marker = format!("walshadow:source:1:table:{}", table_key(&schema));
-        let reply = |rows: serde_json::Value| -> &'static str {
-            Box::leak(json!({"statementHandle":"00000000-0000-0000-0000-000000000001",
-                "resultSetMetaData":{"rowType":[{"name":"NAME"},{"name":"COMMENT"}],"partitionInfo":[{}]},
-                "data":rows}).to_string().into_boxed_str())
-        };
         let owned = reply(json!([["T", marker]]));
         let (runtime, requests) = SnowflakeRuntime::for_test(
             dir.path(),
@@ -1140,6 +1364,20 @@ mod tests {
         };
         runtime.apply_schema_at(&drop, 100).await.unwrap();
         assert_eq!(runtime.retry_status().borrow().retries, 1);
+        runtime.recover_schema_changes().await.unwrap();
+        assert!(runtime.recovered_descriptor(7, 99));
+        assert!(runtime.recovered_descriptor(7, 100));
+        assert!(!runtime.recovered_descriptor(7, 101));
+        assert!(!runtime.recovered_descriptor(7, 0));
+        assert!(!runtime.recovered_descriptor(8, 99));
+        assert!(runtime.before_recovered_barrier(7, 99, 98));
+        assert!(!runtime.before_recovered_barrier(7, 100, 99));
+        assert!(runtime.covers_replayed_row(7, 100, 99));
+        assert!(!runtime.covers_replayed_row(7, 101, 100));
+        assert!(!runtime.covers_replayed_row(7, 0, 0));
+        assert!(!runtime.before_recovered_barrier(7, 101, 100));
+        assert!(!runtime.before_recovered_barrier(7, 0, 0));
+        assert!(!runtime.before_recovered_barrier(8, 99, 98));
         assert!(
             runtime
                 .state

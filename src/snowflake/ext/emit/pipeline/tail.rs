@@ -210,12 +210,22 @@ impl SnowflakeRouter<'_> {
     ) -> Result<(), String> {
         let permit = permit.map(Arc::new);
         let mut routed = Vec::new();
+        let mut recovered = Vec::new();
         for PendingSegment { seq, rows, records } in segments {
             let commit_lsn = records.commit_lsn();
             let mut counted = 0;
+            let mut covered = 0;
             for heap in records.into_heaps() {
                 let weight = heap.planned_rows().map_err(|e| e.to_string())?;
                 counted += weight;
+                if self.runtime.covers_replayed_row(
+                    heap.input().descriptor.oid,
+                    commit_lsn,
+                    heap.input().input.source_lsn,
+                ) {
+                    covered += weight;
+                    continue;
+                }
                 routed.push(SnowflakeRouted {
                     rel: heap.input().descriptor.clone(),
                     route: heap.route().clone(),
@@ -229,6 +239,12 @@ impl SnowflakeRouter<'_> {
                     "seq {seq} carries {counted} rows, {rows} were placed"
                 ));
             }
+            if covered > 0 {
+                recovered.push((seq, covered));
+            }
+        }
+        if !recovered.is_empty() {
+            self.ack.delivered(recovered);
         }
         self.route(routed, permit).await
     }

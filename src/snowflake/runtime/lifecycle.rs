@@ -12,6 +12,71 @@ struct TruncateBarrier {
 }
 
 impl SnowflakeRuntime {
+    pub(crate) fn defer_truncate_setup(&self, desc: &RelDescriptor) -> Result<bool> {
+        let Some(bytes) = self.state.get_metadata(&truncate_barrier_key(desc.oid))? else {
+            return Ok(false);
+        };
+        let barrier: TruncateBarrier = serde_json::from_slice(&bytes)?;
+        if barrier.new_physical.is_some() || barrier.old_physical == format!("{:?}", desc.rfn) {
+            return Ok(false);
+        }
+        if let Some(record) = self.state.generation(&barrier.operation_id)? {
+            if record.phase == GenerationPhase::Replayed {
+                return Ok(false);
+            }
+            ensure!(
+                record.relation_oid == desc.oid
+                    && record.snapshot_lsn == barrier.record_lsn
+                    && matches!(
+                        record.phase,
+                        GenerationPhase::Prepared
+                            | GenerationPhase::Loaded
+                            | GenerationPhase::Published
+                    ),
+                "TRUNCATE generation mismatch"
+            );
+        }
+        ensure!(
+            barrier.record_lsn != 0
+                && barrier.operation_id
+                    == truncate_operation_id(&self.source_identity, desc.oid, barrier.record_lsn)
+                && self
+                    .state
+                    .get_metadata(&format!("truncate-generation/{}", barrier.operation_id))?
+                    .as_deref()
+                    == Some(barrier.record_lsn.to_le_bytes().as_slice())
+                && self.state.get_metadata(&physical_key(desc.oid))?.as_deref()
+                    == Some(barrier.old_physical.as_bytes()),
+            "TRUNCATE relation handoff mismatch"
+        );
+        Ok(true)
+    }
+
+    pub(super) fn recovered_truncates(&self) -> Result<HashMap<u32, RecoveredRelation>> {
+        let mut recovered = HashMap::new();
+        for (oid, barrier) in self
+            .state
+            .relation_journals::<TruncateBarrier>("truncate-barrier")?
+        {
+            if let Some(generation) = self.state.generation(&barrier.operation_id)?
+                && generation.phase == GenerationPhase::Replayed
+            {
+                ensure!(
+                    generation.relation_oid == oid && generation.snapshot_lsn == barrier.record_lsn,
+                    "TRUNCATE generation mismatch"
+                );
+                recovered.insert(
+                    oid,
+                    RecoveredRelation {
+                        truncate_record: barrier.record_lsn,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        Ok(recovered)
+    }
+
     pub async fn truncate_at(&self, desc: &RelDescriptor, record_lsn: u64) -> Result<()> {
         self.quiesce().await?;
         ensure!(record_lsn != 0, "TRUNCATE WAL record LSN is missing");
@@ -25,13 +90,13 @@ impl SnowflakeRuntime {
             );
             return Ok(());
         }
-        self.lineage_with_truncate_barrier(desc)?;
         let marker_key = format!("truncate-generation/{operation_id}");
         self.state
             .put_metadata(&marker_key, &record_lsn.to_le_bytes())?;
         self.register_truncate_barrier(desc, record_lsn, &operation_id)?;
+        crash_at!(TruncateRegistered);
         let record = self
-            .prepare_snapshot(desc, record_lsn, &operation_id)
+            .prepare_storage(desc, record_lsn, &operation_id)
             .await?;
         match record.phase {
             GenerationPhase::Prepared | GenerationPhase::Loaded => {
@@ -43,7 +108,7 @@ impl SnowflakeRuntime {
                 bail!("TRUNCATE generation cannot be resumed in this phase")
             }
         }
-        self.publish_snapshot(desc, &operation_id).await
+        self.publish_loaded(desc, &operation_id).await
     }
 
     /// Called by `lineage` for every descriptor. A changed relfilenode is
@@ -71,6 +136,7 @@ impl SnowflakeRuntime {
                         )?,
                         "TRUNCATE relation handoff changed concurrently"
                     );
+                    crash_at!(TruncateHandedOff);
                 }
             }
             return Ok((u64::from(desc.rfn.rel_node), 0));
@@ -134,6 +200,7 @@ impl SnowflakeRuntime {
             )?,
             "physical relation identity changed concurrently"
         );
+        crash_at!(TruncateRotated);
         barrier.new_physical = Some(physical);
         ensure!(
             self.state.compare_exchange_metadata(
@@ -143,6 +210,7 @@ impl SnowflakeRuntime {
             )?,
             "TRUNCATE relation handoff changed concurrently"
         );
+        crash_at!(TruncateHandedOff);
         Ok((u64::from(desc.rfn.rel_node), 0))
     }
 
@@ -153,6 +221,20 @@ impl SnowflakeRuntime {
         operation_id: &str,
     ) -> Result<()> {
         let key = truncate_barrier_key(desc.oid);
+        if let Some(bytes) = self.state.get_metadata(&key)? {
+            let old: TruncateBarrier = serde_json::from_slice(&bytes)?;
+            if old.operation_id == operation_id {
+                ensure!(
+                    old.record_lsn == record_lsn
+                        && old.new_physical.is_none()
+                        && self.state.get_metadata(&physical_key(desc.oid))?.as_deref()
+                            == Some(old.old_physical.as_bytes()),
+                    "conflicting TRUNCATE retry"
+                );
+                return Ok(());
+            }
+        }
+        self.lineage_with_truncate_barrier(desc)?;
         let old_physical = format!("{:?}", desc.rfn);
         let next = TruncateBarrier {
             operation_id: operation_id.into(),
@@ -164,13 +246,6 @@ impl SnowflakeRuntime {
             let previous = self.state.get_metadata(&key)?;
             if let Some(bytes) = &previous {
                 let old: TruncateBarrier = serde_json::from_slice(bytes)?;
-                if old.operation_id == operation_id {
-                    ensure!(
-                        old.record_lsn == record_lsn && old.old_physical == old_physical,
-                        "conflicting TRUNCATE retry"
-                    );
-                    return Ok(());
-                }
                 ensure!(
                     old.record_lsn < record_lsn,
                     "TRUNCATE barriers are out of WAL order"
@@ -235,6 +310,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn aborted_truncate_cannot_defer_storage_setup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let mut desc = crate::snowflake::test_support::desc("t", vec![], None);
+        let op = truncate_operation_id("1", desc.oid, 100);
+        runtime
+            .state
+            .put_metadata(&format!("truncate-generation/{op}"), &100u64.to_le_bytes())?;
+        runtime.register_truncate_barrier(&desc, 100, &op)?;
+        runtime
+            .state
+            .prepare_generation(&op, desc.oid, 100, "schema")?;
+        runtime.state.abort_generation(&op)?;
+        desc.rfn.rel_node += 1;
+        let error = runtime.defer_truncate_setup(&desc).unwrap_err();
+        assert!(error.to_string().contains("TRUNCATE generation mismatch"));
+        Ok(())
+    }
+
     #[test]
     fn physical_handoff_requires_published_barrier_and_rotates_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -265,6 +360,7 @@ mod tests {
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             ready: Mutex::new(HashMap::new()),
+            recovered: Default::default(),
             shared_ddl: Mutex::new(std::collections::HashSet::new()),
             in_flight: Semaphore::new(1),
             merge_in_flight: Semaphore::new(1),
@@ -300,6 +396,18 @@ mod tests {
         let original = desc.clone();
         desc.rfn.rel_node = 5;
         let op = truncate_operation_id("1", desc.oid, 100);
+        assert!(!runtime.defer_truncate_setup(&desc).unwrap());
+        runtime
+            .register_truncate_barrier(&original, 100, &op)
+            .unwrap();
+        assert!(runtime.defer_truncate_setup(&desc).is_err());
+        runtime
+            .state
+            .put_metadata(&format!("truncate-generation/{op}"), &100u64.to_le_bytes())
+            .unwrap();
+        assert!(!runtime.defer_truncate_setup(&original).unwrap());
+        assert!(runtime.defer_truncate_setup(&desc).unwrap());
+        assert!(runtime.lineage_with_truncate_barrier(&desc).is_err());
         runtime
             .state
             .prepare_generation(&op, desc.oid, 100, "schema")
@@ -307,14 +415,46 @@ mod tests {
         runtime
             .register_truncate_barrier(&original, 100, &op)
             .unwrap();
+        assert!(runtime.defer_truncate_setup(&desc).unwrap());
         assert!(runtime.lineage_with_truncate_barrier(&desc).is_err());
         runtime.state.mark_generation_loaded(&op).unwrap();
         runtime.state.mark_generation_published(&op).unwrap();
+        assert!(runtime.recovered_truncates().unwrap().is_empty());
         runtime.state.mark_generation_replayed(&op).unwrap();
+        assert!(!runtime.defer_truncate_setup(&desc).unwrap());
+        let recovered = runtime.recovered_truncates().unwrap();
+        assert_eq!(recovered[&17].truncate_record, 100);
+        assert!(runtime.recovered.set(recovered).is_ok());
+        assert!(runtime.recovered_descriptor(17, 100));
+        assert!(!runtime.recovered_descriptor(17, 101));
+        assert!(runtime.before_recovered_barrier(17, 110, 99));
+        assert!(!runtime.before_recovered_barrier(17, 110, 100));
+        assert!(!runtime.before_recovered_barrier(17, 110, 101));
+        assert!(!runtime.before_recovered_barrier(17, 110, 0));
         runtime.lineage_with_truncate_barrier(&desc).unwrap();
         runtime.lineage_with_truncate_barrier(&desc).unwrap();
         // The storage a TRUNCATE retired never comes back
         assert!(runtime.lineage_with_truncate_barrier(&original).is_err());
+        let next = truncate_operation_id("1", desc.oid, 200);
+        assert!(runtime.register_truncate_barrier(&desc, 99, &next).is_err());
+        runtime
+            .register_truncate_barrier(&desc, 200, &next)
+            .unwrap();
+        runtime
+            .state
+            .prepare_generation(&next, desc.oid, 200, "schema")
+            .unwrap();
+        runtime.state.mark_generation_loaded(&next).unwrap();
+        runtime.state.mark_generation_published(&next).unwrap();
+        runtime.state.mark_generation_replayed(&next).unwrap();
+        let second = desc.clone();
+        desc.rfn.rel_node = 6;
+        runtime.lineage_with_truncate_barrier(&desc).unwrap();
+        assert!(runtime.lineage_with_truncate_barrier(&second).is_err());
+        assert_eq!(
+            runtime.recovered_truncates().unwrap()[&17].truncate_record,
+            200
+        );
         // A later rewrite after the finished handoff is accepted
         desc.rfn.rel_node = 3;
         runtime.lineage_with_truncate_barrier(&desc).unwrap();

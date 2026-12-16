@@ -321,6 +321,7 @@ impl StateStore {
             f.write_all(&batch.payload)?;
             f.sync_all()?;
             sync_dir(&self.root.join("payloads"))?;
+            crash_at!(PayloadSynced);
             let m = Manifest {
                 id: batch.id.clone(),
                 channel: batch.channel.clone(),
@@ -341,6 +342,7 @@ impl StateStore {
                 (total + batch.payload.len() as u64).to_le_bytes(),
             );
             self.write_sync(wb)?;
+            crash_at!(Enqueued);
             Ok(())
         })();
         if result.is_err() && self.manifest(&batch.id)?.is_none() {
@@ -570,6 +572,24 @@ impl StateStore {
         Ok(self.db.get(metadata_key(key)?)?)
     }
 
+    pub(super) fn metadata_references(
+        &self,
+        namespace: &str,
+        value: &[u8],
+    ) -> anyhow::Result<bool> {
+        let prefix = metadata_key(&format!("{namespace}/"))?;
+        for entry in self.db.prefix_iterator(&prefix) {
+            let (key, bytes) = entry?;
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            if bytes.as_ref() == value {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Metadata is immutable once published, including request IDs used for
     /// retries whose remote outcome is uncertain.
     pub fn put_metadata(&self, key: &str, bytes: &[u8]) -> anyhow::Result<()> {
@@ -598,6 +618,97 @@ impl StateStore {
         Ok(true)
     }
 
+    pub(super) fn relation_journals<T: serde::de::DeserializeOwned>(
+        &self,
+        namespace: &str,
+    ) -> anyhow::Result<Vec<(u32, T)>> {
+        let prefix = metadata_key(&format!("{namespace}/"))?;
+        let mut journals = Vec::new();
+        for entry in self.db.prefix_iterator(&prefix) {
+            let (key, value) = entry?;
+            let Some(suffix) = key.strip_prefix(prefix.as_slice()) else {
+                break;
+            };
+            let oid = std::str::from_utf8(suffix)?.parse::<u32>()?;
+            anyhow::ensure!(
+                oid != 0 && oid.to_string().as_bytes() == suffix,
+                "invalid {namespace} relation key"
+            );
+            journals.push((oid, serde_json::from_slice(&value)?));
+        }
+        Ok(journals)
+    }
+
+    pub(super) fn indexed_relation_journals<T: serde::de::DeserializeOwned>(
+        &self,
+        namespace: &str,
+        index: &str,
+        matches: impl Fn(u32, &T) -> bool,
+    ) -> anyhow::Result<Vec<(u32, T)>> {
+        let _guard = self
+            .mutation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Snowflake state lock poisoned"))?;
+        let mut journals = self.relation_journals(namespace)?;
+        journals.sort_unstable_by_key(|(oid, _)| *oid);
+        let mut relations = Vec::with_capacity(journals.len());
+        for (oid, record) in &journals {
+            anyhow::ensure!(
+                matches(*oid, record),
+                "{namespace} journal identity mismatch for {oid}"
+            );
+            relations.push(*oid);
+        }
+        let indexed: Vec<u32> = self
+            .get_metadata(index)?
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?
+            .unwrap_or_default();
+        anyhow::ensure!(
+            indexed
+                .iter()
+                .all(|oid| relations.binary_search(oid).is_ok()),
+            "{namespace} journal index references a missing relation"
+        );
+        if indexed != relations {
+            self.put_sync(metadata_key(index)?, serde_json::to_vec(&relations)?)?;
+        }
+        Ok(journals)
+    }
+
+    pub(super) fn register_relation_journal(
+        &self,
+        index: &str,
+        oid: u32,
+        key: &str,
+        expected: Option<&[u8]>,
+        next: &[u8],
+    ) -> anyhow::Result<bool> {
+        let _guard = self
+            .mutation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Snowflake state lock poisoned"))?;
+        let key = metadata_key(key)?;
+        if self.db.get(&key)?.as_deref() != expected {
+            return Ok(false);
+        }
+        let mut relations: Vec<u32> = self
+            .get_metadata(index)?
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()?
+            .unwrap_or_default();
+        let mut wb = WriteBatch::default();
+        wb.put(key, next);
+        if let Err(at) = relations.binary_search(&oid) {
+            relations.insert(at, oid);
+            wb.put(metadata_key(index)?, serde_json::to_vec(&relations)?);
+        }
+        self.write_sync(wb)?;
+        Ok(true)
+    }
+
     pub fn prepare_generation(
         &self,
         operation_id: &str,
@@ -605,12 +716,40 @@ impl StateStore {
         snapshot_lsn: u64,
         schema_fingerprint: &str,
     ) -> anyhow::Result<GenerationRecord> {
+        self.prepare_with_route(
+            operation_id,
+            relation_oid,
+            snapshot_lsn,
+            schema_fingerprint,
+            None,
+        )
+    }
+
+    pub(super) fn prepare_with_route(
+        &self,
+        operation_id: &str,
+        relation_oid: u32,
+        snapshot_lsn: u64,
+        schema_fingerprint: &str,
+        route: Option<(&str, Option<&[u8]>)>,
+    ) -> anyhow::Result<GenerationRecord> {
         let _guard = self.mutation.lock().unwrap();
         let key = generation_key(operation_id)?;
         anyhow::ensure!(
             !schema_fingerprint.is_empty(),
             "empty generation schema fingerprint"
         );
+        let mut wb = WriteBatch::default();
+        if let Some((route_key, previous)) = route {
+            let route_key = metadata_key(route_key)?;
+            anyhow::ensure!(
+                self.db.get(&route_key)?.as_deref() == previous,
+                "snapshot route changed while preparing generation"
+            );
+            if previous != Some(operation_id.as_bytes()) {
+                wb.put(route_key, operation_id.as_bytes());
+            }
+        }
         if let Some(bytes) = self.db.get(&key)? {
             let old: GenerationRecord = serde_json::from_slice(&bytes)?;
             anyhow::ensure!(
@@ -620,6 +759,13 @@ impl StateStore {
                     && old.operation_id == operation_id,
                 "conflicting generation retry"
             );
+            if !wb.is_empty() {
+                anyhow::ensure!(
+                    old.phase == GenerationPhase::Prepared,
+                    "snapshot generation is no longer prepared"
+                );
+                self.write_sync(wb)?;
+            }
             return Ok(old);
         }
         let head = read_u64(&self.db, b"generation/head")?;
@@ -634,29 +780,38 @@ impl StateStore {
             generation_id,
             phase: GenerationPhase::Prepared,
         };
-        let mut wb = WriteBatch::default();
         wb.put(key, serde_json::to_vec(&record)?);
         wb.put(b"generation/head", generation_id.to_le_bytes());
         self.write_sync(wb)?;
+        crash_at!(Prepared);
         Ok(record)
     }
 
     /// Whether any initial-load generation is still being written
     pub fn generation_loading(&self) -> anyhow::Result<bool> {
-        for item in self.db.prefix_iterator(b"generation/") {
-            let (key, value) = item?;
-            if !key.starts_with(b"generation/") {
-                break;
-            }
-            if key.as_ref() == b"generation/head" {
-                continue;
-            }
-            let record: GenerationRecord = serde_json::from_slice(&value)?;
-            if record.phase == GenerationPhase::Prepared {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.prepared_generations().next().transpose()?.is_some())
+    }
+
+    pub(super) fn prepared_generations(
+        &self,
+    ) -> impl Iterator<Item = anyhow::Result<GenerationRecord>> + '_ {
+        self.db
+            .prefix_iterator(b"generation/")
+            .take_while(|entry| {
+                entry
+                    .as_ref()
+                    .map_or(true, |(key, _)| key.starts_with(b"generation/"))
+            })
+            .filter(|entry| !matches!(entry, Ok((key, _)) if key.as_ref() == b"generation/head"))
+            .map(|entry| {
+                let (_, bytes) = entry?;
+                Ok(serde_json::from_slice::<GenerationRecord>(&bytes)?)
+            })
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .map_or(true, |record| record.phase == GenerationPhase::Prepared)
+            })
     }
 
     pub fn generation(&self, operation_id: &str) -> anyhow::Result<Option<GenerationRecord>> {
@@ -699,6 +854,7 @@ impl StateStore {
             let mut wb = WriteBatch::default();
             wb.put(key, serde_json::to_vec(&record)?);
             self.write_sync(wb)?;
+            crash_at!(Aborted);
         }
         Ok(())
     }
@@ -723,6 +879,13 @@ impl StateStore {
         if record.phase == from {
             record.phase = to;
             self.put_sync(key, serde_json::to_vec(&record)?)?;
+            #[cfg(feature = "test-support")]
+            match to {
+                GenerationPhase::Loaded => crash_at!(Loaded),
+                GenerationPhase::Published => crash_at!(Published),
+                GenerationPhase::Replayed => crash_at!(Replayed),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -755,7 +918,9 @@ impl StateStore {
             b"pending/occupied",
             (pending_occupied + new_bytes).to_le_bytes(),
         );
-        self.write_sync(wb)
+        self.write_sync(wb)?;
+        crash_at!(PendingCaptured);
+        Ok(())
     }
 
     pub fn pending_for_relation(&self, relation_oid: u32) -> anyhow::Result<Vec<PendingRecord>> {
@@ -903,7 +1068,10 @@ impl StateStore {
         wb.put(key, serde_json::to_vec(&old)?);
         self.write_sync(wb)?;
         if to == PendingPhase::Retired {
+            crash_at!(PendingRetired);
             self.space.notify_waiters();
+        } else {
+            crash_at!(PendingPromoted);
         }
         Ok(())
     }
@@ -944,8 +1112,10 @@ impl StateStore {
                 wb.put(manifest_key(id), serde_json::to_vec(&m)?);
                 wb.put(b"occupied", remaining.to_le_bytes());
                 self.write_sync(wb)?;
+                crash_at!(Applied);
             } else {
                 self.put_sync(manifest_key(id), serde_json::to_vec(&m)?)?;
+                crash_at!(Verified);
             }
         }
         if to == BatchPhase::Applied {
@@ -955,6 +1125,7 @@ impl StateStore {
             if path.exists() {
                 fs::remove_file(&path)?;
                 sync_dir(&self.root.join("payloads"))?;
+                crash_at!(PayloadRemoved);
             }
             self.space.notify_waiters();
         }

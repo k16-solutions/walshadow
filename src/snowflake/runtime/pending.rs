@@ -5,12 +5,12 @@ use super::*;
 use crate::snowflake::state::{PendingPhase, PendingRow};
 
 #[derive(Serialize, Deserialize)]
-struct PendingPayload {
+pub(super) struct PendingPayload {
     source_namespace: String,
     source_relname: String,
     schema: TableSchema,
     row: SnowflakeRow,
-    captured_generation: u64,
+    pub(super) captured_generation: u64,
 }
 
 #[derive(Debug)]
@@ -317,6 +317,7 @@ mod tests {
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             ready: Mutex::new(HashMap::new()),
+            recovered: Default::default(),
             shared_ddl: Mutex::new(std::collections::HashSet::new()),
             in_flight: Semaphore::new(1),
             merge_in_flight: Semaphore::new(1),
