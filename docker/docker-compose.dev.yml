@@ -1,6 +1,6 @@
 # Build and test shell. Every worktree shares one target volume, so disk holds
-# one build however many worktrees exist. Commands from one worktree run
-# together; another worktree's wait for them, then start from an empty target
+# one build however many worktrees exist. Commands from one checkout run
+# together; another checkout's wait for them, then start from an empty target
 # (docker/dev-entrypoint.sh)
 #
 #   docker compose -f docker/docker-compose.dev.yml run --rm dev make -C pgext test-deps
