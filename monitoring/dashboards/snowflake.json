@@ -478,8 +478,8 @@
       ]
     },
     {
-      "id": 8,
-      "title": "Daemon · all Snowflake tenants",
+      "id": 18,
+      "title": "Outbox and delivery · $tenant",
       "type": "row",
       "collapsed": false,
       "panels": [],
@@ -491,13 +491,830 @@
       }
     },
     {
+      "id": 19,
+      "title": "Outbox bytes and available budget",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_snowflake_outbox_bytes{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}} · used",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "walshadow_snowflake_outbox_capacity_bytes{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}} · capacity",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Oldest unapplied batch",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_snowflake_oldest_unapplied_seconds{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "title": "Durable batches by phase",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_snowflake_batches{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}} · {{phase}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "title": "Delivery attempts by transport and result",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 22,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(walshadow_snowflake_batch_attempts_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])",
+          "legendFormat": "{{tenant}} · {{transport}} · {{result}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "title": "MERGE duration · p95",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, rate(walshadow_snowflake_merge_seconds_bucket{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval]))",
+          "legendFormat": "{{tenant}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 24,
+      "title": "MERGEs in flight",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 30,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_snowflake_merges_in_flight{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "title": "Rows per MERGE · mean",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 38,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(walshadow_snowflake_merge_rows_sum{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval]) / (rate(walshadow_snowflake_merge_rows_count{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval]) > 0)",
+          "legendFormat": "{{tenant}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "title": "Enqueue to verified landing · p95",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 38,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, rate(walshadow_snowflake_land_seconds_bucket{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval]))",
+          "legendFormat": "{{tenant}} · {{transport}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "title": "HTTP responses by API and status",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 46,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(walshadow_snowflake_http_responses_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])",
+          "legendFormat": "{{tenant}} · {{api}} · {{code}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "title": "Retries by operation and reason",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 46,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(walshadow_snowflake_transport_retries_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])",
+          "legendFormat": "{{tenant}} · {{op}} · {{reason}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "title": "Receipt and row errors",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 54,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(walshadow_snowflake_receipt_readback_failures_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])",
+          "legendFormat": "{{tenant}} · receipts",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "rate(walshadow_snowflake_rejected_rows_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])",
+          "legendFormat": "{{tenant}} · rejected rows",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "title": "Blocked delivery",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 54,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_snowflake_apply_failed{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}} · apply failure",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "walshadow_snowflake_schema_barrier_blocked{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}} · schema barrier",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Daemon · all Snowflake tenants",
+      "type": "row",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 62,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
       "id": 9,
       "title": "Delivery rate",
       "type": "timeseries",
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {
         "x": 0,
-        "y": 14,
+        "y": 63,
         "w": 12,
         "h": 8
       },
@@ -571,7 +1388,7 @@
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {
         "x": 12,
-        "y": 14,
+        "y": 63,
         "w": 12,
         "h": 8
       },
@@ -637,7 +1454,7 @@
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {
         "x": 0,
-        "y": 22,
+        "y": 71,
         "w": 12,
         "h": 8
       },
@@ -703,7 +1520,7 @@
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {
         "x": 12,
-        "y": 22,
+        "y": 71,
         "w": 12,
         "h": 8
       },
@@ -769,7 +1586,7 @@
       "panels": [],
       "gridPos": {
         "x": 0,
-        "y": 30,
+        "y": 79,
         "w": 24,
         "h": 1
       }
@@ -782,7 +1599,7 @@
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {
         "x": 0,
-        "y": 31,
+        "y": 80,
         "w": 12,
         "h": 8
       },
@@ -848,7 +1665,7 @@
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {
         "x": 12,
-        "y": 31,
+        "y": 80,
         "w": 12,
         "h": 8
       },
@@ -914,7 +1731,7 @@
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {
         "x": 0,
-        "y": 39,
+        "y": 88,
         "w": 12,
         "h": 8
       },
@@ -980,7 +1797,7 @@
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "gridPos": {
         "x": 12,
-        "y": 39,
+        "y": 88,
         "w": 12,
         "h": 8
       },

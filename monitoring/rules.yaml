@@ -231,20 +231,113 @@ groups:
 
   - name: walshadow.D.snowflake
     rules:
+      - record: walshadow_snowflake_batches_total
+        expr: walshadow_snowflake_batch_attempts_total
+      - record: walshadow:snowflake_outbox_used:ratio
+        expr: |
+          walshadow_snowflake_outbox_bytes / (walshadow_snowflake_outbox_capacity_bytes > 0)
+          or (walshadow_snowflake_outbox_capacity_bytes == 0) + 1
+      - record: walshadow:snowflake_credential_age:seconds
+        expr: time() - (walshadow_snowflake_credential_mtime_seconds > 0)
+      - alert: SnowflakeApplyStopped
+        expr: walshadow_snowflake_apply_failed == 1
+        labels: *tenant_page
+        annotations:
+          summary: Snowflake apply hit a hard error. Preserve the outbox, correct the cause and confirm that replay resumes.
+          runbook_url: *snowflake
+      - alert: SnowflakeRejectedRows
+        expr: |
+          increase(walshadow_snowflake_rejected_rows_total[5m]) > 0
+          or ((walshadow_snowflake_rejected_rows_total > 0)
+              unless walshadow_snowflake_rejected_rows_total offset 5m)
+        labels: *tenant_page
+        annotations:
+          summary: Snowpipe Streaming rejected rows. Inspect the affected schema and batch before replay.
+          runbook_url: *snowflake
+      - alert: SnowflakeAuthFailures
+        expr: |
+          sum without (api, code) (
+            increase(walshadow_snowflake_http_responses_total{code=~"401|403"}[5m]) > 0
+            or ((walshadow_snowflake_http_responses_total{code=~"401|403"} > 0)
+                unless walshadow_snowflake_http_responses_total{code=~"401|403"} offset 5m)
+          ) > 0
+        labels: *tenant_page
+        annotations:
+          summary: Snowflake returned 401 or 403. Check the mounted credential, service user and role grants.
+          runbook_url: *snowflake
+      - alert: SnowflakeRetriesHigh
+        expr: |
+          sum without (op, reason) (
+            increase(walshadow_snowflake_transport_retries_total[5m])
+          ) > 10
+        labels: *tenant_ticket
+        annotations:
+          summary: More than ten transport retries in five minutes. Inspect the failure reason and warehouse availability.
+          runbook_url: *snowflake
+      - alert: SnowflakeOutboxFilling
+        expr: |
+          walshadow:snowflake_outbox_used:ratio >= 0.80
+          and walshadow:snowflake_outbox_used:ratio < 0.95
+        labels: *tenant_ticket
+        annotations:
+          summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+          runbook_url: *snowflake
+      - alert: SnowflakeOutboxFilling
+        expr: walshadow:snowflake_outbox_used:ratio >= 0.95
+        labels: *tenant_page
+        annotations:
+          summary: Snowflake outbox usage reached 95%. Check retained WAL and recover delivery before the source stalls.
+          runbook_url: *snowflake
+      - alert: SnowflakeMergeFallingBehind
+        expr: |
+          walshadow_snowflake_oldest_unapplied_seconds > 300
+          and ignoring (phase) (walshadow_snowflake_batches{phase="verified"} > 0)
+        labels: *tenant_ticket
+        annotations:
+          summary: A batch has waited over five minutes with verified batches awaiting MERGE. Check warehouse load and receipts.
+          runbook_url: *snowflake
+      - alert: SchemaBarrierBlocked
+        expr: walshadow_snowflake_schema_barrier_blocked == 1
+        for: 5m
+        labels: *tenant_ticket
+        annotations:
+          summary: A schema change has waited five minutes. Check the DDL and pending generations before resuming.
+          runbook_url: *snowflake
+      - alert: CredentialStale
+        expr: walshadow:snowflake_credential_age:seconds >= 90 * 86400
+        labels: *tenant_ticket
+        annotations:
+          summary: The mounted credential file was last modified at least 90 days ago. Verify rotation and the mounted file.
+          runbook_url: *snowflake
+      - alert: MaintenanceFailing
+        expr: |
+          sum without (result) (
+            increase(walshadow_snowflake_maintenance_runs_total{result="error"}[2h]) > 0
+            or ((walshadow_snowflake_maintenance_runs_total{result="error"} > 0)
+                unless walshadow_snowflake_maintenance_runs_total{result="error"} offset 2h)
+          ) > 0
+        labels: *tenant_ticket
+        annotations:
+          summary: Snowflake maintenance failed in the last two hours. Inspect landing and receipt cleanup.
+          runbook_url: *snowflake
       - alert: SnowflakeErrors
         expr: |
-          (increase(walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"}[5m]) > 0)
-          or ((walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"} > 0)
-              unless walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"} offset 5m)
+          (
+            (increase(walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"}[5m]) > 0)
+            or ((walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"} > 0)
+                unless walshadow_log_events_total{target="walshadow::snowflake",level="ERROR"} offset 5m)
+          ) unless ignoring (level, target, tenant) walshadow_snowflake_outbox_capacity_bytes
         labels: *page
         annotations:
           summary: Snowflake emitted an error in 5m. Check for outbox apply failure and preserve durable state.
           runbook_url: *snowflake
       - alert: SnowflakeWarnings
         expr: |
-          (increase(walshadow_log_events_total{target="walshadow::snowflake",level="WARN"}[5m]) > 0)
-          or ((walshadow_log_events_total{target="walshadow::snowflake",level="WARN"} > 0)
-              unless walshadow_log_events_total{target="walshadow::snowflake",level="WARN"} offset 5m)
+          (
+            (increase(walshadow_log_events_total{target="walshadow::snowflake",level="WARN"}[5m]) > 0)
+            or ((walshadow_log_events_total{target="walshadow::snowflake",level="WARN"} > 0)
+                unless walshadow_log_events_total{target="walshadow::snowflake",level="WARN"} offset 5m)
+          ) unless ignoring (level, target, tenant) walshadow_snowflake_outbox_capacity_bytes
         labels: *ticket
         annotations:
           summary: Snowflake emitted a warning in 5m. Check outbox budget, retries and maintenance logs.
