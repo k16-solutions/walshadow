@@ -965,7 +965,7 @@ tests:
       - {eval_time: 2d1m, alertname: ReconciliationNotRunning, exp_alerts: [*orders_late]}
       - {eval_time: 2d2m, alertname: ReconciliationNotRunning, exp_alerts: []}
 
-  - name: Outbox thresholds are exclusive, a draining fill does not page and legacy daemons stay visible
+  - name: The outbox ticket covers a pending page, a draining fill does not page and legacy daemons stay visible
     interval: 1m
     input_series:
       - series: 'walshadow_snowflake_outbox_bytes{cluster="fixture",kubernetes_cluster="east",tenant="acme"}'
@@ -998,8 +998,20 @@ tests:
             exp_annotations:
               summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
               runbook_url: *run_and_observe
-      - {alertname: SnowflakeOutboxFilling, eval_time: 3m, exp_alerts: []}
-      - {alertname: SnowflakeOutboxFilling, eval_time: 4m, exp_alerts: []}
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
       - alertname: SnowflakeOutboxFilling
         eval_time: 5m
         exp_alerts:
@@ -1007,10 +1019,20 @@ tests:
             exp_annotations:
               summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
               runbook_url: *run_and_observe
-      - {alertname: SnowflakeOutboxFilling, eval_time: 15m, exp_alerts: []}
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
       - alertname: SnowflakeOutboxFilling
         eval_time: 16m
         exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
           - exp_labels: {cluster: fixture, tenant: acme, severity: page, kubernetes_cluster: east}
             exp_annotations:
               summary: Snowflake outbox usage reached 95%. Check retained WAL and recover delivery before the source stalls.
