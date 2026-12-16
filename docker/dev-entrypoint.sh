@@ -9,7 +9,8 @@ set -eu
 mkdir -p /src/target
 (set -C; cat /proc/sys/kernel/random/uuid >/src/target/dev-owner) 2>/dev/null || true
 owner="$(cat /src/target/dev-owner) ($(rustc -V))"
-cd "$CARGO_TARGET_DIR"
+# Lock and owner sit beside the target so `cargo clean` can remove it whole
+cd "$CARGO_TARGET_DIR/.."
 exec 9>>.lock
 while :; do
 	flock -s 9
@@ -20,7 +21,7 @@ while :; do
 		flock -x 9
 	fi
 	if [ "$(cat .owner 2>/dev/null)" != "$owner" ]; then
-		find . -mindepth 1 -maxdepth 1 ! -name .lock -exec rm -rf {} +
+		rm -rf "$CARGO_TARGET_DIR"
 		echo "$owner" >.owner
 	fi
 	flock -u 9

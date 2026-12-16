@@ -7,7 +7,7 @@ ARG PG_MAJOR=18
 # PGDG keeps a pre-release major in its own numbered component
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      build-essential libclang-dev cmake liblz4-dev libzstd-dev zstd curl gnupg ca-certificates gcovr \
+      build-essential libclang-dev cmake liblz4-dev libzstd-dev zstd mold curl gnupg ca-certificates gcovr \
  && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
       | gpg --dearmor -o /usr/share/keyrings/postgres-archive-keyring.gpg \
  && echo "deb [signed-by=/usr/share/keyrings/postgres-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt/ $(. /etc/os-release && echo "$VERSION_CODENAME")-pgdg main $PG_MAJOR" \
@@ -34,6 +34,8 @@ RUN useradd -m -u 1000 dev \
  && mkdir -p /target "$CARGO_HOME/registry" \
  && chown dev /target "$CARGO_HOME/registry"
 ENV PATH=/usr/lib/postgresql/$PG_MAJOR/bin:$PATH \
-    CARGO_TARGET_DIR=/target
+    CARGO_TARGET_DIR=/target/cargo
+# GNU ld spends ~35 s on each test binary, mold ~5 s
+ENV CARGO_BUILD_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
 USER dev
 WORKDIR /src
