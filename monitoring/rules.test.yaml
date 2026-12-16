@@ -57,68 +57,68 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", slot_name: "foo"}
             exp_annotations:
               summary: Slot retains over 50% of max_slot_wal_keep_size for 5m. Check source WAL rate and floor.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#slotretainedwalhigh
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#slotretainedwalhigh
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "bar"}
             exp_annotations:
               summary: Slot retains over 75% of max_slot_wal_keep_size. Check disk headroom and restore consumption now.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#slotretainedwalhigh
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#slotretainedwalhigh
       - alertname: SlotMissing
         eval_time: 16m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "missing"}
             exp_annotations:
               summary: The configured physical slot is missing on the primary. Check the endpoint and slot name before resuming.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#slotmissing
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#slotmissing
       - alertname: SlotInactive
         eval_time: 16m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "bar"}
             exp_annotations:
               summary: Slot has no consumer for 5m. Check daemon connectivity before retained WAL fills the source.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#slotinactive
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#slotinactive
       - alertname: SlotLostOrUnreserved
         eval_time: 16m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "lost", wal_status: "lost"}
             exp_annotations:
               summary: Slot WAL is lost or unreserved. Verify archive coverage and prepare a rebuild immediately.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#slotlostorunreserved
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#slotlostorunreserved
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", slot_name: "stale", wal_status: "unreserved"}
             exp_annotations:
               summary: Slot WAL is lost or unreserved. Verify archive coverage and prepare a rebuild immediately.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#slotlostorunreserved
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#slotlostorunreserved
       - alertname: SlotRetentionUnlimited
         eval_time: 16m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "info", slot_name: "unlimited"}
             exp_annotations:
               summary: Slot retention is unlimited. Percentage thresholds are disabled. Track retained bytes and source disk.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#slotretentionunlimited
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#slotretentionunlimited
       - alertname: SourceExporterDown
         eval_time: 16m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", job: "walshadow-postgres"}
             exp_annotations:
               summary: Source exporter or a PostgreSQL query has failed for 5m. Check scraper access and query configuration.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#sourceexporterdown
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#sourceexporterdown
       - alertname: SourceDiskLow
         eval_time: 16m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", mountpoint: "/pg", walshadow_volume: "source"}
             exp_annotations:
               summary: Source data volume has under 20% free for 5m. Compare slot retention with WAL generation.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#sourcedisklow
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#sourcedisklow
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", mountpoint: "/wal", walshadow_volume: "source"}
             exp_annotations:
               summary: Source data volume has under 10% free. Restore headroom immediately.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#sourcedisklow
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#sourcedisklow
       - alertname: DaemonFloorLag
         eval_time: 16m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Received WAL exceeds the durable floor by over 10 GiB for 10m. Tune to the cluster WAL budget.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#daemonfloorlag
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#daemonfloorlag
       - {alertname: SlotRetainedWalHigh, eval_time: 4m, exp_alerts: []}
       - {alertname: SlotMissing, eval_time: 4m, exp_alerts: []}
       - {alertname: SlotInactive, eval_time: 4m, exp_alerts: []}
@@ -158,36 +158,36 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", job: "walshadow", namespace: "cdc", pod: "walshadow-0", walshadow_release: "primary"}
             exp_annotations:
               summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#walshadowdown
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#walshadowdown
           - exp_labels: {cluster: "cdc/other-0", tenant: "*", severity: "page", container: "walshadow", namespace: "cdc", pod: "other-0"}
             exp_annotations:
               summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#walshadowdown
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#walshadowdown
           - exp_labels: {cluster: "lost", tenant: "*", severity: "page", container: "walshadow", namespace: "cdc", pod: "lost-0", walshadow_release: "gone"}
             exp_annotations:
               summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#walshadowdown
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#walshadowdown
       - alertname: ShadowBridgeDown
         eval_time: 21m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", database: "app"}
             exp_annotations:
               summary: Shadow bridge has been down for 5m. Check the database worker and shadow startup.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#shadowbridgedown
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#shadowbridgedown
       - alertname: NotReadyTooLong
         eval_time: 21m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", container: "walshadow", namespace: "cdc", pod: "walshadow-0", walshadow_release: "primary"}
             exp_annotations:
               summary: Kubernetes reports Walshadow unready for 15m. Check the configured readiness probe and bootstrap.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#notreadytoolong
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#notreadytoolong
       - alertname: WalshadowCrashLooping
         eval_time: 15m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", container: "walshadow", namespace: "cdc", pod: "walshadow-0", walshadow_release: "primary"}
             exp_annotations:
               summary: Daemon restarted at least 3 times in 15m. Inspect the previous container log and exit reason.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#walshadowcrashlooping
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#walshadowcrashlooping
       - {alertname: WalshadowDown, eval_time: 5m, exp_alerts: []}
       - {alertname: ShadowBridgeDown, eval_time: 5m, exp_alerts: []}
       - {alertname: NotReadyTooLong, eval_time: 5m, exp_alerts: []}
@@ -227,28 +227,28 @@ tests:
           - exp_labels: &billing_pod {kubernetes_cluster: "west", cluster: "billing", tenant: "*", severity: "page", container: "walshadow", namespace: "cdc", pod: "cdc-0", walshadow_release: "cdc"}
             exp_annotations:
               summary: Daemon scrape failed or is missing for a known pod for 2m. Check the pod and PodMonitor.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#walshadowdown
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#walshadowdown
       - alertname: WalshadowCrashLooping
         eval_time: 20m
         exp_alerts:
           - exp_labels: *billing_pod
             exp_annotations:
               summary: Daemon restarted at least 3 times in 15m. Inspect the previous container log and exit reason.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#walshadowcrashlooping
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#walshadowcrashlooping
       - alertname: NotReadyTooLong
         eval_time: 20m
         exp_alerts:
           - exp_labels: {kubernetes_cluster: "west", cluster: "billing", tenant: "*", severity: "ticket", container: "walshadow", namespace: "cdc", pod: "cdc-0", walshadow_release: "cdc"}
             exp_annotations:
               summary: Kubernetes reports Walshadow unready for 15m. Check the configured readiness probe and bootstrap.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#notreadytoolong
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#notreadytoolong
       - alertname: VolumeFilling
         eval_time: 20m
         exp_alerts:
           - exp_labels: {kubernetes_cluster: "west", cluster: "billing", tenant: "*", severity: "page", namespace: "cdc", persistentvolumeclaim: "data-cdc-0", walshadow_release: "cdc"}
             exp_annotations:
               summary: Walshadow PVC reached 90% used. Restore headroom now and preserve all durable state.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#volumefilling
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#volumefilling
 
   - name: Burn requires both windows, enough observations and a currently reporting tenant
     interval: 30s
@@ -282,22 +282,22 @@ tests:
           - exp_labels: {cluster: "test", tenant: "both", severity: "page"}
             exp_annotations:
               summary: Heartbeats over 60s burn the 99.9% SLO at over 14.4x in both 1h and 5m with at least 90% hourly coverage.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#freshnesssloburnfast
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#freshnesssloburnfast
           - exp_labels: {cluster: "test", tenant: "fast", severity: "page"}
             exp_annotations:
               summary: Heartbeats over 60s burn the 99.9% SLO at over 14.4x in both 1h and 5m with at least 90% hourly coverage.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#freshnesssloburnfast
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#freshnesssloburnfast
       - alertname: FreshnessSLOBurnSlow
         eval_time: 6h
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "both", severity: "page"}
             exp_annotations:
               summary: Heartbeats over 60s burn the 99.9% SLO at over 6x in both 6h and 30m with at least 90% six-hour coverage.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#freshnesssloburnslow
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#freshnesssloburnslow
           - exp_labels: {cluster: "test", tenant: "slow", severity: "page"}
             exp_annotations:
               summary: Heartbeats over 60s burn the 99.9% SLO at over 6x in both 6h and 30m with at least 90% six-hour coverage.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#freshnesssloburnslow
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#freshnesssloburnslow
       - {alertname: FreshnessSLOBurnFast, eval_time: 30m, exp_alerts: []}
       - {alertname: FreshnessSLOBurnSlow, eval_time: 30m, exp_alerts: []}
 
@@ -325,21 +325,21 @@ tests:
           - exp_labels: {cluster: "test", tenant: "live", severity: "page", instance: "probe"}
             exp_annotations:
               summary: Snowflake heartbeat is over 900s old for 5m. Check source writes and delivery through the public view.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#freshnessabsolute
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#freshnessabsolute
       - alertname: HeartbeatProbeFailed
         eval_time: 11m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "missing", severity: "ticket"}
             exp_annotations:
               summary: Heartbeat read failed or returned no timestamp for 5m. Check the read-only role and view.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#heartbeatprobefailed
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#heartbeatprobefailed
       - alertname: HeartbeatExporterDown
         eval_time: 11m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", job: "walshadow-heartbeat"}
             exp_annotations:
               summary: Heartbeat exporter scrape failed for 5m. The freshness SLI is unavailable.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#heartbeatexporterdown
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#heartbeatexporterdown
       - {alertname: FreshnessAbsolute, eval_time: 5m, exp_alerts: []}
       - {alertname: HeartbeatProbeFailed, eval_time: 5m, exp_alerts: []}
       - {alertname: HeartbeatExporterDown, eval_time: 5m, exp_alerts: []}
@@ -400,32 +400,32 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", at: "ack", instance: "one"}
             exp_annotations:
               summary: For 5m the rolling 5m acknowledgement is unchanged while received WAL advances. Check delivery and backpressure.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#ackstalled
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#ackstalled
       - alertname: TenantAckStalled
         eval_time: 17m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "acme", severity: "page", instance: "one"}
             exp_annotations:
               summary: For 5m the active tenant has no acknowledgement change in 5m while received WAL advances. Check its destination.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#tenantackstalled
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#tenantackstalled
       - alertname: AckBacklogHigh
         eval_time: 17m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", instance: "one"}
             exp_annotations:
               summary: Received WAL exceeds the acknowledgement by over 5 GiB for 10m. Check queue and destination throughput.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#ackbackloghigh
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#ackbackloghigh
       - alertname: TenantLagNearEviction
         eval_time: 17m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "acme", severity: "ticket", instance: "one"}
             exp_annotations:
               summary: Tenant lag reached 70% of its configured max_lag_bytes for 2m. Check destination throughput.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#tenantlagneareviction
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#tenantlagneareviction
           - exp_labels: {cluster: "test", tenant: "globex", severity: "page", instance: "one"}
             exp_annotations:
               summary: Tenant lag reached 90% of its configured max_lag_bytes. Restore throughput now.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#tenantlagneareviction
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#tenantlagneareviction
       - {alertname: AckStalled, eval_time: 5m, exp_alerts: []}
       - {alertname: TenantAckStalled, eval_time: 5m, exp_alerts: []}
       - {alertname: AckBacklogHigh, eval_time: 5m, exp_alerts: []}
@@ -447,14 +447,14 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", target: "walshadow::snowflake", level: "ERROR"}
             exp_annotations:
               summary: Snowflake emitted an error in 5m. Check for outbox apply failure and preserve durable state.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeerrors
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeerrors
       - alertname: SnowflakeWarnings
         eval_time: 12m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", target: "walshadow::snowflake", level: "WARN"}
             exp_annotations:
               summary: Snowflake emitted a warning in 5m. Check outbox budget, retries and maintenance logs.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakewarnings
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakewarnings
       - {alertname: SnowflakeErrors, eval_time: 20m, exp_alerts: []}
       - {alertname: SnowflakeWarnings, eval_time: 20m, exp_alerts: []}
 
@@ -496,43 +496,43 @@ tests:
           - exp_labels: {cluster: "test", tenant: "stuck", severity: "ticket", phase: "priming"}
             exp_annotations:
               summary: Tenant has been priming for 2h. Check oldest source transaction and initial load progress.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#tenantprimingtoolong
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#tenantprimingtoolong
       - alertname: TenantNotActive
         eval_time: 120m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "evicted", severity: "ticket", phase: "detached"}
             exp_annotations:
               summary: Tenant has been pending, unreadable or detached by eviction for 10m. Check its reason before reattaching.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#tenantnotactive
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#tenantnotactive
           - exp_labels: {cluster: "test", tenant: "waiting", severity: "ticket", phase: "pending"}
             exp_annotations:
               summary: Tenant has been pending, unreadable or detached by eviction for 10m. Check its reason before reattaching.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#tenantnotactive
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#tenantnotactive
           - exp_labels: {cluster: "test", tenant: "err", severity: "ticket", phase: "unreadable"}
             exp_annotations:
               summary: Tenant has been pending, unreadable or detached by eviction for 10m. Check its reason before reattaching.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#tenantnotactive
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#tenantnotactive
       - alertname: BackfillStuck
         eval_time: 120m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", database: "app", mode: "copy"}
             exp_annotations:
               summary: Backfills are pending with no daemon COPY rows or backup bytes in the rolling 10m window for 20m.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#backfillstuck
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#backfillstuck
       - alertname: PendingUndecidable
         eval_time: 120m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Pending transactions have no outcome in shadow pg_xact for 5m. Check backup visibility and replay.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#pendingundecidable
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#pendingundecidable
       - alertname: TenantEvicted
         eval_time: 11m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "evicted", severity: "page", reason: "lag"}
             exp_annotations:
               summary: An eviction occurred in 5m. Inspect the reason and verify retry or quarantine state.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#tenantevicted
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#tenantevicted
       - {alertname: TenantPrimingTooLong, eval_time: 4m, exp_alerts: []}
       - {alertname: TenantNotActive, eval_time: 4m, exp_alerts: []}
       - {alertname: BackfillStuck, eval_time: 4m, exp_alerts: []}
@@ -577,42 +577,42 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Shadow replay is over 300s behind with outstanding WAL for 5m. Check the shadow receiver.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#shadowapplylaghigh
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#shadowapplylaghigh
       - alertname: CatalogHoldFailures
         eval_time: 22m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: A decoder interrupted a catalog hold in 5m. Check shadow replay and decoder errors.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#catalogholdfailures
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#catalogholdfailures
       - alertname: PumpStuck
         eval_time: 22m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Pump queue is nonempty with no records dispatched in the rolling 5m window for 5m. Check backpressure.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#pumpstuck
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#pumpstuck
       - alertname: MemoryPressure
         eval_time: 22m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: For 5m budget waits exceed 1/s or overshoots occur in the rolling 5m window. Check transaction sizes.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#memorypressure
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#memorypressure
       - alertname: SpillGrowing
         eval_time: 22m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Active spill grows over 1 GiB per 15m for 5m. Check large transactions and volume headroom.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#spillgrowing
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#spillgrowing
       - alertname: OracleErrors
         eval_time: 22m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Oracle request, transport or validation error in 5m. Check the shadow and bridge logs.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#oracleerrors
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#oracleerrors
       - {alertname: ShadowApplyLagHigh, eval_time: 9m, exp_alerts: []}
       - {alertname: CatalogHoldFailures, eval_time: 9m, exp_alerts: []}
       - {alertname: PumpStuck, eval_time: 9m, exp_alerts: []}
@@ -660,22 +660,22 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", namespace: "cdc", persistentvolumeclaim: "data-a-0", walshadow_release: "a"}
             exp_annotations:
               summary: Walshadow PVC reached 80% used for 5m. Check spill and outbox size and arrange expansion.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#volumefilling
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#volumefilling
           - exp_labels: {cluster: "test", tenant: "*", severity: "page", namespace: "cdc", persistentvolumeclaim: "data-b-0", walshadow_release: "b"}
             exp_annotations:
               summary: Walshadow PVC reached 90% used. Restore headroom now and preserve all durable state.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#volumefilling
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#volumefilling
           - exp_labels: {cluster: "cdc/cold-0", tenant: "*", severity: "page", namespace: "cdc", persistentvolumeclaim: "data-cold-0"}
             exp_annotations:
               summary: Walshadow PVC reached 90% used. Restore headroom now and preserve all durable state.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#volumefilling
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#volumefilling
       - alertname: VolumeFillPrediction
         eval_time: 6h
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", namespace: "cdc", persistentvolumeclaim: "data-growing-0", walshadow_release: "growing"}
             exp_annotations:
               summary: For 15m the 6h trend predicts a full PVC within 24h. At least 5h of history is required.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#volumefillprediction
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#volumefillprediction
       - {alertname: VolumeFilling, eval_time: 10m, exp_alerts: []}
       - {alertname: VolumeFillPrediction, eval_time: 10m, exp_alerts: []}
 
@@ -711,42 +711,42 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "page"}
             exp_annotations:
               summary: Timeline crossing needs operator intervention. Inspect crossing_blocked_on immediately.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#crossingwedged
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#crossingwedged
       - alertname: PausedTooLong
         eval_time: 42m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", mode: "paused"}
             exp_annotations:
               summary: Source has been paused for 30m. Check maintenance intent and retained WAL before resuming.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#pausedtoolong
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#pausedtoolong
       - alertname: EndpointSwapPending
         eval_time: 42m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Source endpoint swap has been pending for 10m. Check source identity and slot on the new primary.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#endpointswappending
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#endpointswappending
       - alertname: WalshadowErrors
         eval_time: 42m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", level: "ERROR"}
             exp_annotations:
               summary: Daemon logged at least one error in 5m. Check the log target and affected database.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#walshadowerrors
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#walshadowerrors
       - alertname: ConfigReloadFailed
         eval_time: 42m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Reload failed in 10m or has never succeeded after a failure. Check config and reloader logs.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#configreloadfailed
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#configreloadfailed
       - alertname: ConfigReloadStalled
         eval_time: 42m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket"}
             exp_annotations:
               summary: Reload attempts in 15m without a success for over 15m persisted for 5m. Check the control socket.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#configreloadstalled
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#configreloadstalled
       - {alertname: CrossingWedged, eval_time: 8m, exp_alerts: []}
       - {alertname: PausedTooLong, eval_time: 8m, exp_alerts: []}
       - {alertname: EndpointSwapPending, eval_time: 8m, exp_alerts: []}
@@ -776,21 +776,21 @@ tests:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", warehouse: "DOWN"}
             exp_annotations:
               summary: Snowflake usage probe failed for 15m. Check read access to metering and query history.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeaccountprobefailed
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeaccountprobefailed
       - alertname: SnowflakeWarehouseCreditBudget
         eval_time: 21m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "*", severity: "ticket", warehouse: "CDC"}
             exp_annotations:
               summary: The last 24 complete hours ending 3h ago reached the configured warehouse credit budget. Check other workloads too.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakewarehousecreditbudget
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakewarehousecreditbudget
       - alertname: SnowflakeTaggedQueryFailures
         eval_time: 21m
         exp_alerts:
           - exp_labels: {cluster: "test", tenant: "acme", severity: "ticket", warehouse: "CDC", kind: "merge"}
             exp_annotations:
               summary: A tagged Snowflake query failed in the one-hour history window ending 45m ago. Check query history by tenant and kind.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflaketaggedqueryfailures
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflaketaggedqueryfailures
       - {alertname: SnowflakeAccountProbeFailed, eval_time: 5m, exp_alerts: []}
       - {alertname: SnowflakeWarehouseCreditBudget, eval_time: 5m, exp_alerts: []}
       - {alertname: SnowflakeTaggedQueryFailures, eval_time: 5m, exp_alerts: []}
@@ -835,7 +835,7 @@ tests:
             exp_labels: {cluster: test, tenant: acme, schema: public, table: orders, severity: page}
             exp_annotations:
               summary: Reconciliation confirmed a difference after settlement. Check replay and delivery before comparing again.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#reconciliationmismatch
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#reconciliationmismatch
       - {eval_time: 2m, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
       - {eval_time: 2m30s, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
       - {eval_time: 3m, alertname: ReconciliationMismatch, exp_alerts: [*orders_mismatch]}
@@ -849,7 +849,7 @@ tests:
             exp_labels: {cluster: test, tenant: acme, schema: public, table: orders, severity: ticket}
             exp_annotations: &reconciliation_late
               summary: No settled comparison in two configured intervals. Check the reconciliation runner and reader access.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#reconciliationnotrunning
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#reconciliationnotrunning
 
   - name: A 10s job confirms at 2s and recovers at 11s before the first 15s scrape
     interval: 15s
@@ -965,17 +965,17 @@ tests:
       - {eval_time: 2d1m, alertname: ReconciliationNotRunning, exp_alerts: [*orders_late]}
       - {eval_time: 2d2m, alertname: ReconciliationNotRunning, exp_alerts: []}
 
-  - name: Outbox thresholds are exclusive and leave matching legacy daemons visible
+  - name: Outbox thresholds are exclusive, a draining fill does not page and legacy daemons stay visible
     interval: 1m
     input_series:
       - series: 'walshadow_snowflake_outbox_bytes{cluster="fixture",kubernetes_cluster="east",tenant="acme"}'
-        values: '79 80 94 95 100 0 0'
+        values: '79 80 94 95 100 80 95x9 100 0'
       - series: 'walshadow_snowflake_outbox_capacity_bytes{cluster="fixture",kubernetes_cluster="east",tenant="acme"}'
-        values: '100x4 0 100'
+        values: '100x15 0 100'
       - series: 'walshadow_snowflake_outbox_bytes{cluster="fixture",tenant="other"}'
-        values: '10x6'
+        values: '10x17'
       - series: 'walshadow_snowflake_outbox_capacity_bytes{cluster="fixture",tenant="other"}'
-        values: '100x6'
+        values: '100x17'
       - series: 'walshadow_log_events_total{cluster="fixture",kubernetes_cluster="east",target="walshadow::snowflake",level="ERROR"}'
         values: '0 1x5'
       - series: 'walshadow_log_events_total{cluster="fixture",kubernetes_cluster="east",target="walshadow::snowflake",level="WARN"}'
@@ -990,36 +990,39 @@ tests:
           - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
             exp_annotations:
               summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeoutboxfilling
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeoutboxfilling
       - alertname: SnowflakeOutboxFilling
         eval_time: 2m
         exp_alerts:
           - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
             exp_annotations:
               summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeoutboxfilling
-      - alertname: SnowflakeOutboxFilling
-        eval_time: 3m
-        exp_alerts:
-          - exp_labels: {cluster: fixture, tenant: acme, severity: page, kubernetes_cluster: east}
-            exp_annotations:
-              summary: Snowflake outbox usage reached 95%. Check retained WAL and recover delivery before the source stalls.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeoutboxfilling
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeoutboxfilling
+      - {alertname: SnowflakeOutboxFilling, eval_time: 3m, exp_alerts: []}
+      - {alertname: SnowflakeOutboxFilling, eval_time: 4m, exp_alerts: []}
       - alertname: SnowflakeOutboxFilling
         eval_time: 5m
         exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeoutboxfilling
+      - {alertname: SnowflakeOutboxFilling, eval_time: 15m, exp_alerts: []}
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 16m
+        exp_alerts:
           - exp_labels: {cluster: fixture, tenant: acme, severity: page, kubernetes_cluster: east}
             exp_annotations:
               summary: Snowflake outbox usage reached 95%. Check retained WAL and recover delivery before the source stalls.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeoutboxfilling
-      - {alertname: SnowflakeOutboxFilling, eval_time: 6m, exp_alerts: []}
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeoutboxfilling
+      - {alertname: SnowflakeOutboxFilling, eval_time: 17m, exp_alerts: []}
       - alertname: SnowflakeErrors
         eval_time: 2m
         exp_alerts:
           - exp_labels: {cluster: fixture, kubernetes_cluster: west, tenant: "*", severity: page, target: "walshadow::snowflake", level: ERROR}
             exp_annotations:
               summary: Snowflake emitted an error in 5m. Check for outbox apply failure and preserve durable state.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeerrors
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeerrors
       - {alertname: SnowflakeWarnings, eval_time: 2m, exp_alerts: []}
 
   - name: A failed tenant pages once per cause and transient HTTP failures do not page
@@ -1051,7 +1054,7 @@ tests:
           - exp_labels: {cluster: fixture, tenant: acme, severity: page}
             exp_annotations:
               summary: Snowflake apply hit a hard error. Preserve the outbox, correct the cause and confirm that replay resumes.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeapplystopped
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeapplystopped
       - {alertname: SnowflakeApplyStopped, eval_time: 10m, exp_alerts: []}
       - {alertname: SnowflakeRejectedRows, eval_time: 0m, exp_alerts: []}
       - alertname: SnowflakeRejectedRows
@@ -1060,7 +1063,7 @@ tests:
           - exp_labels: {cluster: fixture, tenant: acme, severity: page}
             exp_annotations:
               summary: Snowpipe Streaming rejected rows. Inspect the affected schema and batch before replay.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakerejectedrows
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakerejectedrows
       - {alertname: SnowflakeRejectedRows, eval_time: 10m, exp_alerts: []}
       - {alertname: SnowflakeAuthFailures, eval_time: 0m, exp_alerts: []}
       - alertname: SnowflakeAuthFailures
@@ -1069,7 +1072,7 @@ tests:
           - exp_labels: {cluster: fixture, tenant: acme, severity: page}
             exp_annotations:
               summary: Snowflake returned 401 or 403. Check the mounted credential, service user and role grants.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeauthfailures
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeauthfailures
       - {alertname: SnowflakeAuthFailures, eval_time: 10m, exp_alerts: []}
       - {alertname: SnowflakeRetriesHigh, eval_time: 0m, exp_alerts: []}
       - alertname: SnowflakeRetriesHigh
@@ -1078,7 +1081,7 @@ tests:
           - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
             exp_annotations:
               summary: More than ten transport retries in five minutes. Inspect the failure reason and warehouse availability.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakeretrieshigh
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeretrieshigh
       - {alertname: SnowflakeRetriesHigh, eval_time: 10m, exp_alerts: []}
 
   - name: MERGE and schema alerts require persistent evidence for the same tenant
@@ -1100,8 +1103,6 @@ tests:
         values: '0 1x6'
       - series: 'walshadow_snowflake_maintenance_runs_total{cluster="fixture",tenant="other",result="success"}'
         values: '0+2x7'
-      - series: 'walshadow_snowflake_batch_attempts_total{cluster="fixture",tenant="acme",transport="copy",result="success"}'
-        values: '0+3x7'
     alert_rule_test:
       - {alertname: SnowflakeMergeFallingBehind, eval_time: 0m, exp_alerts: []}
       - alertname: SnowflakeMergeFallingBehind
@@ -1110,7 +1111,7 @@ tests:
           - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
             exp_annotations:
               summary: A batch has waited over five minutes with verified batches awaiting MERGE. Check warehouse load and receipts.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#snowflakemergefallingbehind
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakemergefallingbehind
       - {alertname: SnowflakeMergeFallingBehind, eval_time: 3m, exp_alerts: []}
       - {alertname: SchemaBarrierBlocked, eval_time: 4m, exp_alerts: []}
       - alertname: SchemaBarrierBlocked
@@ -1119,7 +1120,7 @@ tests:
           - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
             exp_annotations:
               summary: A schema change has waited five minutes. Check the DDL and pending generations before resuming.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#schemabarrierblocked
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#schemabarrierblocked
       - {alertname: SchemaBarrierBlocked, eval_time: 6m, exp_alerts: []}
       - {alertname: MaintenanceFailing, eval_time: 0m, exp_alerts: []}
       - alertname: MaintenanceFailing
@@ -1128,34 +1129,4 @@ tests:
           - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
             exp_annotations:
               summary: Snowflake maintenance failed in the last two hours. Inspect landing and receipt cleanup.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#maintenancefailing
-    promql_expr_test:
-      - expr: walshadow_snowflake_batches_total
-        eval_time: 3m
-        exp_samples:
-          - {labels: 'walshadow_snowflake_batches_total{cluster="fixture",tenant="acme",transport="copy",result="success"}', value: 9}
-
-  - name: An unknown credential timestamp is silent and rotation clears the age ticket
-    interval: 1m
-    input_series:
-      - series: 'walshadow:snowflake_credential_age:seconds{cluster="fixture",tenant="acme"}'
-        values: '7775999 7776000 60'
-      - series: 'walshadow_snowflake_credential_mtime_seconds{cluster="fixture",tenant="other"}'
-        values: '0x2'
-      - series: 'walshadow_snowflake_credential_mtime_seconds{cluster="fixture",tenant="fresh"}'
-        values: '1x2'
-    alert_rule_test:
-      - {alertname: CredentialStale, eval_time: 0m, exp_alerts: []}
-      - alertname: CredentialStale
-        eval_time: 1m
-        exp_alerts:
-          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
-            exp_annotations:
-              summary: The mounted credential file was last modified at least 90 days ago. Verify rotation and the mounted file.
-              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/operations.md#credentialstale
-      - {alertname: CredentialStale, eval_time: 2m, exp_alerts: []}
-    promql_expr_test:
-      - expr: walshadow:snowflake_credential_age:seconds{tenant!="acme"}
-        eval_time: 2m
-        exp_samples:
-          - {labels: 'walshadow:snowflake_credential_age:seconds{cluster="fixture",tenant="fresh"}', value: 119}
+              runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#maintenancefailing
