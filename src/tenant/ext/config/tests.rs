@@ -3,8 +3,8 @@
 // and imports; rustfmt skips included files, so run it on this one by hand.
 // See FORK.md.
 
-#[test]
-fn cluster_limits_are_bound_to_the_session() {
+#[tokio::test]
+async fn cluster_limits_are_bound_to_the_session() {
     let config = |settings: &str| -> toml::Table {
         toml::from_str(&format!("[tenants]\n{settings}")).unwrap()
     };
@@ -27,23 +27,48 @@ fn cluster_limits_are_bound_to_the_session() {
     };
     let uncapped = bind("");
     uncapped
-        .checked_tenants(&config("capacity = 128\n[bootstrap]\ncopy_concurrency = 8"))
+        .tenant_config(config("capacity = 128\n[bootstrap]\ncopy_concurrency = 8"))
+        .await
         .unwrap();
     let limit = "max_resident_bytes = 603979776";
     let capped = bind(limit);
     capped
-        .checked_tenants(&config(&format!("{limit}\nstall_timeout_secs = 120")))
+        .tenant_config(config(&format!("{limit}\nstall_timeout_secs = 120")))
+        .await
         .unwrap();
-    for change in [
-        uncapped.checked_tenants(&config("[bootstrap]\ncopy_concurrency = 2")),
-        uncapped.checked_tenants(&config(limit)),
-        capped.checked_tenants(&config("")),
-        capped.checked_tenants(&config("max_resident_bytes = 1073741824")),
-        capped.checked_tenants(&config(&format!("{limit}\ncapacity = 65"))),
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("walshadow.toml");
+    let reloader = crate::control::Reloader::default();
+    for (resolver, settings) in [
+        (&uncapped, "[bootstrap]\ncopy_concurrency = 2"),
+        (&uncapped, limit),
+        (&capped, ""),
+        (&capped, "max_resident_bytes = 1073741824"),
+        (&capped, "max_resident_bytes = 603979776\ncapacity = 65"),
     ] {
-        let err = change.unwrap_err();
+        let next = config(settings);
+        let err = resolver.tenant_config(next.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("restart"), "{err}");
+        reloader.set_resolvers(vec![resolver.clone()]).await;
+        tokio::fs::write(&path, toml::to_string(&next).unwrap())
+            .await
+            .unwrap();
+        let err = reloader
+            .load_tenants(&path, toml::Table::new())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("restart"), "{err}");
     }
+    tokio::fs::write(
+        &path,
+        format!("[tenants]\n{limit}\nstall_timeout_secs = 120"),
+    )
+    .await
+    .unwrap();
+    reloader
+        .load_tenants(&path, toml::Table::new())
+        .await
+        .unwrap();
 }
 
 /// A tenant's start scope carries its initial load onto a table rule that
@@ -237,11 +262,32 @@ async fn tenant_reload_rejects_shared_destinations_before_publishing() {
         ResolverBoot::default(),
     );
     resolver.bind_tenant("a");
+    let mut scopes = crate::tenant::clickhouse_scopes(&base);
+    scopes.insert(crate::tenant::ch_scope(
+        &base.conn,
+        "reserved_at_attachment",
+    ));
+    resolver.reserve_destinations(Arc::new(scopes)).unwrap();
     tokio::fs::write(&path, config("b")).await.unwrap();
     resolver.reload().await.unwrap();
     let prior = rx.borrow().clone();
-    tokio::fs::write(&path, config("a")).await.unwrap();
-    let err = resolver.reload().await.unwrap_err().to_string();
-    assert!(err.contains("both reach ClickHouse database"), "{err}");
-    assert!(Arc::ptr_eq(&prior, &rx.borrow()));
+    for database in ["a", "reserved_at_attachment"] {
+        tokio::fs::write(&path, config(database)).await.unwrap();
+        let err = resolver.reload().await.unwrap_err().to_string();
+        assert!(err.contains("both reach ClickHouse database"), "{err}");
+        assert!(Arc::ptr_eq(&prior, &rx.borrow()));
+    }
+    let reloader = crate::control::Reloader::default();
+    reloader.set_tenant_resolver("a", Some(resolver)).await;
+    assert!(
+        reloader
+            .load_tenants(&path, toml::Table::new())
+            .await
+            .is_err()
+    );
+    reloader.set_tenant_resolver("a", None).await;
+    reloader
+        .load_tenants(&path, toml::Table::new())
+        .await
+        .unwrap();
 }

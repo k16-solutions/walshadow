@@ -74,7 +74,6 @@ use futures::StreamExt as _;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_postgres::binary_copy::BinaryCopyOutStream;
 use tokio_postgres::types::Type;
-use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 
@@ -100,6 +99,8 @@ use crate::pg::{await_replay, quote_ident, snapshot_wal_lsn};
 use crate::pos::{Pos, Snapshot};
 use crate::schema::{RelAttr, RelDescriptor, RelName};
 use crate::source::source_feed::open_sql_session;
+use crate::task_scope;
+use crate::task_scope::TaskScope;
 use crate::toast::{ToastResolver, ToastRow};
 
 /// Rows per COPY-backfill channel hop. Byte trigger below bounds the wide-row
@@ -862,6 +863,8 @@ pub struct CopyBackfiller {
     /// Pending visibility ledger live apply folds commits into; backup passes
     /// add their tables to this same instance
     pending_rows: SharedPendingLedger,
+    /// Detached backfills end with session, ledger resumes them
+    scope: TaskScope,
 }
 
 impl CopyBackfiller {
@@ -881,6 +884,7 @@ impl CopyBackfiller {
         source_major: u32,
         system_id: u64,
         pending_rows: SharedPendingLedger,
+        scope: TaskScope,
     ) -> std::io::Result<Self> {
         let ledger = Ledger::load(spill_dir, system_id).await?;
         let copy_slots =
@@ -932,6 +936,7 @@ impl CopyBackfiller {
             copy_slots,
             workers: tenant::Workers::default(),
             pending_rows,
+            scope,
         })
     }
 
@@ -1098,13 +1103,14 @@ impl CopyBackfiller {
             (s_lsn, mode, spawn_pass, resume)
         };
         if let Some((s_lsn, staging_uuid, staging_target)) = resume {
-            let this = self.clone();
-            self.workers
-                .spawn(this.resume_swap(rel, s_lsn, staging_uuid, staging_target));
+            self.scope.spawn(
+                self.clone()
+                    .resume_swap(rel, s_lsn, staging_uuid, staging_target),
+            );
             return;
         }
         if spawn_pass {
-            self.workers.spawn(self.clone().run_backup_pass(mode));
+            self.scope.spawn(self.clone().run_backup_pass(mode));
         } else if mode == InitialLoadMode::Copy {
             // Caller releases live apply past `S` once this returns
             if let Err(e) = self.seed_toast(desc, s_lsn).await {
@@ -1119,7 +1125,7 @@ impl CopyBackfiller {
                 self.refresh_gauges(&inner.ledger);
                 return;
             }
-            self.workers.spawn(self.clone().run(desc.clone(), s_lsn));
+            self.scope.spawn(self.clone().run(desc.clone(), s_lsn));
         }
     }
 
@@ -1226,7 +1232,7 @@ impl CopyBackfiller {
                     }
                 }
                 let this = self.clone();
-                self.workers.spawn(async move {
+                self.scope.spawn(async move {
                     tokio::time::sleep(delay).await;
                     this.run_backup_pass(mode).await
                 });
@@ -1900,7 +1906,8 @@ impl CopyBackfiller {
             }
         }
 
-        let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
+        let _slot = self.copy_slots.acquire().await;
+        let session = self.open_copy_client(s_lsn).await?;
         // Empty table ⇒ streaming alone suffices, skip COPY + tail entirely
         let client = &session.client;
         let nonempty: bool = client
@@ -2015,7 +2022,7 @@ impl CopyBackfiller {
         let mut catalog = CatalogMap::new();
         catalog.insert(desc.clone());
         let (tup_tx, tup_rx) = mpsc::channel::<Vec<BackfillTuple>>(self.copy_queue_depth());
-        let drain = AbortOnDropHandle::new(tokio::spawn(bootstrap::drain(
+        let drain = task_scope::spawn(bootstrap::drain(
             tup_rx,
             catalog,
             freeze_routes(
@@ -2033,7 +2040,7 @@ impl CopyBackfiller {
             bootstrap::Deferral::Rejected,
             HashSet::new(),
             None,
-        )));
+        ));
 
         let copied = crate::ops::stages::COPY
             .measure(async {
@@ -2082,7 +2089,8 @@ impl CopyBackfiller {
         let _seed = self.workers.seeding();
         let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
             .map_err(anyhow::Error::msg)?;
-        let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
+        let _slot = self.copy_slots.acquire_seed().await;
+        let session = self.open_copy_client(s_lsn).await?;
         let chunks =
             copy_toast_into(session.checked().await?, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(

@@ -304,7 +304,7 @@ pub struct ConfigResolver {
     /// Scope a tenant attached mid-stream holds over what the file says
     activation: std::sync::Mutex<Activation>,
     reserved: std::sync::OnceLock<Arc<crate::tenant::ChScopes>>,
-    tenant_limits: std::sync::OnceLock<tenant::BootLimits>,
+    tenant_limits: std::sync::OnceLock<crate::tenant::BootLimits>,
 }
 
 /// State fixed before the pump consumes WAL
@@ -918,26 +918,13 @@ impl ConfigResolver {
             return Ok(());
         };
         let mut inner = self.inner.lock().await;
-        let mut merged = crate::emitter_config::load_effective(path, self.cli_base.clone()).await?;
-        crate::tenant::reject_database_sections(&merged)
-            .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
-        let tenants = if merged.contains_key("tenants") || merged.contains_key("tenant") {
-            self.checked_tenants(&merged)?
-        } else {
-            None
+        let merged = crate::emitter_config::load_effective(path, self.cli_base.clone()).await?;
+        let Some(merged) = self.tenant_config(merged).await? else {
+            return Ok(());
         };
-        if let Some(id) = self.tenant.get() {
-            let tenants = tenants
-                .ok_or_else(|| EmitterError::Config("tenants are no longer configured".into()))?;
-            // Removal and detach are the tenant supervisor's; this tenant's
-            // snapshot stays until it tears the tenant down
-            let Some(decl) = tenants.get(id) else {
-                return Ok(());
-            };
-            merged = decl.effective_table(&merged);
-        }
-        let selection = crate::snowflake::config::DestinationConfig::from_table(&merged)
-            .map_err(|e| EmitterError::Config(e.to_string()))?;
+        let selection = crate::snowflake::config::DestinationConfig::from_table_async(&merged)
+            .await
+            .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         // This resolver's own database, not whichever one `[source]` names
         let mut base = EmitterConfig::for_database(&merged, &self.dbname)?;
         match (inner.base.snowflake.get(), selection.snowflake) {
@@ -950,7 +937,7 @@ impl ConfigResolver {
                 crate::snowflake::config::check_snowflake_routing(&base)
                     .map_err(|e| EmitterError::Config(e.to_string()))?;
                 runtime
-                    .update_settings(&config)
+                    .apply_validated_settings(&config)
                     .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
                 if !base.column_entries.is_empty() || !base.tables.is_empty() {
                     return Err(EmitterError::Config(
@@ -986,6 +973,7 @@ impl ConfigResolver {
 mod tests {
     use super::*;
     use crate::runtime_config::{ColumnRow, GlobalRow, NamespaceRow, TableRow};
+    use crate::task_scope;
     use foldhash::HashMapExt;
     use walrus::pg::replication::tls::SslMode;
     // k16 fork: feature tests that share these fixtures (see FORK.md)
@@ -2685,7 +2673,7 @@ mod tests {
             ResolverBoot::default(),
         );
         let held = resolver.inner.lock().await;
-        let queued = tokio::spawn({
+        let queued = task_scope::spawn({
             let resolver = resolver.clone();
             async move { resolver.reload().await }
         });

@@ -115,7 +115,7 @@ impl Retries {
         let stop = self.stop.clone();
         let admission_stop = self.admission_stop.clone();
         let mut status = self.subscribe();
-        tokio::spawn(async move {
+        crate::task_scope::detach(async move {
             tokio::select! {
                 () = stop.cancelled() => return,
                 () = shutdown.cancelled() => admission_stop.cancel(),
@@ -342,7 +342,7 @@ mod tests {
         let mut status = retries.subscribe();
         let worker = |status| {
             let retries = retries.clone();
-            tokio::spawn(async move {
+            crate::task_scope::spawn(async move {
                 retries
                     .run(Policy::Outbox, |first| async move {
                         if first { Err(http(status)) } else { Ok(()) }
@@ -380,7 +380,7 @@ mod tests {
             retries.stop_on_shutdown(shutdown.clone());
             let task = {
                 let retries = retries.clone();
-                tokio::spawn(async move {
+                crate::task_scope::spawn(async move {
                     retries
                         .run(Policy::Transport, |first| async move {
                             if first {

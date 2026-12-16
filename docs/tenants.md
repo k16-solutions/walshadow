@@ -31,7 +31,7 @@ sslmode = "verify-full"
 slot = "walshadow_cluster"
 
 [bootstrap]
-copy_concurrency = 8         # source COPY sessions across all tenants
+copy_concurrency = 8         # row COPY sessions across all tenants
 
 [tenants]
 stall_timeout_secs = 300     # evict a tenant whose queue refuses records this long
@@ -101,6 +101,10 @@ lock is ever shared. The daemon and `ctl` refuse a config where two tenants:
   database`, a namespace or table `target_database`, a named instance or a
   tee. Two tenants left at the default database collide, so give each its own
 
+Snowflake accounts compare by HTTPS origin. Host case, a trailing `/` and
+an explicit `:443` neither create a distinct destination nor trigger a fresh
+initial load. See [Snowflake state ownership](snowflake.md) before upgrading.
+
 A route a tenant's runtime config rows (`config_table`, `config_namespace`)
 resolve outside its reserved ClickHouse databases is refused before publishing
 an existing mapping. The prior snapshot remains in effect and the rejection is
@@ -162,9 +166,10 @@ run the config-parsing and destination checks boot and reload run against root
 config, `.d` fragments and tenant declarations offline; with `registry = "sql"`,
 it validates the mirrored `70-registry.toml` if present without connecting to
 PostgreSQL. It fails when neither the path nor its `.d` fragments exist, so a
-mistyped path does not pass. Checks needing CLI arguments, files or connections
-(key and state files, the TOAST dir, the bridge database seat limit, bootstrap
-resolution) run only at startup.
+mistyped path does not pass. With `credential_dir`, validation checks existing
+path components and symlinks without reading credentials. Credential contents,
+state files, the TOAST dir, the bridge database seat limit and bootstrap
+resolution are checked at startup or when used.
 
 | Change | Effect |
 |---|---|
@@ -188,11 +193,38 @@ registry_schema = "walshadow"   # table walshadow.tenant, created on first use
 registry_poll_secs = 10
 ```
 
-`ctl tenant` then writes rows; rows written directly take effect within one
-poll. Columns: `id`, `dbname`, `spec` (the tenant table as TOML, without
-`dbname`), `state` (`active` or `detached`). The daemon mirrors the rows into
-`<config>.d/70-registry.toml`; edit the table, not the mirror. Keep
-credentials as file references in the spec, as in config.
+`ctl tenant` writes rows with `id`, `dbname`, `spec` (the tenant table as
+TOML, without `dbname` or `state`) and `state` (`active` or `detached`). Edit
+the table directly or use `ctl tenant`. The daemon owns the generated
+`<config>.d/70-registry.toml` mirror. Keep credentials as file references
+and set the operator's [Snowflake policy](snowflake.md).
+
+Treat registry writers as trusted operators. The daemon creates the table
+and revokes table privileges from `PUBLIC` on creation and whenever a later
+sync observes a public grant. Audit existing grants and role
+memberships separately. If another role provisions tenants, grant only that
+role `USAGE` on the schema and the required `SELECT`, `INSERT`, `UPDATE` and
+`DELETE` privileges on the table.
+
+A poll commits its SQL snapshot before checking files or publishing the
+mirror. A control command keeps validation inside its five-second transaction
+budget so invalid changes roll back. Statements have a two-second timeout.
+
+Each poll checks the rows against the current policy, tenant limits, other
+destinations and operator fragments before replacing the mirror. An invalid
+new row stays out. An invalid edit keeps the previous declaration in effect
+only while it still passes validation. Valid changes to other tenants still
+apply. Deleting a row removes its mirrored declaration. If the current policy
+invalidates the mirror while the daemon is down, startup polls SQL and checks
+the rebuilt mirror before attaching tenants.
+
+Check `ctl tenant list` for `REGISTRY_ERROR`. A new rejected row shows
+`rejected` as its phase. A tenant still running its previous declaration
+keeps its live phase. The daemon logs the tenant id and a reason without the
+spec. Correct or remove the row to clear the error on the next successful poll.
+The `ctl` commands validate changes in the SQL transaction. If publishing the
+mirror or reloading fails after commit, the error says the change was saved
+in SQL. Check the row before retrying.
 
 ## How attaching works
 
@@ -220,11 +252,19 @@ rarely worth it.
 
 ## Cluster load limits
 
-`[bootstrap] copy_concurrency` defaults to 8 for the whole daemon. A row
-COPY and its TOAST seed take turns using a slot, so a limit of 1 works.
-New tenants, retries and backup fallbacks use the same slots. Live WAL
-processing takes no COPY slot. A table opting in still waits for its
-TOAST seed at the selection point before applying later changes.
+### Upgrade notes
+
+When upgrading from per-database COPY limits, check `[bootstrap] copy_concurrency`.
+The default now allows eight concurrent row COPY sessions across the entire
+daemon, even without a memory cap. New attaches, retries and backup fallbacks
+can queue behind another tenant's load. Allow one additional source session
+for TOAST seeds. Live apply waits for a table's seed at opt-in, so seeds
+share a separate slot and can run while all row COPY slots are busy.
+
+Set `[tenants] capacity` to at most 256 before upgrading. Larger values
+exceed the bridge worker limit and now fail startup.
+
+### Memory budget
 
 Set `[tenants] max_resident_bytes` to budget transaction buffers, decoded
 payloads and insert output together. Omit it to keep independent per-tenant
@@ -238,7 +278,9 @@ memory limits. Restart to change either shared limit, or to change
   Each reserves half for work needed to finish an admitted batch. The
   daemon reduces drain, TOAST body and live batch sizes to fit. The payload
   admission share must exceed the 16 MiB TOAST spool threshold.
-- Local limits still apply. When a shared pool fills, a tenant holding less
+- Each tenant can reserve at most half the admission bytes in each pool,
+  shared across its workers and concurrent loads. Smaller local limits still
+  apply. When a shared pool fills, a tenant holding less
   memory can pass a heavier waiter once. The existing stall and lag limits
   still apply to a tenant that stops making progress.
 
@@ -248,6 +290,15 @@ row or a value that grows during encoding can exceed a reservation so its
 owner can finish.
 
 ### Sizing example
+
+For ClickHouse, divide shared payload admission by `capacity` to estimate
+the threshold that flushes all open tables. Divide again by
+`inserter_pool_size` for the per-table INSERT threshold. With a 2 GiB
+budget, one third reserved for transactions, `capacity = 64` and two
+inserters, these thresholds are about 5.3 MiB and 2.7 MiB. They apply
+even with one active tenant so new attaches leave running batches alone.
+High capacity can produce more small parts to merge. Local limits, TOAST
+headroom, row counts and flush timers can reduce block sizes further.
 
 A local PostgreSQL 18 and ClickHouse run used three COPY slots, one bridge
 worker per tenant, `capacity = 100`, a 2 GiB shared budget and a 3 MiB
@@ -358,6 +409,9 @@ that outgrow their reservations. Check `walshadow_tenants_xact_buffer_max_bytes`
 `walshadow_tenants_payload_limit_bytes` and
 `walshadow_tenants_output_limit_bytes` for the effective split. Track
 `walshadow_process_resident_memory_bytes` separately for pod sizing.
+
+Alert when `walshadow_tenant_registry_rejected_rows` is nonzero. This gauge
+counts rejected SQL rows at the last successful poll across all tenants.
 
 Tenant mode samples pipeline metrics at most once a second. Each tenant has
 a `tenant` label. Daemon-wide pipeline metrics aggregate across tenants.

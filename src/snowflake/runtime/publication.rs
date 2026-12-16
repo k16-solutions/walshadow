@@ -1097,7 +1097,7 @@ mod tests {
         use crate::snowflake::test_support::{attr, desc};
 
         let dir = tempfile::tempdir()?;
-        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![(200, SETUP)]).await;
+        let (runtime, _requests) = SnowflakeRuntime::for_test(dir.path(), vec![(200, SETUP)]).await;
         let mut id = attr(1, "id", 23);
         id.not_null = true;
         let table = desc("orders", vec![id], Some(vec![1]));

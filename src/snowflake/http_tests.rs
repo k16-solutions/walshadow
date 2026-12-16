@@ -34,7 +34,7 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
 
 pub(crate) async fn server(
     responses: Vec<(u16, &'static str)>,
-) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
+) -> (Url, tokio_util::task::AbortOnDropHandle<Vec<String>>) {
     server_bytes(
         responses
             .into_iter()
@@ -46,10 +46,10 @@ pub(crate) async fn server(
 
 pub(crate) async fn server_bytes(
     responses: Vec<(u16, Vec<u8>)>,
-) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
+) -> (Url, tokio_util::task::AbortOnDropHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut requests = Vec::new();
         for (status, body) in responses {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -903,7 +903,7 @@ async fn a_short_read_is_transient_but_a_complete_invalid_response_is_not() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let client = client(url.clone()).await;
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         for length in [2, 1] {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -1007,7 +1007,7 @@ async fn later_result_partitions_are_decompressed() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let first = r#"{"statementHandle":"11111111-1111-4111-8111-111111111111","resultSetMetaData":{"rowType":[],"partitionInfo":[{},{}]},"data":[["1"]]}"#;
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut requests = Vec::new();
         for (encoding, body) in [
             ("", first.as_bytes()),
@@ -1329,6 +1329,13 @@ async fn token_rechecks_credential_dir_before_reading() {
     let err = format!("{:#}", bad_jwt.token().await.unwrap_err());
     assert!(err.contains(&post_load_link.display().to_string()), "{err}");
     assert!(!err.contains("TOP_SECRET_VALUE_DO_NOT_LEAK"), "{err}");
+    assert!(err.contains("outside allowed"), "{err}");
+    std::fs::remove_file(&outside_secret).unwrap();
+    assert_eq!(err, format!("{:#}", bad_jwt.token().await.unwrap_err()));
+    assert_eq!(
+        escape_err,
+        format!("{:#}", post_load_client.token().await.unwrap_err())
+    );
 
     let dir_target = make_client(
         AuthConfig::OAuthTokenFile {
@@ -1376,14 +1383,12 @@ async fn credential_dir_with_symlinked_parent_and_dotdot_matches_load_and_read()
     std::fs::write(&real_tok, "real-token\n").unwrap();
     std::fs::write(&decoy_tok, "DECOY_SECRET_VALUE\n").unwrap();
 
-    assert_eq!(
-        resolve_credential_dir_lexical(&configured_dir).unwrap(),
-        std::fs::canonicalize(&real_secrets).unwrap()
-    );
-    validate_credential_path_lexical(&real_tok, &configured_dir).unwrap();
-    validate_credential_path_lexical(&via_configured_tok, &configured_dir).unwrap();
-    validate_credential_path_lexical(&late_tok, &configured_dir).unwrap();
-    assert!(validate_credential_path_lexical(&decoy_tok, &configured_dir).is_err());
+    let dir = credential::directory(&configured_dir).unwrap();
+    let resolve = |path: &std::path::Path| credential::resolve(path, &configured_dir, dir.as_ref());
+    assert!(resolve(&real_tok).unwrap().is_some());
+    assert!(resolve(&via_configured_tok).unwrap().is_some());
+    assert!(resolve(&late_tok).unwrap().is_none());
+    assert!(resolve(&decoy_tok).is_err());
 
     let make_client = |path: PathBuf| {
         SnowflakeHttp::for_test(HttpConfig {
@@ -1856,6 +1861,30 @@ async fn key_file_rename_rotates_jwt_and_drops_cached_ingest_token() {
 }
 
 #[tokio::test]
+async fn cached_jwt_rejects_an_outside_link_even_if_the_inode_matches() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("credentials");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("key.p8");
+    let outside = root.path().join("outside");
+    std::fs::write(&path, KEY_1_PKCS8).unwrap();
+    std::fs::hard_link(&path, &outside).unwrap();
+    let client = jwt_client(
+        "https://acct.snowflakecomputing.com".parse().unwrap(),
+        path.clone(),
+        None,
+    );
+    client.edit_config(|config| config.credential_dir = Some(dir));
+    client.token().await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    symlink(outside, &path).unwrap();
+    let err = format!("{:#}", client.token().await.unwrap_err());
+    assert!(err.contains("outside allowed"), "{err}");
+}
+
+#[tokio::test]
 async fn key_file_symlink_swap_rotates_jwt_and_ingest_token_directly() {
     use std::os::unix::fs::symlink;
 
@@ -1881,6 +1910,7 @@ async fn key_file_symlink_swap_rotates_jwt_and_ingest_token_directly() {
     ])
     .await;
     let client = jwt_client(url, key_path, None);
+    client.edit_config(|config| config.credential_dir = Some(dir.path().to_owned()));
     let channel = test_channel();
 
     client.channel_status(&channel).await.unwrap();
@@ -1920,7 +1950,7 @@ async fn key_rotation_during_scoped_token_exchange_re_exchanges_on_next_ingest()
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let rotate_dir = dir.path().to_path_buf();
     let rotate_path = key_path.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let responses = [
             "127.0.0.1",
             "scoped-from-key-1",
@@ -1972,7 +2002,7 @@ async fn key_rotation_during_scoped_token_exchange_re_exchanges_on_next_ingest()
 
 async fn seed_stale_jwt(client: &SnowflakeHttp, key_path: &std::path::Path) {
     let config = client.cfg();
-    let stamp = KeyFileStamp::read(key_path).await.unwrap();
+    let stamp = KeyFileStamp::from_metadata(&tokio::fs::metadata(key_path).await.unwrap());
     *client.cache.jwt.lock().unwrap() = Some(CachedJwt {
         token: "stale-jwt".into(),
         minted: std::time::Instant::now(),
@@ -2113,7 +2143,7 @@ async fn truncated_401_body_still_invalidates_and_retries() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut requests = Vec::new();
         let (mut first, _) = listener.accept().await.unwrap();
         requests.push(read_http_request(&mut first).await);
@@ -2343,7 +2373,7 @@ async fn queued_ingest_observes_key_rotation_after_in_flight_exchange() {
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let (at_exchange_tx, at_exchange_rx) = tokio::sync::oneshot::channel();
     let (release_exchange_tx, release_exchange_rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut at_exchange_tx = Some(at_exchange_tx);
         let mut release_exchange_rx = Some(release_exchange_rx);
         let mut oauth_calls = 0usize;
@@ -2377,7 +2407,7 @@ async fn queued_ingest_observes_key_rotation_after_in_flight_exchange() {
 
     let client = jwt_client(url, key_path.clone(), None);
     let channel = test_channel();
-    let first = tokio::spawn({
+    let first = crate::task_scope::spawn({
         let client = client.clone();
         let channel = channel.clone();
         async move { client.channel_status(&channel).await }
@@ -2385,7 +2415,7 @@ async fn queued_ingest_observes_key_rotation_after_in_flight_exchange() {
     at_exchange_rx.await.unwrap();
 
     let (second_started_tx, second_started_rx) = tokio::sync::oneshot::channel();
-    let second = tokio::spawn({
+    let second = crate::task_scope::spawn({
         let client = client.clone();
         let channel = channel.clone();
         async move {

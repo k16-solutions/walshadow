@@ -28,6 +28,7 @@ use walrus::pg::replication::tls::{SocketStream, SslMode, maybe_upgrade};
 use crate::pg::{Xid, Xid8};
 use crate::pos::{Floor, Pos, ResumeSafe, ShadowReplay, SourceReceived};
 use crate::source::manifest::ShadowFloor;
+use crate::task_scope;
 use crate::toast::horizon_pin::HorizonPin;
 
 /// Matches wal-rus / wal-g defaults; servers tolerate up to
@@ -305,7 +306,7 @@ struct HorizonSampler {
 impl HorizonSampler {
     fn spawn(cfg: PgConfig, every: Duration) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let task = tokio::spawn(async move {
+        let task = task_scope::spawn(async move {
             let mut tick = tokio::time::interval(every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut failing = false;
@@ -345,10 +346,7 @@ impl HorizonSampler {
                 }
             }
         });
-        Self {
-            rx,
-            _task: tokio_util::task::AbortOnDropHandle::new(task),
-        }
+        Self { rx, _task: task }
     }
 }
 
@@ -801,17 +799,16 @@ pub async fn seed_all_databases(
 /// with `/`, TLS-or-plain TCP otherwise. Shared with the COPY backfiller
 /// ([`crate::backfill::copy_backfill`]), which opens its own session per backfill.
 pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
-    let (client, driver) = open_sql_session(cfg).await?;
-    drop(driver.detach());
+    let (client, conn) = sql_connection(cfg).await?;
+    task_scope::detach(conn);
     Ok(client)
 }
 
-pub(crate) async fn open_sql_session(cfg: &PgConfig) -> Result<(Client, AbortOnDropHandle<()>)> {
+pub(crate) async fn open_sql_session(
+    cfg: &PgConfig,
+) -> Result<(Client, AbortOnDropHandle<Result<(), tokio_postgres::Error>>)> {
     let (client, conn) = sql_connection(cfg).await?;
-    let driver = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    Ok((client, AbortOnDropHandle::new(driver)))
+    Ok((client, task_scope::spawn(conn)))
 }
 
 pub(crate) async fn sql_connection(

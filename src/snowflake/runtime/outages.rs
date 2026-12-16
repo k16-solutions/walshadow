@@ -73,7 +73,10 @@ async fn runtime(
     dir: &Path,
     responses: Vec<(u16, &'static str)>,
     outbox: bool,
-) -> (Arc<SnowflakeRuntime>, tokio::task::JoinHandle<Vec<String>>) {
+) -> (
+    Arc<SnowflakeRuntime>,
+    tokio_util::task::AbortOnDropHandle<Vec<String>>,
+) {
     let (mut runtime, requests) =
         SnowflakeRuntime::for_test_with_limit(dir, responses, live(1).payload.len() as u64).await;
     runtime.config.merge_interval_ms = 1;
@@ -99,7 +102,7 @@ async fn metered_tail(
     use crate::emitter_config::EmitterConfig;
     let stats = Arc::new(crate::emit::stats::EmitterStats::default());
     let cfg = EmitterConfig {
-        tenant_output: Some(pool.clone()),
+        tenant_output: Some(Arc::new(crate::budget::TenantOutput::new(pool.clone()))),
         snowflake: RuntimeSlot::of(runtime.clone()),
         ..Default::default()
     };
@@ -127,7 +130,7 @@ async fn shutdown_cancels_tenant_preflight_before_the_first_response() {
         .edit_config(|cfg| cfg.account_url = url.parse().unwrap());
     let shutdown = tokio_util::sync::CancellationToken::new();
     runtime.stop_retries_on_shutdown(shutdown.clone());
-    let startup = tokio::spawn({
+    let startup = crate::task_scope::spawn({
         let runtime = runtime.clone();
         async move { runtime.start_tenant().await }
     });
@@ -366,8 +369,9 @@ async fn a_full_applier_pool_shares_one_reload_reserve_while_live_output_is_full
             .schedule(runtime.appliers.get().unwrap(), batch.id.clone(), false)
             .unwrap();
     }
+    let output = runtime.output.get().unwrap();
     timeout(WAIT, async {
-        while pool.waits_total() == 0 {
+        while output.waits_total() + pool.waits_total() == 0 {
             tokio::task::yield_now().await;
         }
     })
@@ -570,7 +574,10 @@ async fn live_apply_releases_its_output_charge_before_the_merge_wait() {
         .insert(table_key(&schema()), serde_json::to_vec(&schema()).unwrap());
     let runtime = Arc::new(runtime);
     let pool = MemoryBudget::cluster(8192);
-    let output = runtime.output_budget(&pool, Arc::default());
+    let output = runtime.output_budget(
+        &crate::budget::TenantOutput::new(pool.clone()),
+        Arc::default(),
+    );
     let charge = output.admit(1024).await;
     let mut delivery =
         Box::pin(runtime.deliver_batch(schema(), vec![event(1)], None, Some(charge)));
@@ -971,7 +978,7 @@ async fn ctl_reports_hard_failures_and_only_an_accepted_reload_wakes_the_applier
         })
         .await;
     let server = control::serve(socket.clone(), ctx).unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::task_scope::spawn(async move {
         let mut attempts = 0;
         runtime
             .retries
