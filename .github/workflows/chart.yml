@@ -183,6 +183,6 @@ jobs:
             exit 1
           fi
           aws ecr get-login-password | helm registry login --username AWS --password-stdin "$REGISTRY"
-          bash "$CHART_DIR/ci/package.sh" monitoring dist
+          bash "$CHART_DIR/ci/package.sh" dist
           helm push "dist/$NAME-$VERSION.tgz" "oci://$REGISTRY/charts"
           echo "Published oci://$REGISTRY/charts/$NAME:$VERSION" >> "$GITHUB_STEP_SUMMARY"

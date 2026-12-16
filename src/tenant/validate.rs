@@ -212,7 +212,12 @@ pub async fn validate_config(path: &Path) -> ValidationReport {
         };
     }
 
-    validate_merged(&root, &sources, &loaded_files, path)
+    let config_path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        validate_merged(&root, &sources, &loaded_files, &config_path)
+    })
+    .await
+    .expect("config validation task failed")
 }
 
 fn validate_merged(

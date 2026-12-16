@@ -21,33 +21,34 @@ trial:
   runId: a1
   deadlineSeconds: 900
   bootstrapMaxRateKiB: 8192
+  estimatedBackupMiB: 4096
   accountUrl: https://org-acct.snowflakecomputing.com
   account: ORG-ACCT
-  warehouse: WALSHADOW_C2_TEST_WH
+  warehouse: WALSHADOW_EXAMPLE_WH
   stage:
-    bucket: walshadow-test-stage
+    bucket: walshadow-example-stage
     region: us-east-2
-    prefix: experiment/c2-test
+    prefix: experiment/demo
   tenants:
-    c2_test_1:
+    demo_1:
       dbname: client1
       tables: [{schema: public, name: orders}]
-    c2-test-2:
+    demo-2:
       dbname: client-2
       tables: [{schema: public, name: orders}]
   verifiedDestinations:
-    c2_test_1:
+    demo_1:
       dbname: client1
       database: WALSHADOW_CLIENT1_DB
       role: WALSHADOW_CLIENT1_ACCESS
       stageName: WALSHADOW_CLIENT1_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE
-      stageUrl: s3://walshadow-test-stage/experiment/c2-test/client1/
-    c2-test-2:
+      stageUrl: s3://walshadow-example-stage/experiment/demo/client1/
+    demo-2:
       dbname: client-2
       database: WALSHADOW_CLIENT_2_DB
       role: WALSHADOW_CLIENT_2_ACCESS
       stageName: WALSHADOW_CLIENT_2_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE
-      stageUrl: s3://walshadow-test-stage/experiment/c2-test/client-2/
+      stageUrl: s3://walshadow-example-stage/experiment/demo/client-2/
 
 secrets:
   sourceSecretName: walshadow-source
@@ -67,7 +68,7 @@ nodeSelector:
   karpenter.sh/capacity-type: on-demand
   topology.kubernetes.io/zone: us-east-2a
 tolerations:
-  - key: walshadow.k16.io/dedicated
+  - key: walshadow.example.org/dedicated
     operator: Exists
     effect: NoSchedule
 podAnnotations:

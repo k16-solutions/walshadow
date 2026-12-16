@@ -110,6 +110,10 @@ the helm upgrade instead of crash-looping the pod.
 {{- if .Release.IsUpgrade }}
 {{- fail "install a trial as a fresh Helm release, never as an upgrade" }}
 {{- end }}
+{{- $transferKiB := mulf .Values.trial.deadlineSeconds .Values.trial.bootstrapMaxRateKiB }}
+{{- if ge (mulf 1024 .Values.trial.estimatedBackupMiB) $transferKiB }}
+{{- fail "trial.estimatedBackupMiB exhausts the trial window at the configured rate. Use a smaller test source." }}
+{{- end }}
 {{- if or (not .Values.source) .Values.tenants (not .Values.trial.tenants) (ne .Values.tenantRegistry.mode "config") }}
 {{- fail "a trial requires source and trial.tenants, with tenantRegistry.mode config" }}
 {{- end }}
