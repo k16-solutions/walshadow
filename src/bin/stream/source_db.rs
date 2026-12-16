@@ -94,7 +94,12 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             entry.initial_load.clone_from(&row.initial_load);
         }
     }
+    // Live routing map shared by DDL applicator + route planning. The
+    // refresher below rewrites it on every republished snapshot.
     let mapping = walshadow::mapping::mapping_handle(cfg.tables.clone());
+    // Resolver merges CLI over TOML and publishes ResolvedConfig on
+    // the watch substrate; SIGHUP re-reads TOML and republishes. The
+    // mapping refresher + DDL applicator subscribe.
     let cli_overrides = CliOverrides {
         drop_table_strategy: args.drop_table_strategy,
         flush_timeout: args
@@ -154,12 +159,12 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             resolver.exclude_table(&rel).await;
         }
     }
-    if cfg.snowflake.is_none() {
-        let refresher = refresh_mapping(config_rx.clone(), mapping.clone());
-        match input.tasks {
-            Some(tasks) => tasks.spawn("mapping refresher", refresher),
-            None => drop(tokio::spawn(refresher)),
-        }
+    let refresher = refresh_mapping(config_rx.clone(), mapping.clone());
+    match input.tasks {
+        _ if cfg.snowflake.is_some() => {}
+        Some(tasks) => tasks.spawn("mapping refresher", refresher),
+        // Ends once the tenant drops its resolver
+        None => drop(tokio::spawn(refresher)),
     }
     {
         let rc = config_rx.borrow();

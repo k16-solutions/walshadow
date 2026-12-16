@@ -424,6 +424,26 @@ impl StateStore {
         }))
     }
 
+    fn payload_header<H: serde::de::DeserializeOwned>(&self, m: &Manifest) -> anyhow::Result<H> {
+        with_payload(&self.payload_path(&m.id), m, |reader| {
+            serde_json::from_reader(BufReader::new(reader))
+                .map_err(|error| decode_error("batch", &m.id, error))
+        })
+    }
+
+    pub(super) fn visit_pending_headers<H: serde::de::DeserializeOwned>(
+        &self,
+        mut visit: impl FnMut(H) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.mutation.lock().unwrap();
+        for m in self.manifests()? {
+            if m.phase != BatchPhase::Applied {
+                visit(self.payload_header(&m)?)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn visit_verified<H: serde::de::DeserializeOwned>(
         &self,
         channel: &str,
@@ -432,10 +452,7 @@ impl StateStore {
         mut visit: impl FnMut(VerifiedBatch, usize, H),
     ) -> anyhow::Result<bool> {
         self.scan_verified(channel, min_sequence, max_bytes, |m, size| {
-            let header = with_payload(&self.payload_path(&m.id), &m, |reader| {
-                serde_json::from_reader(BufReader::new(reader))
-                    .map_err(|error| decode_error("batch", &m.id, error))
-            })?;
+            let header = self.payload_header(&m)?;
             let batch = VerifiedBatch {
                 id: m.id,
                 sequence: m.sequence,

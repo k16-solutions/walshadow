@@ -4,6 +4,7 @@ use super::*;
 use crate::snowflake::generation::{GenerationSqlPlan, ReplaySource};
 use crate::snowflake::state::{BatchPhase, GenerationPhase, GenerationRecord};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct GenerationBinding {
@@ -20,6 +21,8 @@ struct SnapshotLoadSeal {
 
 impl SnowflakeRuntime {
     pub(super) async fn recover_unrouted_snapshots(&self) -> Result<()> {
+        let mut operations = HashSet::new();
+        let mut generations = HashSet::new();
         for record in self.state.prepared_generations() {
             let record = record?;
             let id = &record.operation_id;
@@ -74,21 +77,6 @@ impl SnowflakeRuntime {
                     "unrouted snapshot generation index mismatch"
                 );
             }
-            for batch_id in self.state.pending_ids()? {
-                let (batch, _charge) = self
-                    .load_pending_batch(&batch_id)
-                    .await?
-                    .context("unapplied batch missing during snapshot recovery")?;
-                let payload: merge_queue::PayloadHeader =
-                    decode_payload("batch", &batch.id, &batch.payload)?;
-                ensure!(
-                    payload.pending_generation != Some(generation)
-                        && payload
-                            .snapshot
-                            .is_none_or(|s| s.operation_id != *id && s.generation_id != generation),
-                    "unrouted snapshot has an unapplied batch"
-                );
-            }
             for pending in self.state.pending_for_relation(record.relation_oid)? {
                 if pending.phase != crate::snowflake::state::PendingPhase::Retired {
                     let row: pending::PendingPayload =
@@ -99,9 +87,34 @@ impl SnowflakeRuntime {
                     );
                 }
             }
-            self.state.abort_generation(id)?;
+            operations.insert(record.operation_id);
+            generations.insert(generation);
         }
-        Ok(())
+        if operations.is_empty() {
+            return Ok(());
+        }
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            state.visit_pending_headers(|payload: merge_queue::PayloadHeader| {
+                ensure!(
+                    payload
+                        .pending_generation
+                        .is_none_or(|id| !generations.contains(&id))
+                        && payload.snapshot.is_none_or(|s| {
+                            !operations.contains(&s.operation_id)
+                                && !generations.contains(&s.generation_id)
+                        }),
+                    "unrouted snapshot has an unapplied batch"
+                );
+                Ok(())
+            })?;
+            for id in operations {
+                state.abort_generation(&id)?;
+            }
+            Ok(())
+        })
+        .await
+        .context("Snowflake snapshot recovery task")?
     }
 
     pub fn registered_snapshot_batch_ids(&self, operation_id: &str) -> Result<Vec<String>> {
@@ -1151,6 +1164,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_checks_all_orphans_before_aborting_any() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let schema = crate::snowflake::stage::tests::schema();
+        let first = legacy_attempt(&runtime, &schema, 1)?;
+        let second = legacy_attempt(&runtime, &schema, 2)?;
+        let state = &runtime.state;
+        for (sequence, generation) in [(1, 99), (2, second.generation_id)] {
+            let batch = DurableBatch {
+                id: format!("pending_{sequence}"),
+                channel: "pending".into(),
+                sequence,
+                expected_rows: 1,
+                payload: serde_json::to_vec(&Payload {
+                    schema: schema.clone(),
+                    rows: vec![crate::snowflake::stage::tests::row()],
+                    snapshot: None,
+                    pending_generation: Some(generation),
+                })?,
+            };
+            state.enqueue(&batch)?;
+            state.mark_verified(&batch.id)?;
+        }
+        let error = runtime.recover_unrouted_snapshots().await.unwrap_err();
+        assert!(error.to_string().contains("unapplied batch"));
+        for record in [&first, &second] {
+            assert_eq!(
+                state.generation(&record.operation_id)?.as_ref(),
+                Some(record)
+            );
+        }
+        state.mark_applied("pending_2")?;
+        runtime.recover_unrouted_snapshots().await?;
+        assert!(!state.generation_loading()?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn recovery_does_not_abandon_snapshots_with_unapplied_or_pending_rows() -> Result<()> {
         use crate::snowflake::stage::tests::{row, schema};
         let dir = tempfile::tempdir()?;
@@ -1177,15 +1228,8 @@ mod tests {
         runtime.state.enqueue(&batch)?;
         let pool = MemoryBudget::cluster(8192);
         runtime.output_budget(&pool, Arc::default());
-        let admission = pool.admit(pool.admission_max()).await;
-        let reserve = pool.acquire(pool.leaf_max()).await;
-        let mut recovery = Box::pin(runtime.recover_schema_changes());
-        assert!(futures::poll!(&mut recovery).is_pending());
-        assert_eq!(pool.waits_total(), 1);
-        drop(reserve);
-        let error = recovery.await.unwrap_err();
-        drop(admission);
-        assert_eq!(pool.resident_bytes(), 0);
+        let error = runtime.recover_schema_changes().await.unwrap_err();
+        assert_eq!(pool.peak_bytes(), 0);
         assert!(error.to_string().contains("unapplied batch"));
         runtime.state.mark_verified(&batch.id)?;
         runtime.state.mark_applied(&batch.id)?;
