@@ -74,7 +74,7 @@
       "required": ["enabled", "deadlineSeconds", "tenants", "stateMaxBytes", "verifiedDestinations"],
       "if": { "properties": { "enabled": { "const": true } } },
       "then": {
-        "required": ["runId", "bootstrapMaxRateKiB", "accountUrl", "account", "warehouse", "stage"],
+        "required": ["runId", "bootstrapMaxRateKiB", "estimatedBackupMiB", "accountUrl", "account", "warehouse", "stage"],
         "properties": { "tenants": { "minProperties": 1 }, "verifiedDestinations": { "minProperties": 1 } }
       },
       "properties": {
@@ -82,6 +82,7 @@
         "runId": { "type": "string", "pattern": "^[a-zA-Z0-9]{1,24}$" },
         "deadlineSeconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
         "bootstrapMaxRateKiB": { "type": "integer", "minimum": 32, "maximum": 1048576 },
+        "estimatedBackupMiB": { "type": "integer", "minimum": 1 },
         "stateMaxBytes": { "$ref": "#/definitions/bytes" },
         "accountUrl": { "type": "string", "pattern": "^https://([a-zA-Z0-9_-]+\\.)+snowflakecomputing\\.(com|cn)(:443)?/?$" },
         "account": { "type": "string", "pattern": "^[a-zA-Z0-9_.-]+$" },

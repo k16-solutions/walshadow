@@ -91,17 +91,9 @@ impl Reloader {
     pub async fn reload(&self) -> anyhow::Result<Vec<String>> {
         self.reconcile
             .store(true, std::sync::atomic::Ordering::Release);
-        let resolvers = self.resolvers.lock().await;
-        self.publish(&resolvers, None).await
-    }
-
-    async fn publish(
-        &self,
-        resolvers: &[Arc<crate::config::ConfigResolver>],
-        over: Option<(&Path, &Table)>,
-    ) -> Result<Vec<String>> {
-        for r in resolvers {
-            r.reload_with(over)
+        let resolvers = self.resolvers.lock().await.clone();
+        for r in &resolvers {
+            r.reload()
                 .await
                 .map_err(|e| anyhow::anyhow!("reload: {e}"))?;
         }
@@ -114,12 +106,12 @@ impl Reloader {
             .map(|(id, r)| (id.clone(), r.clone()))
             .collect();
         for (id, r) in tenants {
-            if let Err(e) = r.reload_with(over).await {
+            if let Err(e) = r.reload().await {
                 tracing::warn!(
                     target: "walshadow::control",
                     tenant = %id,
                     error = %e,
-                    "tenant reload failed; its last config stays in effect",
+                    "tenant reload failed, keeping the last routing snapshot",
                 );
                 first_err.get_or_insert(anyhow::anyhow!("reload tenant {id}: {e}"));
             }
@@ -342,17 +334,16 @@ async fn commit(ctx: &SharedCtx, frag: &Fragment, root: &Table) -> Result<String
 }
 
 /// Matches startup validation so accepted fragments remain restart-safe
-async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
-    let merged = crate::emitter_config::load_effective_with(
-        &ctx.ch_config,
-        ctx.cli_base.clone(),
-        Some((frag, root)),
-    )
-    .await?;
+pub(crate) async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
+    let mut merged = ctx.cli_base.clone();
+    crate::emitter_config::merge_tables(
+        &mut merged,
+        crate::emitter_config::load_merged_with(&ctx.ch_config, Some((frag, root))).await?,
+    );
     crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    crate::tenant::check::validate(&merged)
+    ctx.reloader.validate_destinations(&merged).await
 }
 
 /// A request naming `tenant = "<id>"` reads through that tenant's view:
@@ -1573,6 +1564,9 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
     }
 }
+
+#[path = "../tenant/ext/ops/control.rs"]
+mod tenant;
 
 #[path = "../live/ext/ops/control.rs"]
 mod live;

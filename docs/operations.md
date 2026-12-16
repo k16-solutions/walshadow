@@ -285,6 +285,13 @@ a deployment responsibility
 
 ## Install the tenant API
 
+Deploy the daemon first. It must read `source.credentials_file` and support
+the `|replica` suffix ([#28](https://github.com/k16-solutions/walshadow/pull/28)).
+It must also report `walshadow_tenant_registry_applied` with the current
+SQL row revision ([#49](https://github.com/k16-solutions/walshadow/pull/49)).
+Verify a staging tenant reaches that revision before admitting callers.
+Without these features the source login or tenant confirmation can fail.
+
 Use one API and journal per environment. Install External Secrets with
 `external-secrets.io/v1`, Kubernetes `ValidatingAdmissionPolicy` v1 and the
 Prometheus Operator CRDs for ServiceMonitor, PodMonitor and PrometheusRule.

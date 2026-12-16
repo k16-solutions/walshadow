@@ -206,14 +206,17 @@ async fn registry_writer_uses_the_approved_quoted_schema() {
         .await
         .unwrap();
     job.applied = Some(job.plan.clone());
+    let revision = || {
+        source
+            .sql(r#"SELECT concat(xmin, ':', extract(epoch FROM updated_at)) FROM "order".tenant"#)
+    };
+    assert_eq!(job.registry_revision.as_deref(), Some(revision().as_str()));
     let initial = job.registry_revision.clone();
     for change in [Change::Activate, Change::Update, Change::Detach] {
         let previous = job.registry_revision.clone();
         job.registry_revision = registry::change(&p, &job, change, &[]).await.unwrap();
         assert_ne!(job.registry_revision, previous);
-        let revision = source
-            .sql(r#"SELECT concat(xmin, ':', extract(epoch FROM updated_at)) FROM "order".tenant"#);
-        assert_eq!(job.registry_revision.as_deref(), Some(revision.as_str()));
+        assert_eq!(job.registry_revision.as_deref(), Some(revision().as_str()));
     }
     let last = job.registry_revision.replace(initial.unwrap());
     assert_eq!(
