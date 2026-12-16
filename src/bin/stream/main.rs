@@ -130,7 +130,7 @@ async fn run_ctl(socket: &Path, cmd: walshadow::ctl::Command) -> Result<()> {
     let body = if cmd.reads_stdin && !std::io::stdin().is_terminal() {
         let mut raw = String::new();
         std::io::stdin().read_to_string(&mut raw)?;
-        raw.parse().context("parse config body as TOML")?
+        walshadow::control::parse_body(&raw).context("parse config body")?
     } else {
         cmd.body
     };

@@ -391,7 +391,9 @@ fn numeric_from_send(raw: &[u8]) -> Result<Vec<u8>, String> {
     let ndigits = usize::from(word(0)?);
     let weight = i32::from(word(1)? as i16);
     let sign = word(2)?;
-    let dscale = word(3)?;
+    let scale = word(3)?;
+    let dscale = crate::hardening::numeric_scale(scale)
+        .ok_or_else(|| format!("numeric: scale {scale} out of range"))?;
     if raw.len() != 8 + 2 * ndigits {
         return Err(format!(
             "numeric: {ndigits} digits need {} bytes, got {}",

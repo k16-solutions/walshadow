@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use toml::Table;
 
+use crate::hardening::format_parse_error;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "walshadow-stream validate",
@@ -127,28 +129,6 @@ impl KeySources {
             message: format!("{err:#}"),
         }
     }
-}
-
-fn line_col(text: &str, offset: usize) -> (usize, usize) {
-    let clamped = text.floor_char_boundary(offset.min(text.len()));
-    let prefix = &text[..clamped];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-    let col = prefix
-        .rsplit_once('\n')
-        .map_or(prefix, |(_, tail)| tail)
-        .chars()
-        .count()
-        + 1;
-    (line, col)
-}
-
-fn format_parse_error(text: &str, err: &toml::de::Error) -> String {
-    let msg = err.message().trim().replace('\n', " ");
-    let Some(span) = err.span() else {
-        return format!("parse: {msg}");
-    };
-    let (line, col) = line_col(text, span.start);
-    format!("parse (line {line}, column {col}): {msg}")
 }
 
 pub async fn validate_config(path: &Path) -> ValidationReport {

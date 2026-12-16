@@ -72,7 +72,7 @@ pub enum Desired {
 }
 
 /// One `[tenant.<id>]` declaration
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TenantDecl {
     pub id: String,
     pub dbname: String,
@@ -85,6 +85,18 @@ pub struct TenantDecl {
     pub initial_load: String,
     /// Tenant-owned sections, shaped like a single-database config
     pub body: toml::Table,
+}
+
+impl std::fmt::Debug for TenantDecl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantDecl")
+            .field("id", &self.id)
+            .field("dbname", &self.dbname)
+            .field("desired", &self.desired)
+            .field("max_lag_bytes", &self.max_lag_bytes)
+            .field("initial_load", &self.initial_load)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Registry the daemon reconciles against
@@ -632,8 +644,9 @@ pub fn decls_from_rows(rows: &[RegistryRow]) -> Result<Vec<TenantDecl>> {
 pub type RegistryRow = (String, String, String, String);
 
 fn decl_from_row((id, dbname, spec, state): &RegistryRow) -> Result<TenantDecl> {
-    let mut body: toml::Table =
-        toml::from_str(spec).map_err(|_| Keyed::new("spec", "registry spec is not TOML"))?;
+    let mut body: toml::Table = toml::from_str(spec)
+        .map_err(|_| Keyed::new("spec", "registry spec is not TOML"))
+        .with_context(|| format!("registry tenant {id}"))?;
     body.insert("dbname".into(), dbname.clone().into());
     body.insert("state".into(), state.clone().into());
     TenantDecl::parse(id, &body)
@@ -645,6 +658,36 @@ mod tests {
 
     fn root(text: &str) -> toml::Table {
         toml::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn tenant_debug_omits_the_config_body() {
+        let r = root(
+            "[tenant.acme]\ndbname = 'app'\n\
+             [tenant.acme.ch]\npassword = 'db-canary'\n\
+             [tenant.acme.snowflake]\ntoken_file = 'token-canary'\n",
+        );
+        let cfg = TenantsConfig::from_table(&r).unwrap().unwrap();
+        let decl = cfg.get("acme").unwrap();
+        for rendered in [format!("{decl:?}"), format!("{cfg:#?}")] {
+            assert!(rendered.contains("acme"));
+            assert!(!rendered.contains("canary"), "tenant body leaked");
+        }
+    }
+
+    #[test]
+    fn registry_parse_errors_omit_the_tenant_spec() {
+        let err = decls_from_rows(&[(
+            "acme".into(),
+            "app".into(),
+            "[ch]\npassword = 'db-canary".into(),
+            "active".into(),
+        )])
+        .unwrap_err();
+        let rendered = format!("{err:#} {err:?} {err:#?}");
+        assert!(rendered.contains("registry tenant acme"));
+        assert_eq!(err.downcast_ref::<Keyed>().unwrap().key, "spec");
+        assert!(!rendered.contains("canary"), "registry spec leaked");
     }
 
     #[test]

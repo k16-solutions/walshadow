@@ -177,11 +177,7 @@ impl<'a> Request<'a> {
         let text = std::str::from_utf8(buf).context("request not utf-8")?;
         let (head, body) = text.split_once('\n').unwrap_or((text, ""));
         let verb = head.split_whitespace().next().context("empty request")?;
-        let config = if body.trim().is_empty() {
-            Table::new()
-        } else {
-            body.parse().context("parse request config toml")?
-        };
+        let config = parse_body(body).context("parse request config")?;
         Ok(Request { verb, config })
     }
 }
@@ -284,7 +280,7 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx) -> String {
         "tenant-put" => ctx.tenant_put(&req.config).await,
         "tenant-remove" => ctx.tenant_remove(&req.config).await,
         "tenant-state" => ctx.tenant_state(&req.config).await,
-        other => Err(anyhow::anyhow!("unknown command {other}")),
+        _ => Err(anyhow::anyhow!("unknown command")),
     };
     res.unwrap_or_else(|e| err(format!("{e:#}")))
 }
@@ -824,9 +820,7 @@ pub(crate) fn masked(mut root: Table) -> Table {
 
 async fn load(path: &Path) -> Result<Table> {
     match tokio::fs::read_to_string(path).await {
-        Ok(s) => s
-            .parse::<Table>()
-            .with_context(|| format!("parse {}", path.display())),
+        Ok(s) => parse_body(&s).with_context(|| format!("parse {}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Table::new()),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
@@ -870,8 +864,12 @@ fn set_mode_600(path: &Path) -> Result<()> {
         .context(format!("chmod 600 {}", path.display()))
 }
 
+pub use crate::hardening::parse_table as parse_body;
+
 #[cfg(test)]
 mod tests {
+    include!("../hardening/ext/ops/control_tests.rs");
+
     use super::*;
 
     fn cfg(toml: &str) -> Table {

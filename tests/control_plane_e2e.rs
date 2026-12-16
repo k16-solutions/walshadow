@@ -303,11 +303,7 @@ impl Harness {
             .context("write ctl body")?;
         let out = child.wait_with_output().context("ctl output")?;
         if !out.status.success() {
-            bail!(
-                "ctl {:?} failed: {}",
-                words,
-                String::from_utf8_lossy(&out.stderr)
-            );
+            bail!("ctl failed: {}", String::from_utf8_lossy(&out.stderr));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
@@ -1238,7 +1234,10 @@ async fn ctl_introspects_source_catalog() {
             .and_then(toml::Value::as_bool);
         ensure!(replicate_all == Some(false), "show: {show}");
         let err = h.ctl(&["bogus"]).unwrap_err().to_string();
-        ensure!(err.contains("unknown command bogus"), "bogus verb: {err}");
+        ensure!(
+            err.contains("unknown command") && !err.contains("bogus"),
+            "bogus verb: {err}"
+        );
 
         // Unparseable fragment fails reload, daemon keeps serving
         let broken = h.frag_path.with_file_name("60-broken.toml");

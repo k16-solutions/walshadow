@@ -320,7 +320,7 @@ pub fn numeric_from_text(text: &str) -> Option<Vec<u8>> {
     if (int.is_empty() && frac.is_empty()) || !all_digits(int) || !all_digits(frac) {
         return None;
     }
-    let dscale = u16::try_from(frac.len()).ok()?;
+    let dscale = crate::hardening::numeric_scale(u16::try_from(frac.len()).ok()?)?;
     let int_pad = (4 - int.len() % 4) % 4;
     let frac_pad = (4 - frac.len() % 4) % 4;
     let decimal: Vec<u8> = std::iter::repeat_n(b'0', int_pad)

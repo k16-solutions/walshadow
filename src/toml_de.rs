@@ -49,9 +49,7 @@ pub(crate) fn de_port<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> 
     }
 }
 
-pub(crate) fn message(e: toml::de::Error) -> String {
-    e.to_string().trim().replace('\n', " ")
-}
+pub(crate) use crate::hardening::typed_message as message;
 
 pub(crate) fn config_error(e: toml::de::Error) -> EmitterError {
     EmitterError::Config(message(e))

@@ -207,7 +207,7 @@ fn read_spec(path: Option<&std::path::Path>) -> Result<Table> {
         Some(p) => std::fs::read_to_string(p)
             .map_err(|e| anyhow::anyhow!("read spec {}: {e}", p.display()))?,
     };
-    Ok(text.parse()?)
+    crate::hardening::parse_table(&text)
 }
 
 fn tenant_block(id: &str, body: Table) -> Table {

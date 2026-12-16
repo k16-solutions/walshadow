@@ -209,7 +209,7 @@ impl Mirror {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e.into()),
         };
-        let prior: Table = toml::from_str(&previous).context("parse registry mirror")?;
+        let prior = crate::hardening::parse_table(&previous).context("parse registry mirror")?;
         let mut proposed = Table::new();
         let mut declarations = BTreeMap::new();
         for row in rows {
@@ -542,6 +542,34 @@ pub(super) fn select_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn malformed_registry_mirror_keeps_credentials_out_of_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("source.toml");
+        let fragments = config.with_extension("d");
+        tokio::fs::create_dir(&fragments).await.unwrap();
+        tokio::fs::write(
+            fragments.join(MIRROR),
+            "[tenant.acme.ch]\npassword = 'mirror-canary",
+        )
+        .await
+        .unwrap();
+        let error = Mirror::prepare(
+            &config,
+            &Table::new(),
+            "walshadow",
+            Table::new(),
+            Vec::new(),
+            Default::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        let message = format!("{error:#} {error:?} {error:#?}");
+        assert!(message.contains("parse registry mirror"));
+        assert!(!message.contains("mirror-canary"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn poll_validation_has_its_own_deadline_before_publication() {

@@ -38,6 +38,7 @@ pub mod config;
 pub mod crash_test;
 mod cursor;
 pub mod decode;
+#[path = "hardening/dsn.rs"]
 pub mod dsn;
 pub mod emit;
 pub mod emitter_config;
