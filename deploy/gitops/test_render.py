@@ -294,6 +294,101 @@ class Contract(unittest.TestCase):
         self.rejected("check", *option)
         self.rejected("tfvars", "staging", *option)
 
+    def test_private_rollout_review(self):
+        previous = self.root / "manifests.yaml"
+        option = ("--previous-render", previous)
+        original = load(self.inventory)
+        run(self.root, "check", "staging", *option)
+        for case, expected in (
+            ("canary", ["Review daemon restarts (1)"]),
+            ("slot", ["Review daemon restarts (1)", "Review continuity and possible resync"]),
+            ("placement", ["Review tenant API restart", "Review continuity and possible resync"]),
+            ("reader", ["Review continuity and possible resync"]),
+            ("storage", ["Review persistent storage migration"]),
+            ("monitor", []),
+        ):
+            with self.subTest(case=case):
+                data = copy.deepcopy(original)
+                east, west = data["clusters"]["east"], data["clusters"]["west"]
+                if case == "canary":
+                    east["revision"] = "sha-7777777"
+                elif case == "slot":
+                    east["slot"] = "private_slot_canary"
+                elif case == "placement":
+                    west["clients"]["finance"] = east["clients"].pop("finance")
+                elif case == "reader":
+                    data["api"]["secretReaderRoleArn"] += "-rotated"
+                elif case == "storage":
+                    west["volume_size"] = "719Gi"
+                else:
+                    data["daemon"]["monitor_release"] = "new-monitor"
+                self.inventory.write_text(json.dumps(data))
+                result = run(self.root, "check", "staging", *option, check=False)
+                self.assertEqual(result.returncode, 3 if expected else 0, result.stderr)
+                self.assertEqual(result.stderr.splitlines(), expected)
+                if expected:
+                    self.assertEqual(result.stdout, "")
+
+    def test_only_compare_complete_matching_renders(self):
+        previous = self.root / "manifests.yaml"
+        option = ("--previous-render", previous)
+        for command in (("check",), ("render", "staging"), ("tfvars", "staging")):
+            self.rejected(*command, *option)
+
+        def invalid(text):
+            previous.write_text(text)
+            result = run(self.root, "check", "staging", *option, check=False)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("DO-NOT-PRINT", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+        text = previous.read_text()
+        documents = list(yaml.safe_load_all(text))
+        no_daemons = [doc for doc in documents if doc["kind"] != "StatefulSet"]
+        for malformed in (
+            "",
+            "DO-NOT-PRINT: [",
+            "kind: ConfigMap\nmetadata: DO-NOT-PRINT",
+            yaml.safe_dump_all(no_daemons),
+            yaml.safe_dump_all(documents + documents),
+            text.replace("\nspec:", "\nspec: DO-NOT-PRINT\nspec:", 1),
+        ):
+            with self.subTest(size=len(malformed)):
+                invalid(malformed)
+        for secret in documents:
+            if secret["kind"] in ("ExternalSecret", "SecretStore", "ServiceAccount"):
+                with self.subTest(missing=secret["metadata"]["name"]):
+                    invalid(yaml.safe_dump_all(d for d in documents if d is not secret))
+        api = next(doc for doc in documents if doc["kind"] == "ConfigMap" and "inventory.json" in doc["data"])
+        inventory = json.loads(api["data"]["inventory.json"])
+        inventory["environment"] = "production"
+        api["data"]["inventory.json"] = json.dumps(inventory)
+        invalid(yaml.safe_dump_all(documents))
+
+    def test_review_changed_credential_references_without_printing_values(self):
+        previous = self.root / "manifests.yaml"
+        original = resources(previous.read_text())
+        for key in original:
+            if key[0] not in ("ExternalSecret", "SecretStore", "ServiceAccount"):
+                continue
+            with self.subTest(changed=key):
+                docs = copy.deepcopy(original)
+                doc = docs[key]
+                if key[0] == "ServiceAccount":
+                    doc["metadata"]["annotations"]["eks.amazonaws.com/role-arn"] = "DO-NOT-PRINT"
+                elif key[0] == "SecretStore":
+                    doc["spec"]["provider"]["aws"]["region"] = "DO-NOT-PRINT"
+                elif "dataFrom" in doc["spec"]:
+                    doc["spec"]["dataFrom"][0]["find"]["path"] = "DO-NOT-PRINT"
+                else:
+                    doc["spec"]["data"][0]["remoteRef"]["key"] = "DO-NOT-PRINT"
+                previous.write_text(yaml.safe_dump_all(docs.values()))
+                result = run(self.root, "check", "staging", "--previous-render", previous, check=False)
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr, "Review continuity and possible resync\n")
+
     def test_third_cluster_preserves_existing_releases(self):
         old = daemon_manifests((self.two / "manifests.yaml").read_text())
         grown = daemon_manifests((self.three / "manifests.yaml").read_text())
