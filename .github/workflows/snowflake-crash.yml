@@ -38,6 +38,6 @@ jobs:
       - name: Build the PostgreSQL bridge
         run: |
           initdb --version | grep -Eq '\) 16\.'
-          make -C pgext test-deps PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config
+          make -C pgext test-deps with_llvm=no PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config
       - name: Compare source and mock warehouse after each crash and restart
         run: cargo test --locked --test snowflake_crash -- --test-threads=1
