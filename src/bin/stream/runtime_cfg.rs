@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use foldhash::HashSet;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
-use walshadow::mapping::InitialLoadMode;
+use walshadow::config::ResolvedConfig;
+use walshadow::mapping::{InitialLoadMode, MappingHandle};
 use walshadow::pg::quote_ident;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
@@ -242,6 +243,26 @@ pub(crate) async fn apply_toml_initial_loads(
     Ok(())
 }
 
+/// Applies each republished [`ResolvedConfig`] snapshot to the live routing
+/// map. Full swap of the operator mapping, matching the boot seed; runs
+/// until the resolver's sender drops (daemon teardown).
+pub(crate) async fn refresh_mapping(
+    mut config_rx: watch::Receiver<Arc<ResolvedConfig>>,
+    mapping: MappingHandle,
+) {
+    // Boot value already seeded into `mapping`; react to republishes.
+    while config_rx.changed().await.is_ok() {
+        let tables = config_rx.borrow_and_update().tables.clone();
+        mapping
+            .publish(Arc::new(walshadow::mapping::shared(tables)))
+            .await;
+        tracing::info!(
+            target: "walshadow::config",
+            "routing map refreshed from resolved config",
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +277,17 @@ mod tests {
             .with_subscriber(tracing_subscriber::registry().with(messages.clone()))
             .await;
         assert_eq!(messages.count("SIGHUP — live reload"), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_mapping_republishes_until_sender_drops() {
+        let (tx, rx) = watch::channel(Arc::new(ResolvedConfig::default()));
+        let mapping = walshadow::mapping::mapping_handle(Default::default());
+        let before = mapping.snapshot();
+        let task = tokio::spawn(refresh_mapping(rx, mapping.clone()));
+        tx.send(Arc::new(ResolvedConfig::default())).unwrap();
+        drop(tx);
+        task.await.unwrap();
+        assert!(!mapping.unmoved(&before));
     }
 }

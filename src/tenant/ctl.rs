@@ -698,14 +698,25 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
                     .is_none()
             );
         }
-        let mut overlay = decl.clone();
-        overlay.desired = crate::tenant::Desired::Detached;
+        let fragment = cfg.with_extension("d").join("90-operator.toml");
+        tokio::fs::write(&fragment, "[tenant.acme]\nstate = 'detached'\n")
+            .await
+            .unwrap();
+        assert!(!mirror(&ctx, vec![first.clone()]).await.unwrap());
+        let effective = tenants_of(&merged(&ctx).await.unwrap()).unwrap();
+        let overlay = effective.get("acme").unwrap();
+        assert_eq!(overlay.desired, crate::tenant::Desired::Detached);
+        assert_eq!(
+            ctx.metrics.registry_revision(&tenants.registry, decl).await,
+            revision
+        );
         assert!(
             ctx.metrics
-                .registry_revision(&tenants.registry, &overlay)
+                .registry_revision(&effective.registry, overlay)
                 .await
                 .is_none()
         );
+        tokio::fs::remove_file(fragment).await.unwrap();
         ctx.metrics
             .update(|s| {
                 s.tenants = vec![crate::metrics::TenantMetrics {

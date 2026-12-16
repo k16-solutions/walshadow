@@ -315,7 +315,6 @@ pub struct ResolverBoot {
     /// TOAST heaps shadow can replay. `None` outside shadow mode, which reads
     /// values from destination mirror
     pub shadow_toast: Option<ShadowHeld>,
-    pub activation: Activation,
 }
 
 impl ConfigResolver {
@@ -333,12 +332,8 @@ impl ConfigResolver {
         let ResolverBoot {
             overlay,
             shadow_toast,
-            activation,
         } = boot;
-        let opt_in = OptInState {
-            activation,
-            ..Default::default()
-        };
+        let opt_in = OptInState::default();
         let (initial, _) = Self::resolve(base, &overlay, &cli, &opt_in, &ColumnRules::default());
         let (tx, rx) = watch::channel(Arc::new(initial));
         let this = Arc::new(Self {

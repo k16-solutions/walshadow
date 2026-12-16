@@ -124,8 +124,13 @@ impl ConfigResolver {
     }
 
     /// Serve tenant `id`: reloads see only its effective config
-    pub fn bind_tenant(&self, id: &str) {
+    pub async fn bind_tenant(&self, id: &str, activation: Activation) {
         let _ = self.tenant.set(id.to_string());
+        let mut inner = self.inner.lock().await;
+        inner.opt_in.activation = activation;
+        if !inner.opt_in.activation.initial_loads.is_empty() {
+            self.republish(&inner).await;
+        }
     }
 
     pub fn tenant_opened(&self, decl: &crate::tenant::TenantDecl) {

@@ -312,9 +312,10 @@ impl Mirror {
             let dir = config.with_extension("d");
             if let Some(text) = self.text {
                 tokio::fs::create_dir_all(&dir).await?;
-                crate::fs::write_and_rename(&dir, MIRROR, text.as_bytes()).await?;
+                crate::fs::write_atomic(&dir, MIRROR, text.as_bytes()).await?;
+            } else {
+                crate::fs::fsync_dir(&dir).await?;
             }
-            crate::fs::fsync_dir(&dir).await?;
             publication.published(&self.fragment);
         }
         *pending = None;

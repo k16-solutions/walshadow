@@ -400,7 +400,7 @@ impl Tenant {
 /// router feeds
 pub(crate) async fn open_tenant(
     boot: TenantBoot<'_>,
-    tasks: Option<&mut SessionTasks>,
+    mut tasks: Option<&mut SessionTasks>,
 ) -> Result<(Tenant, BoundaryHoldSink)> {
     let TenantBoot {
         args,
@@ -716,7 +716,7 @@ pub(crate) async fn open_tenant(
                 from: aligned,
             };
             migration.begin().await.context("begin toast migration")?;
-            if let Some(tasks) = tasks {
+            if let Some(tasks) = tasks.as_deref_mut() {
                 tasks.spawn("toast migration", migration.run_retrying());
             }
         }
@@ -740,6 +740,7 @@ pub(crate) async fn open_tenant(
                 shadow_toast_held: shadow_toast_held.as_ref(),
                 system_id: sysid_num,
                 pending_rows: &pending_rows,
+                tasks: tasks.as_deref_mut(),
                 tenant: (!legacy).then_some(id.as_str()),
                 activation: activation.clone(),
             })

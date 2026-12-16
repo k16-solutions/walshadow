@@ -122,11 +122,6 @@ pub fn raise_nofile_limit() -> io::Result<(u64, u64)> {
 /// new-complete file, never a torn write; a crash between write and
 /// rename leaves a stale `.tmp` no boot path reads.
 pub async fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    write_and_rename(dir, name, bytes).await?;
-    fsync_dir(dir).await
-}
-
-pub(crate) async fn write_and_rename(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp_path = dir.join(format!("{name}.tmp"));
     let mut f = OpenOptions::new()
         .write(true)
@@ -137,7 +132,8 @@ pub(crate) async fn write_and_rename(dir: &Path, name: &str, bytes: &[u8]) -> io
     f.write_all(bytes).await?;
     f.sync_all().await?;
     drop(f);
-    tokio::fs::rename(&tmp_path, dir.join(name)).await
+    tokio::fs::rename(&tmp_path, dir.join(name)).await?;
+    fsync_dir(dir).await
 }
 
 #[cfg(test)]

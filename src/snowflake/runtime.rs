@@ -1615,7 +1615,7 @@ mod tests {
             crate::mapping::mapping_handle(Default::default()),
             Default::default(),
         );
-        resolver.bind_tenant(&old.id);
+        resolver.bind_tenant(&old.id, Default::default()).await;
         resolver.tenant_opened(&old);
         let (invalid, _) = document("LARGE", 2_000_000, &allowed, "token");
         assert!(

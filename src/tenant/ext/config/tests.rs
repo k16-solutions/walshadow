@@ -5,8 +5,8 @@
 
 /// A tenant's start scope carries its initial load onto a table rule that
 /// names none, and leaves one that does alone
-#[test]
-fn activation_fills_a_missing_initial_load_only() {
+#[tokio::test]
+async fn activation_fills_a_missing_initial_load_only() {
     let base = EmitterConfig::from_toml_str(
         "[ch]\n[table.public.early]\nreplicate = true\ntarget_table = \"early\"\n\
          [table.public.kept]\nreplicate = true\ninitial_load = \"none\"\n",
@@ -23,17 +23,15 @@ fn activation_fills_a_missing_initial_load_only() {
         .into_iter()
         .collect(),
     };
-    let (_resolver, rx) = ConfigResolver::new(
+    let (resolver, rx) = ConfigResolver::new(
         &base,
         CliOverrides::default(),
         None,
         toml::Table::new(),
         dummy_handles(),
-        ResolverBoot {
-            activation,
-            ..Default::default()
-        },
+        ResolverBoot::default(),
     );
+    resolver.bind_tenant("acme", activation).await;
     let snap = rx.borrow();
     let load = |rel: &RelName| snap.table_opt_ins[rel].initial_load.clone();
     assert_eq!(load(&early).as_deref(), Some("copy"));
@@ -44,8 +42,8 @@ fn activation_fills_a_missing_initial_load_only() {
     );
 }
 
-#[test]
-fn start_loads_follow_patterns_exclusions_and_the_runtime_overlay() {
+#[tokio::test]
+async fn start_loads_follow_patterns_exclusions_and_the_runtime_overlay() {
     let mut base = EmitterConfig::from_toml_str(
         "[ch]\n[table.public.'orders*']\nmatch = 'glob'\nreplicate = true\n\
          [table.public.orders_old]\nreplicate = false\n\
@@ -76,18 +74,18 @@ fn start_loads_follow_patterns_exclusions_and_the_runtime_overlay() {
     };
     for replicate_all in [false, true] {
         base.replicate_all = replicate_all;
-        let (_resolver, rx) = ConfigResolver::new(
+        let (resolver, rx) = ConfigResolver::new(
             &base,
             CliOverrides::default(),
             None,
             toml::Table::new(),
             dummy_handles(),
             ResolverBoot {
-                activation: activation.clone(),
                 overlay: overlay.clone(),
                 ..Default::default()
             },
         );
+        resolver.bind_tenant("acme", activation.clone()).await;
         let snap = rx.borrow();
         let selected = &snap.table_opt_ins;
         assert_eq!(
@@ -132,7 +130,7 @@ async fn tenant_reload_drops_deselected_start_tables_before_acknowledging_the_ch
     );
     let orders = rel_desc("public", "orders");
     let lines = rel_desc("public", "lines");
-    resolver.bind_tenant(&original.id);
+    resolver.bind_tenant(&original.id, Default::default()).await;
     resolver
         .set_activation(Activation {
             priming: false,
@@ -360,7 +358,7 @@ async fn tenant_reload_rejects_shared_destinations_before_publishing() {
         dummy_handles(),
         ResolverBoot::default(),
     );
-    resolver.bind_tenant("a");
+    resolver.bind_tenant("a", Default::default()).await;
     let mut scopes = crate::tenant::clickhouse_scopes(&base);
     scopes.insert(crate::tenant::ch_scope(
         &base.conn,

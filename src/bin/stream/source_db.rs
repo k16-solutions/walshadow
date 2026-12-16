@@ -19,7 +19,8 @@ use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, SourceDb};
 
 use crate::args::{Args, cli_base};
-use crate::runtime_cfg::{apply_toml_initial_loads, load_runtime_config};
+use crate::runtime_cfg::{apply_toml_initial_loads, load_runtime_config, refresh_mapping};
+use crate::session::SessionTasks;
 
 pub(crate) struct SourceDbInputs<'a> {
     pub(crate) args: &'a Args,
@@ -43,6 +44,8 @@ pub(crate) struct SourceDbInputs<'a> {
     pub(crate) shadow_toast_held: Option<&'a walshadow::filter::shadow_relations::ShadowHeld>,
     pub(crate) system_id: u64,
     pub(crate) pending_rows: &'a walshadow::visibility_pending::SharedPendingLedger,
+    /// Session-lifetime tasks; `None` for a tenant, whose tasks end with it
+    pub(crate) tasks: Option<&'a mut SessionTasks>,
     /// Declared tenant this database serves: its resolver reloads through
     /// the tenant's `[tenant.<id>]` view
     pub(crate) tenant: Option<&'a str>,
@@ -107,11 +110,10 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         ResolverBoot {
             overlay,
             shadow_toast: input.shadow_toast_held.cloned(),
-            activation: input.activation,
         },
     );
     if let Some(id) = input.tenant {
-        resolver.bind_tenant(id);
+        resolver.bind_tenant(id, input.activation).await;
     }
     if let Some(scopes) = &reserved {
         resolver.reserve_destinations(scopes.clone())?;
@@ -130,6 +132,10 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         {
             resolver.exclude_table(&rel).await;
         }
+    }
+    if let Some(tasks) = input.tasks {
+        let refresher = refresh_mapping(config_rx.clone(), mapping.clone());
+        tasks.spawn("mapping refresher", refresher);
     }
     {
         let rc = config_rx.borrow();
