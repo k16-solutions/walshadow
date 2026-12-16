@@ -117,18 +117,17 @@ impl SourceConn {
     /// (`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`), never from TOML, so it is
     /// resolved per connect rather than carried here.
     pub fn to_pg_config(&self) -> PgConfig {
-        let cfg = PgConfig {
+        let (user, password) = self.pg_login();
+        PgConfig {
             host: self.host.clone(),
             port: self.port,
-            user: self.user.clone(),
-            password: self.password.clone(),
+            user,
+            password,
             database: self.dbname.clone(),
             application_name: "walshadow".into(),
             sslmode: self.sslmode,
             tls: TlsParams::resolve(&walrus::config::Vars::default()),
-        };
-        // k16 fork: `credentials_file` supplies the login at each connect
-        self.defer_credentials(cfg)
+        }
     }
 
     /// Credential-free endpoint for logs, metrics labels, and `ctl status`
@@ -1603,17 +1602,6 @@ pub async fn load_effective(
     load_effective_with(ch_config, base, None).await
 }
 
-pub(crate) async fn load_effective_with(
-    ch_config: &std::path::Path,
-    mut root: toml::Table,
-    over: Option<(&std::path::Path, &toml::Table)>,
-) -> Result<toml::Table, EmitterError> {
-    let files = load_merged_with(ch_config, over).await?;
-    SourceConn::yield_credentials(&mut root, &files);
-    merge_tables(&mut root, files);
-    Ok(root)
-}
-
 #[path = "hardening/ext/emitter_config.rs"]
 mod hardening;
 
@@ -2859,3 +2847,4 @@ mod tests {
 // k16 fork: source credentials file (see FORK.md)
 #[path = "source_credentials/ext/emitter_config.rs"]
 mod source_credentials;
+pub(crate) use source_credentials::load_effective_with;

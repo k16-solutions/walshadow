@@ -203,7 +203,7 @@ for a file, so the login travels in `PgConfig.user` instead of changing
 upstream signatures:
 
 - `SourceConn::to_pg_config` writes `credentials_file:<path>` as the user and
-  no password (`source_credentials::defer`). Copies of that config, cached for
+  no password (`source_credentials::file_login`). Copies of that config, cached for
   hours in the feed, the backfiller or a bootstrap, hold only the path.
 - The three connect primitives call `source_credentials::resolve` just before
   they dial, which reads the file and swaps in its login:

@@ -592,7 +592,7 @@ name = "ACME_DB.INTERNAL.LOAD_STAGE"
         let config = dir.path().join("walshadow.toml");
         std::fs::write(
             &config,
-            "[source]\nhost='pg'\ncredentials_file='login.json'\n[tenants]\nregistry='sql'\n",
+            "[source]\nhost='pg'\ncredentials_file='/run/secrets/walshadow-source/source.json'\n[tenants]\nregistry='sql'\n",
         )
         .unwrap();
         let cli = "[source]\nuser='postgres'\npassword='cli-default'"
