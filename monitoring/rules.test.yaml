@@ -964,3 +964,191 @@ tests:
       - {eval_time: 2d1m, alertname: ReconciliationMismatch, exp_alerts: []}
       - {eval_time: 2d1m, alertname: ReconciliationNotRunning, exp_alerts: [*orders_late]}
       - {eval_time: 2d2m, alertname: ReconciliationNotRunning, exp_alerts: []}
+
+  - name: The outbox ticket covers a pending page, a draining fill does not page and legacy daemons stay visible
+    interval: 1m
+    input_series:
+      - series: 'walshadow_snowflake_outbox_bytes{cluster="fixture",kubernetes_cluster="east",tenant="acme"}'
+        values: '79 80 94 95 100 80 95x9 100 0'
+      - series: 'walshadow_snowflake_outbox_capacity_bytes{cluster="fixture",kubernetes_cluster="east",tenant="acme"}'
+        values: '100x15 0 100'
+      - series: 'walshadow_snowflake_outbox_bytes{cluster="fixture",tenant="other"}'
+        values: '10x17'
+      - series: 'walshadow_snowflake_outbox_capacity_bytes{cluster="fixture",tenant="other"}'
+        values: '100x17'
+      - series: 'walshadow_log_events_total{cluster="fixture",kubernetes_cluster="east",target="walshadow::snowflake",level="ERROR"}'
+        values: '0 1x5'
+      - series: 'walshadow_log_events_total{cluster="fixture",kubernetes_cluster="east",target="walshadow::snowflake",level="WARN"}'
+        values: '0 1x5'
+      - series: 'walshadow_log_events_total{cluster="fixture",kubernetes_cluster="west",target="walshadow::snowflake",level="ERROR"}'
+        values: '0 1x5'
+    alert_rule_test:
+      - {alertname: SnowflakeOutboxFilling, eval_time: 0m, exp_alerts: []}
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 15m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
+      - alertname: SnowflakeOutboxFilling
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.
+              runbook_url: *run_and_observe
+          - exp_labels: {cluster: fixture, tenant: acme, severity: page, kubernetes_cluster: east}
+            exp_annotations:
+              summary: Snowflake outbox usage reached 95%. Check retained WAL and recover delivery before the source stalls.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeOutboxFilling, eval_time: 17m, exp_alerts: []}
+      - alertname: SnowflakeErrors
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, kubernetes_cluster: west, tenant: "*", severity: page, target: "walshadow::snowflake", level: ERROR}
+            exp_annotations:
+              summary: Snowflake emitted an error in 5m. Check for outbox apply failure and preserve durable state.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeWarnings, eval_time: 2m, exp_alerts: []}
+
+  - name: A failed tenant pages once per cause and transient HTTP failures do not page
+    interval: 1m
+    input_series:
+      - series: 'walshadow_snowflake_http_responses_total{cluster="fixture",tenant="acme",api="sql",code="401"}'
+        values: '_ 1x9'
+      - series: 'walshadow_snowflake_http_responses_total{cluster="fixture",tenant="acme",api="streaming",code="403"}'
+        values: '0x1 1x8'
+      - series: 'walshadow_snowflake_http_responses_total{cluster="fixture",tenant="other",api="sql",code="503"}'
+        values: '0+10x10'
+      - series: 'walshadow_snowflake_apply_failed{cluster="fixture",tenant="acme"}'
+        values: '0 1x3 0x5'
+      - series: 'walshadow_snowflake_apply_failed{cluster="fixture",tenant="other"}'
+        values: '0x10'
+      - series: 'walshadow_snowflake_rejected_rows_total{cluster="fixture",tenant="acme"}'
+        values: '0 1x9'
+      - series: 'walshadow_snowflake_rejected_rows_total{cluster="fixture",tenant="other"}'
+        values: '0x10'
+      - series: 'walshadow_snowflake_transport_retries_total{cluster="fixture",tenant="acme",op="submit",reason="server"}'
+        values: '0+3x6 18x4'
+      - series: 'walshadow_snowflake_transport_retries_total{cluster="fixture",tenant="other",op="submit",reason="server"}'
+        values: '0+1x10'
+    alert_rule_test:
+      - {alertname: SnowflakeApplyStopped, eval_time: 0m, exp_alerts: []}
+      - alertname: SnowflakeApplyStopped
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: page}
+            exp_annotations:
+              summary: Snowflake apply hit a hard error. Preserve the outbox, correct the cause and confirm that replay resumes.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeApplyStopped, eval_time: 10m, exp_alerts: []}
+      - {alertname: SnowflakeRejectedRows, eval_time: 0m, exp_alerts: []}
+      - alertname: SnowflakeRejectedRows
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: page}
+            exp_annotations:
+              summary: Snowpipe Streaming rejected rows. Inspect the affected schema and batch before replay.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeRejectedRows, eval_time: 10m, exp_alerts: []}
+      - {alertname: SnowflakeAuthFailures, eval_time: 0m, exp_alerts: []}
+      - alertname: SnowflakeAuthFailures
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: page}
+            exp_annotations:
+              summary: Snowflake returned 401 or 403. Check the mounted credential, service user and role grants.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeAuthFailures, eval_time: 10m, exp_alerts: []}
+      - {alertname: SnowflakeRetriesHigh, eval_time: 0m, exp_alerts: []}
+      - alertname: SnowflakeRetriesHigh
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
+            exp_annotations:
+              summary: More than ten transport retries in five minutes. Inspect the failure reason and warehouse availability.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeRetriesHigh, eval_time: 10m, exp_alerts: []}
+
+  - name: MERGE and schema alerts require persistent evidence for the same tenant
+    interval: 1m
+    input_series:
+      - series: 'walshadow_snowflake_oldest_unapplied_seconds{cluster="fixture",tenant="acme"}'
+        values: '300 301x3 0x3'
+      - series: 'walshadow_snowflake_oldest_unapplied_seconds{cluster="fixture",tenant="other"}'
+        values: '900x7'
+      - series: 'walshadow_snowflake_batches{cluster="fixture",tenant="acme",phase="verified"}'
+        values: '1x2 0x4'
+      - series: 'walshadow_snowflake_batches{cluster="fixture",tenant="other",phase="queued"}'
+        values: '1x7'
+      - series: 'walshadow_snowflake_schema_barrier_blocked{cluster="fixture",tenant="acme"}'
+        values: '1x5 0x1'
+      - series: 'walshadow_snowflake_schema_barrier_blocked{cluster="fixture",tenant="other"}'
+        values: '1x3 0x3'
+      - series: 'walshadow_snowflake_maintenance_runs_total{cluster="fixture",tenant="acme",result="error"}'
+        values: '0 1x6'
+      - series: 'walshadow_snowflake_maintenance_runs_total{cluster="fixture",tenant="other",result="success"}'
+        values: '0+2x7'
+    alert_rule_test:
+      - {alertname: SnowflakeMergeFallingBehind, eval_time: 0m, exp_alerts: []}
+      - alertname: SnowflakeMergeFallingBehind
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
+            exp_annotations:
+              summary: A batch has waited over five minutes with verified batches awaiting MERGE. Check warehouse load and receipts.
+              runbook_url: *run_and_observe
+      - {alertname: SnowflakeMergeFallingBehind, eval_time: 3m, exp_alerts: []}
+      - {alertname: SchemaBarrierBlocked, eval_time: 4m, exp_alerts: []}
+      - alertname: SchemaBarrierBlocked
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
+            exp_annotations:
+              summary: A schema change has waited five minutes. Check the DDL and pending generations before resuming.
+              runbook_url: *run_and_observe
+      - {alertname: SchemaBarrierBlocked, eval_time: 6m, exp_alerts: []}
+      - {alertname: MaintenanceFailing, eval_time: 0m, exp_alerts: []}
+      - alertname: MaintenanceFailing
+        eval_time: 1m
+        exp_alerts:
+          - exp_labels: {cluster: fixture, tenant: acme, severity: ticket}
+            exp_annotations:
+              summary: Snowflake maintenance failed in the last two hours. Inspect landing and receipt cleanup.
+              runbook_url: *run_and_observe

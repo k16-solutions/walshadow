@@ -33,6 +33,91 @@ class DashboardTest(unittest.TestCase):
         for key in ("kubernetes_cluster", "namespace", "pod", "walshadow_release"):
             self.assertTrue(labels["walshadow"][key])
 
+    def test_snowflake_delivery_is_scoped_to_cluster_and_tenant(self):
+        dash = json.loads((ROOT / "dashboards" / "snowflake.json").read_text())
+        panels = {p["id"]: p for p in dash["panels"]}
+        self.assertEqual(len(panels), len(dash["panels"]))
+        used = set()
+        for panel in panels.values():
+            grid = panel["gridPos"]
+            for y in range(grid["y"], grid["y"] + grid["h"]):
+                for x in range(grid["x"], grid["x"] + grid["w"]):
+                    self.assertNotIn((x, y), used)
+                    used.add((x, y))
+
+        metrics = {
+            "outbox_bytes": "75x5",
+            "outbox_capacity_bytes": "100x5",
+            "oldest_unapplied_seconds": "300x5",
+            'batches{phase="verified"}': "5x5",
+            'batch_attempts_total{transport="copy",result="success"}': "0+120x5",
+            'merge_seconds_bucket{le="10"}': "0+20x5",
+            'merge_seconds_bucket{le="+Inf"}': "0+20x5",
+            "merges_in_flight": "3x5",
+            "merge_rows_sum": "0+600x5",
+            "merge_rows_count": "0+60x5",
+            'land_seconds_bucket{le="20",transport="copy"}': "0+20x5",
+            'land_seconds_bucket{le="+Inf",transport="copy"}': "0+20x5",
+            'http_responses_total{api="sql",code="429"}': "0+180x5",
+            'transport_retries_total{op="sql",reason="throttle"}': "0+60x5",
+            "receipt_readback_failures_total": "0+120x5",
+            "rejected_rows_total": "0+180x5",
+            "apply_failed": "1x5",
+            "schema_barrier_blocked": "1x5",
+        }
+        inputs = []
+        for cluster, tenant in [
+            ("fixture", "acme"),
+            ("fixture", "b"),
+            ("other", "acme"),
+        ]:
+            for name, values in metrics.items():
+                base, _, extra = name.partition("{")
+                labels = f'cluster="{cluster}",tenant="{tenant}"'
+                labels += "," + extra if extra else "}"
+                inputs.append(
+                    {
+                        "series": f"walshadow_snowflake_{base}{{{labels}",
+                        "values": values,
+                    }
+                )
+
+        cases = []
+        for panel, expected in enumerate(
+            [
+                (75, 100),
+                (300,),
+                (5,),
+                (2,),
+                (9.5,),
+                (3,),
+                (10,),
+                (19,),
+                (3,),
+                (1,),
+                (2, 3),
+                (1, 1),
+            ],
+            start=19,
+        ):
+            for target, value in zip(panels[panel]["targets"], expected, strict=True):
+                query = (
+                    target["expr"]
+                    .replace("$cluster", "fixture")
+                    .replace("$tenant", "acme")
+                    .replace("$__rate_interval", "5m")
+                )
+                cases.append(
+                    {
+                        "expr": f"sum({query})",
+                        "eval_time": "5m",
+                        "exp_samples": [{"labels": "{}", "value": value}],
+                    }
+                )
+        self.check_queries(
+            {"interval": "1m", "input_series": inputs, "promql_expr_test": cases}
+        )
+
     def test_first_event_and_kubernetes_labels(self):
         panels = {}
         for name in ("snowflake", "fleet", "source"):
@@ -81,6 +166,9 @@ class DashboardTest(unittest.TestCase):
                 for dashboard, panel, time, value in cases
             ],
         }
+        self.check_queries(test)
+
+    def check_queries(self, test):
         subprocess.run(
             ["promtool", "test", "rules", "/dev/stdin"],
             input=yaml.safe_dump(
