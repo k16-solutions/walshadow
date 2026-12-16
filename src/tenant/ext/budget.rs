@@ -9,6 +9,31 @@ impl std::fmt::Debug for MemoryBudget {
     }
 }
 
+#[derive(Debug)]
+pub struct TenantOutput {
+    cluster: MemoryBudget,
+    local: std::sync::OnceLock<MemoryBudget>,
+}
+
+impl TenantOutput {
+    pub(crate) fn new(cluster: MemoryBudget) -> Self {
+        Self {
+            cluster,
+            local: Default::default(),
+        }
+    }
+
+    pub(crate) fn budget(&self, build: impl FnOnce() -> MemoryBudget) -> MemoryBudget {
+        self.local
+            .get_or_init(|| build().with_cluster(Some(&self.cluster)))
+            .clone()
+    }
+
+    pub(crate) fn snowflake(&self, gauge: Arc<AtomicU64>) -> MemoryBudget {
+        self.budget(|| MemoryBudget::gauged(self.cluster.total(), self.cluster.leaf_max(), gauge))
+    }
+}
+
 impl MemoryBudget {
     pub(crate) fn cluster(bytes: usize) -> Self {
         let units = (bytes / GRANULARITY).min(UNIT_MASK as usize);
@@ -26,20 +51,22 @@ impl MemoryBudget {
         self.admission_max().min(self.inner.shared().batch_max)
     }
 
+    pub(crate) fn tenant_admission_max(&self) -> usize {
+        self.admission_max() / (2 * GRANULARITY) * GRANULARITY
+    }
+
     pub(crate) fn with_cluster(mut self, cluster: Option<&Self>) -> Self {
         let Some(cluster) = cluster else {
             return self;
         };
         let local = Arc::get_mut(&mut self.inner).expect("fresh tenant budget");
-        local.total = local.total.min(cluster.total());
-        local.admission_max = local.admission_max.min(cluster.admission_max());
+        local.admission_max = local.admission_max.min(cluster.tenant_admission_max());
         local.leaf_max = local.leaf_max.min(cluster.leaf_max());
+        local.total = local.total.min(local.admission_max + local.leaf_max);
+        *local.state.0.get_mut() =
+            word(units_for(local.total), units_for(local.admission_max)) | BIG_FREE;
         local.cluster = Some(cluster.inner.clone());
         self
-    }
-
-    pub(crate) fn tenant_output(&self, admission: usize, gauge: Arc<AtomicU64>) -> Self {
-        Self::gauged(admission + self.leaf_max(), self.leaf_max(), gauge).with_cluster(Some(self))
     }
 }
 
@@ -115,6 +142,66 @@ impl Inner {
         true
     }
 
+    pub(super) fn register(&self, reclaimer: &Arc<dyn Reclaim>) {
+        let mut reclaimers = self.reclaimers.lock().expect("budget reclaimers");
+        reclaimers.retain(|r| r.strong_count() != 0);
+        reclaimers.push(Arc::downgrade(reclaimer));
+    }
+
+    pub(super) fn admission_waiting(&self) -> bool {
+        self.admission_waiters.load(Ordering::SeqCst) != 0
+            || self
+                .cluster
+                .as_ref()
+                .is_some_and(|cluster| cluster.admission_waiting())
+    }
+
+    async fn take_admission(&self, units: u32, resident: u64) {
+        self.admission_waiters.fetch_add(1, Ordering::SeqCst);
+        let _priority = AdmissionWait(&self.admission_waiters);
+        let reclaimers: Vec<_> = self
+            .reclaimers
+            .lock()
+            .expect("budget reclaimers")
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for reclaimer in reclaimers {
+            reclaimer.reclaim();
+        }
+        let admission = word(0, units);
+        if !self.try_take(admission, ADMISSION_QUEUED) {
+            self.wait_for(Queue::Admission, admission, resident).await;
+        }
+        let mut held = LocalHold {
+            local: self,
+            units: admission,
+        };
+        self.take(Queue::Pool, word(units, 0)).await;
+        held.units = 0;
+    }
+
+    pub(super) async fn reserve_admission(&self, units: u32) {
+        let want = word(units, units);
+        let blockers = POOL_QUEUED | ADMISSION_QUEUED;
+        if !self.try_take(want, blockers) {
+            self.take_admission(units, 0).await;
+        }
+        if let Some(cluster) = &self.cluster
+            && !cluster.try_take(want, blockers)
+        {
+            let mut held = LocalHold {
+                local: self,
+                units: want,
+            };
+            self.note_wait(Queue::Admission);
+            cluster
+                .take_admission(units, self.cur.load(Ordering::Relaxed))
+                .await;
+            held.units = 0;
+        }
+    }
+
     pub(super) async fn reserve(&self, queue: Queue, want: u64) {
         self.take(queue, want).await;
         let Some(cluster) = &self.cluster else {
@@ -128,12 +215,7 @@ impl Inner {
             units: want,
         };
         self.note_wait(queue);
-        let resident = if let Queue::Admission = queue {
-            self.cur.load(Ordering::Relaxed)
-        } else {
-            0
-        };
-        cluster.wait_for(queue, want, resident).await;
+        cluster.wait_for(queue, want, 0).await;
         held.units = 0;
     }
 
@@ -200,16 +282,16 @@ mod tests {
         batch.settle(1024);
         assert_eq!(cluster.resident_bytes(), 1024);
         assert_eq!(cluster.overshoots_total(), 0);
-        assert!(b.try_admit(1025).is_none());
+        assert!(cluster.try_admit(1025).is_none());
         let held = b.admit(1024).await;
         batch.settle(1280);
         assert_eq!(cluster.overshoots_total(), 1);
         assert_eq!(cluster.resident_bytes(), 2304);
         batch.shrink(512);
-        assert!(b.try_admit(512).is_some());
+        assert!(cluster.try_admit(512).is_some());
         drop((batch, held));
         assert_eq!(cluster.resident_bytes(), 0);
-        assert!(a.try_admit(2048).is_some());
+        assert!(a.try_admit(1024).is_some());
     }
 
     #[test]
@@ -235,11 +317,11 @@ mod tests {
         let busy = budget(&cluster);
         let light = budget(&cluster);
         let another = budget(&cluster);
-        let held = busy.admit(1024).await;
+        let held = (busy.admit(512).await, cluster.admit(512).await);
         let other = another.admit(1024).await;
-        let mut queued = std::pin::pin!(busy.admit(1024));
+        let mut queued = std::pin::pin!(busy.admit(512));
         assert!(poll!(&mut queued).is_pending());
-        let mut small = std::pin::pin!(light.admit(512));
+        let mut small = std::pin::pin!(light.admit(768));
         assert!(poll!(&mut small).is_pending());
         drop(other);
         assert!(poll!(&mut queued).is_pending());
@@ -256,7 +338,8 @@ mod tests {
         let cluster = MemoryBudget::cluster(4096);
         let a = budget(&cluster);
         let b = budget(&cluster);
-        let mut held = a.admit(2048).await;
+        let held = a.admit(1024).await;
+        let other = cluster.admit(1024).await;
         assert!(b.try_admit(1).is_none());
         let mut waiting = std::pin::pin!(b.admit(1024));
         assert!(poll!(&mut waiting).is_pending());
@@ -265,7 +348,7 @@ mod tests {
         let leaf = b.acquire(2048).now_or_never().unwrap();
         assert_eq!(cluster.resident_bytes(), 4096);
         assert!(a.try_acquire(1).is_none());
-        held.shrink(1024);
+        drop(other);
         let resumed = waiting.now_or_never().unwrap();
         assert_eq!((a.resident_bytes(), b.resident_bytes()), (1024, 3072));
         assert_eq!(cluster.resident_bytes(), 4096);
@@ -279,16 +362,19 @@ mod tests {
         let a = budget(&cluster);
         let b = budget(&cluster);
         let initial = b.inner.state.0.load(Ordering::Acquire);
-        let held = a.admit(2048).await;
-        assert!(b.admit(2048).now_or_never().is_none());
+        let held = cluster.admit(2048).await;
+        assert!(b.admit(1024).now_or_never().is_none());
         assert_eq!(b.inner.state.0.load(Ordering::Acquire), initial);
         drop(held);
-        let leaves = (a.acquire(2048).await, a.acquire(2048).await);
-        assert!(b.admit(2048).now_or_never().is_none());
+        let leaves = (a.acquire(2048).await, cluster.acquire(2048).await);
+        assert!(b.admit(1024).now_or_never().is_none());
         assert_eq!(b.inner.state.0.load(Ordering::Acquire), initial);
         drop(leaves);
-        assert_eq!(cluster.inner.state.0.load(Ordering::Acquire), initial);
-        assert!(b.try_admit(2048).is_some());
+        assert_eq!(
+            cluster.inner.state.0.load(Ordering::Acquire),
+            word(16, 8) | BIG_FREE
+        );
+        assert!(b.try_admit(1024).is_some());
     }
 
     #[tokio::test]
@@ -312,7 +398,7 @@ mod tests {
         let cluster = MemoryBudget::cluster(4096);
         let a = budget(&cluster);
         let b = budget(&cluster);
-        let values = (a.acquire(2048).await, a.acquire(2048).await);
+        let values = (a.acquire(2048).await, cluster.acquire(2048).await);
         assert!(b.acquire(4097).now_or_never().is_none());
         assert_eq!(cluster.resident_bytes(), 4096);
         drop(values);
@@ -335,18 +421,23 @@ mod tests {
         let cluster = MemoryBudget::cluster(4096);
         let a = budget(&cluster);
         let b = budget(&cluster);
-        let speculative = Arc::new(Speculation(Mutex::new(a.try_speculate(2048))));
+        let speculative = Arc::new(Speculation(Mutex::new(a.try_speculate(1024))));
         a.register_reclaimer(&speculative);
-        assert_eq!(a.resident_bytes(), 2048);
-        let foreground = b.admit(2048).now_or_never().unwrap();
+        assert_eq!(a.resident_bytes(), 1024);
+        let local = b.admit(1024).await;
+        assert!(b.admit(1).now_or_never().is_none());
+        assert_eq!(a.resident_bytes(), 1024);
+        drop(local);
+        let held = cluster.admit(1024).await;
+        let foreground = b.admit(1024).now_or_never().unwrap();
         assert_eq!(a.resident_bytes(), 0);
         assert!(a.try_speculate(1).is_none());
-        drop(foreground);
-        assert!(a.try_speculate(2048).is_some());
+        drop((foreground, held));
+        assert!(a.try_speculate(1024).is_some());
         let oversized = b.admit(5000).await;
         assert!(a.try_speculate(1).is_none());
         drop(oversized);
-        assert!(a.try_speculate(2048).is_some());
+        assert!(a.try_speculate(1024).is_some());
     }
 
     #[tokio::test]
@@ -355,8 +446,10 @@ mod tests {
         let a = budget(&cluster);
         let b = budget(&cluster);
         let held = a.admit(2048).await;
-        assert!(a.admit(1).now_or_never().is_none());
-        let other = b.try_admit(2048).unwrap();
+        let mut waiting = Box::pin(a.admit(1));
+        assert!(poll!(&mut waiting).is_pending());
+        let other = b.try_speculate(2048).unwrap();
+        drop(waiting);
         assert_eq!((a.waits_total(), b.waits_total()), (1, 0));
         assert_eq!(cluster.waits_total(), 0);
         drop((held, other));

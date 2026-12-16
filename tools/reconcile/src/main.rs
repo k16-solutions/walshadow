@@ -44,7 +44,9 @@ async fn run(args: &Args) -> Result<Vec<Report<'_>>> {
     let config = args.load()?;
     let mut session = Session::new(args, &config)?;
     let before = session.check(None).await?;
-    let mut client = postgres::connect(&config.postgres, args).await?;
+    let (mut client, connection) = postgres::connect(&config.postgres, args).await?;
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(connection);
     postgres::standby(&client, &config.postgres, args, before).await?;
     let mut reports = Vec::new();
     for table in &args.table {

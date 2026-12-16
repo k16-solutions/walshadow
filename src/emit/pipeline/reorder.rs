@@ -940,12 +940,6 @@ impl ReorderSink {
         publish: Publish,
     ) -> Result<(), SinkError> {
         segment.stamp_commit_lsn(at.lsn);
-        if self
-            .dest
-            .snowflake_queue_full(self.out.budget.as_ref(), segment.bytes)
-        {
-            Box::pin(self.flush_all_batcher()).await?;
-        }
         let permit = self.out.admit(segment.bytes).await?;
         let seq = self.out.seqs.open(at.lsn, Some(at.commit_ts), publish);
         self.stats.queue_jobs_out.fetch_add(1, Ordering::Relaxed);

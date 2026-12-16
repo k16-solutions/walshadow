@@ -72,6 +72,22 @@ fn candidates(state: &StateStore, channel: &str, min: u64, budget: usize) -> (Ve
 }
 
 #[test]
+fn pending_header_scan_reports_poisoned_state() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    let mutation = &state.mutation;
+    let failed = std::panic::catch_unwind(|| {
+        let _guard = mutation.lock().unwrap();
+        panic!("interrupted state mutation");
+    });
+    assert!(failed.is_err());
+    let error = state
+        .visit_pending_headers::<serde::de::IgnoredAny>(|_| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Snowflake state lock poisoned");
+}
+
+#[test]
 fn verified_candidates_are_channel_ordered_and_payload_bounded() {
     let dir = tempdir().unwrap();
     let state = StateStore::open(dir.path(), identity(), 4096).unwrap();
@@ -269,6 +285,44 @@ fn ownership_lock_checksum_and_sequence_fail_closed() {
     );
     fs::write(dir.path().join("payloads/b-1.bin"), b"corrupt payload!!!").unwrap();
     assert!(StateStore::open(dir.path(), identity(), 1024).is_err());
+}
+
+#[test]
+fn legacy_ownership_migrates_only_after_verifying_the_exact_record_and_payloads() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    let mut extra = serde_json::to_value(identity()).unwrap();
+    extra["unknown"] = true.into();
+    state
+        .db
+        .put(b"identity", serde_json::to_vec(&extra).unwrap())
+        .unwrap();
+    drop(state);
+    let migrate = || {
+        let mut next = identity();
+        next.destination_fingerprint = "normalized".into();
+        StateStore::open_with_legacy(
+            dir.path(),
+            next,
+            1024,
+            &[identity().destination_fingerprint],
+            Some("original"),
+        )
+    };
+    assert!(migrate().is_err());
+    let db = DB::open_default(dir.path().join("index")).unwrap();
+    db.put(b"identity", serde_json::to_vec(&identity()).unwrap())
+        .unwrap();
+    drop(db);
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    state.enqueue(&batch()).unwrap();
+    drop(state);
+    let path = dir.path().join("payloads/b-1.bin");
+    fs::write(&path, b"corrupt").unwrap();
+    assert!(migrate().is_err());
+    fs::write(&path, batch().payload).unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    assert_eq!(state.pending().unwrap(), vec![batch()]);
 }
 
 #[test]

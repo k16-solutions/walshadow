@@ -10,7 +10,7 @@ use crate::emitter_config::EmitterConfig;
 use crate::snowflake::changes::backfill_change;
 use crate::snowflake::runtime::SnowflakeRuntime;
 use crate::snowflake::state::{GenerationPhase, GenerationRecord};
-use crate::snowflake::types::{Lineage, SnowflakeRow, TableSchema, change_rows};
+use crate::snowflake::types::{Lineage, SnowflakeRow, TableSchema, render_chunk};
 use sha2::{Digest, Sha256};
 
 /// Record relations a completed greenfield bootstrap loaded at `s_lsn` as
@@ -202,7 +202,8 @@ impl CopyBackfiller {
             .await?;
         drop(preparation_guard);
         if generation.phase == GenerationPhase::Replayed {
-            let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
+            let _slot = self.copy_slots.acquire().await;
+            let session = self.open_copy_client(s_lsn).await?;
             return Ok(Some(CopyOutcome {
                 rows: 0,
                 skipped_empty: false,
@@ -216,8 +217,9 @@ impl CopyBackfiller {
         let (incarnation, _) = runtime.lineage(desc)?;
 
         let (tx, rx) = mpsc::channel(self.copy_queue_depth());
-        let read = read_until_outage(runtime, async move {
-            let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
+        let read = read_until_outage(runtime.retry_status(), async move {
+            let _slot = self.copy_slots.acquire().await;
+            let session = self.open_copy_client(s_lsn).await?;
             let client = session.checked().await.map_err(redact)?;
             let nonempty: bool = client
                 .query_one(&copy_probe_sql(&desc.rel_name), &[])
@@ -248,16 +250,19 @@ impl CopyBackfiller {
             let p_hi = snapshot_wal_lsn(&session.client).await.map_err(redact)?;
             Ok((rows, p_hi))
         });
-        let drain = drain_snowflake_copy(
-            rx,
-            runtime.clone(),
-            schema,
-            desc.clone(),
-            self.oracle.clone(),
-            &generation,
-            incarnation,
-            self.workers.snapshot_output(self.dest.base(), &self.stats),
-        );
+        let drain =
+            drain_snowflake_copy(
+                rx,
+                runtime.clone(),
+                schema,
+                desc.clone(),
+                self.oracle.clone(),
+                &generation,
+                incarnation,
+                self.dest.base().tenant_output.as_ref().map(|pool| {
+                    runtime.output_budget(pool, self.stats.output_resident_bytes.clone())
+                }),
+            );
         let (read, batch_ids) = tokio::try_join!(read, drain)?;
         let Some((rows, p_hi)) = read else {
             return Ok(None);
@@ -288,17 +293,16 @@ impl CopyBackfiller {
 }
 
 async fn read_until_outage<T>(
-    runtime: &SnowflakeRuntime,
+    mut status: tokio::sync::watch::Receiver<crate::snowflake::retry::RetryStats>,
     read: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<Option<T>> {
-    let mut status = runtime.retry_status();
     status
         .wait_for(|s| s.transient == 0 && s.failed == 0)
         .await?;
     tokio::select! {
         biased;
         result = read => result.map(Some),
-        interrupted = status.wait_for(|s| s.transient != 0 || s.failed != 0) => {
+        interrupted = status.wait_for(crate::snowflake::retry::RetryStats::sustained) => {
             interrupted?;
             Ok(None)
         }
@@ -364,6 +368,10 @@ pub(crate) fn snowflake_snapshot_logical_id(
     format!("{kind}-{}", hex::encode(digest.finalize()))
 }
 
+fn snapshot_in_flight(cfg: &crate::snowflake::config::SnowflakeConfig) -> usize {
+    cfg.channels_per_table.clamp(1, 4)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drain_snowflake_copy(
     mut rx: mpsc::Receiver<Vec<BackfillTuple>>,
@@ -387,7 +395,7 @@ async fn drain_snowflake_copy(
     let mut deliveries = SnapshotDeliveries {
         tasks: tokio::task::JoinSet::new(),
         ids: Vec::new(),
-        limit: runtime.config.channels_per_table.clamp(1, 4),
+        limit: snapshot_in_flight(&runtime.config),
     };
     let send = |deliveries: &mut SnapshotDeliveries, (rows, permit)| {
         let runtime = runtime.clone();
@@ -405,45 +413,48 @@ async fn drain_snowflake_copy(
         load_generation: generation.generation_id,
     };
     while let Some(slab) = deliveries.wait(rx.recv()).await? {
-        let chunk_size = if batch.output.is_some() {
-            1
-        } else {
-            slab.len().max(1)
-        };
-        for tuples in slab.chunks(chunk_size) {
-            let changes = tuples
-                .iter()
-                .map(|tuple| backfill_change(tuple, &[], &desc, 0))
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(anyhow::Error::msg)?;
-            'render: loop {
-                if let Some(full) = deliveries.wait(batch.reserve()).await? {
-                    send(&mut deliveries, full);
-                    continue;
-                }
-                let rows = deliveries
-                    .wait(change_rows(
-                        &schema,
-                        &desc,
-                        &changes,
-                        lineage,
-                        oracle.as_deref(),
-                    ))
-                    .await?
-                    .map_err(anyhow::Error::msg)?;
-                let mut rows = rows.into_iter().peekable();
-                while let Some(full) = batch.fill(&mut rows) {
-                    send(&mut deliveries, full);
-                    if rows.peek().is_some() {
-                        if batch.output.is_some() {
-                            continue 'render;
-                        }
-                        deliveries.wait(std::future::ready(())).await?;
-                    }
-                }
-                break;
+        let changes = slab
+            .iter()
+            .map(|tuple| backfill_change(tuple, &[], &desc, 0))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(anyhow::Error::msg)?;
+        let mut pending = changes.as_slice();
+        while !pending.is_empty() {
+            if let Some(full) = deliveries.wait(batch.reserve()).await? {
+                send(&mut deliveries, full);
+                continue;
             }
+            let remaining = batch.output.as_ref().map(|_| {
+                (
+                    batch.row_limit - batch.rows.len(),
+                    batch.byte_limit - batch.bytes,
+                )
+            });
+            let (rows, ends) = deliveries
+                .wait(render_chunk(
+                    &schema,
+                    &desc,
+                    pending,
+                    lineage,
+                    oracle.as_deref(),
+                    remaining,
+                ))
+                .await?
+                .map_err(anyhow::Error::msg)?;
+            let mut rows = rows.into_iter().peekable();
+            let mut taken = 0;
+            while let Some(full) = batch.fill(&mut rows, &mut taken) {
+                send(&mut deliveries, full);
+                if rows.peek().is_some() {
+                    if batch.output.is_some() {
+                        break;
+                    }
+                    deliveries.wait(std::future::ready(())).await?;
+                }
+            }
+            pending = &pending[taken.min(ends.len())..];
         }
+        batch.shrink_to_resident();
     }
     if !batch.rows.is_empty() {
         send(&mut deliveries, batch.take());
@@ -508,7 +519,8 @@ impl SnapshotBatch {
     async fn reserve(&mut self) -> Option<(Vec<SnowflakeRow>, Option<MemoryPermit>)> {
         let pool = self.output.as_ref()?;
         if let Some(permit) = &mut self.permit {
-            if !permit.try_grow((self.byte_limit - self.bytes) as u64) {
+            let need = (self.byte_limit as u64).saturating_sub(permit.bytes());
+            if need > 0 && !permit.try_grow(need) {
                 return Some(self.take());
             }
         } else {
@@ -520,6 +532,7 @@ impl SnapshotBatch {
     fn fill(
         &mut self,
         rows: &mut std::iter::Peekable<impl Iterator<Item = SnowflakeRow>>,
+        taken: &mut usize,
     ) -> Option<(Vec<SnowflakeRow>, Option<MemoryPermit>)> {
         while let Some(row) = rows.peek() {
             let bytes = self.bytes.saturating_add(row.staged_bytes());
@@ -528,14 +541,18 @@ impl SnapshotBatch {
             }
             self.bytes = bytes;
             self.rows.push(rows.next()?);
+            *taken += 1;
             if self.rows.len() >= self.row_limit || self.bytes >= self.byte_limit {
                 return Some(self.take());
             }
         }
+        None
+    }
+
+    fn shrink_to_resident(&mut self) {
         if let Some(permit) = &mut self.permit {
             permit.shrink(self.bytes as u64);
         }
-        None
     }
 
     fn take(&mut self) -> (Vec<SnowflakeRow>, Option<MemoryPermit>) {
@@ -553,11 +570,13 @@ impl SnapshotBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::TenantOutput;
     use crate::schema::{INT8OID, TEXTOID};
     use crate::snowflake::runtime::tests::{
         retrying_snapshot, test_outbox_runtime, test_outbox_runtime_with_limit,
     };
     use crate::snowflake::test_support::{attr, desc};
+    use crate::snowflake::types::change_rows;
 
     fn copy_input() -> (Arc<RelDescriptor>, TableSchema, BackfillTuple) {
         let mut id = attr(1, "id", INT8OID);
@@ -593,16 +612,22 @@ mod tests {
         }
     }
 
-    fn capped_emitter() -> EmitterConfig {
+    fn capped_limits() -> (
+        crate::tenant::limits::LoadLimits,
+        EmitterConfig,
+        EmitterConfig,
+    ) {
         use crate::tenant::{TenantsConfig, limits::LoadLimits};
 
         let root =
             toml::from_str("[tenants]\ncapacity = 2\nmax_resident_bytes = 201326592").unwrap();
         let tenants = TenantsConfig::from_table(&root).unwrap().unwrap();
         let limits = LoadLimits::new(Some(&tenants), None, 512 << 20).unwrap();
-        let mut cfg = EmitterConfig::default();
-        limits.configure_emitter(&mut cfg);
-        cfg
+        let mut first = EmitterConfig::default();
+        limits.configure_emitter(&mut first);
+        let mut second = EmitterConfig::default();
+        limits.configure_emitter(&mut second);
+        (limits, first, second)
     }
 
     async fn sample_rows(
@@ -664,10 +689,8 @@ mod tests {
                 .state
                 .prepare_generation("copy", desc.oid, 42, "v1")
                 .unwrap();
-            let cfg = capped_emitter();
-            let output = tenant::Workers::default()
-                .snapshot_output(&cfg, &EmitterStats::default())
-                .unwrap();
+            let cluster = MemoryBudget::cluster(4 << 20);
+            let output = TenantOutput::new(cluster.clone()).snowflake(Arc::default());
             let held = output.admit(output.admission_max()).await;
             let (tx, rx) = mpsc::channel(1);
             tx.try_send(slab).unwrap();
@@ -696,14 +719,20 @@ mod tests {
 
     #[tokio::test]
     async fn partial_snapshot_leaves_room_for_another_tenants_delivery() {
-        let cfg = capped_emitter();
-        let cluster = cfg.tenant_output.as_ref().unwrap();
-        let snapshot = tenant::Workers::default()
-            .snapshot_output(&cfg, &EmitterStats::default())
-            .unwrap();
-        let other = cluster.tenant_output(cluster.batch_max(), Arc::default());
-        assert_eq!(cluster.admission_max(), 32 << 20);
-        assert_eq!(snapshot.batch_max(), 8 << 20);
+        let (limits, first, second) = capped_limits();
+        let snapshot = first
+            .tenant_output
+            .as_ref()
+            .unwrap()
+            .snowflake(Arc::default());
+        let other = second
+            .tenant_output
+            .as_ref()
+            .unwrap()
+            .snowflake(Arc::default());
+        assert_eq!(snapshot.admission_max(), 16 << 20);
+        assert_eq!(snapshot.batch_max(), first.drain_batch_bytes);
+        assert!(snapshot.batch_max() * 2 <= snapshot.admission_max());
 
         let dir = tempfile::tempdir().unwrap();
         let (desc, schema, tuple) = copy_input();
@@ -731,10 +760,12 @@ mod tests {
             assert_eq!(snapshot.resident_bytes(), n * bytes);
         }
         drop(deliver_healthy(dir.path(), &other).await);
-        assert_eq!(cluster.resident_bytes(), 2 * bytes);
+        let memory = limits.metrics(0).memory.unwrap();
+        assert_eq!(memory.resident, 2 * bytes);
         drop(drain);
-        assert_eq!(cluster.resident_bytes(), 0);
-        assert_eq!(cluster.overshoots_total(), 0);
+        let memory = limits.metrics(0).memory.unwrap();
+        assert_eq!(memory.resident, 0);
+        assert_eq!(memory.overshoots, 0);
         assert!(other.try_admit(other.admission_max()).is_some());
     }
 
@@ -742,15 +773,14 @@ mod tests {
     async fn retrying_copy_releases_snapshot_admission_and_charges_replay() {
         let dir = tempfile::tempdir().unwrap();
         let (desc, _, tuple) = copy_input();
-        let (runtime, schema) = retrying_snapshot(dir.path(), &desc).await;
+        let (runtime, schema, _servers) = retrying_snapshot(dir.path(), &desc).await;
         let generation = runtime.prepare_snapshot(&desc, 42, "copy").await.unwrap();
-        let cfg = capped_emitter();
-        let cluster = cfg.tenant_output.as_ref().unwrap();
+        let (_, cfg, _) = capped_limits();
         let stats = EmitterStats::default();
-        let replay = runtime.output_budget(cluster, stats.output_resident_bytes.clone());
-        let snapshot = tenant::Workers::default()
-            .snapshot_output(&cfg, &stats)
-            .unwrap();
+        let output = runtime.output_budget(
+            cfg.tenant_output.as_ref().unwrap(),
+            stats.output_resident_bytes.clone(),
+        );
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(vec![tuple]).unwrap();
         drop(tx);
@@ -763,45 +793,37 @@ mod tests {
             None,
             &generation,
             1,
-            Some(snapshot.clone()),
+            Some(output.clone()),
         ));
         let wait = Duration::from_secs(5);
         let slots = crate::tenant::limits::CopySlots::new(std::num::NonZeroUsize::new(1)).unwrap();
-        let mut source = Box::pin(read_until_outage(&runtime, async {
+        let mut source = Box::pin(read_until_outage(runtime.retry_status(), async {
             let _slot = slots.acquire().await;
             std::future::pending::<anyhow::Result<()>>().await
         }));
         assert!(futures::poll!(&mut source).is_pending());
-        let mut healthy = Box::pin(slots.acquire());
-        assert!(futures::poll!(&mut healthy).is_pending());
         tokio::select! {
             result = &mut copy => panic!("COPY finished before retry: {result:?}"),
             result = tokio::time::timeout(wait, status.wait_for(|s| s.transient == 1)) => {
                 result.unwrap().unwrap();
             }
         }
-        assert!(
-            tokio::time::timeout(wait, source)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
-        drop(tokio::time::timeout(wait, healthy).await.unwrap());
-        let mut resume = Box::pin(read_until_outage(&runtime, async {
+        assert!(futures::poll!(&mut source).is_pending());
+        drop(source);
+        let mut resume = Box::pin(read_until_outage(runtime.retry_status(), async {
             let _slot = slots.acquire().await;
             Ok(42)
         }));
         assert!(futures::poll!(&mut resume).is_pending());
         drop(tokio::time::timeout(wait, slots.acquire()).await.unwrap());
-        assert!(snapshot.peak_bytes() > 0);
-        assert_eq!(cluster.resident_bytes(), 0);
+        assert!(output.peak_bytes() > 0);
+        assert_eq!(output.resident_bytes(), 0);
         let pending = runtime.state.pending().unwrap();
         assert_eq!(pending.len(), 1);
-        let admission = cluster.try_admit(cluster.admission_max()).unwrap();
-        let reserve = cluster.try_acquire(cluster.leaf_max()).unwrap();
+        let admission = output.try_admit(output.admission_max()).unwrap();
+        let reserve = output.try_acquire(output.leaf_max()).unwrap();
         tokio::time::timeout(wait, async {
-            while replay.waits_total() == 0 {
+            while output.waits_total() == 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -814,11 +836,31 @@ mod tests {
             Some(42)
         );
         assert_eq!(ids, [pending[0].id.clone()]);
-        assert_eq!(replay.peak_bytes(), 2 * pending[0].payload.len() as u64);
-        assert_eq!(stats.output_resident_bytes.load(Ordering::Relaxed), 0);
         assert!(runtime.state.pending().unwrap().is_empty());
         drop(admission);
-        assert_eq!(cluster.resident_bytes(), 0);
+        assert_eq!(output.resident_bytes(), 0);
+        assert_eq!(stats.output_resident_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn copy_releases_its_source_only_through_a_sustained_outage() {
+        use crate::snowflake::retry::RetryStats;
+        let (status, rx) = tokio::sync::watch::channel(RetryStats::default());
+        let mut source = Box::pin(read_until_outage(
+            rx.clone(),
+            std::future::pending::<anyhow::Result<()>>(),
+        ));
+        assert!(futures::poll!(&mut source).is_pending());
+        status.send_modify(|s| s.transient = 1);
+        assert!(futures::poll!(&mut source).is_pending());
+        status.send_modify(|s| s.failed = 1);
+        assert!(source.await.unwrap().is_none());
+        let mut resume = Box::pin(read_until_outage(rx, async { Ok(42) }));
+        assert!(futures::poll!(&mut resume).is_pending());
+        status.send_modify(|s| s.failed = 0);
+        assert!(futures::poll!(&mut resume).is_pending());
+        status.send_modify(|s| s.transient = 0);
+        assert_eq!(resume.await.unwrap(), Some(42));
     }
 
     #[tokio::test]
@@ -910,12 +952,14 @@ mod tests {
         let response = r#"{"statementHandle":"00000000-0000-0000-0000-000000000001","resultSetMetaData":{"rowType":[{"name":"name"},{"name":"comment"}],"partitionInfo":[{}]},"data":[["0"]]}"#;
         let mut responses = vec![(503, "{}")];
         responses.extend([(200, response); 8]);
-        let (runtime, _) = SnowflakeRuntime::for_test(&dir.path().join("outbox"), responses).await;
+        let (runtime, _requests) =
+            SnowflakeRuntime::for_test(&dir.path().join("outbox"), responses).await;
         block_outbox(&runtime);
         let runtime = Arc::new(runtime);
-        let mut cfg = capped_emitter();
+        let (_, mut cfg, _) = capped_limits();
         cfg.snowflake = RuntimeSlot::of(runtime.clone());
-        let tasks = BackfillTasks::new(&tokio_util::task::TaskTracker::new());
+        let parent = TaskScope::default();
+        let tasks = BackfillTasks::new(&parent);
         let slots = crate::tenant::limits::CopySlots::new(std::num::NonZeroUsize::new(1))?;
         let mut status = runtime.retry_status();
         let copy = Arc::new(
@@ -934,15 +978,19 @@ mod tests {
                 major,
                 1,
                 PendingLedger::load(dir.path(), 1).await?.shared(),
+                tasks.scope(),
             )
             .await?
             .with_backfill_tasks(&tasks)
             .with_copy_slots(slots.clone()),
         );
         let output = copy
-            .workers
-            .snapshot_output(copy.dest.base(), &copy.stats)
-            .unwrap();
+            .dest
+            .base()
+            .tenant_output
+            .as_ref()
+            .unwrap()
+            .snowflake(copy.stats.output_resident_bytes.clone());
         let held = output.admit(output.admission_max()).await;
         CopyBackfiller::note_opt_in(&copy, &desc, InitialLoadMode::Copy, 42).await;
         tokio::time::timeout(Duration::from_secs(5), status.wait_for(|s| s.transient > 0))
@@ -990,7 +1038,7 @@ mod tests {
         let first = sample_rows(&schema, &desc, &tuple, &runtime, generation.generation_id).await;
         let bytes = first[0].staged_bytes();
         let cluster = MemoryBudget::cluster(8192).with_batch_max(bytes + 1);
-        let output = cluster.tenant_output(cluster.admission_max(), Arc::default());
+        let output = TenantOutput::new(cluster.clone()).snowflake(Arc::default());
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(vec![tuple.clone(), tuple]).unwrap();
         drop(tx);
@@ -1030,11 +1078,15 @@ mod tests {
     }
 
     async fn blocked_snapshots(tables: usize) {
-        let cfg = capped_emitter();
-        let cluster = cfg.tenant_output.as_ref().unwrap();
-        let workers = tenant::Workers::default();
+        let (limits, cfg, peer_cfg) = capped_limits();
         let stats = EmitterStats::default();
-        let other = cluster.tenant_output(cluster.batch_max(), Arc::default());
+        let tenant_output = cfg.tenant_output.as_ref().unwrap();
+        let other = peer_cfg
+            .tenant_output
+            .as_ref()
+            .unwrap()
+            .snowflake(Arc::default());
+        let batch_max = other.batch_max();
         let dir = tempfile::tempdir().unwrap();
         let mut drains = Vec::new();
         for i in 0..tables {
@@ -1055,11 +1107,11 @@ mod tests {
                 .prepare_generation("copy", desc.oid, 42, "v1")
                 .unwrap();
             let row = sample_rows(&schema, &desc, &tuple, &runtime, generation.generation_id).await;
-            let full = with_body(&tuple, cluster.batch_max() - row[0].staged_bytes());
+            let full = with_body(&tuple, batch_max - row[0].staged_bytes());
             let (tx, rx) = mpsc::channel(1);
             tx.try_send(vec![full; 4 / tables]).unwrap();
             drop(tx);
-            let output = workers.clone().snapshot_output(&cfg, &stats);
+            let output = Some(tenant_output.snowflake(stats.output_resident_bytes.clone()));
             let mut drain = Box::pin(async move {
                 drain_snowflake_copy(rx, runtime, schema, desc, None, &generation, 1, output).await
             });
@@ -1071,11 +1123,22 @@ mod tests {
             assert!(futures::poll!(drain).is_pending());
         }
         let healthy = deliver_healthy(dir.path(), &other).await;
-        assert_eq!(stats.output_resident_bytes.load(Ordering::Relaxed), 8 << 20);
-        assert_eq!(cluster.resident_bytes(), 16 << 20);
-        assert_eq!(cluster.overshoots_total(), 0);
+        assert_eq!(
+            stats.output_resident_bytes.load(Ordering::Relaxed),
+            2 * batch_max as u64
+        );
+        let memory = limits.metrics(0).memory.unwrap();
+        assert_eq!(memory.resident, 3 * batch_max as u64);
+        assert_eq!(memory.overshoots, 0);
         drop((drains, healthy));
-        assert_released(cluster).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while limits.metrics(0).memory.unwrap().resident != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(other.try_admit(other.admission_max()).is_some());
     }
 
     #[tokio::test]
@@ -1122,7 +1185,7 @@ mod tests {
             .prepare_generation("copy", desc.oid, 42, "wrong-schema")
             .unwrap();
         let pool = MemoryBudget::cluster(4 << 20).with_batch_max(512 << 10);
-        let output = pool.tenant_output(pool.admission_max(), Arc::default());
+        let output = TenantOutput::new(pool.clone()).snowflake(Arc::default());
         let (tx, rx) = mpsc::channel(1);
         let mut slab = vec![with_body(&tuple, 600_000)];
         if wait_for_admission {
@@ -1185,7 +1248,7 @@ mod tests {
                 None,
                 &generation,
                 1,
-                Some(pool.tenant_output(pool.admission_max(), Arc::default())),
+                Some(TenantOutput::new(pool.clone()).snowflake(Arc::default())),
             )
             .await;
             if count == 0 {
@@ -1220,32 +1283,30 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_snapshot_waits_for_its_tenant_and_releases_the_next_table() {
-        let mut cfg = EmitterConfig::default();
-        let workers = tenant::Workers::default();
         let stats = EmitterStats::default();
-        assert!(workers.snapshot_output(&cfg, &stats).is_none());
-        cfg.tenant_output = Some(MemoryBudget::cluster(4096).with_batch_max(512));
-        let pool = cfg.tenant_output.as_ref().unwrap();
-        let output = workers.snapshot_output(&cfg, &stats).unwrap();
+        let pool = MemoryBudget::cluster(4096).with_batch_max(512);
+        let tenant = TenantOutput::new(pool.clone());
+        let output = tenant.snowflake(stats.output_resident_bytes.clone());
         let mut batch = SnapshotBatch::new(
             3,
             SNAPSHOT_BATCH_BYTES,
-            workers.clone().snapshot_output(&cfg, &stats),
+            Some(tenant.snowflake(stats.output_resident_bytes.clone())),
         );
         let mut rows = [row(4096)].into_iter().peekable();
-        let part = output.admit(1).await;
+        let part = output.admit(output.admission_max() - 511).await;
         let mut oversized = Box::pin(batch.reserve());
         assert!(futures::poll!(&mut oversized).is_pending());
         drop(part);
         assert!(oversized.await.is_none());
-        let (full, permit) = batch.fill(&mut rows).unwrap();
+        let mut taken = 0;
+        let (full, permit) = batch.fill(&mut rows, &mut taken).unwrap();
+        assert_eq!(taken, 1);
         assert_eq!(pool.overshoots_total(), 1);
         assert_eq!(pool.resident_bytes(), full[0].staged_bytes() as u64);
         let mut next = std::pin::pin!(output.admit(1));
         assert!(futures::poll!(&mut next).is_pending());
-        let healthy = pool
-            .try_admit(pool.admission_max() - output.admission_max())
-            .unwrap();
+        let peer = TenantOutput::new(pool.clone()).snowflake(Arc::default());
+        let healthy = peer.try_admit(peer.admission_max()).unwrap();
         drop(permit);
         drop((next.await, healthy));
         assert_eq!(pool.resident_bytes(), 0);
@@ -1254,24 +1315,29 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_batches_cut_on_staged_bytes() {
-        let cluster = MemoryBudget::cluster(2 << 20).with_batch_max(512 << 10);
-        let output = cluster.tenant_output(cluster.admission_max(), Arc::default());
+        let cluster = MemoryBudget::cluster(4 << 20).with_batch_max(512 << 10);
+        let output = TenantOutput::new(cluster.clone()).snowflake(Arc::default());
         let mut batch = SnapshotBatch::new(3, SNAPSHOT_BATCH_BYTES, Some(output.clone()));
         let mut input = [row(512 << 10)].into_iter().peekable();
         assert!(batch.reserve().await.is_none());
-        let (rows, permit) = batch.fill(&mut input).unwrap();
+        let mut taken = 0;
+        let (rows, permit) = batch.fill(&mut input, &mut taken).unwrap();
+        assert_eq!(taken, 1);
         assert_eq!(rows.len(), 1);
         assert_eq!(cluster.resident_bytes(), rows[0].staged_bytes() as u64);
         assert_eq!(cluster.overshoots_total(), 0);
         drop(permit);
         let mut input = [row(10), row(1 << 20)].into_iter().peekable();
         assert!(batch.reserve().await.is_none());
-        let (rows, permit) = batch.fill(&mut input).unwrap();
+        let mut taken = 0;
+        let (rows, permit) = batch.fill(&mut input, &mut taken).unwrap();
+        assert_eq!(taken, 1);
         assert_eq!(rows.len(), 1);
         assert_eq!(cluster.resident_bytes(), rows[0].staged_bytes() as u64);
         drop(permit);
         assert!(batch.reserve().await.is_none());
-        let (rows, permit) = batch.fill(&mut input).unwrap();
+        let (rows, permit) = batch.fill(&mut input, &mut taken).unwrap();
+        assert_eq!(taken, 2);
         assert_eq!(rows.len(), 1);
         assert_eq!(
             cluster.resident_bytes(),
@@ -1285,7 +1351,10 @@ mod tests {
 
         let mut input = [row(1)].into_iter().peekable();
         assert!(batch.reserve().await.is_none());
-        assert!(batch.fill(&mut input).is_none());
+        let mut taken = 0;
+        assert!(batch.fill(&mut input, &mut taken).is_none());
+        assert_eq!(taken, 1);
+        batch.shrink_to_resident();
         assert_eq!(batch.rows.len(), 1);
         let other = output.admit(output.admission_max() - 256).await;
         let (rows, permit) = batch.reserve().await.unwrap();
@@ -1295,7 +1364,8 @@ mod tests {
         drop((permit, other));
         let mut input = [row(1)].into_iter().peekable();
         assert!(batch.reserve().await.is_none());
-        assert!(batch.fill(&mut input).is_none());
+        assert!(batch.fill(&mut input, &mut taken).is_none());
+        assert!(batch.reserve().await.is_none());
         assert_eq!(batch.rows.len(), 1);
         drop(batch.take());
         assert_eq!(cluster.resident_bytes(), 0);
@@ -1303,10 +1373,64 @@ mod tests {
         let mut batch = SnapshotBatch::new(3, SNAPSHOT_BATCH_BYTES, None);
         let mut input = [row(1), row(1), row(1)].into_iter().peekable();
         assert!(batch.reserve().await.is_none());
-        let (rows, permit) = batch.fill(&mut input).unwrap();
+        let mut taken = 0;
+        let (rows, permit) = batch.fill(&mut input, &mut taken).unwrap();
+        assert_eq!(taken, 3);
         assert_eq!(rows.len(), 3);
         assert!(permit.is_none());
         assert!(batch.rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capped_copy_batches_chunks_and_re_reserves_after_boundary_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let (desc, schema, tuple) = copy_input();
+        let (mut runtime, _) = test_outbox_runtime(dir.path(), &schema).await;
+        Arc::get_mut(&mut runtime)
+            .unwrap()
+            .config
+            .channels_per_table = 4;
+        block_outbox(&runtime);
+        let generation = runtime
+            .state
+            .prepare_generation("copy", desc.oid, 42, "v1")
+            .unwrap();
+        let sample = sample_rows(&schema, &desc, &tuple, &runtime, generation.generation_id).await;
+        let row_bytes = sample[0].staged_bytes();
+        // `render_chunk` stops only once estimated bytes reach `batch_limit`, so
+        // two rows render in one call and cross `batch_limit` on the second row,
+        // forcing a re-reserve before the second row re-renders
+        let batch_limit = 2 * row_bytes - 10;
+        assert!(batch_limit > row_bytes);
+        let cluster = MemoryBudget::cluster(8192).with_batch_max(batch_limit);
+        let output = TenantOutput::new(cluster.clone()).snowflake(Arc::default());
+
+        let (tx, rx) = mpsc::channel(1);
+        let invalid = BackfillTuple {
+            data: TupleData::Copy(CopyRow::new(&[None, None])),
+            ..tuple.clone()
+        };
+        tx.try_send(vec![tuple.clone(), tuple, invalid]).unwrap();
+        drop(tx);
+        let held = output.admit(output.admission_max() - batch_limit).await;
+        let mut drain = Box::pin(drain_snowflake_copy(
+            rx,
+            runtime,
+            schema,
+            desc,
+            None,
+            &generation,
+            1,
+            Some(output.clone()),
+        ));
+        // Batch 1 flushes row 1 and holds its permit; batch 2 must wait on
+        // admission before rendering row 2 or the invalid third row
+        assert!(futures::poll!(&mut drain).is_pending());
+        assert_eq!(output.waits_total(), 1);
+        drop(held);
+        let err = drain.await.unwrap_err();
+        assert!(err.to_string().contains("key column id is NULL"), "{err}");
+        assert_released(&cluster).await;
     }
 
     #[test]
@@ -1335,7 +1459,7 @@ mod tests {
         let sqlstate = sqlstate.to_owned();
         let message = message.to_owned();
         let detail = detail.map(str::to_owned);
-        tokio::spawn(async move {
+        crate::task_scope::detach(async move {
             let mut len_buf = [0u8; 4];
             server_io.read_exact(&mut len_buf).await.unwrap();
             let startup_len = u32::from_be_bytes(len_buf) as usize;
@@ -1384,9 +1508,7 @@ mod tests {
             .connect_raw(client_io, tokio_postgres::NoTls)
             .await
             .unwrap();
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        crate::task_scope::detach(conn);
         client.simple_query("SELECT 1").await.unwrap_err()
     }
 

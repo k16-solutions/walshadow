@@ -28,7 +28,8 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::atomic_stats::HistogramSnapshot;
 use crate::catalog::pending::DegradeReason;
@@ -40,6 +41,7 @@ use crate::ops::metrics::encode::{
 use crate::pos::{Drain, EmitterAck, FilterDispatched, Floor, Pos, ShadowReplay, SourceReceived};
 use crate::source::shadow_stream::SocketEvent;
 use crate::source::transition::SWITCH_FAILURE_REASONS;
+use crate::task_scope;
 
 pub mod encode;
 
@@ -594,6 +596,8 @@ snapshot! {
         "Catalog-boundary holds interrupted by decoder worker failure.",
     counter catalog_boundary_hold_seconds_total: f64 =
         "Cumulative seconds the pump parked in released catalog-boundary holds.",
+    gauge tenant_registry_rejected_rows: u64 =
+        "Rows rejected in the latest successful tenant registry poll.",
 }
 
 /// `TimestampTz` (microseconds since 2000-01-01) as Unix seconds
@@ -751,6 +755,7 @@ db_snapshot! {
 #[derive(Debug, Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
+    pub(crate) registry_rejections: Arc<RwLock<BTreeMap<String, &'static str>>>,
 }
 
 impl MetricsRegistry {
@@ -768,7 +773,9 @@ impl MetricsRegistry {
     }
 
     pub async fn snapshot(&self) -> MetricsSnapshot {
-        self.inner.read().await.clone()
+        let mut snapshot = self.inner.read().await.clone();
+        self.fill_registry_metrics(&mut snapshot).await;
+        snapshot
     }
 }
 
@@ -1154,7 +1161,7 @@ pub fn render(snap: MetricsSnapshot) -> String {
 pub async fn serve(
     addr: SocketAddr,
     registry: MetricsRegistry,
-) -> Result<(SocketAddr, JoinHandle<()>), MetricsError> {
+) -> Result<(SocketAddr, AbortOnDropHandle<()>), MetricsError> {
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| MetricsError::Bind {
@@ -1166,9 +1173,11 @@ pub async fn serve(
 }
 
 /// Serve every accepted client until `accept` errors
-fn accept_loop(listener: TcpListener, registry: MetricsRegistry) -> JoinHandle<()> {
-    tokio::spawn(async move {
+fn accept_loop(listener: TcpListener, registry: MetricsRegistry) -> AbortOnDropHandle<()> {
+    task_scope::spawn(async move {
+        let mut clients = JoinSet::new();
         loop {
+            while clients.try_join_next().is_some() {}
             let (mut socket, _peer) = match listener.accept().await {
                 Ok(p) => p,
                 Err(e) => {
@@ -1181,7 +1190,7 @@ fn accept_loop(listener: TcpListener, registry: MetricsRegistry) -> JoinHandle<(
                 }
             };
             let reg = registry.clone();
-            tokio::spawn(async move {
+            clients.spawn(async move {
                 if let Err(e) = handle_client(&mut socket, &reg).await {
                     tracing::debug!(
                         target: "walshadow::metrics",

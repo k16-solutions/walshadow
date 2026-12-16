@@ -239,7 +239,7 @@ fn json_inherits_only_delivery_identifiers_and_prefers_event_fields() {
 }
 
 #[cfg(test)]
-pub(crate) fn snowflake_fixture(
+pub(crate) async fn snowflake_fixture(
     dir: &std::path::Path,
 ) -> std::sync::Arc<walshadow::snowflake::runtime::SnowflakeRuntime> {
     let config = serde_json::from_value(serde_json::json!({
@@ -249,5 +249,7 @@ pub(crate) fn snowflake_fixture(
         "state": {"directory": dir, "max_bytes": 1_000_000},
         "stage": {"bucket":"test", "region":"us-east-1", "prefix":"test/", "name":"DB.INTERNAL.STAGE"}
     })).unwrap();
-    walshadow::snowflake::runtime::SnowflakeRuntime::bind(config, 1, "source", "acme").unwrap()
+    walshadow::snowflake::runtime::SnowflakeRuntime::bind(config, 1, "source", "acme")
+        .await
+        .unwrap()
 }

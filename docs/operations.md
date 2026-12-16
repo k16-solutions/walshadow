@@ -149,41 +149,7 @@ Choose thresholds from workload's normal lag and retained-WAL budget
 Grafana reads walshadow metrics only. It does not connect to source or
 ClickHouse
 
-### Snowflake delivery
-
-Filter by `tenant` and by the daemon's scrape labels. Each Snowflake
-runtime exports the following series with prefix `walshadow_snowflake_`.
-Counters and histograms restart when the runtime reopens. Batch phases,
-oldest pending age and open snapshots recover from local state.
-
-| Series | What to check |
-| --- | --- |
-| `outbox_bytes`, `outbox_capacity_bytes` | Unapplied payload bytes and the state budget remaining after pending rows and TOAST |
-| `batches{phase}`, `oldest_unapplied_seconds` | Queued, verified and applied batches awaiting reclaim, and age of the oldest queued or verified batch |
-| `apply_failed`, `retries_total`, `backoff_seconds` | Unresolved hard apply failure, retry count and largest current delay |
-| `land_seconds{transport}`, `batch_attempts_total{transport,result}` | Time from enqueue to landing verification and outcomes of streaming and COPY delivery attempts |
-| `merge_seconds`, `merge_batches`, `merge_rows`, `merges_in_flight` | MERGE latency including receipt readback, group size and occupied permits |
-| `receipt_readback_failures_total` | Missing, invalid or mismatched receipts after a MERGE |
-| `http_request_seconds{api,op}`, `http_responses_total{api,code}` | Request latency through response headers and status codes for SQL, streaming and OAuth |
-| `transport_retries_total{op,reason}`, `rejected_rows_total` | Request and delivery retries, and row errors reported by Snowpipe Streaming |
-| `s3_put_bytes_total`, `s3_errors_total{op}` | Successful uploads in bytes and failed stage requests |
-| `schema_barrier_blocked`, `generation_ops_total{op,phase}`, `open_snapshots` | Blocked schema changes, journal transitions and snapshots awaiting replay |
-| `maintenance_runs_total{result}`, `pruned_rows_total` | Housekeeping outcomes and confirmed deletions from landing and receipt tables |
-| `credential_mtime_seconds`, `jwt_expiry_seconds` | Unix timestamps of the last credential file read and the cached JWT expiry. Zero means unavailable |
-
-Compare p95 MERGE time across tenants on one release with the following query.
-
-```promql
-histogram_quantile(0.95,
-  sum by (instance, tenant, le) (
-    rate(walshadow_snowflake_merge_seconds_bucket[5m])
-  )
-)
-```
-
-Investigate receipt failures immediately. Check the outbox and transport
-errors together if the oldest batch keeps aging. A durable outbox
-acknowledgment can precede publication in Snowflake.
+See [Snowflake delivery metrics](snowflake.md#delivery-metrics) for per-tenant monitoring.
 
 ## Pause and resume
 

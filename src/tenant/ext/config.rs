@@ -3,22 +3,7 @@
 
 use super::*;
 
-#[derive(PartialEq, Eq)]
-pub(super) struct BootLimits {
-    copy: usize,
-    memory: Option<(std::num::NonZeroUsize, usize)>,
-}
-
-impl BootLimits {
-    fn new(tenants: &crate::tenant::TenantsConfig, cluster: &EmitterConfig) -> Self {
-        Self {
-            copy: crate::tenant::copy_concurrency(cluster.bootstrap.copy_concurrency),
-            memory: tenants
-                .max_resident_bytes
-                .map(|max| (max, tenants.capacity)),
-        }
-    }
-}
+use crate::tenant::BootLimits;
 
 /// While priming, nothing is in scope whatever the config says; once primed,
 /// the tables in scope at the tenant's start carry their initial load as
@@ -62,20 +47,33 @@ impl ConfigResolver {
         let _ = self.tenant_limits.set(BootLimits::new(tenants, cluster));
     }
 
-    pub fn checked_tenants(
+    pub(super) async fn tenant_config(
         &self,
-        root: &toml::Table,
-    ) -> Result<Option<crate::tenant::TenantsConfig>, EmitterError> {
-        let tenants = crate::tenant::check::checked_tenants(root)
+        mut merged: toml::Table,
+    ) -> Result<Option<toml::Table>, EmitterError> {
+        crate::tenant::reject_database_sections(&merged)
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
-        if let (Some(boot), Some(next)) = (self.tenant_limits.get(), &tenants)
-            && *boot != BootLimits::new(next, &EmitterConfig::from_table(root)?)
-        {
-            return Err(EmitterError::Config(
-                "changing copy_concurrency, max_resident_bytes or capacity under a memory limit requires a daemon restart".into()
-            ));
+        let tenants = if merged.contains_key("tenants") || merged.contains_key("tenant") {
+            let mut destinations = crate::tenant::check::Destinations::default();
+            self.collect_reservations(&mut destinations);
+            destinations
+                .validate_async(&merged)
+                .await
+                .map_err(|e| EmitterError::Config(format!("{e:#}")))?
+        } else {
+            None
+        };
+        if let Some(id) = self.tenant.get() {
+            let tenants = tenants
+                .ok_or_else(|| EmitterError::Config("tenants are no longer configured".into()))?;
+            // Removal and detach are the tenant supervisor's; this tenant's
+            // snapshot stays until it tears the tenant down
+            let Some(decl) = tenants.get(id) else {
+                return Ok(None);
+            };
+            merged = decl.effective_table(&merged);
         }
-        Ok(tenants)
+        Ok(Some(merged))
     }
 
     /// Replace the activation layer; the next [`reload`](Self::reload)
@@ -106,6 +104,20 @@ impl ConfigResolver {
     ) -> Result<(), EmitterError> {
         let _ = self.reserved.set(scopes);
         self.check_destinations(&self.tx.borrow())
+    }
+
+    pub(crate) fn collect_reservations(
+        &self,
+        destinations: &mut crate::tenant::check::Destinations,
+    ) {
+        if let Some(&limits) = self.tenant_limits.get() {
+            destinations.boot_limits = Some(limits);
+        }
+        if let (Some(id), Some(scopes)) = (self.tenant.get(), self.reserved.get()) {
+            destinations
+                .attached_clickhouse
+                .extend(scopes.iter().cloned().map(|key| (key, id.clone())));
+        }
     }
 
     pub(super) fn check_destinations(&self, resolved: &ResolvedConfig) -> Result<(), EmitterError> {

@@ -31,7 +31,13 @@ const COLUMNS: &str = "
     FROM attrs a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
     WHERE t.typbasetype = 0 ORDER BY a.attnum";
 
-pub async fn connect(pg: &Postgres, args: &Args) -> Result<Client> {
+pub async fn connect(
+    pg: &Postgres,
+    args: &Args,
+) -> Result<(
+    Client,
+    impl Future<Output = std::result::Result<(), tokio_postgres::Error>> + use<>,
+)> {
     let bad_ca = "invalid PostgreSQL CA file";
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&pg.sslrootcert).map_err(|_| bad_ca)? {
@@ -65,15 +71,13 @@ pub async fn connect(pg: &Postgres, args: &Args) -> Result<Client> {
         .options(&options)
         .application_name("walshadow-reconcile")
         .connect_timeout(args.read_timeout());
-    let (client, connection) = timeout(
+    timeout(
         args.read_timeout(),
         config.connect(MakeRustlsConnect::new(tls)),
     )
     .await
     .map_err(|_| "PostgreSQL connection timeout")?
-    .map_err(|_| "PostgreSQL TLS connection failed")?;
-    tokio::spawn(connection);
-    Ok(client)
+    .map_err(|_| "PostgreSQL TLS connection failed")
 }
 
 pub async fn standby(

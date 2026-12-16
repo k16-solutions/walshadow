@@ -2,7 +2,7 @@
 //! verified, transactional current-state apply receipt exists in Snowflake.
 use super::{
     delivery_stats::Transport,
-    http::{ChannelRef, QueryTag, SnowflakeHttp, StatementKind},
+    http::{ChannelRef, HttpConfig, QueryTag, SnowflakeHttp, StatementKind},
     retry::{BatchTable, Failure, Policy, Retries, log_detail},
     slot::RuntimeSlot,
     sql::{TableSqlPlan, quote_ident, quote_qualified_ident},
@@ -139,32 +139,38 @@ impl SnowflakeRuntime {
         source_database: &str,
         tenant: &str,
     ) -> Result<Arc<Self>> {
-        let runtime = Self::bind(config, source_system_id, source_database, tenant)?;
+        let runtime = Self::bind(config, source_system_id, source_database, tenant).await?;
         runtime.preflight().await?;
         runtime.recover().await?;
         Ok(runtime)
     }
 
-    pub fn bind(
+    pub async fn bind(
         config: SnowflakeConfig,
         source_system_id: u64,
         source_database: &str,
         tenant: &str,
     ) -> Result<Arc<Self>> {
-        config.validate()?;
         ensure!(
             !source_database.is_empty(),
             "Snowflake replication requires an explicit source database"
         );
-        let state = Arc::new(StateStore::open(
-            &config.state.directory,
-            StateIdentity {
-                source_system_id,
-                destination_fingerprint: config.fingerprint(),
-            },
-            config.state.max_bytes,
-        )?);
-        state.put_metadata("source-database", source_database.as_bytes())?;
+        let database = source_database.to_owned();
+        let (config, state) = tokio::task::spawn_blocking(move || -> Result<_> {
+            config.validate()?;
+            let state = StateStore::open_with_legacy(
+                &config.state.directory,
+                StateIdentity {
+                    source_system_id,
+                    destination_fingerprint: config.fingerprint(),
+                },
+                config.state.max_bytes,
+                &config.legacy_fingerprints(),
+                Some(&database),
+            )?;
+            Ok((config, Arc::new(state)))
+        })
+        .await??;
         let mut http = SnowflakeHttp::new(config.http_config()?)?;
         http.traffic = state.delivery.traffic.clone();
         let runtime = Arc::new(Self {
@@ -206,12 +212,10 @@ impl SnowflakeRuntime {
 
     pub(crate) fn output_budget(
         &self,
-        pool: &MemoryBudget,
+        pool: &crate::budget::TenantOutput,
         gauge: Arc<std::sync::atomic::AtomicU64>,
     ) -> MemoryBudget {
-        self.output
-            .get_or_init(|| pool.tenant_output(pool.batch_max(), gauge))
-            .clone()
+        self.output.get_or_init(|| pool.snowflake(gauge)).clone()
     }
 
     pub fn tenant(&self) -> &str {
@@ -237,27 +241,45 @@ impl SnowflakeRuntime {
     /// in-flight and merge pools, state directory and budget) are refused
     pub fn update_settings(&self, next: &SnowflakeConfig) -> Result<()> {
         next.validate()?;
+        self.apply_validated_settings(next)
+    }
+
+    pub(crate) fn apply_validated_settings(&self, next: &SnowflakeConfig) -> Result<()> {
         ensure!(
             next.fingerprint() == self.config.fingerprint(),
             "Snowflake account, database, internal schema, stage (including run_prefix), schema mapping and \
              primary_role_only are bound to durable state. Detach and re-attach the tenant to change them"
         );
         let current = &self.config;
-        ensure!(
-            next.channels_per_table == current.channels_per_table
-                && next.max_in_flight == current.max_in_flight
-                && next.merge_concurrency == current.merge_concurrency
-                && next.metadata_concurrency == current.metadata_concurrency
-                && next.state == current.state
-                && next.merge_interval_ms == current.merge_interval_ms
-                && next.ack_after == current.ack_after
-                && next.landing_tables == current.landing_tables,
+        let reloadable = next.channels_per_table == current.channels_per_table
+            && next.max_in_flight == current.max_in_flight
+            && next.merge_concurrency == current.merge_concurrency
+            && next.metadata_concurrency == current.metadata_concurrency
+            && next.state == current.state
+            && next.merge_interval_ms == current.merge_interval_ms
+            && next.ack_after == current.ack_after
+            && next.landing_tables == current.landing_tables;
+        let next = next.http_config()?;
+        if reloadable {
+            self.http.update_config(next)?;
+            self.retries.wake.notify_waiters();
+            return Ok(());
+        }
+        let live = self.http.cfg();
+        if next.credential_dir != live.credential_dir
+            || next.allowed_host_suffixes != live.allowed_host_suffixes
+        {
+            self.http.update_config(HttpConfig {
+                auth: next.auth,
+                credential_dir: next.credential_dir,
+                allowed_host_suffixes: next.allowed_host_suffixes,
+                ..(*live).clone()
+            })?;
+        }
+        bail!(
             "Snowflake channel, pool, merge-interval, landing-table and state settings take \
              effect on restart"
-        );
-        self.http.update_config(next.http_config()?)?;
-        self.retries.wake.notify_waiters();
-        Ok(())
+        )
     }
 
     pub(super) fn tag(&self, kind: StatementKind) -> QueryTag<'_> {
@@ -757,7 +779,7 @@ impl SnowflakeRuntime {
             let runtime = Arc::downgrade(self);
             let retries = self.retries.clone();
             let rx = rx.clone();
-            tokio::spawn(async move {
+            crate::task_scope::detach(async move {
                 loop {
                     let job = tokio::select! {
                         () = retries.stop.cancelled() => return,
@@ -926,10 +948,10 @@ impl SnowflakeRuntime {
                 let initial = initial.take();
                 let id = &id;
                 async move {
-                    let Some((batch, payload, _charge)) = initial else {
+                    let Some((batch, payload, charge)) = initial else {
                         return self.apply_saved(id, Replay::Retry).await;
                     };
-                    self.apply_once(&batch, &payload, true).await
+                    self.apply_once(batch, payload, charge, true).await
                 }
             })
             .await?;
@@ -1104,19 +1126,12 @@ impl SnowflakeRuntime {
         Ok(())
     }
 
-    async fn load_pending_batch(
-        &self,
-        id: &str,
-    ) -> Result<Option<(DurableBatch, Option<MemoryPermit>)>> {
+    async fn apply_saved(&self, id: &str, replay: Replay) -> Result<()> {
         let Some(bytes) = self.state.pending_payload_len(id)? else {
-            return Ok(None);
+            return Ok(());
         };
         let charge = acquire_opt(self.output.get(), bytes.saturating_mul(2)).await;
-        Ok(self.state.get_batch(id)?.map(|batch| (batch, charge)))
-    }
-
-    async fn apply_saved(&self, id: &str, replay: Replay) -> Result<()> {
-        let Some((batch, _charge)) = self.load_pending_batch(id).await? else {
+        let Some(batch) = self.state.get_batch(id)? else {
             return Ok(());
         };
         let payload: Payload = decode_payload("batch", &batch.id, &batch.payload)?;
@@ -1130,27 +1145,35 @@ impl SnowflakeRuntime {
         self.ensure_schema_once(&payload.schema)
             .await
             .with_context(|| BatchTable(payload.schema.table.clone()))?;
-        self.apply_once(&batch, &payload, matches!(replay, Replay::Fresh))
+        self.apply_once(batch, payload, charge, matches!(replay, Replay::Fresh))
             .await
     }
 
     /// `fresh`: enqueued by this process and never sent, so no earlier
     /// attempt can have landed or applied it and the receipt probe is skipped
-    async fn apply_once(&self, batch: &DurableBatch, payload: &Payload, fresh: bool) -> Result<()> {
+    async fn apply_once(
+        &self,
+        batch: DurableBatch,
+        payload: Payload,
+        charge: Option<MemoryPermit>,
+        fresh: bool,
+    ) -> Result<()> {
         if self.state.phase(&batch.id)? == Some(super::state::BatchPhase::Applied) {
             return Ok(());
         }
         let plan = TableSqlPlan::new(&payload.schema, &self.config.internal_schema)
             .map_err(anyhow::Error::msg)?;
-        self.apply_batch(batch, payload, fresh, &plan)
+        let batch_id = tracing::enabled!(target: "walshadow::snowflake", tracing::Level::DEBUG)
+            .then(|| batch.id.clone());
+        self.apply_batch(batch, payload, charge, fresh, &plan)
             .await
-            .with_context(|| BatchTable(payload.schema.table.clone()))?;
+            .with_context(|| BatchTable(plan.target_table.clone()))?;
         tracing::debug!(
             target: "walshadow::snowflake",
             tenant = self.tenant(),
-            schema = %payload.schema.database,
-            table = %payload.schema.table,
-            batch = %batch.id,
+            schema = %plan.target_schema,
+            table = %plan.target_table,
+            batch = batch_id.as_deref(),
             "Snowflake batch applied",
         );
         self.landed
@@ -1167,8 +1190,9 @@ impl SnowflakeRuntime {
 
     async fn apply_batch(
         &self,
-        batch: &DurableBatch,
-        payload: &Payload,
+        batch: DurableBatch,
+        payload: Payload,
+        charge: Option<MemoryPermit>,
         fresh: bool,
         plan: &TableSqlPlan,
     ) -> Result<()> {
@@ -1205,9 +1229,10 @@ impl SnowflakeRuntime {
             Transport::Copy
         };
         let result = async {
-            self.land(batch, payload, fresh, plan, ndjson).await?;
+            self.land(&batch, &payload, fresh, plan, ndjson).await?;
             drop(_permit);
-            self.materialize_landed(batch, payload, transport).await
+            self.materialize_landed(batch, payload, charge, transport)
+                .await
         }
         .await;
         let transfers = self.state.delivery.transfer(transport);
@@ -1324,12 +1349,21 @@ impl SnowflakeRuntime {
     /// into the state its kind targets
     async fn materialize_landed(
         &self,
-        batch: &DurableBatch,
-        payload: &Payload,
+        mut batch: DurableBatch,
+        mut payload: Payload,
+        charge: Option<MemoryPermit>,
         transport: Transport,
     ) -> Result<()> {
         crash_at!(Landed);
+        let (batch, payload) = (&mut batch, &mut payload);
         if payload.snapshot.is_none() && payload.pending_generation.is_none() {
+            // The landing table holds the rows now, so free them and their
+            // output charge before waiting for siblings to coalesce
+            drop((
+                charge,
+                std::mem::take(&mut batch.payload),
+                std::mem::take(&mut payload.rows),
+            ));
             let landing_plan = TableSqlPlan::new(&payload.schema, &self.config.internal_schema)
                 .map_err(anyhow::Error::msg)?;
             self.verify_batch(batch, &landing_plan, transport).await?;
@@ -1695,7 +1729,7 @@ impl SnowflakeRuntime {
     pub(crate) async fn for_test(
         dir: &std::path::Path,
         responses: Vec<(u16, &'static str)>,
-    ) -> (Self, tokio::task::JoinHandle<Vec<String>>) {
+    ) -> (Self, tokio_util::task::AbortOnDropHandle<Vec<String>>) {
         Self::for_test_with_limit(dir, responses, 1_000_000).await
     }
 
@@ -1703,7 +1737,7 @@ impl SnowflakeRuntime {
         dir: &std::path::Path,
         responses: Vec<(u16, &'static str)>,
         limit: u64,
-    ) -> (Self, tokio::task::JoinHandle<Vec<String>>) {
+    ) -> (Self, tokio_util::task::AbortOnDropHandle<Vec<String>>) {
         let (url, requests) = super::http::tests::server(responses).await;
         let mut http = super::http::tests::client(url).await;
         let config: SnowflakeConfig = serde_json::from_value(serde_json::json!({
@@ -1832,11 +1866,15 @@ pub(crate) mod tests {
     pub(crate) async fn retrying_snapshot(
         dir: &std::path::Path,
         desc: &RelDescriptor,
-    ) -> (Arc<SnowflakeRuntime>, TableSchema) {
-        let (runtime, _) =
+    ) -> (
+        Arc<SnowflakeRuntime>,
+        TableSchema,
+        [tokio_util::task::AbortOnDropHandle<Vec<String>>; 2],
+    ) {
+        let (runtime, requests) =
             SnowflakeRuntime::for_test(dir, vec![(200, SETUP), (200, sql_result(json!([["1"]])))])
                 .await;
-        let (stage, _) = stage::tests::local_stage(vec![(503, vec![])]).await;
+        let (stage, uploads) = stage::tests::local_stage(vec![(503, vec![])]).await;
         assert!(runtime.stage.set(stage).is_ok());
         let schema = runtime.schema(desc).unwrap();
         runtime
@@ -1844,7 +1882,7 @@ pub(crate) mod tests {
             .lock()
             .await
             .insert(table_key(&schema), serde_json::to_vec(&schema).unwrap());
-        (Arc::new(runtime), schema)
+        (Arc::new(runtime), schema, [requests, uploads])
     }
 
     pub(crate) async fn test_outbox_runtime(
@@ -1883,7 +1921,7 @@ pub(crate) mod tests {
         DurableBatch,
         TableSchema,
         TableSqlPlan,
-        tokio::task::JoinHandle<Vec<String>>,
+        tokio_util::task::AbortOnDropHandle<Vec<String>>,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), responses).await;
@@ -1914,6 +1952,49 @@ pub(crate) mod tests {
         };
         let plan = TableSqlPlan::new(&schema, "INTERNAL").unwrap();
         (dir, runtime, batch, schema, plan, requests)
+    }
+
+    #[tokio::test]
+    async fn restart_only_change_cannot_keep_revoked_credentials_live() {
+        use crate::snowflake::config::Authentication;
+        use crate::snowflake::http::AuthConfig;
+
+        let (dir, mut runtime, batch, _, _, _) = fixture(vec![]).await;
+        let allowed = dir.path().join("allowed");
+        let token = allowed.join("token");
+        runtime.config.policy.credential_dir = Some(allowed.clone());
+        runtime.config.auth = Authentication::Oauth {
+            token_file: token.clone(),
+        };
+        runtime.http = SnowflakeHttp::new(runtime.config.http_config().unwrap()).unwrap();
+        let mut previous = runtime.config.clone();
+        previous.policy.credential_dir = Some(dir.path().to_owned());
+        previous.auth = Authentication::Oauth {
+            token_file: dir.path().join("old"),
+        };
+        runtime.update_settings(&previous).unwrap();
+
+        let mut next = runtime.config.clone();
+        next.max_in_flight += 1;
+        next.role = "OTHER".into();
+        let err = runtime.update_settings(&next).unwrap_err();
+        assert!(err.to_string().contains("restart"), "{err}");
+        let active = runtime.http.cfg();
+        assert_eq!(active.credential_dir.as_ref(), Some(&allowed));
+        assert!(matches!(&active.auth, AuthConfig::OAuthTokenFile { path } if path == &token));
+        assert_eq!(active.role.as_ref(), Some(&previous.role));
+        assert!(runtime.update_settings(&next).is_err());
+        previous.primary_role_only = !previous.primary_role_only;
+        assert!(runtime.update_settings(&previous).is_err());
+        assert!(Arc::ptr_eq(&active, &runtime.http.cfg()));
+        next.policy.allowed_host_suffixes = vec!["proxy.example.internal".into()];
+        assert!(runtime.update_settings(&next).is_err());
+        assert_eq!(
+            runtime.http.cfg().allowed_host_suffixes,
+            next.policy.allowed_host_suffixes
+        );
+        assert_ne!(runtime.config.max_in_flight, next.max_in_flight);
+        assert_eq!(runtime.state.pending().unwrap(), vec![batch]);
     }
 
     /// Answers every table-setup statement: a zero count for the ownership
@@ -2148,11 +2229,11 @@ pub(crate) mod tests {
         ];
         let (_dir, runtime, _, schema, plan, requests) = fixture(responses).await;
         let batch = live_batch(&runtime, &schema, "recovery", 2);
-        let payload: Payload = serde_json::from_slice(&batch.payload).unwrap();
-        runtime
-            .apply_batch(&batch, &payload, false, &plan)
-            .await
-            .unwrap_err();
+        let probe = || {
+            let payload = serde_json::from_slice(&batch.payload).unwrap();
+            runtime.apply_batch(batch.clone(), payload, None, false, &plan)
+        };
+        probe().await.unwrap_err();
         assert_eq!(runtime.state.delivery.snapshot().receipt_failures, 1);
         runtime
             .materialize_live_group(&batch, &schema, &Notify::new())
@@ -2163,10 +2244,7 @@ pub(crate) mod tests {
             runtime.state.phase(&batch.id).unwrap(),
             Some(super::super::state::BatchPhase::Verified)
         );
-        runtime
-            .apply_batch(&batch, &payload, false, &plan)
-            .await
-            .unwrap();
+        probe().await.unwrap();
         assert_eq!(runtime.state.delivery.snapshot().receipt_failures, 2);
         assert_eq!(
             runtime.state.phase(&batch.id).unwrap(),
@@ -2492,7 +2570,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut status = runtime.retry_status();
         let retries = runtime.retries.clone();
-        let failure = tokio::spawn(async move {
+        let failure = crate::task_scope::spawn(async move {
             retries
                 .run(Policy::Outbox("batch1"), |first| async move {
                     if first {
@@ -2519,8 +2597,10 @@ pub(crate) mod tests {
             r#"walshadow_snowflake_land_seconds_count{tenant="acme",transport="copy"} 1"#,
             r#"walshadow_snowflake_http_responses_total{tenant="acme",api="sql",code="503"} 1"#,
             r#"walshadow_snowflake_http_responses_total{tenant="acme",api="sql",code="429"} 1"#,
-            r#"walshadow_snowflake_http_request_seconds_count{tenant="acme",api="sql",op="submit"} 3"#,
-            r#"walshadow_snowflake_http_request_seconds_sum{tenant="acme",api="sql",op="submit"} "#,
+            r#"walshadow_snowflake_http_request_seconds_count{tenant="acme",api="sql"} 3"#,
+            r#"walshadow_snowflake_http_request_seconds_sum{tenant="acme",api="sql"} "#,
+            r#"walshadow_snowflake_credential_mtime_timestamp_seconds{tenant="quiet"} 0"#,
+            r#"walshadow_snowflake_jwt_expiry_timestamp_seconds{tenant="quiet"} 0"#,
             r#"walshadow_snowflake_transport_retries_total{tenant="acme",op="submit",reason="server"} 1"#,
             r#"walshadow_snowflake_transport_retries_total{tenant="acme",op="submit",reason="throttled"} 1"#,
             r#"walshadow_snowflake_transport_retries_total{tenant="acme",op="batch",reason="hard"} 1"#,
@@ -2609,7 +2689,10 @@ pub(crate) mod tests {
             snapshot: None,
             pending_generation: None,
         };
-        runtime.apply_once(&batch, &payload, false).await.unwrap();
+        runtime
+            .apply_once(batch, payload, None, false)
+            .await
+            .unwrap();
         *runtime.last_cleanup.lock().unwrap() =
             Some(std::time::Instant::now() - Duration::from_secs(7200));
         runtime.clean_landing().await;

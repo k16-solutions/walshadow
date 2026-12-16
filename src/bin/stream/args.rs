@@ -538,7 +538,8 @@ pub(crate) async fn build_emitter_config(
     tenant: Option<(&str, (usize, usize))>,
 ) -> Result<Option<EmitterConfig>> {
     use anyhow::Context;
-    let destination = walshadow::snowflake::config::DestinationConfig::from_table(merged)
+    let destination = walshadow::snowflake::config::DestinationConfig::from_table_async(merged)
+        .await
         .context("parse destination config")?;
     if !merged.contains_key("ch") && destination.snowflake.is_none() {
         return Ok(None);
@@ -561,7 +562,7 @@ pub(crate) async fn build_emitter_config(
         cfg.byte_budget = snowflake.batch_bytes;
         cfg.flush_timeout = std::time::Duration::from_millis(snowflake.flush_interval_ms);
         let runtime = if let Some((id, _)) = tenant {
-            SnowflakeRuntime::bind(snowflake, sysid, dbname, id)?
+            SnowflakeRuntime::bind(snowflake, sysid, dbname, id).await?
         } else {
             SnowflakeRuntime::open(snowflake, sysid, dbname, walshadow::tenant::LEGACY_TENANT)
                 .await?

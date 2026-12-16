@@ -215,6 +215,16 @@ impl StateStore {
         identity: StateIdentity,
         max_bytes: u64,
     ) -> anyhow::Result<Self> {
+        Self::open_with_legacy(path, identity, max_bytes, &[], None)
+    }
+
+    pub(super) fn open_with_legacy(
+        path: impl AsRef<Path>,
+        identity: StateIdentity,
+        max_bytes: u64,
+        legacy_fingerprints: &[String],
+        source_database: Option<&str>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !identity.destination_fingerprint.is_empty(),
             "empty destination fingerprint"
@@ -259,16 +269,24 @@ impl StateStore {
             admission_stop: std::sync::OnceLock::new(),
             foreground: Arc::default(),
         };
+        let current = serde_json::to_vec(&identity)?;
+        let mut migrate = false;
         match store.db.get(b"identity")? {
             Some(prior) => {
                 anyhow::ensure!(
                     read_u64(&store.db, b"format-version")? == STATE_FORMAT_VERSION,
                     "unsupported Snowflake state format; restore a compatible binary or reinitialize from the source"
                 );
-                anyhow::ensure!(
-                    prior.as_slice() == serde_json::to_vec(&identity)?.as_slice(),
-                    "Snowflake state ownership identity mismatch"
-                );
+                if prior != current {
+                    let owner: StateIdentity = serde_json::from_slice(&prior)?;
+                    anyhow::ensure!(
+                        owner.source_system_id == identity.source_system_id
+                            && legacy_fingerprints.contains(&owner.destination_fingerprint)
+                            && prior == serde_json::to_vec(&owner)?,
+                        "Snowflake state ownership identity mismatch"
+                    );
+                    migrate = true;
+                }
             }
             None => {
                 anyhow::ensure!(
@@ -276,7 +294,7 @@ impl StateStore {
                     "state index lacks ownership identity"
                 );
                 let mut batch = WriteBatch::default();
-                batch.put(b"identity", serde_json::to_vec(&identity)?);
+                batch.put(b"identity", &current);
                 batch.put(b"format-version", STATE_FORMAT_VERSION.to_le_bytes());
                 store.write_sync(batch)?;
             }
@@ -285,6 +303,14 @@ impl StateStore {
         sync_dir(&store.root)?;
         if let Some(parent) = store.root.parent().filter(|p| !p.as_os_str().is_empty()) {
             sync_dir(parent)?;
+        }
+        if let Some(database) = source_database {
+            store.put_metadata("source-database", database.as_bytes())?;
+        }
+        if migrate {
+            let mut batch = WriteBatch::default();
+            batch.put(b"identity", current);
+            store.write_sync(batch)?;
         }
         Ok(store)
     }
@@ -458,6 +484,29 @@ impl StateStore {
         }))
     }
 
+    fn payload_header<H: serde::de::DeserializeOwned>(&self, m: &Manifest) -> anyhow::Result<H> {
+        with_payload(&self.payload_path(&m.id), m, |reader| {
+            serde_json::from_reader(BufReader::new(reader))
+                .map_err(|error| decode_error("batch", &m.id, error))
+        })
+    }
+
+    pub(super) fn visit_pending_headers<H: serde::de::DeserializeOwned>(
+        &self,
+        mut visit: impl FnMut(H) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _guard = self
+            .mutation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Snowflake state lock poisoned"))?;
+        for m in self.manifests()? {
+            if m.phase != BatchPhase::Applied {
+                visit(self.payload_header(&m)?)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn visit_verified<H: serde::de::DeserializeOwned>(
         &self,
         channel: &str,
@@ -466,10 +515,7 @@ impl StateStore {
         mut visit: impl FnMut(VerifiedBatch, usize, H),
     ) -> anyhow::Result<bool> {
         self.scan_verified(channel, min_sequence, max_bytes, |m, size| {
-            let header = with_payload(&self.payload_path(&m.id), &m, |reader| {
-                serde_json::from_reader(BufReader::new(reader))
-                    .map_err(|error| decode_error("batch", &m.id, error))
-            })?;
+            let header = self.payload_header(&m)?;
             let batch = VerifiedBatch {
                 id: m.id,
                 sequence: m.sequence,

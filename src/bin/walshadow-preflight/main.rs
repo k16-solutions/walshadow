@@ -284,7 +284,7 @@ mod tests {
         )
         .unwrap();
         let args = Args::parse_from(["walshadow-preflight", "--config", path.to_str().unwrap()]);
-        let check = tokio::spawn(async move { run(&args).await.map(|_| ()) });
+        let check = walshadow::task_scope::spawn(async move { run(&args).await.map(|_| ()) });
         let (mut socket, _) = listener.accept().await.unwrap();
         let len = socket.read_u32().await.unwrap() as usize;
         socket.read_exact(&mut vec![0; len - 4]).await.unwrap();
