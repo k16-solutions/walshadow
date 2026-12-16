@@ -11,7 +11,9 @@ on:
   pull_request:
     paths:
       - charts/**
+      - ci/ecr-identity.sh
       - .github/workflows/chart.yml
+      - .github/workflows/docker.yml
   push:
     branches: [main]
     paths:
@@ -143,22 +145,21 @@ jobs:
             echo "version=$version"
             echo "name=$name"
             echo "region=$region"
+            echo "account=$account"
           } >> "$GITHUB_OUTPUT"
-
-      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          role-to-assume: ${{ secrets.CHART_PUBLISH_ROLE_ARN }}
-          mask-aws-account-id: true
-          aws-region: ${{ steps.chart.outputs.region }}
 
       - name: Push unless this version exists
         id: push
         shell: bash
         env:
           REGISTRY: ${{ secrets.CHART_REGISTRY }}
+          PUBLISH_ACCOUNT: ${{ steps.chart.outputs.account }}
+          AWS_REGION: ${{ steps.chart.outputs.region }}
+          AWS_ROLE_ARN: ${{ secrets.CHART_PUBLISH_ROLE_ARN }}
           VERSION: ${{ steps.chart.outputs.version }}
           NAME: ${{ steps.chart.outputs.name }}
         run: |
+          source "$GITHUB_WORKSPACE/ci/ecr-identity.sh"
           if out=$(aws ecr describe-images --repository-name "charts/$NAME" \
                 --image-ids "imageTag=$VERSION" 2>&1); then
             echo "charts/$NAME:$VERSION is already published; bump version in Chart.yaml to publish"

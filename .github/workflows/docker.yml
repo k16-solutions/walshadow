@@ -16,6 +16,7 @@ on:
       - pgext/**
       - vendor/mimalloc
       - ci/docker/**
+      - ci/ecr-identity.sh
       - .github/workflows/docker.yml
   workflow_dispatch:
 
@@ -30,10 +31,6 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      image: ${{ steps.target.outputs.image }}
-      account: ${{ steps.target.outputs.account }}
-      region: ${{ steps.target.outputs.region }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,20 +39,6 @@ jobs:
 
       - name: Test image publishing
         run: ci/docker/test.sh
-
-      - name: Validate private ECR target
-        id: target
-        # Keyless signing records the workflow identity in Sigstore's public logs.
-        if: &publish >-
-          vars.IMAGE_PUBLISH_ENABLED == 'true' &&
-          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-          !github.event.deleted &&
-          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-        env:
-          IMAGE_REGISTRY: ${{ vars.IMAGE_REGISTRY }}
-          IMAGE_REPOSITORY: ${{ vars.IMAGE_REPOSITORY }}
-          IMAGE_PUBLISH_ROLE_ARN: ${{ vars.IMAGE_PUBLISH_ROLE_ARN }}
-        run: ci/docker/target.sh >> "$GITHUB_OUTPUT"
 
   image:
     needs: check
@@ -104,7 +87,7 @@ jobs:
           cache-to: type=gha,scope=pg${{ matrix.pg-major }}-linux-${{ matrix.platform.arch }},mode=max
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
-          tags: ${{ needs.check.outputs.image || 'localhost/walshadow' }}:${{ steps.meta.outputs.version }}
+          tags: localhost/walshadow:${{ steps.meta.outputs.version }}
           provenance: mode=min,version=v1
           sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           outputs: type=oci,dest=${{ runner.temp }}/image,tar=false
@@ -124,7 +107,12 @@ jobs:
           output-format: table
 
       - name: Upload scanned OCI image
-        if: *publish
+        # Keyless signing records the workflow identity in Sigstore's public logs.
+        if: &publish >-
+          vars.IMAGE_PUBLISH_ENABLED == 'true' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          !github.event.deleted &&
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pg${{ matrix.pg-major }}-${{ matrix.platform.arch }}
@@ -162,17 +150,22 @@ jobs:
         with:
           cosign-release: v3.1.6
 
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ vars.IMAGE_PUBLISH_ROLE_ARN }}
-          aws-region: ${{ needs.check.outputs.region }}
-          allowed-account-ids: ${{ needs.check.outputs.account }}
-          translate-env-variables: false
-          unset-current-credentials: true
+      - name: Validate private ECR target
+        id: target
+        env:
+          IMAGE_REGISTRY: ${{ secrets.IMAGE_REGISTRY }}
+          IMAGE_REPOSITORY: ${{ secrets.IMAGE_REPOSITORY }}
+          IMAGE_PUBLISH_ROLE_ARN: ${{ secrets.IMAGE_PUBLISH_ROLE_ARN }}
+        run: ci/docker/target.sh
 
       - name: Sign and verify multi-platform digest before tagging
         env:
-          IMAGE: ${{ needs.check.outputs.image }}
+          PUBLISH_ACCOUNT: ${{ steps.target.outputs.account }}
+          AWS_REGION: ${{ steps.target.outputs.region }}
+          AWS_ROLE_ARN: ${{ secrets.IMAGE_PUBLISH_ROLE_ARN }}
+          IMAGE: ${{ secrets.IMAGE_REGISTRY }}/${{ secrets.IMAGE_REPOSITORY }}
           TAGS: ${{ steps.meta.outputs.tag-names }}
-          DOCKER_CONFIG: ${{ runner.temp }}/docker
-        run: ci/docker/publish.sh "$RUNNER_TEMP/images" "${{ matrix.pg-major }}"
+        shell: bash
+        run: |
+          source "$GITHUB_WORKSPACE/ci/ecr-identity.sh"
+          ci/docker/publish.sh "$RUNNER_TEMP/images" "${{ matrix.pg-major }}"
