@@ -91,11 +91,12 @@ COPY --from=ext-builder /src/pgext/walshadow.so \
 
 COPY docker/entrypoint.sh /usr/local/bin/walshadow-entrypoint
 RUN chmod +x /usr/local/bin/walshadow-entrypoint \
-    && install -d -o postgres -g postgres \
+    && install -d -m 0700 -o postgres -g postgres \
         /var/lib/walshadow \
         /var/lib/walshadow/shadow-data \
         /var/lib/walshadow/out \
         /var/lib/walshadow/spill \
+    && install -d -o postgres -g postgres \
         /var/run/postgresql \
         /var/run/walshadow \
         /etc/walshadow \
