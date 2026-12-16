@@ -600,8 +600,9 @@ issues a single unqualified COPY.
 
 `[bootstrap] copy_concurrency` bounds how many tables COPY at once, each on its
 own source session (default 8 across the daemon). Concurrent opt-ins queue
-their row loads behind this limit. TOAST seeds at opt-in share one additional
-source session so live apply can proceed while row COPY slots are busy.
+their row loads behind this limit. Each tenant can use one additional source
+session for TOAST seeds at opt-in, independent of other tenants' seeds and
+row COPY slots.
 
 The cursor is paired with the relation's filenode. `VACUUM FULL`, `CLUSTER`,
 `TRUNCATE` and rewriting `ALTER TABLE` relocate rows, so a filenode change

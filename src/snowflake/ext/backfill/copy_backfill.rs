@@ -522,7 +522,7 @@ mod tests {
             .state
             .prepare_generation("copy", desc.oid, 42, "v1")
             .unwrap();
-        let cluster = MemoryBudget::cluster(4 << 20);
+        let cluster = MemoryBudget::cluster(4 << 20, 2);
         let output = crate::budget::TenantOutput::new(cluster.clone()).snowflake(Arc::default());
         let held = output.admit(output.admission_max()).await;
         let (tx, rx) = mpsc::channel(1);
@@ -566,7 +566,7 @@ mod tests {
             event_id: String::new(),
             deleted: false,
         };
-        let cluster = MemoryBudget::cluster(4 << 20);
+        let cluster = MemoryBudget::cluster(4 << 20, 2);
         let output = crate::budget::TenantOutput::new(cluster.clone()).snowflake(Arc::default());
         let mut batch = SnapshotBatch {
             rows: Vec::new(),
