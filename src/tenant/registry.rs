@@ -167,8 +167,8 @@ pub(super) async fn snapshot(
             let rows = tx
                 .query(
                     &format!(
-                        "SELECT id, dbname, spec, state, {REGISTRY_REVISION_SQL} \
-                         FROM {s}.tenant ORDER BY id"
+                        "SELECT id, dbname, spec, state, {} FROM {s}.tenant ORDER BY id",
+                        const { REGISTRY_REVISION_SQL },
                     ),
                     &[],
                 )
