@@ -664,3 +664,12 @@ Subcommands `init` and `ctl` run directly without daemon flags.
 | `WALSHADOW_XACT_BUFFER_MAX` | `1073741824` | In-memory transaction buffer budget in bytes |
 | `WALSHADOW_DECODER_POOL` | unset | Overrides `--decoder-pool-size` |
 | `WALSHADOW_INSERTER_POOL` | unset | Overrides `--inserter-pool-size` |
+
+An image that defaults `WALSHADOW_SOURCE_SSLMODE` to `verify-full` changes
+containers that set `WALSHADOW_SOURCE_HOST` without `WALSHADOW_SOURCE_SSLMODE`
+or `[source] sslmode`. They used `disable` before and now fail to start
+against a source without TLS, a private-CA certificate such as RDS without
+`PGSSLROOTCERT`, or a source host given as an IP address. Before upgrading,
+mount the CA and set `PGSSLROOTCERT`, connect by a hostname the certificate
+covers, or set `WALSHADOW_SOURCE_SSLMODE` to `require` for TLS without server
+name checks or to `disable` for the old behavior.
