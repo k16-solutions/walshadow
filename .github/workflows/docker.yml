@@ -7,6 +7,10 @@ on:
   pull_request:
     paths:
       - docker/Dockerfile
+      - deploy/tenant-api/Dockerfile
+      - deploy/tenant-api/Cargo.toml
+      - deploy/tenant-api/Cargo.lock
+      - deploy/tenant-api/src/**
       - docker/entrypoint.sh
       - .dockerignore
       - .gitmodules
@@ -59,11 +63,15 @@ jobs:
 
   image:
     needs: check
-    name: pg${{ matrix.pg-major }} ${{ matrix.platform.arch }}
+    name: ${{ matrix.variant.name }} ${{ matrix.platform.arch }}
     strategy:
       fail-fast: false
       matrix:
-        pg-major: &majors [16, 17, 18]
+        variant: &variants
+          - {name: pg16, build: 16}
+          - {name: pg17, build: 17}
+          - {name: pg18, build: 18}
+          - {name: tenant-api, build: tenant-api}
         platform:
           - {arch: amd64, runner: ubuntu-26.04}
           - {arch: arm64, runner: ubuntu-26.04-arm}
@@ -86,22 +94,22 @@ jobs:
         with:
           flavor: latest=false
           tags: |
-            type=raw,value=pg${{ matrix.pg-major }},enable={{is_default_branch}}
-            type=sha,suffix=-pg${{ matrix.pg-major }},enable=${{ github.ref_type != 'tag' }}
-            type=semver,pattern={{version}},suffix=-pg${{ matrix.pg-major }}
+            type=raw,value=${{ matrix.variant.name }},enable={{is_default_branch}}
+            type=sha,suffix=-${{ matrix.variant.name }},enable=${{ github.ref_type != 'tag' }}
+            type=semver,pattern={{version}},suffix=-${{ matrix.variant.name }}
 
       - name: Build OCI image with SPDX SBOM and SLSA provenance
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: docker/Dockerfile
+          file: ${{ matrix.variant.name == 'tenant-api' && 'deploy/tenant-api/Dockerfile' || 'docker/Dockerfile' }}
           push: false
           platforms: linux/${{ matrix.platform.arch }}
           build-args: |
-            PG_MAJOR=${{ matrix.pg-major }}
+            ${{ matrix.variant.name != 'tenant-api' && format('PG_MAJOR={0}', matrix.variant.build) || '' }}
             WALSHADOW_GIT_SHA=${{ github.sha }}
-          cache-from: type=gha,scope=pg${{ matrix.pg-major }}-linux-${{ matrix.platform.arch }}
-          cache-to: type=gha,scope=pg${{ matrix.pg-major }}-linux-${{ matrix.platform.arch }},mode=max
+          cache-from: type=gha,scope=${{ matrix.variant.name }}-linux-${{ matrix.platform.arch }}
+          cache-to: type=gha,scope=${{ matrix.variant.name }}-linux-${{ matrix.platform.arch }},mode=max
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}
           tags: ${{ needs.check.outputs.image || 'localhost/walshadow' }}:${{ steps.meta.outputs.version }}
@@ -127,7 +135,7 @@ jobs:
         if: *publish
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pg${{ matrix.pg-major }}-${{ matrix.platform.arch }}
+          name: ${{ matrix.variant.name }}-${{ matrix.platform.arch }}
           path: ${{ runner.temp }}/image
           if-no-files-found: error
           compression-level: 0
@@ -139,7 +147,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg-major: *majors
+        variant: *variants
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -150,7 +158,7 @@ jobs:
       - *metadata
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: pg${{ matrix.pg-major }}-*
+          pattern: ${{ matrix.variant.name }}-*
           path: ${{ runner.temp }}/images
           digest-mismatch: error
 
@@ -175,4 +183,4 @@ jobs:
           IMAGE: ${{ needs.check.outputs.image }}
           TAGS: ${{ steps.meta.outputs.tag-names }}
           DOCKER_CONFIG: ${{ runner.temp }}/docker
-        run: ci/docker/publish.sh "$RUNNER_TEMP/images" "${{ matrix.pg-major }}"
+        run: ci/docker/publish.sh "$RUNNER_TEMP/images" "${{ matrix.variant.build }}"
