@@ -212,6 +212,8 @@ VALUES
 walshadow reads these tables but never writes them. Keep archive credentials
 and bootstrap configuration in TOML, not source-side tables
 
+For Snowflake tenants, [review configuration writers](tenants.md#review-configuration-writers)
+
 ## TOAST buffering
 
 Tune chunk-store buffering independently of inserter count, restart daemon to apply
