@@ -400,8 +400,8 @@ async fn drain_snowflake_copy(
             .map(|tuple| backfill_change(tuple, &[], &desc, 0))
             .collect::<Result<Vec<_>, String>>()
             .map_err(anyhow::Error::msg)?;
-        let mut pending = changes.as_slice();
-        while !pending.is_empty() {
+        let mut pending = changes.iter();
+        while !pending.as_slice().is_empty() {
             if batch.rows.is_empty() {
                 batch.permit = crate::budget::admit_opt(output.as_ref(), batch.byte_limit).await;
             }
@@ -411,17 +411,16 @@ async fn drain_snowflake_copy(
                     batch.byte_limit - batch.bytes,
                 )
             });
-            let (rows, ends) = render_chunk(
+            let (rows, _) = render_chunk(
                 &schema,
                 &desc,
-                pending,
+                &mut pending,
                 lineage,
                 oracle.as_deref(),
                 remaining,
             )
             .await
             .map_err(anyhow::Error::msg)?;
-            pending = &pending[ends.len()..];
             let mut rows = rows.into_iter();
             while let Some(row) = rows.next() {
                 let Some(full) = batch.push(row, remaining.is_none() || rows.len() == 0) else {

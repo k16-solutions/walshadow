@@ -730,13 +730,13 @@ pub async fn change_rows_ending(
     lineage: Lineage<'_>,
     oracle: Option<&crate::ops::oracle::Oracle>,
 ) -> Result<(Vec<SnowflakeRow>, Vec<usize>), String> {
-    render_chunk(schema, desc, changes, lineage, oracle, None).await
+    render_chunk(schema, desc, &mut changes.iter(), lineage, oracle, None).await
 }
 
 pub(crate) async fn render_chunk(
     schema: &TableSchema,
     desc: &RelDescriptor,
-    changes: &[Change<'_>],
+    pending: &mut std::slice::Iter<'_, Change<'_>>,
     lineage: Lineage<'_>,
     oracle: Option<&crate::ops::oracle::Oracle>,
     remaining: Option<(usize, usize)>,
@@ -744,6 +744,7 @@ pub(crate) async fn render_chunk(
     let at = |change: &Change<'_>, e: String| {
         format!("{} at {:#X}: {e}", desc.rel_name, change.record_lsn)
     };
+    let changes = pending.as_slice();
     let capacity = remaining.map_or(changes.len(), |(rows, bytes)| {
         changes.len().min(rows).min(bytes / STAGED_SYSTEM_BYTES)
     });
@@ -751,7 +752,7 @@ pub(crate) async fn render_chunk(
     let mut cells = Vec::with_capacity(capacity);
     let mut bytes = 0;
     let mut count = 0;
-    for (n, change) in changes.iter().enumerate() {
+    for (n, change) in pending.by_ref().enumerate() {
         let mut push = |image: Option<&[DatumRef<'_>]>, deleted: bool| {
             let image = image.ok_or_else(|| at(change, "WAL tuple image is missing".into()))?;
             let row = image_cells(schema, desc, image, deleted).map_err(|e| at(change, e))?;
