@@ -352,7 +352,7 @@ repeat the same request with the same principal, key and payload.
    advancing acknowledgments, a fresh heartbeat and a settled comparison.
    Check reader access to the intended views. Share the agreed freshness
    target, [view contract](snowflake.md#read-replicated-views) and
-   [migration guidance](schema-changes.md#snowflake-migrations) at handoff.
+   [migration guidance](snowflake.md#snowflake-migrations) at handoff.
 5. To replace a selection, send `PATCH /tenants/{id}` with the **complete**
    new `tables` array. Omitted fields keep their previous values. Verify
    the applied selection again. An incompatible tier change can return
