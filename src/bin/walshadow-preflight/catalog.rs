@@ -153,9 +153,9 @@ pub async fn inspect(
                 "Use schema_mapping and preserve the source table name",
             );
         }
-        let checks = inspect_table(&name, group, args, report);
+        let (checks, key) = inspect_table(&name, group, args, report);
         if !checks.is_empty() {
-            samples.push((name, checks));
+            samples.push((name, checks, key));
         }
     }
     if report.copy_tables > 0 && snapshot_wal_lsn(&db).await.is_err() {
@@ -194,8 +194,10 @@ pub async fn inspect(
     {
         return Err("Reduce selected tables to the configured limit");
     }
-    for (name, checks) in samples {
-        if let Err(fix) = sample::inspect(&mut db, &name, &checks, args.sample_rows, report).await {
+    for (name, checks, key) in samples {
+        if let Err(fix) =
+            sample::inspect(&mut db, &name, &checks, &key, args.sample_rows, report).await
+        {
             report.finding(Blocker, "sample_failed", Some(&name), None, fix);
             break;
         }
@@ -208,7 +210,7 @@ fn inspect_table<'a>(
     group: &'a [Row],
     args: &Args,
     report: &mut Report,
-) -> Vec<sample::Column<'a>> {
+) -> (Vec<sample::Column<'a>>, Vec<&'a str>) {
     let table = &group[0];
     let mut issue = |severity, code, column, fix: &str| {
         report.finding(severity, code, Some(name), column, fix);
@@ -247,6 +249,10 @@ fn inspect_table<'a>(
     }
     let mut names = HashSet::new();
     let mut samples = Vec::new();
+    let mut key_columns = (args.example_key_hashes
+        && table.get::<_, bool>("has_key")
+        && !table.get::<_, bool>("covering"))
+    .then(Vec::new);
     for row in group {
         let Some(column) = row.get::<_, Option<&str>>("attname") else {
             continue;
@@ -271,7 +277,11 @@ fn inspect_table<'a>(
         }
         let oid = row.get("base_oid");
         if row.get::<_, Option<bool>>("key_column") == Some(true) {
+            if let Some(columns) = &mut key_columns {
+                columns.push(column);
+            }
             if row.get("nonbinary") {
+                key_columns = None;
                 issue(
                     Blocker,
                     "key_collation",
@@ -280,6 +290,7 @@ fn inspect_table<'a>(
                 );
             }
             if !supported_key_type(oid) {
+                key_columns = None;
                 issue(
                     Blocker,
                     "key_type",
@@ -288,6 +299,7 @@ fn inspect_table<'a>(
                 );
             }
             if !row.get::<_, bool>("attnotnull") {
+                key_columns = None;
                 issue(
                     Blocker,
                     "nullable_key",
@@ -325,5 +337,5 @@ fn inspect_table<'a>(
             samples.push(check);
         }
     }
-    samples
+    (samples, key_columns.unwrap_or_default())
 }

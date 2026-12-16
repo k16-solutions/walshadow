@@ -5,7 +5,7 @@ use walshadow::schema::{NUMERICOID, RelName, TIMETZOID};
 use walshadow::snowflake::types::{SnowflakeType, type_for};
 
 use super::Severity::{self, Blocker, Warning};
-use super::{Check, Report};
+use super::{Check, KeyExample, Report};
 
 pub struct Column<'a> {
     name: &'a str,
@@ -72,31 +72,50 @@ impl<'a> Column<'a> {
     }
 }
 
-pub async fn inspect(
-    db: &mut Client,
-    name: &RelName,
-    checks: &[Column<'_>],
-    limit: u32,
-    report: &mut Report,
-) -> Check<()> {
+fn sample_query(name: &RelName, checks: &[Column<'_>], key: &[&str], limit: u32) -> String {
     let columns = checks
         .iter()
-        .map(|c| quote_ident(c.name))
+        .map(|c| c.name)
+        .chain(key.iter().copied())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(quote_ident)
         .collect::<Vec<_>>()
         .join(",");
-    let counts = checks
+    let aggregate = if key.is_empty() {
+        "count(*)".to_owned()
+    } else {
+        let names = key
+            .iter()
+            .map(|name| quote_ident(name))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"min(encode(sha256(record_send(ROW({names}))), 'hex') COLLATE "C")"#)
+    };
+    let findings = checks
         .iter()
-        .map(|c| format!("count(*) FILTER (WHERE {})", c.condition))
+        .map(|c| format!("{aggregate} FILTER (WHERE {})", c.condition))
         .collect::<Vec<_>>()
         .join(",");
-    let sql = format!(
+    format!(
         "SET LOCAL enable_seqscan = off;
-         PREPARE ws_sample AS SELECT count(*), ARRAY[{counts}] FROM
+         PREPARE ws_sample AS SELECT count(*), ARRAY[{findings}] FROM
          (SELECT {columns} FROM ONLY {}.{} WHERE ctid <= '(127,65534)'::tid LIMIT {limit}) AS sample;
          EXPLAIN (FORMAT JSON, COSTS OFF) EXECUTE ws_sample",
         quote_ident(&name.namespace),
         quote_ident(&name.name),
-    );
+    )
+}
+
+pub async fn inspect(
+    db: &mut Client,
+    name: &RelName,
+    checks: &[Column<'_>],
+    key: &[&str],
+    limit: u32,
+    report: &mut Report,
+) -> Check<()> {
+    let sql = sample_query(name, checks, key, limit);
     let failed = "Sampling stopped for this database. Check SELECT privilege, row security, locks and timeout";
     let unbounded =
         "Sampling requires a Tid Range Scan. Check enable_tidscan and the table access method";
@@ -133,16 +152,58 @@ pub async fn inspect(
     tx.commit().await.map_err(|_| failed)?;
     report.sampled_tables += 1;
     report.sampled_rows += row.get::<_, i64>(0);
-    for (check, count) in checks.iter().zip(row.get::<_, Vec<i64>>(1)) {
-        if count > 0 {
-            report.finding(
-                check.severity,
-                check.code,
-                Some(name),
-                Some(check.name),
-                &check.fix,
-            );
+    if key.is_empty() {
+        for (check, count) in checks.iter().zip(row.get::<_, Vec<i64>>(1)) {
+            if count > 0 {
+                report.finding(
+                    check.severity,
+                    check.code,
+                    Some(name),
+                    Some(check.name),
+                    &check.fix,
+                );
+            }
+        }
+    } else {
+        for (check, digest) in checks.iter().zip(row.get::<_, Vec<Option<String>>>(1)) {
+            if let Some(sha256) = digest {
+                report
+                    .finding(
+                        check.severity,
+                        check.code,
+                        Some(name),
+                        Some(check.name),
+                        &check.fix,
+                    )
+                    .example_key = Some(KeyExample {
+                    columns: key.iter().map(|name| (*name).to_owned()).collect(),
+                    sha256,
+                });
+            }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walshadow::schema::FLOAT8OID;
+
+    #[test]
+    fn sampling_quotes_keys_once_and_stays_bounded() {
+        let name = RelName::new("s\"chema", "items");
+        let checks = [Column::new("a\"b", FLOAT8OID, -1).unwrap()];
+        let simple = sample_query(&name, &checks, &[], 1);
+        assert!(simple.contains("count(*) FILTER"));
+        assert!(simple.contains(r#"SELECT "a""b" FROM ONLY "s""chema"."items""#));
+        assert!(!simple.contains("record_send"));
+        let keyed = sample_query(&name, &checks, &["shard", "a\"b"], 10000);
+        assert!(keyed.contains(r#"sha256(record_send(ROW("shard","a""b")))"#));
+        assert!(keyed.contains(r#"SELECT "a""b","shard" FROM ONLY "s""chema"."items""#));
+        for (sql, limit) in [(simple, 1), (keyed, 10000)] {
+            assert!(sql.contains(&format!("WHERE ctid <= '(127,65534)'::tid LIMIT {limit})")));
+            assert!(sql.ends_with("EXPLAIN (FORMAT JSON, COSTS OFF) EXECUTE ws_sample"));
+        }
+    }
 }

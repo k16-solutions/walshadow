@@ -137,6 +137,53 @@ other replication clients. Route both connections to the same standby.
 COPY checks the replication connection's identity and WAL history against
 the source and refuses to read from the primary if verification fails.
 
+## Check a Snowflake source before attaching
+
+Run `walshadow-preflight` with a read-only login. Use a standby and limit
+the check to one tenant while investigating a finding.
+
+```sh
+walshadow-preflight --config walshadow.toml --tenant acme --require-standby \
+  --sample-rows 1000 --example-key-hashes
+```
+
+The JSON report lists blockers and warnings by table and column. Exit 0
+means no blocker was found, 1 means a blocker was found and 2 means the
+command could not complete. Without `--sample-rows`, the check reads
+metadata only. Sampling checks at most 10,000 rows in the first 128 heap
+blocks of each selected table. A clean sample cannot rule out bad values
+elsewhere.
+
+`--example-key-hashes` requires a positive sample size. For each sampled
+value problem with a usable replica key, PostgreSQL returns a SHA-256
+fingerprint of one affected key. The report lists its columns in physical
+order in `example_key.columns`. Schema findings and tables without a usable
+key have no example. Keep reports private. Someone can guess short or
+predictable keys by comparing hashes.
+
+To locate the row on the same standby, use the listed columns in order
+and the original sample limit. In psql, set the variable `sha256` to
+`example_key.sha256`. For a key with columns `shop_id` and `order_id`
+and a limit of 1,000 rows, run this query.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '3s';
+SET LOCAL lock_timeout = '100ms';
+SET LOCAL enable_seqscan = off;
+SELECT ctid
+FROM (
+    SELECT ctid, shop_id, order_id
+    FROM ONLY app.orders
+    WHERE ctid <= '(127,65534)'::tid
+    LIMIT 1000
+) AS sample
+WHERE encode(sha256(record_send(ROW(shop_id, order_id))), 'hex') = :'sha256';
+ROLLBACK;
+```
+
+Rows can move or change between checks. Repeat the sample if there is no match.
+
 ## Manage tenants
 
 ```bash

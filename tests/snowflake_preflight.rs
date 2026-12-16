@@ -21,6 +21,22 @@ fn version_names_the_preflight_executable() {
     );
 }
 
+#[test]
+fn example_key_hashes_require_a_nonzero_sample_before_reading_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("absent.toml");
+    for args in [
+        &["--example-key-hashes"][..],
+        &["--example-key-hashes", "--sample-rows", "0"],
+    ] {
+        let failed = check(&config, args, 2);
+        assert_eq!(
+            failed["error"],
+            "Set --sample-rows above zero to include example key hashes"
+        );
+    }
+}
+
 fn check(path: &Path, args: &[&str], code: i32) -> Value {
     let output = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-preflight").unwrap())
         .arg("--config")
@@ -580,8 +596,9 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
         CREATE DOMAIN amount AS numeric(6,2);
         CREATE DOMAIN total AS amount;
         CREATE TABLE "strange""table" (
-            id text PRIMARY KEY, "a""b" float8, b float4, c total, d numeric,
-            e date, f timestamp, g timestamptz, h time, i timetz, j numeric(38,0)
+            "id""code" text, "a""b" float8, b float4, c total, d numeric,
+            e date, f timestamp, g timestamptz, h time, i timetz, j numeric(38,0),
+            shard integer DEFAULT 7, PRIMARY KEY (shard, "id""code")
         );
         INSERT INTO "strange""table" VALUES
             ('good', 1, 0, -9999.99, NULL, '0001-01-01', '9999-12-31', '2025-01-01 00:00Z', '23:59:59.999999', '00:00+00', 1234),
@@ -626,6 +643,23 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
             if *column == "d" { "warning" } else { "blocker" }
         );
     }
+    assert!(findings.iter().all(|f| f.get("example_key").is_none()));
+    let flags = &["--sample-rows", "100", "--example-key-hashes"];
+    let keyed = check(&config, flags, 1);
+    let examples = keyed["tenants"][0]["findings"].as_array().unwrap();
+    assert_eq!(examples.len(), findings.len());
+    let digest = source
+        .psql_one(
+            "SELECT encode(sha256(record_send(ROW('hidden-value'::text, 7::integer))), 'hex')",
+        )
+        .unwrap();
+    for (original, item) in findings.iter().zip(examples) {
+        let mut item = item.clone();
+        let example = item.as_object_mut().unwrap().remove("example_key").unwrap();
+        assert_eq!(item, *original);
+        assert_eq!(example["columns"], serde_json::json!(["id\"code", "shard"]));
+        assert_eq!(example["sha256"], digest.trim());
+    }
     let limited = check(&config, &["--sample-rows", "50", "--max-tables", "0"], 1);
     assert_eq!(limited["tenants"][0]["sampled_tables"], 0);
     source
@@ -642,6 +676,21 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
         refused["tenants"][0]["findings"][0]["code"],
         "sample_failed"
     );
+    source
+        .psql_one(
+            r#"
+        DROP TABLE "strange""table";
+        CREATE TABLE unkeyed (v float8);
+        INSERT INTO unkeyed VALUES ('Infinity');
+        GRANT SELECT ON unkeyed TO inspector
+    "#,
+        )
+        .unwrap();
+    let unkeyed = check(&config, flags, 1);
+    let findings = unkeyed["tenants"][0]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["code"] == "missing_key"));
+    assert!(findings.iter().any(|f| f["code"] == "nonfinite_float"));
+    assert!(findings.iter().all(|f| f.get("example_key").is_none()));
 }
 
 #[test]
