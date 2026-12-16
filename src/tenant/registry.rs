@@ -9,7 +9,9 @@ use toml::{Table, Value};
 
 use super::audit;
 use super::check::{DestinationValidator, Destinations, extract_error_key};
-use super::{RegistryRow, TenantDecl, TenantsConfig, decl_from_row, registry_ddl};
+use super::{
+    REGISTRY_REVISION_SQL, RegistryRow, TenantDecl, TenantsConfig, decl_from_row, registry_ddl,
+};
 use crate::emitter_config::{load_merged_with, merge_tables};
 use crate::metrics::MetricsRegistry;
 use crate::snowflake::Keyed;
@@ -165,8 +167,7 @@ pub(super) async fn snapshot(
             let rows = tx
                 .query(
                     &format!(
-                        "SELECT id, dbname, spec, state, \
-                         xmin::text || ':' || extract(epoch FROM updated_at)::text \
+                        "SELECT id, dbname, spec, state, {REGISTRY_REVISION_SQL} \
                          FROM {s}.tenant ORDER BY id"
                     ),
                     &[],

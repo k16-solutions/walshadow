@@ -232,6 +232,10 @@ WHERE id = 'acme';
 ```
 
 An active row needs an active route and the matching live configuration.
+A priming tenant, a rejected revision or a drain that times out has no
+acknowledgment. If the daemon cannot read and validate a registry snapshot,
+it clears all acknowledgments until a successful poll. If publishing a
+validated snapshot fails, only unchanged, accepted rows keep theirs.
 A detached row needs a completed drain recorded on durable storage. A new
 tenant with no prior state can start detached. An old `tenant.toml` without
 a drain result gives no evidence that pending data reached its destination.
