@@ -3,6 +3,8 @@
 The Rust build needs a C/C++ toolchain, libclang (RocksDB bindings), CMake,
 and the existing LZ4/Zstandard development libraries. On Debian/Ubuntu:
 `apt-get install build-essential libclang-dev cmake liblz4-dev libzstd-dev`.
+To build and test in Docker, use [dev compose file](../docker/docker-compose.dev.yml),
+which keeps one target volume for every worktree
 
 Build Rust binaries with `cargo build --release`. Build PostgreSQL module before
 integration tests, using server headers for PostgreSQL major under test.

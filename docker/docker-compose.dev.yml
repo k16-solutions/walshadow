@@ -1,0 +1,44 @@
+# Build and test shell. Every worktree shares one target volume, so disk holds
+# one build however many worktrees exist. Commands from one checkout run
+# together; another checkout's wait for them, then start from an empty target
+# (docker/dev-entrypoint.sh)
+#
+#   docker compose -f docker/docker-compose.dev.yml run --rm dev make -C pgext test-deps
+#   docker compose -f docker/docker-compose.dev.yml run --rm dev \
+#       cargo nextest run --workspace --all-targets --locked
+#   docker compose -f docker/docker-compose.dev.yml run --rm dev bash
+#
+# Another PostgreSQL major builds its own image. Rebuild pgext after switching:
+#
+#   PG_MAJOR=17 docker compose -f docker/docker-compose.dev.yml run --rm dev make -C pgext test-deps
+
+name: walshadow-dev
+
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+      args:
+        PG_MAJOR: ${PG_MAJOR:-18}
+    image: walshadow-dev:pg${PG_MAJOR:-18}
+    entrypoint: ["sh", "/src/docker/dev-entrypoint.sh"]
+    environment:
+      - WALSHADOW_REQUIRE_TOOLS=1
+      # Matches CI
+      - CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}
+      # Bare names pass the shell's value through, so an unset variable stays unset
+      - CARGO_BUILD_JOBS
+      - RUST_LOG
+    # PostgreSQL's parallel workers outgrow Docker's 64 MB default
+    shm_size: 1gb
+    volumes:
+      - ..:/src
+      - target:/target
+      - cargo-registry:/usr/local/cargo/registry
+
+volumes:
+  target:
+    name: walshadow-dev-target
+  cargo-registry:
+    name: walshadow-dev-cargo-registry
