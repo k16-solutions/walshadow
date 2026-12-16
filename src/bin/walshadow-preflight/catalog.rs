@@ -55,7 +55,10 @@ pub async fn inspect(
         report.finding(Blocker, "source", None, None, error.to_string());
     }
     let mut rows = db
-        .query(include_str!("catalog.sql"), &[&FIRST_NORMAL_OBJECT_ID])
+        .query(
+            include_str!("catalog.sql"),
+            &[&FIRST_NORMAL_OBJECT_ID, &args.example_key_hashes],
+        )
         .await
         .map_err(|_| "Check access to PostgreSQL catalogs and statement duration")?;
     rows.sort_by_cached_key(|r| (r.get::<_, u32>(0), r.get::<_, Option<i16>>(1)));
@@ -276,8 +279,19 @@ fn inspect_table<'a>(
             );
         }
         let oid = row.get("base_oid");
-        if row.get::<_, Option<bool>>("key_column") == Some(true) {
-            if let Some(columns) = &mut key_columns {
+        let key_uses: i32 = row.get("key_uses");
+        if key_uses > 0 {
+            if key_uses > 1 {
+                key_columns = None;
+                issue(
+                    Blocker,
+                    "duplicate_key_column",
+                    Some(column),
+                    "Choose a replica identity index that lists each key column once",
+                );
+            } else if row.get::<_, Option<bool>>("can_read_key") != Some(true) {
+                key_columns = None;
+            } else if let Some(columns) = &mut key_columns {
                 columns.push(column);
             }
             if row.get("nonbinary") {

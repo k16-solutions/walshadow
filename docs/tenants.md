@@ -161,8 +161,10 @@ A clean sample cannot rule out bad values elsewhere.
 value problem with a usable replica key, PostgreSQL returns a SHA-256
 fingerprint of one affected key. The report lists its columns in physical
 order in `example_key.columns`. Schema findings and tables without a usable
-key have no example. Keep reports private. Someone can guess short or
-predictable keys by comparing hashes.
+key have no example. If the login cannot read every key column, preflight
+still checks the sampled values and omits the fingerprint. Sampling requires
+`SELECT` on `ctid` and the checked columns. Keep reports private. Someone
+can guess short or predictable keys by comparing hashes.
 
 To locate the row on the same standby, use the listed columns in order
 and the original sample limit. In psql, set the variable `sha256` to
@@ -174,6 +176,7 @@ BEGIN READ ONLY;
 SET LOCAL statement_timeout = '3s';
 SET LOCAL lock_timeout = '100ms';
 SET LOCAL enable_seqscan = off;
+SET LOCAL client_encoding = 'UTF8';
 PREPARE ws_lookup AS
 SELECT ctid
 FROM (

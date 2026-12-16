@@ -682,14 +682,34 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
         DROP TABLE "strange""table";
         CREATE TABLE unkeyed (v float8);
         INSERT INTO unkeyed VALUES ('Infinity');
-        GRANT SELECT ON unkeyed TO inspector
+        GRANT SELECT ON unkeyed TO inspector;
+        CREATE TABLE partial_access (id integer, shard integer, v float8, PRIMARY KEY (id, shard));
+        INSERT INTO partial_access VALUES (1, 2, 'Infinity');
+        GRANT SELECT (ctid, id, v) ON partial_access TO inspector;
+        CREATE TABLE repeated (id integer NOT NULL, v float8);
+        CREATE UNIQUE INDEX repeated_key ON repeated (id, id);
+        ALTER TABLE repeated REPLICA IDENTITY USING INDEX repeated_key;
+        INSERT INTO repeated VALUES (1, 'NaN');
+        GRANT SELECT ON repeated TO inspector
     "#,
         )
         .unwrap();
-    let unkeyed = check(&config, flags, 1);
-    let findings = unkeyed["tenants"][0]["findings"].as_array().unwrap();
+    let report = check(&config, flags, 1);
+    let app = &report["tenants"][0];
+    assert_eq!(app["sampled_tables"], 4, "{app}");
+    let findings = app["findings"].as_array().unwrap();
     assert!(findings.iter().any(|f| f["code"] == "missing_key"));
-    assert!(findings.iter().any(|f| f["code"] == "nonfinite_float"));
+    assert!(findings.iter().any(|f| f["code"] == "duplicate_key_column"
+        && f["column"] == "id"
+        && f["table"] == "repeated"));
+    for table in ["unkeyed", "partial_access", "repeated"] {
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["table"] == table && f["code"] == "nonfinite_float"),
+            "{app}"
+        );
+    }
     assert!(findings.iter().all(|f| f.get("example_key").is_none()));
 }
 
