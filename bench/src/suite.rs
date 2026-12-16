@@ -118,16 +118,27 @@ pub fn run_one(name: &str, results_dir: &Path, args: &[String]) -> Result<()> {
 fn run_shape(exe: &Path, file: &Path, shape_flags: &[String], common: &[String]) -> Result<()> {
     let mut sink = File::create(file).with_context(|| format!("create {}", file.display()))?;
     let argv: Vec<&String> = shape_flags.iter().chain(common).collect();
-    let cmdline = argv
-        .iter()
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    writeln!(
+    write!(
         sink,
-        "# {} {cmdline}\n",
+        "# {}",
         exe.file_name().unwrap_or_default().to_string_lossy(),
     )?;
+    let mut args = argv.iter();
+    while let Some(arg) = args.next() {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        if matches!(
+            flag,
+            "--pg-password" | "--prepare-cmd" | "--stop-cmd" | "--reset-cmd" | "--metrics-url"
+        ) {
+            if flag == arg.as_str() {
+                args.next();
+            }
+            write!(sink, " {flag} [redacted]")?;
+        } else {
+            write!(sink, " {arg}")?;
+        }
+    }
+    writeln!(sink, "\n")?;
 
     // One pipe carrying stdout and stderr keeps their interleaving in the file,
     // the way `2>&1 | tee` did.
