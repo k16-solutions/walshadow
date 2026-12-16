@@ -191,7 +191,7 @@ pub(super) fn encode_tenants(
         gauge(
             enc,
             "walshadow_tenants_copy_active",
-            "Source COPY slots in use, including TOAST seeds.",
+            "Source COPY slots in use, excluding live TOAST seeds.",
             load.copy_active,
         )?;
         counter(

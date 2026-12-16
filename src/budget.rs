@@ -306,27 +306,12 @@ impl MemoryBudget {
     /// Requests above admission capacity proceed without reserving units:
     /// callers may already hold admission units, so waiting could deadlock
     pub async fn admit(&self, bytes: usize) -> MemoryPermit {
-        if bytes > self.inner.admission_max {
-            self.inner.note_overshoot();
-            return self.permit(bytes, 0, 0);
-        }
         if let Some(permit) = self.try_admit(bytes) {
             return permit;
         }
-        let waiters = &self.inner.shared().admission_waiters;
-        waiters.fetch_add(1, Ordering::SeqCst);
-        let _priority = AdmissionWait(waiters);
-        self.reclaim();
         let units = units_for(bytes);
-        // Release admission units if cancelled while waiting for pool units
-        let mut permit = self.permit(0, 0, 0);
-        self.inner.reserve(Queue::Admission, word(0, units)).await;
-        permit.admission_units = units;
-        self.inner.reserve(Queue::Pool, word(units, 0)).await;
-        permit.units = units;
-        permit.bytes = bytes as u64;
-        self.inner.meter(permit.bytes);
-        permit
+        self.inner.reserve_admission(units).await;
+        self.permit(bytes, units, units)
     }
 
     /// [`Self::admit`] without waiting: `None` when either compartment is short
@@ -345,14 +330,12 @@ impl MemoryBudget {
     pub(crate) fn try_speculate(&self, bytes: usize) -> Option<MemoryPermit> {
         if bytes > self.inner.admission_max
             || !self.inner.has_room(bytes)
-            || self.inner.shared().admission_waiters.load(Ordering::SeqCst) != 0
+            || self.inner.admission_waiting()
         {
             return None;
         }
         let permit = self.try_admit(bytes)?;
-        if self.inner.shared().admission_waiters.load(Ordering::SeqCst) != 0
-            || !self.inner.has_room(0)
-        {
+        if self.inner.admission_waiting() || !self.inner.has_room(0) {
             return None;
         }
         Some(permit)
@@ -360,29 +343,9 @@ impl MemoryBudget {
 
     pub(crate) fn register_reclaimer<T: Reclaim + 'static>(&self, reclaimer: &Arc<T>) {
         let reclaimer: Arc<dyn Reclaim> = reclaimer.clone();
-        let mut reclaimers = self
-            .inner
-            .shared()
-            .reclaimers
-            .lock()
-            .expect("budget reclaimers");
-        reclaimers.retain(|r| r.strong_count() != 0);
-        reclaimers.push(Arc::downgrade(&reclaimer));
-    }
-
-    fn reclaim(&self) {
-        let reclaimers: Vec<_> = {
-            let mut reclaimers = self
-                .inner
-                .shared()
-                .reclaimers
-                .lock()
-                .expect("budget reclaimers");
-            reclaimers.retain(|r| r.strong_count() != 0);
-            reclaimers.iter().filter_map(Weak::upgrade).collect()
-        };
-        for reclaimer in reclaimers {
-            reclaimer.reclaim();
+        self.inner.register(&reclaimer);
+        if let Some(cluster) = &self.inner.cluster {
+            cluster.register(&reclaimer);
         }
     }
 
@@ -696,6 +659,7 @@ fn units_for(bytes: usize) -> u32 {
 
 #[path = "tenant/ext/budget.rs"]
 mod tenant;
+pub use tenant::TenantOutput;
 
 #[cfg(test)]
 mod tests {

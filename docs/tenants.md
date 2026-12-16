@@ -31,7 +31,7 @@ sslmode = "verify-full"
 slot = "walshadow_cluster"
 
 [bootstrap]
-copy_concurrency = 8         # source COPY sessions across all tenants
+copy_concurrency = 8         # row COPY sessions across all tenants
 
 [tenants]
 stall_timeout_secs = 300     # evict a tenant whose queue refuses records this long
@@ -252,11 +252,19 @@ rarely worth it.
 
 ## Cluster load limits
 
-`[bootstrap] copy_concurrency` defaults to 8 for the whole daemon. A row
-COPY and its TOAST seed take turns using a slot, so a limit of 1 works.
-New tenants, retries and backup fallbacks use the same slots. Live WAL
-processing takes no COPY slot. A table opting in still waits for its
-TOAST seed at the selection point before applying later changes.
+### Upgrade notes
+
+When upgrading from per-database COPY limits, check `[bootstrap] copy_concurrency`.
+The default now allows eight concurrent row COPY sessions across the entire
+daemon, even without a memory cap. New attaches, retries and backup fallbacks
+can queue behind another tenant's load. Allow one additional source session
+for TOAST seeds. Live apply waits for a table's seed at opt-in, so seeds
+share a separate slot and can run while all row COPY slots are busy.
+
+Set `[tenants] capacity` to at most 256 before upgrading. Larger values
+exceed the bridge worker limit and now fail startup.
+
+### Memory budget
 
 Set `[tenants] max_resident_bytes` to budget transaction buffers, decoded
 payloads and insert output together. Omit it to keep independent per-tenant
@@ -270,7 +278,9 @@ memory limits. Restart to change either shared limit, or to change
   Each reserves half for work needed to finish an admitted batch. The
   daemon reduces drain, TOAST body and live batch sizes to fit. The payload
   admission share must exceed the 16 MiB TOAST spool threshold.
-- Local limits still apply. When a shared pool fills, a tenant holding less
+- Each tenant can reserve at most half the admission bytes in each pool,
+  shared across its workers and concurrent loads. Smaller local limits still
+  apply. When a shared pool fills, a tenant holding less
   memory can pass a heavier waiter once. The existing stall and lag limits
   still apply to a tenant that stops making progress.
 
@@ -280,6 +290,15 @@ row or a value that grows during encoding can exceed a reservation so its
 owner can finish.
 
 ### Sizing example
+
+For ClickHouse, divide shared payload admission by `capacity` to estimate
+the threshold that flushes all open tables. Divide again by
+`inserter_pool_size` for the per-table INSERT threshold. With a 2 GiB
+budget, one third reserved for transactions, `capacity = 64` and two
+inserters, these thresholds are about 5.3 MiB and 2.7 MiB. They apply
+even with one active tenant so new attaches leave running batches alone.
+High capacity can produce more small parts to merge. Local limits, TOAST
+headroom, row counts and flush timers can reduce block sizes further.
 
 A local PostgreSQL 18 and ClickHouse run used three COPY slots, one bridge
 worker per tenant, `capacity = 100`, a 2 GiB shared budget and a 3 MiB

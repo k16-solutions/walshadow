@@ -10,7 +10,7 @@ use crate::emitter_config::EmitterConfig;
 use crate::snowflake::changes::backfill_change;
 use crate::snowflake::runtime::SnowflakeRuntime;
 use crate::snowflake::state::{GenerationPhase, GenerationRecord};
-use crate::snowflake::types::{Lineage, SnowflakeRow, TableSchema, change_rows};
+use crate::snowflake::types::{Lineage, SnowflakeRow, TableSchema, render_chunk};
 use sha2::{Digest, Sha256};
 
 /// Record relations a completed greenfield bootstrap loaded at `s_lsn` as
@@ -260,7 +260,7 @@ impl CopyBackfiller {
                     .base()
                     .tenant_output
                     .as_ref()
-                    .map(|pool| pool.tenant_output(self.stats.output_resident_bytes.clone())),
+                    .map(|pool| pool.snowflake(self.stats.output_resident_bytes.clone())),
             );
             tokio::try_join!(copy, drain)?
         } else {
@@ -395,26 +395,36 @@ async fn drain_snowflake_copy(
         load_generation: generation.generation_id,
     };
     while let Some(slab) = rx.recv().await {
-        let chunk_size = if output.is_some() {
-            1
-        } else {
-            slab.len().max(1)
-        };
-        for tuples in slab.chunks(chunk_size) {
+        let changes = slab
+            .iter()
+            .map(|tuple| backfill_change(tuple, &[], &desc, 0))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(anyhow::Error::msg)?;
+        let mut pending = changes.as_slice();
+        while !pending.is_empty() {
             if batch.rows.is_empty() {
                 batch.permit = crate::budget::admit_opt(output.as_ref(), batch.byte_limit).await;
             }
-            let changes = tuples
-                .iter()
-                .map(|tuple| backfill_change(tuple, &[], &desc, 0))
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(anyhow::Error::msg)?;
-            let rows = change_rows(&schema, &desc, &changes, lineage, oracle.as_deref())
-                .await
-                .map_err(anyhow::Error::msg)?;
-            drop(changes);
-            for row in rows {
-                let Some(full) = batch.push(row) else {
+            let remaining = output.as_ref().map(|_| {
+                (
+                    batch.row_limit - batch.rows.len(),
+                    batch.byte_limit - batch.bytes,
+                )
+            });
+            let (rows, ends) = render_chunk(
+                &schema,
+                &desc,
+                pending,
+                lineage,
+                oracle.as_deref(),
+                remaining,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+            pending = &pending[ends.len()..];
+            let mut rows = rows.into_iter();
+            while let Some(row) = rows.next() {
+                let Some(full) = batch.push(row, remaining.is_none() || rows.len() == 0) else {
                     continue;
                 };
                 while deliveries.len() >= in_flight {
@@ -450,10 +460,14 @@ struct SnapshotBatch {
 
 impl SnapshotBatch {
     /// Add `row`, returning the batch once it reaches either limit
-    fn push(&mut self, row: SnowflakeRow) -> Option<(Vec<SnowflakeRow>, Option<MemoryPermit>)> {
+    fn push(
+        &mut self,
+        row: SnowflakeRow,
+        seal: bool,
+    ) -> Option<(Vec<SnowflakeRow>, Option<MemoryPermit>)> {
         self.bytes = self.bytes.saturating_add(row.staged_bytes());
         self.rows.push(row);
-        if self.rows.len() < self.row_limit && self.bytes < self.byte_limit {
+        if !seal || (self.rows.len() < self.row_limit && self.bytes < self.byte_limit) {
             return None;
         }
         Some(self.take())
@@ -509,8 +523,8 @@ mod tests {
             .state
             .prepare_generation("copy", desc.oid, 42, "v1")
             .unwrap();
-        let cluster = MemoryBudget::cluster(2 << 20);
-        let output = cluster.tenant_output(Arc::default());
+        let cluster = MemoryBudget::cluster(4 << 20);
+        let output = crate::budget::TenantOutput::new(cluster.clone()).snowflake(Arc::default());
         let held = output.admit(output.admission_max()).await;
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(vec![tuple(Some(&1i64.to_le_bytes())), tuple(None)])
@@ -553,8 +567,8 @@ mod tests {
             event_id: String::new(),
             deleted: false,
         };
-        let cluster = MemoryBudget::cluster(2 << 20);
-        let output = cluster.tenant_output(Arc::default());
+        let cluster = MemoryBudget::cluster(4 << 20);
+        let output = crate::budget::TenantOutput::new(cluster.clone()).snowflake(Arc::default());
         let mut batch = SnapshotBatch {
             rows: Vec::new(),
             bytes: 0,
@@ -563,8 +577,8 @@ mod tests {
             byte_limit: 1 << 20,
         };
         // A value that renders past the byte limit seals its batch alone
-        assert!(batch.push(row(10)).is_none());
-        let (rows, permit) = batch.push(row(1 << 20)).unwrap();
+        assert!(batch.push(row(10), true).is_none());
+        let (rows, permit) = batch.push(row(1 << 20), true).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(
             cluster.resident_bytes(),
@@ -575,9 +589,9 @@ mod tests {
         assert_eq!(cluster.resident_bytes(), 0);
         assert_eq!(batch.bytes, 0);
         // Small rows cut at the row limit
-        assert!(batch.push(row(1)).is_none());
-        assert!(batch.push(row(1)).is_none());
-        assert_eq!(batch.push(row(1)).map(|(b, _)| b.len()), Some(3));
+        assert!(batch.push(row(1), true).is_none());
+        assert!(batch.push(row(1), true).is_none());
+        assert_eq!(batch.push(row(1), true).map(|(b, _)| b.len()), Some(3));
         assert!(batch.rows.is_empty());
     }
 

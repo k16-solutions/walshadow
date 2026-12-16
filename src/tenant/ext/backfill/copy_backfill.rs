@@ -14,12 +14,4 @@ impl CopyBackfiller {
         self.copy_slots = slots;
         self
     }
-
-    pub(super) async fn open_copy_in_slot(
-        &self,
-        s_lsn: Pos<Snapshot>,
-    ) -> anyhow::Result<(tokio::sync::SemaphorePermit<'_>, standby::CopySession)> {
-        let slot = self.copy_slots.acquire().await;
-        Ok((slot, self.open_copy_client(s_lsn).await?))
-    }
 }

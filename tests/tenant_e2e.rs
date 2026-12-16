@@ -502,7 +502,7 @@ fn spawn_daemon(bin: &str, args: &[String], stderr_path: &Path) -> Result<Child>
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tenants_share_copy_and_toast_slots_while_wal_and_spill_progress() {
+async fn toast_seed_and_live_wal_progress_while_the_only_row_copy_slot_is_busy() {
     if !fx::tools::requirements_available() {
         return;
     }
@@ -584,7 +584,10 @@ async fn tenants_share_copy_and_toast_slots_while_wal_and_spill_progress() {
                 .and_then(|e| e["toast_seeded"].as_bool())
                 .context("tenant b app.large seed state")
         };
-        ensure!(!seeded()?, "TOAST seed bypassed the busy COPY slot");
+        ensure!(seeded()?, "TOAST seed waited for the busy row COPY slot");
+        b.batch_execute("INSERT INTO app.orders VALUES (51, 'app_b-during-copy')")
+            .await?;
+        h.wait_rows("b", "app_b", 51, t).await?;
         a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-during-copy')")
             .await?;
         h.wait_rows("a", "app_a", 51, t).await?;
@@ -636,7 +639,7 @@ async fn tenants_share_copy_and_toast_slots_while_wal_and_spill_progress() {
         a.batch_execute("COMMIT").await?;
         b.batch_execute("COMMIT").await?;
         h.wait_rows("a", "app_a", 6052, t).await?;
-        h.wait_rows("b", "app_b", 6051, t).await?;
+        h.wait_rows("b", "app_b", 6052, t).await?;
         let drained = h
             .wait_metrics(t, |m| {
                 fx::parse_metric(m, "walshadow_tenants_resident_bytes") == Some(0)

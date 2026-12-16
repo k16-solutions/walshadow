@@ -1891,7 +1891,8 @@ impl CopyBackfiller {
             quote_ident(&desc.rel_name.name)
         );
         self.seed_toast(desc, s_lsn).await?;
-        let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
+        let _slot = self.copy_slots.acquire().await;
+        let session = self.open_copy_client(s_lsn).await?;
 
         if let Some(runtime) = self.dest.current().snowflake.get() {
             return self
@@ -2079,7 +2080,8 @@ impl CopyBackfiller {
         }
         let resolver = ToastResolver::for_mode(self.dest.clone(), self.stats.clone(), None)
             .map_err(anyhow::Error::msg)?;
-        let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
+        let _slot = self.copy_slots.acquire_seed().await;
+        let session = self.open_copy_client(s_lsn).await?;
         let chunks =
             copy_toast_into(session.checked().await?, &resolver, desc, s_lsn.get()).await?;
         tracing::info!(
