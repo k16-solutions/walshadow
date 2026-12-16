@@ -115,6 +115,36 @@ class Deployment(unittest.TestCase):
             {"key": "token", "path": "prometheus-token"},
         ]}}, sources)
 
+    def test_egress_binds_each_cluster_to_its_own_networks(self):
+        self.inventory["clusters"]["west"]["port"] = 5433
+        ranges = {"east": ["192.0.2.16/32", "192.0.2.17/32"], "west": ["192.0.2.18/32"]}
+        result = render(self.shared, self.inventory, "--set-json", f"networkPolicy.sourceCIDRs={json.dumps(ranges)}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy, = (d["spec"] for d in yaml.safe_load_all(result.stdout) if d["kind"] == "NetworkPolicy")
+        self.assertEqual({
+            (peer["ipBlock"]["cidr"], port["protocol"], port["port"])
+            for rule in policy["egress"][2:-2]
+            for peer in rule["to"]
+            for port in rule["ports"]
+        }, {("192.0.2.16/32", "TCP", 5432), ("192.0.2.17/32", "TCP", 5432), ("192.0.2.18/32", "TCP", 5433)})
+        for invalid in [
+            {"east": ranges["east"]}, {**ranges, "unused": ranges["west"]},
+            {**ranges, "east": []}, {**ranges, "west": ["0.0.0.0/0"]}, {**ranges, "east": ["::/0"]},
+        ]:
+            with self.subTest(catalog=invalid):
+                result = render(self.shared, self.inventory, "--set-json", f"networkPolicy.sourceCIDRs={json.dumps(invalid)}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("sourceCIDRs", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_empty_inventory_never_allows_all_source_ports(self):
+        self.shared["clusters"] = {}
+        self.inventory["clusters"] = {}
+        result = render(self.shared, self.inventory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("at least one source cluster", result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_egress_rejects_missing_or_unrestricted_ranges(self):
         for field in ("apiServerCIDRs", "sourceCIDRs", "httpsCIDRs", "prometheusCIDRs"):
             for value in ("[]", '["0.0.0.0/0"]', '["::/0"]'):

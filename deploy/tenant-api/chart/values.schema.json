@@ -21,7 +21,12 @@
       "required": ["apiServerCIDRs", "sourceCIDRs", "httpsCIDRs", "prometheusCIDRs", "prometheusPort"],
       "properties": {
         "apiServerCIDRs": { "$ref": "#/definitions/cidrs" },
-        "sourceCIDRs": { "$ref": "#/definitions/cidrs" },
+        "sourceCIDRs": {
+          "oneOf": [
+            { "$ref": "#/definitions/cidrs" },
+            { "type": "object", "minProperties": 1, "additionalProperties": { "$ref": "#/definitions/cidrs" } }
+          ]
+        },
         "httpsCIDRs": { "$ref": "#/definitions/cidrs" },
         "prometheusCIDRs": { "$ref": "#/definitions/cidrs" },
         "prometheusPort": { "type": "integer", "minimum": 1, "maximum": 65535 }

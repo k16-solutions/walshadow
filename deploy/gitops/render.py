@@ -158,7 +158,7 @@ def render(inventory, generated, lint):
     egress = {
         "prometheusPort": urlsplit(inventory["prometheus_url"]).port or 443,
         **inventory["api"]["networkPolicy"],
-        "sourceCIDRs": sorted({cidr for cluster in clusters.values() for cidr in cluster["source_cidrs"]}),
+        "sourceCIDRs": {name: cluster["source_cidrs"] for name, cluster in clusters.items()},
     }
     with tempfile.TemporaryDirectory() as tmp:
         file = Path(tmp) / "inventory.json"

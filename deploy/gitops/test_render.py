@@ -349,9 +349,19 @@ class Contract(unittest.TestCase):
             self.assertEqual(inv[field], source[field])
         self.assertEqual(inv["clusters"].keys(), source["clusters"].keys())
         egress = docs["NetworkPolicy", API_NS, "tenant-api"]["spec"]["egress"]
-        expected = {cidr for cluster in source["clusters"].values() for cidr in cluster["source_cidrs"]}
-        self.assertEqual({peer["ipBlock"]["cidr"] for peer in egress[2]["to"]}, expected)
-        self.assertEqual(egress[4]["ports"], [{"protocol": "TCP", "port": 443}])
+        expected = {
+            (cidr, "TCP", cluster["port"])
+            for cluster in source["clusters"].values()
+            for cidr in cluster["source_cidrs"]
+        }
+        actual = {
+            (peer["ipBlock"]["cidr"], port["protocol"], port["port"])
+            for rule in egress[2:-2]
+            for peer in rule["to"]
+            for port in rule["ports"]
+        }
+        self.assertEqual(actual, expected)
+        self.assertEqual(egress[-1]["ports"], [{"protocol": "TCP", "port": 443}])
         self.assertNotIn("networkPolicy", inv)
         credentials = docs["ExternalSecret", API_NS, "tenant-api-credentials"]["spec"]
         refs = {item["secretKey"]: item["remoteRef"]["key"] for item in credentials["data"]}

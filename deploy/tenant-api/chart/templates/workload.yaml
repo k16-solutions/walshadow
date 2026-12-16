@@ -232,23 +232,37 @@ spec:
       ports:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
-    {{- $sources := dict }}
-    {{- range $source := $inventory.clusters }}
-    {{- $_ := set $sources (toString $source.port) true }}
-    {{- end }}
     {{- $policy := .Values.networkPolicy }}
-    {{- $ports := dict "apiServerCIDRs" (list 443 6443) "sourceCIDRs" (keys $sources | sortAlpha) "httpsCIDRs" (list 443) "prometheusCIDRs" (list $policy.prometheusPort) }}
-    {{- range $field := list "apiServerCIDRs" "sourceCIDRs" "httpsCIDRs" "prometheusCIDRs" }}
-    {{- $ranges := index $policy $field }}
+    {{- $rules := list (dict "cidrs" $policy.apiServerCIDRs "ports" (list 443 6443)) }}
+    {{- if not $inventory.clusters }}
+    {{- fail "Supply at least one source cluster" }}
+    {{- end }}
+    {{- if kindIs "map" $policy.sourceCIDRs }}
+    {{- if not (deepEqual (keys $policy.sourceCIDRs | sortAlpha) (keys $inventory.clusters | sortAlpha)) }}
+    {{- fail "Map sourceCIDRs to every inventory cluster and no others" }}
+    {{- end }}
+    {{- range $id, $source := $inventory.clusters }}
+    {{- $rules = append $rules (dict "cidrs" (index $policy.sourceCIDRs $id) "ports" (list $source.port)) }}
+    {{- end }}
+    {{- else }}
+    {{- $ports := dict }}
+    {{- range $source := $inventory.clusters }}
+    {{- $_ := set $ports (toString $source.port) true }}
+    {{- end }}
+    {{- $rules = append $rules (dict "cidrs" $policy.sourceCIDRs "ports" (keys $ports | sortAlpha)) }}
+    {{- end }}
+    {{- $rules = append $rules (dict "cidrs" $policy.httpsCIDRs "ports" (list 443)) }}
+    {{- $rules = append $rules (dict "cidrs" $policy.prometheusCIDRs "ports" (list $policy.prometheusPort)) }}
+    {{- range $rule := $rules }}
     - to:
-        {{- range $cidr := $ranges }}
+        {{- range $cidr := $rule.cidrs }}
         - ipBlock:
             cidr: {{ $cidr | quote }}
         {{- end }}
       ports:
-        {{- range $port := index $ports $field }}
+        {{- range $port := $rule.ports }}
         {{- if or (lt (int $port) 1) (gt (int $port) 65535) }}
-        {{- fail (printf "Use a valid TCP port for %s" $field) }}
+        {{- fail "Use a valid TCP egress port" }}
         {{- end }}
         - { protocol: TCP, port: {{ int $port }} }
         {{- end }}

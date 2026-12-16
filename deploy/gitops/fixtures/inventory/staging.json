@@ -27,7 +27,7 @@
       "karpenter.sh/capacity-type": "on-demand"
     },
     "tolerations": [
-      { "key": "walshadow.k16.io/dedicated", "operator": "Exists", "effect": "NoSchedule" }
+      { "key": "walshadow.example.org/dedicated", "operator": "Exists", "effect": "NoSchedule" }
     ],
     "https_cidrs": ["192.0.2.12/32", "192.0.2.13/32", "192.0.2.14/32"],
     "monitor_release": "kube-prometheus-stack"
