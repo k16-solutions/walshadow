@@ -85,6 +85,24 @@ Fail early on values walshadow would refuse at startup, so a bad value fails
 the helm upgrade instead of crash-looping the pod.
 */}}
 {{- define "walshadow.validate" -}}
+{{- $ext := .Values.secrets.external | default dict }}
+{{- if and (hasKey .Values.secrets "external") (not (kindIs "bool" $ext.enabled)) }}
+{{- fail "secrets.external.enabled must be a boolean" }}
+{{- end }}
+{{- if $ext.enabled }}
+{{- if .Values.secrets.sources }}
+{{- fail "clear secrets.sources when enabling secrets.external" }}
+{{- end }}
+{{- if not (has $ext.environment (list "staging" "production")) }}
+{{- fail "secrets.external.environment must be staging or production" }}
+{{- end }}
+{{- if or (hasPrefix "cn-" $ext.region) (not (regexMatch "^[a-z]{2}-[a-z]+-[1-9][0-9]*$" $ext.region)) }}
+{{- fail "secrets.external.region must be a commercial AWS region" }}
+{{- end }}
+{{- if not (regexMatch "^arn:aws:iam::[0-9]{12}:role/([A-Za-z0-9+=,.@_-]+/)*[A-Za-z0-9+=,.@_-]{1,64}$" $ext.roleArn) }}
+{{- fail "secrets.external.roleArn must identify the IAM role for External Secrets" }}
+{{- end }}
+{{- end }}
 {{- if not (trim .Values.config) }}
 {{- fail "config is required: the root walshadow TOML config (see config/snowflake.toml)" }}
 {{- end }}
