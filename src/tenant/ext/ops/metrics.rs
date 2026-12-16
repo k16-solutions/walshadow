@@ -632,11 +632,21 @@ mod tests {
     }
 
     #[test]
-    fn single_database_layout_omits_tenant_families() {
+    fn single_database_layout_keeps_only_the_registry_gauge() {
         let out = render(MetricsSnapshot::default());
-        assert!(
-            !out.contains("walshadow_tenant_"),
-            "single-database render must not emit tenant families:\n{out}"
+        let tenant_metrics: Vec<_> = out
+            .lines()
+            .filter(|line| {
+                line.starts_with("# TYPE walshadow_tenant_")
+                    || line.starts_with("walshadow_tenant_")
+            })
+            .collect();
+        assert_eq!(
+            tenant_metrics,
+            [
+                "# TYPE walshadow_tenant_registry_rejected_rows gauge",
+                "walshadow_tenant_registry_rejected_rows 0",
+            ]
         );
     }
 
