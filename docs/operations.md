@@ -1,7 +1,8 @@
 # Operate walshadow
 
 Keep daemon state on persistent storage, monitor lag and backfills, and use
-pause only for bounded maintenance windows
+pause only for bounded maintenance windows. For a page or ticket, start with
+[alert runbooks](#alert-runbooks).
 
 ## Check status
 
@@ -277,8 +278,944 @@ a deployment responsibility
 | PostgreSQL version below 16 | upgrade source or use compatible walshadow release |
 | `wal_level` is not `logical` | change setting and restart PostgreSQL |
 | no usable row key | add primary key, choose replica identity index, or use `FULL` |
-| slot missing | create named physical slot or remove slot setting |
+| slot missing | verify primary and [prove WAL coverage](#lost-slot-recovery) before resuming |
 | shadow major mismatch | rebuild image with matching `PG_MAJOR` |
 | source system ID mismatch | restore correct state/source pairing or perform explicit rebuild |
 | source WAL missing | restore archive coverage or rebuild from fresh baseline |
 | unsupported source type change | migrate ClickHouse column and set type override |
+
+## Alert runbooks
+
+Use the alert name to jump to its procedure. The page and ticket for a
+given signal share a guide. Keep the rule bundle and operations guide at
+the same release revision when investigating older installations.
+
+### First checks
+
+1. Record the first alert time in UTC, affected source `cluster`, slot,
+   release, tenant and table if present. Match `kubernetes_cluster`,
+   namespace and pod before reading logs or changing a release. A tenant
+   label of `*` covers the daemon or source.
+2. Open the [fleet dashboard](tenants.md#monitor-with-prometheus-and-grafana).
+   Select the source and compare its slot, tenant and delivery graphs over
+   the same window. Check scrape health before interpreting a missing line.
+3. On the affected daemon, run `walshadow-stream ctl status` twice, a scrape
+   apart. Compare `source_received`, `shadow_replay`, `drain` and `emitter_ack`.
+   In tenant mode, run `walshadow-stream ctl tenant list` and check the
+   affected tenant's phase, lag and last eviction. If the socket is down,
+   use the last good scrape and the pod events.
+4. Read recent errors for that pod and its previous container, starting
+   before the first stalled position. Record the release revision, first
+   failing component, sanitized reason, batch and query IDs. Keep row
+   contents, connection strings, signed URLs and keys out of incidents.
+5. Check [source headroom](#slot-retention-emergency) first when progress
+   stops. Confirm recovery on two successive samples and check that the
+   alert clears. Record any missing coverage or outstanding backfill.
+
+Use the deployment's change process. Use the tenant API for routine
+changes and reviewed GitOps for configuration. The control commands below
+require authorized emergency access. Record who ran them, the target,
+the reason and the result. Check for a controller that could undo the change.
+
+### Slot retention emergency
+
+1. Verify the primary, configured physical slot and consumer. Use a
+   read-only session with the monitoring role. Set the psql variable
+   `slot` to the slot name from the release. If the first query returns
+   true, locate the current primary before running the second.
+
+   ```sql
+   SELECT pg_is_in_recovery();
+
+   SELECT slot_name, active, active_pid, wal_status, restart_lsn,
+          pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS retained_bytes,
+          safe_wal_size
+     FROM pg_catalog.pg_replication_slots
+    WHERE slot_type = 'physical' AND slot_name = :'slot';
+   ```
+
+2. Calculate the time available **now**. Measure usable free bytes above
+   the source owner's reserve on the filesystem holding `pg_wal`. Include
+   other writers and other slots. Use the higher recent WAL rate over
+   five and fifteen minutes from `walshadow_pg_source_wal_bytes_total`
+   and compare it with actual filesystem consumption. For a stopped
+   consumer, divide usable bytes by the higher positive rate in bytes/s.
+   Divide positive `safe_wal_size` by the WAL rate for a second deadline.
+   Use the shorter estimate, subtract time to mitigate and reassess every
+   minute. For example, 30 GiB usable at 100 MiB/s buys about five minutes
+   before any response margin. NULL can mean unlimited retention or a lost
+   slot. If samples are missing, rates are unstable, or the reserve is
+   already breached, involve the source owner immediately.
+3. Compare `walshadow_tenant_lag_bytes`, tenant acknowledgments and the
+   daemon floor. Repair the blocked destination or source connection
+   first if it fits the remaining time. Ask the source owner to add
+   space or defer optional high-WAL work. Confirm the slot actually
+   advances. Another slot or the shadow may still pin the oldest WAL.
+4. If one tenant holds the floor and its owner authorizes a fresh load,
+   record its last good position and destination state. Detach just that
+   tenant with `walshadow-stream ctl tenant detach "$tenant"` under the
+   approved emergency procedure. Confirm the detached state, drain result,
+   rising floor and falling retention. Reattachment needs a fresh load.
+   A pause lets accepted work drain but **stops WAL consumption**. Use it
+   only to contain an unsafe writer within measured headroom. Set a resume
+   deadline and verify the new floor after `walshadow-stream ctl resume`.
+5. If storage will fill before recovery, escalate immediately to the
+   source owner and incident lead. A slot drop can make every attached
+   tenant require a rebuild. For a production Walshadow slot, open the
+   [internal approval list in DATA-652](https://linear.app/k16/issue/DATA-652).
+   Contact one listed approver in Slack. Send the incident link, source,
+   slot, remaining time, affected tenants, alternatives tried and recovery
+   plan. Require explicit approval for this cluster and slot. Record the
+   decision, approver and UTC time in the incident. If the list is
+   inaccessible or nobody approves, **leave the slot in place** and ask
+   the source owner for emergency capacity and WAL reduction.
+6. After approval, preserve the verified slot identity, last required
+   position, archive coverage, tenant inventory and approval record.
+   Stop the matching consumer and disable automatic restart. Confirm the
+   slot is inactive. Have the authorized database operator remove only the
+   verified slot under the provider procedure. Confirm free space increases
+   and follow [lost slot recovery](#lost-slot-recovery).
+
+### Lost slot recovery
+
+1. Stop restart loops. Verify the system ID, timeline, old floor, slot and
+   archive history. `unreserved` can still have readable segments pending
+   recycling. Restore consumption while they exist. With `lost` or a
+   missing range, a new slot alone cannot recover earlier WAL.
+2. Have the database owner check continuous archive coverage from the
+   required position through the live handoff, including timeline history.
+   Use the supported archive recovery path only with a proven chain.
+   Keep the old state and destination available for comparison.
+3. If coverage fails, arrange a rebuild with source and tenant owners.
+   Budget source I/O, WAL, storage and initial-load time. Stop the old
+   writer. Protect the old PVC and outbox, provision clean daemon and
+   shadow state and a separate destination, and reserve a new physical
+   slot at the correct primary before the fresh bootstrap. Never move a
+   saved cursor forward to make a gap disappear.
+4. Restore the reviewed database selection and credentials. Attach tenants
+   in capacity-limited batches with initial loads for existing rows. Check
+   source headroom between batches. Require active tenants, moving
+   acknowledgments, fresh heartbeats and settled comparisons before owners
+   switch readers. Retire the old state only after sign-off.
+
+### Disk exhaustion
+
+- **Source data and WAL**. Start [slot triage](#slot-retention-emergency).
+  Verify the provider's free-space and expansion limits. Never remove
+  PostgreSQL files or force WAL recycling to get space.
+- **Daemon data or separate WAL PVC**. Match claim, mount and pod. Check
+  bytes and inodes for shadow data, filtered WAL, outbox, spill and
+  snapshots. If the gp3 storage class allows expansion, request a larger
+  existing claim through the cluster storage owner. Confirm the claim's
+  capacity and the mounted filesystem both grow. Check resize events if
+  they differ. Preserve cursors, ledger files, journals and WAL.
+- **Scratch, emptyDir and shared memory**. Compare the mount limit, pod
+  memory limit, evictions and node capacity. Reduce competing loads.
+  Change limits through the release and restart only after confirming
+  durable state, retained WAL and recovery time. Let the daemon manage
+  its scratch files.
+- **Node or container filesystem**. Check node pressure, image and log
+  growth with the platform owner. Restore node space or move the stopped
+  pod with its original claim. Verify there is only one writer. After any
+  write failure, check replay, tenant acknowledgments and reconciliation
+  before declaring recovery.
+
+### Destination outage
+
+1. Check whether one tenant, a warehouse, Snowflake or the S3 path is
+   affected. Compare transport status, service health, retries and the
+   oldest durable batch. Check source headroom and outbox free space.
+2. Preserve each batch, receipt and journal. Defer new initial loads.
+   Check the deployed retry policy. Older releases may exhaust retries or
+   evict a tenant. On releases with continuous retries, monitor spill,
+   the lag limit and retained WAL even when healthy tenants still advance.
+   Escalate before the shortest storage or eviction deadline.
+3. Correct access, endpoint, warehouse or storage failures with the
+   service owner. For a hard apply error, verify the cause is fixed before
+   requesting `walshadow-stream ctl reload` on a release that wakes retries.
+   Confirm delivery resumes from durable work, receipts match, backlog
+   shrinks and acknowledgments advance. Inspect quarantine before
+   authorizing any reattachment.
+4. Check public views and compare settled rows. Escalate missing receipts,
+   divergent generations or recurring rejection to the fork maintainers
+   with sanitized batch and query IDs. Involve Snowflake or AWS support
+   for an unresolved service fault.
+
+### Freshness breach
+
+Check the most recent source heartbeat, standby replay, tenant acknowledgment,
+outbox age and the public Snowflake view in that order. Compare UTC clocks.
+If the source heartbeat stopped, restore its writer. If the view is fresh
+but the probe is stale, repair reader access, mapping or scraping. Otherwise
+follow the first stalled stage, using [destination recovery](#destination-outage)
+when delivery is behind. Notify affected readers when stale data is visible.
+Verify several consecutive heartbeats in the public view and confirm the
+short burn window recovers. Keep tracking the long window separately.
+
+### Confirmed mismatch
+
+Freeze schema, routing, generation and repair changes for the affected table.
+Preserve the comparison timestamp, counts, hashes, limits, settlement delay,
+source replay position, public view identity and batch IDs. Check for a
+recent switch or interrupted load. Let delivery catch up and repeat the
+[same read-only comparison](tenants.md#investigate-a-reconciliation-mismatch).
+Exit 2 or 3 leaves the result unverified. If a settled difference persists,
+notify the data owner and fork maintainers before any repair. Keep affected
+readers informed. Require a settled equal comparison and owner review before
+unfreezing changes.
+
+### SlotRetainedWalHigh
+
+- **What fired** The slot exceeds half its limit for five minutes or three
+  quarters immediately.
+- **Impact** The next checkpoint can put the resume point at risk.
+- [**First checks**](#first-checks) Compare retained bytes, free source space and
+  the oldest tenant acknowledgment.
+- **Likely causes** A stalled tenant, stopped consumer or burst of WAL can pin the
+  floor.
+- **Fix** Start the [slot retention emergency](#slot-retention-emergency)
+  procedure. Verify the slot restart position advances.
+- **Escalate** Page the source owner if the remaining time cannot cover catch-up.
+
+### SlotMissing
+
+- **What fired** The expected physical slot is absent on the monitored primary.
+- **Impact** A restart could leave a gap in the required WAL.
+- [**First checks**](#first-checks) Compare the configured slot, monitoring
+  setting, cluster identity and current primary.
+- **Likely causes** Failover, a stale exporter target or slot removal can explain
+  the result.
+- **Fix** Correct a stale target. If the slot really disappeared, follow [lost slot recovery](#lost-slot-recovery).
+- **Escalate** Involve the source owner immediately if continuity is uncertain.
+
+### SlotInactive
+
+- **What fired** No consumer has held the slot for five minutes.
+- **Impact** The primary keeps producing WAL while the consumer is offline.
+- [**First checks**](#first-checks) Check active PID, last successful connection
+  and pod health against the [retention deadline](#slot-retention-emergency).
+- **Likely causes** A stopped daemon, blocked login or endpoint change can
+  disconnect replication.
+- **Fix** Restore the intended single consumer. Confirm active PID, advancing
+  floor and decreasing retained bytes.
+- **Escalate** Call the source owner now if no consumer can start within the
+  available time.
+
+### SlotLostOrUnreserved
+
+- **What fired** The primary reports lost or unreserved WAL for the slot.
+- **Impact** The daemon may no longer be able to replay from its saved floor.
+- [**First checks**](#first-checks) Capture slot state, oldest needed LSN,
+  timeline and archive coverage before restarting.
+- **Likely causes** A lagging consumer exceeded the retention allowance or
+  required segments were recycled.
+- **Fix** Use [lost slot recovery](#lost-slot-recovery). Verify continuity before
+  allowing live writes.
+- **Escalate** Bring in the database owner and fork maintainers immediately for
+  any gap.
+
+### SlotRetentionUnlimited
+
+- **What fired** The slot has no finite retention cap.
+- **Impact** Percentage alerts cannot warn of storage exhaustion.
+- [**First checks**](#first-checks) Compare retained bytes and usable source disk
+  against recent WAL generation.
+- **Likely causes** The primary uses an unlimited slot setting.
+- **Fix** Track absolute bytes and [time to full](#slot-retention-emergency).
+  Review any proposed cap against required recovery time.
+- **Escalate** Involve the database owner if absolute headroom is unknown or
+  shrinking.
+
+### SourceExporterDown
+
+- **What fired** The source scrape or one of its queries has failed for five
+  minutes.
+- **Impact** The slot and source pressure may be invisible.
+- [**First checks**](#first-checks) Check the Prometheus target, exporter log,
+  selected primary and query error metric.
+- **Likely causes** Network loss, stale credentials or missing monitoring
+  privileges can break collection.
+- **Fix** Verify slot state directly. Restore read-only access and the exporter
+  query file, then check for fresh samples.
+- **Escalate** Page the database owner if retention cannot be measured.
+
+### SourceDiskLow
+
+- **What fired** Source free space is below 20% for five minutes or below 10%
+  immediately.
+- **Impact** The primary can run out of room for new WAL and writes.
+- [**First checks**](#first-checks) Verify the mount, free bytes, WAL rate and all
+  slots retaining old segments.
+- **Likely causes** Slot lag, an archive failure or unrelated database growth can
+  fill the volume.
+- **Fix** Follow [slot triage](#slot-retention-emergency) and [disk recovery](#disk-exhaustion).
+  Confirm free bytes rise.
+- **Escalate** Involve the source owner immediately on the page or if the reserve
+  is at risk.
+
+### DaemonFloorLag
+
+- **What fired** Received WAL is more than 10 GiB ahead of the durable floor for
+  ten minutes.
+- **Impact** The source must keep old WAL even while new records arrive.
+- [**First checks**](#first-checks) Compare floor, shadow replay, per-tenant lag
+  and spill activity.
+- **Likely causes** An old transaction, blocked apply or slow shadow prevents a
+  durable checkpoint.
+- **Fix** Repair the first stalled stage and verify the floor moves. Recheck
+  [source headroom](#slot-retention-emergency).
+- **Escalate** Contact maintainers if the floor stays fixed after all stages
+  advance.
+
+### WalshadowDown
+
+- **What fired** The known pod has no successful daemon scrape for two minutes.
+- **Impact** Replication may have stopped and its progress is unobserved.
+- [**First checks**](#first-checks) Check pod state and events, the PodMonitor
+  target and local control socket.
+- **Likely causes** A failed process, bad scrape selector or blocked metrics port
+  can remove the series.
+- **Fix** Restore scraping for a healthy daemon. For a failed process, check
+  retained WAL and [restart safely](#restart-safely).
+- **Escalate** Page the platform owner for an unavailable pod or the database
+  owner for rising WAL.
+
+### WalshadowCrashLooping
+
+- **What fired** The container restarted at least three times in fifteen minutes.
+- **Impact** Repeated startup can consume the recovery window before any WAL
+  drains.
+- [**First checks**](#first-checks) Read the previous container exit reason, last
+  startup error, resource limits and recent rollout.
+- **Likely causes** An invalid configuration, missing volume, incompatible
+  extension or memory kill can recur at boot.
+- **Fix** Correct the cause or revert the reviewed release with state
+  compatibility checked. Watch the restart count and floor.
+- **Escalate** Call the platform owner for persistent failures and maintainers
+  before changing stored state.
+
+### ShadowBridgeDown
+
+- **What fired** A shadow database bridge has been unavailable for five minutes.
+- **Impact** Catalog lookups and decoding can stall for the affected database.
+- [**First checks**](#first-checks) Identify the database, worker log, shadow
+  replay and worker capacity.
+- **Likely causes** Worker exhaustion, extension mismatch or a stopped shadow can
+  block the bridge.
+- **Fix** Follow [managed shadow checks](#managed-shadow). Restore the matching
+  extension and worker capacity and verify the bridge comes up.
+- **Escalate** Contact maintainers on repeated worker exits or uncertain catalog
+  state.
+
+### NotReadyTooLong
+
+- **What fired** The pod has been unready for fifteen minutes.
+- **Impact** Readers may see stale data while a bootstrap or restart is
+  incomplete.
+- [**First checks**](#first-checks) Check the readiness target and compare
+  bootstrap stage counters over two samples.
+- **Likely causes** A long initial load, bad probe or stalled startup can keep
+  readiness false.
+- **Fix** Allow a progressing load to finish. Fix an incorrect probe or use
+  [startup checks](#common-startup-failures) for a stalled stage.
+- **Escalate** Involve the platform owner if readiness stays false after streaming
+  resumes.
+
+### FreshnessSLOBurnFast
+
+- **What fired** The one-hour and five-minute heartbeat windows both exceed 14.4
+  times the error budget rate.
+- **Impact** A sharp delay can consume the freshness allowance quickly.
+- [**First checks**](#first-checks) Compare this tenant with peers and locate the
+  first late heartbeat.
+- **Likely causes** A stopped writer, source interruption or delivery outage can
+  cause a sudden spike.
+- **Fix** Follow [freshness triage](#freshness-breach) and verify new heartbeats
+  reach the public view.
+- **Escalate** Notify affected readers and page the service owner while the fast
+  burn continues.
+
+### FreshnessSLOBurnSlow
+
+- **What fired** The six-hour and thirty-minute heartbeat windows both exceed six
+  times the error budget rate.
+- **Impact** Sustained delay is exhausting the freshness allowance.
+- [**First checks**](#first-checks) Compare the long trend with warehouse
+  queueing, active loads and the tenant arrival rate.
+- **Likely causes** Insufficient sustained throughput or repeated short outages
+  can keep the burn elevated.
+- **Fix** Use [freshness triage](#freshness-breach), stagger new loads and verify
+  the backlog falls across windows.
+- **Escalate** Involve the capacity owner if delivery cannot keep up with ongoing
+  writes.
+
+### FreshnessAbsolute
+
+- **What fired** A heartbeat has been over fifteen minutes old for five minutes.
+- **Impact** The tenant's public data can be substantially stale.
+- [**First checks**](#first-checks) Compare the last source write, last visible
+  heartbeat and the active generation.
+- **Likely causes** An idle heartbeat writer, stalled apply or stale public
+  mapping can hide new data.
+- **Fix** Follow [freshness triage](#freshness-breach). Verify both new writes and
+  advancing view timestamps.
+- **Escalate** Page the tenant owner now if the public view remains stale.
+
+### HeartbeatProbeFailed
+
+- **What fired** A tenant probe failed or returned no usable timestamp for five
+  minutes.
+- **Impact** The tenant's freshness is unknown.
+- [**First checks**](#first-checks) Check for a heartbeat row, UTC skew, reader
+  role and current public view.
+- **Likely causes** A missing row, future timestamp, changed mapping or access
+  denial invalidates the sample.
+- **Fix** Restore the writer, clocks or read-only view access. Require a valid age
+  for this tenant.
+- **Escalate** Involve the data owner if the view is missing or delivery cannot be
+  verified.
+
+### HeartbeatExporterDown
+
+- **What fired** The heartbeat exporter has been unreachable for five minutes.
+- **Impact** Freshness coverage is lost for all tenants served by that target.
+- [**First checks**](#first-checks) Check the exporter process, Prometheus target,
+  release labels and last successful scrape.
+- **Likely causes** A crashed exporter, bad endpoint or network policy can break
+  collection.
+- **Fix** Restore the exporter and confirm fresh ages for all configured tenants.
+  Check exposed views directly while it recovers.
+- **Escalate** Contact the platform owner if the whole source has no independent
+  freshness evidence.
+
+### AckStalled
+
+- **What fired** Received WAL keeps moving but the daemon acknowledgment has
+  stayed flat across the five-minute checks.
+- **Impact** Work can accumulate and pin source WAL.
+- [**First checks**](#first-checks) Compare per-tenant acknowledgment, drain,
+  shadow replay, active transactions and queue depths.
+- **Likely causes** A slow destination or undecided transaction can hold the
+  contiguous position.
+- **Fix** Repair the earliest blocked stage. Watch the acknowledgment and
+  [retention deadline](#slot-retention-emergency) together.
+- **Escalate** Page the source owner if headroom shrinks and maintainers if no
+  blocking stage is visible.
+
+### TenantAckStalled
+
+- **What fired** One active tenant has a stationary acknowledgment while the
+  source advances.
+- **Impact** That tenant can pin the shared resume position.
+- [**First checks**](#first-checks) Compare its queue, outbox age, oldest
+  transaction and last accepted batch with a healthy peer.
+- **Likely causes** A destination retry or an unfinished transaction can hold the
+  tenant back.
+- **Fix** Restore the tenant's delivery path. If it still pins WAL, follow [slot triage](#slot-retention-emergency).
+- **Escalate** Call the tenant owner before isolation and the source owner if
+  retention is at risk.
+
+### AckBacklogHigh
+
+- **What fired** The received position exceeds acknowledgment by more than 5 GiB
+  for ten minutes.
+- **Impact** A growing queue increases recovery time and retained WAL.
+- [**First checks**](#first-checks) Compare input rate with insert throughput and
+  lag by tenant.
+- **Likely causes** A write burst, saturated warehouse or slow initial load can
+  outpace delivery.
+- **Fix** Defer new loads and restore throughput at the limiting stage. Verify
+  backlog falls while input continues.
+- **Escalate** Contact the capacity owner if backlog still grows under normal
+  input.
+
+### TenantLagNearEviction
+
+- **What fired** Lag reaches 70% of the tenant limit for two minutes or 90%
+  immediately.
+- **Impact** Crossing the limit can evict the tenant and require another initial
+  load.
+- [**First checks**](#first-checks) Read the tenant lag, configured limit, last
+  applied batch and remaining source headroom.
+- **Likely causes** A blocked destination or an undersized ingestion path can
+  prevent catch-up.
+- **Fix** Restore delivery and stop competing initial loads. Check [isolation and retention](tenants.md#isolation-and-wal-retention)
+  before considering changes to the limit.
+- **Escalate** Page the tenant and source owners when projected catch-up exceeds
+  the remaining budget.
+
+### SnowflakeApplyStopped
+
+- **What fired** A hard Snowflake apply failure is latched.
+- **Impact** A durable batch is waiting for intervention and later delivery can
+  stall.
+- [**First checks**](#first-checks) Identify the first failed batch and reason.
+  Check schema, receipts and outbox space.
+- **Likely causes** Rejected rows, authorization failures or a receipt mismatch
+  can stop apply.
+- **Fix** Preserve the batch and follow [destination recovery](#destination-outage).
+  Verify the failure flag clears and a later batch commits.
+- **Escalate** Call the delivery owner now. Escalate inconsistent receipts before
+  any retry that would change data.
+
+### SnowflakeRejectedRows
+
+- **What fired** Snowpipe Streaming reported rejected rows in five minutes.
+- **Impact** A batch cannot be treated as completely delivered.
+- [**First checks**](#first-checks) Record the batch ID, table, schema revision
+  and sanitized failure class.
+- **Likely causes** An out-of-range value, incompatible type or stale landing
+  schema can reject a row.
+- **Fix** Hold the affected change, compare source and destination definitions and
+  correct the mapping with the owner. Verify replay and compare settled rows.
+- **Escalate** Involve the data owner immediately for any missing or ambiguous
+  row.
+
+### SnowflakeAuthFailures
+
+- **What fired** A request returned HTTP 401 or 403 within five minutes.
+- **Impact** Delivery or maintenance can lose access to the tenant destination.
+- [**First checks**](#first-checks) Check account, role, service user, key
+  fingerprint, clock and the most recent rotation. Keep the key private.
+- **Likely causes** A stale mount, wrong role or changed network or stage policy
+  can deny access.
+- **Fix** Restore the intended identity and minimum grants. Verify a successful
+  request and advancing acknowledgments.
+- **Escalate** Contact the identity owner on an unexpected key or repeated denial.
+  Involve security for an unexplained identity change.
+
+### SnowflakeRetriesHigh
+
+- **What fired** More than ten transport retries occurred in five minutes.
+- **Impact** Delivery can lag and repeated requests can increase cost.
+- [**First checks**](#first-checks) Break retries down by operation and reason.
+  Check status codes and outbox age.
+- **Likely causes** Throttling, transport resets or a service interruption can
+  cause retry bursts.
+- **Fix** Use [destination recovery](#destination-outage). Leave backoff in place
+  and verify retry rate falls.
+- **Escalate** Contact the provider owner if retries span multiple tenants or
+  delivery stops.
+
+### SnowflakeOutboxFilling
+
+- **What fired** The outbox reached 80% of capacity or the 95% page threshold.
+- **Impact** A full queue can block new durable work and increase retained WAL.
+- [**First checks**](#first-checks) Check capacity, oldest unapplied batch, disk
+  space and time to full.
+- **Likely causes** Apply is slower than input, the budget is exhausted or
+  capacity is zero.
+- **Fix** Repair apply first. Review the configured limit and [storage headroom](#disk-exhaustion)
+  together. Preserve every pending file.
+- **Escalate** At the page threshold involve the source owner if the queue may
+  fill before recovery.
+
+### SnowflakeMergeFallingBehind
+
+- **What fired** Verified batches are waiting and the oldest unapplied batch
+  exceeds five minutes.
+- **Impact** Landing can look healthy while public rows are stale.
+- [**First checks**](#first-checks) Compare verified counts, warehouse queue time,
+  tagged MERGE jobs and receipts.
+- **Likely causes** A suspended or busy warehouse, a blocked query or a missing
+  receipt can delay completion.
+- **Fix** Restore warehouse service through its owner and confirm that batches
+  leave the verified phase with matching receipts.
+- **Escalate** Notify delivery owners immediately of conflicting receipts or
+  continued queue growth after recovery.
+
+### SchemaBarrierBlocked
+
+- **What fired** A schema barrier has remained blocked for five minutes.
+- **Impact** Later batches can be held behind a schema transition.
+- [**First checks**](#first-checks) Compare the pending DDL, generation,
+  outstanding batches and current public view.
+- **Likely causes** A denied DDL operation, incompatible schema or old work
+  awaiting completion can block the switch.
+- **Fix** Hold further schema changes and correct the blocking operation. Verify
+  the barrier clears and the expected view is active.
+- **Escalate** Involve maintainers before changing a journal, pointer or
+  generation by hand.
+
+### CredentialStale
+
+- **What fired** The mounted credential file is at least ninety days old by
+  modification time.
+- **Impact** A missed rotation can interrupt service. File age alone cannot prove
+  key age.
+- [**First checks**](#first-checks) Check the secret's version history, public
+  fingerprint and mount refresh time.
+- **Likely causes** Rotation may be overdue or a fresh version may have failed to
+  project.
+- **Fix** Ask the credential owner to verify or rotate the active key and confirm
+  a successful authenticated request before retiring the previous one.
+- **Escalate** Contact the credential owner immediately for an identity mismatch
+  or imminent expiry.
+
+### MaintenanceFailing
+
+- **What fired** A maintenance run failed within two hours.
+- **Impact** Landing data and receipts can accumulate while delivery continues.
+- [**First checks**](#first-checks) Check the last successful cleanup, task
+  errors, warehouse state and object access.
+- **Likely causes** Missing cleanup privileges or a provider outage can stop
+  maintenance.
+- **Fix** Restore scoped access or service and verify the next scheduled run.
+  Preserve objects needed by pending batches.
+- **Escalate** Involve the storage owner before retention or cost limits are
+  reached.
+
+### SnowflakeErrors
+
+- **What fired** A Snowflake error was logged in five minutes on a daemon without
+  the detailed outbox signal.
+- **Impact** A delivery failure may be hidden behind the aggregate log count.
+- [**First checks**](#first-checks) Identify the tenant and first error from the
+  daemon log. Compare public freshness with acknowledgment progress.
+- **Likely causes** An older daemon may report authentication, apply or transport
+  failure only in logs.
+- **Fix** Use [destination recovery](#destination-outage) for the affected
+  operation and verify a later successful batch.
+- **Escalate** Page the delivery owner if scope or receipt integrity is uncertain.
+
+### SnowflakeWarnings
+
+- **What fired** A Snowflake warning was logged in five minutes without the
+  detailed outbox signal.
+- **Impact** Repeated warnings may precede a delivery stall.
+- [**First checks**](#first-checks) Find the warning target, operation and
+  recurrence. Compare lag and remaining storage.
+- **Likely causes** Transport retries, cleanup delays or a nearly full outbox can
+  emit warnings.
+- **Fix** Restore the failing dependency and verify warning frequency and lag fall
+  together.
+- **Escalate** Contact the delivery owner if warnings persist with rising lag.
+
+### TenantNotActive
+
+- **What fired** A tenant is pending, unreadable or detached by eviction for ten
+  minutes.
+- **Impact** Its destination can be stale while other tenants progress.
+- [**First checks**](#first-checks) Check desired state, registry revision, local
+  state readability and last detach reason.
+- **Likely causes** A blocked attach, invalid configuration or quarantine can
+  prevent activation.
+- **Fix** Correct the cause and check [attachment state](tenants.md#how-attaching-works).
+  Preserve unreadable state for diagnosis.
+- **Escalate** Involve the tenant owner before an initial load and maintainers if
+  stored state is inconsistent.
+
+### TenantEvicted
+
+- **What fired** A tenant eviction was recorded within five minutes without an
+  operator detach.
+- **Impact** The tenant no longer follows new WAL and may need a fresh load.
+- [**First checks**](#first-checks) Read its eviction reason, old cursor, retry
+  schedule, delivery errors and lag limit.
+- **Likely causes** A stall, lag limit, failed open or failed attach can isolate
+  the tenant.
+- **Fix** Correct the dependency and confirm source capacity. Follow [quarantine recovery](tenants.md#isolation-and-wal-retention)
+  with the tenant owner. Verify activation and settled rows.
+- **Escalate** Notify the affected owner immediately. Escalate a repeated eviction
+  before another reload.
+
+### TenantPrimingTooLong
+
+- **What fired** The tenant has been priming for two hours.
+- **Impact** Its initial boundary is incomplete and readers may lack rows.
+- [**First checks**](#first-checks) Check oldest source transaction, initial-load
+  progress, COPY slots and shadow replay.
+- **Likely causes** An old transaction, busy source or stalled backfill can delay
+  the boundary.
+- **Fix** Allow active work to finish, restore blocked workers and ask the
+  transaction owner to review old transactions.
+- **Escalate** Contact the source owner if the blocking transaction threatens
+  retained WAL.
+
+### BackfillStuck
+
+- **What fired** Backfill is pending with no COPY row or backup byte progress for
+  twenty minutes of rolling checks.
+- **Impact** Existing rows may still be absent at the destination.
+- [**First checks**](#first-checks) Check active mode, pending ledger, current
+  phase, available permits and source locks.
+- **Likely causes** A blocked scan, transport failure or long visibility check can
+  stop the counters.
+- **Fix** Restore the required connection or worker, confirm the expected phase
+  advances and let the saved attempt resume.
+- **Escalate** Call maintainers if the ledger and active tasks disagree or a retry
+  repeats without progress.
+
+### PendingUndecidable
+
+- **What fired** A transaction has no shadow visibility decision for five minutes.
+- **Impact** Backup rows can remain pending and delay publication.
+- [**First checks**](#first-checks) Check oldest pending transaction, source
+  commit state, shadow replay and visibility progress.
+- **Likely causes** The shadow may be behind or a transaction outcome may be
+  unavailable.
+- **Fix** Restore shadow replay and let the visibility check resolve. Preserve the
+  ledger and avoid forcing an outcome.
+- **Escalate** Contact maintainers if replay catches up but the decision remains
+  missing.
+
+### ShadowApplyLagHigh
+
+- **What fired** Shadow apply is more than five minutes behind with outstanding
+  WAL for five minutes.
+- **Impact** Catalog and visibility decisions can delay live replication.
+- [**First checks**](#first-checks) Compare received and replay positions,
+  receiver connection, CPU and volume latency.
+- **Likely causes** Resource contention, missing WAL or a receiver failure can
+  delay replay.
+- **Fix** Follow [managed shadow checks](#managed-shadow), restore capacity and
+  confirm the replay gap narrows.
+- **Escalate** Call maintainers if replay reports missing segments or a different
+  timeline.
+
+### CatalogHoldFailures
+
+- **What fired** A catalog boundary hold failed within five minutes.
+- **Impact** Decode may stop at a schema boundary to preserve correctness.
+- [**First checks**](#first-checks) Record the affected database, boundary
+  position, DDL and bridge errors.
+- **Likely causes** Replay delay or an interrupted catalog lookup can strand a
+  hold.
+- **Fix** Restore replay and the database worker. Confirm decoding crosses the
+  same boundary without skipping it.
+- **Escalate** Notify maintainers if the same LSN fails repeatedly.
+
+### PumpStuck
+
+- **What fired** The pump queue stays nonempty without dispatch progress for five
+  minutes of rolling checks.
+- **Impact** The daemon can stop feeding otherwise healthy tenants.
+- [**First checks**](#first-checks) Compare queue depth, output counters, pause
+  state, catalog holds and sink backpressure.
+- **Likely causes** A blocked sink, catalog hold or stalled worker can prevent
+  dispatch.
+- **Fix** Unblock the first stalled stage and check dispatch counters and the
+  durable floor together.
+- **Escalate** Involve maintainers and the source owner if the queue remains
+  pinned.
+
+### MemoryPressure
+
+- **What fired** Budget waits exceed one per second or an overshoot persists in
+  the rolling checks for five minutes.
+- **Impact** Additional work may spill or stall and the pod may approach its
+  memory limit.
+- [**First checks**](#first-checks) Check resident usage, container limit, active
+  COPY work, largest transactions and spill space.
+- **Likely causes** Concurrent loads or an oversized row can exceed the available
+  working set.
+- **Fix** Stagger initial loads and compare the [memory budget](configuration.md#memory-budget)
+  with pod headroom. Verify waits subside.
+- **Escalate** Contact the capacity owner before increasing limits or when OOM
+  kills recur.
+
+### SpillGrowing
+
+- **What fired** Active spill grows by over 1 GiB per fifteen minutes for five
+  minutes.
+- **Impact** Temporary work can consume the state volume and stall unrelated
+  tenants.
+- [**First checks**](#first-checks) Compare spill growth, oldest transaction,
+  destination retries and free bytes.
+- **Likely causes** A long transaction or delayed delivery can keep temporary data
+  resident.
+- **Fix** Restore the blocked sink or involve the transaction owner. Follow [disk recovery](#disk-exhaustion)
+  if headroom is falling.
+- **Escalate** Call the platform owner when storage will fill before the backlog
+  drains.
+
+### OracleErrors
+
+- **What fired** A shadow conversion request failed in five minutes.
+- **Impact** Typed conversion or validation may not complete for affected rows.
+- [**First checks**](#first-checks) Find the affected type, relation, bridge
+  status and first failing request ID if present.
+- **Likely causes** A worker failure, unavailable extension or incompatible type
+  can block conversion.
+- **Fix** Restore the matching bridge and extension set. Validate the type with
+  synthetic input before resuming affected loads.
+- **Escalate** Contact the schema owner and maintainers if conversion keeps
+  failing or types disagree.
+
+### VolumeFilling
+
+- **What fired** The daemon PVC is at least 80% used for five minutes or at least
+  90% used now.
+- **Impact** A full volume can stop processing and prevent safe checkpoints.
+- [**First checks**](#first-checks) Match the exact claim and inspect free bytes,
+  inodes, outbox, shadow, spill and WAL growth.
+- **Likely causes** A backlog, large snapshot or expanding shadow can exhaust the
+  volume.
+- **Fix** Use [disk recovery](#disk-exhaustion). Verify the mounted filesystem has
+  room and checkpoint writes resume.
+- **Escalate** At 90% involve the platform owner immediately and check primary
+  retention.
+
+### VolumeFillPrediction
+
+- **What fired** The six-hour trend has forecast a full PVC within one day for
+  fifteen minutes.
+- **Impact** The release may run out of space before routine maintenance.
+- [**First checks**](#first-checks) Compare actual free-space trends with snapshot
+  windows and planned loads.
+- **Likely causes** A sustained backlog or a one-time large load can skew the
+  forecast.
+- **Fix** Review capacity with the storage owner and arrange [online expansion](#disk-exhaustion)
+  for sustained growth. Recheck after the load.
+- **Escalate** Call the storage owner now if expansion could take longer than the
+  time remaining.
+
+### CrossingWedged
+
+- **What fired** The daemon cannot prove a timeline crossing.
+- **Impact** Following the wrong branch could skip or duplicate changes.
+- [**First checks**](#first-checks) Read `crossing_blocked_on`, the recorded
+  floor, target identity, history and target slot.
+- **Likely causes** A missing history file, new slot that starts too late or
+  divergent timeline can block handoff.
+- **Fix** Restore the missing history or archived prefix on the verified branch.
+  Follow [lost slot recovery](#lost-slot-recovery) if any WAL is missing.
+- **Escalate** Involve the source owner and maintainers immediately. Preserve the
+  cursor until they establish continuity.
+
+### PausedTooLong
+
+- **What fired** Consumption has been paused for thirty minutes.
+- **Impact** WAL continues to accumulate at the source.
+- [**First checks**](#first-checks) Check the maintenance owner, intended end
+  time, pause frontier and retained bytes.
+- **Likely causes** A planned change may have overrun or a persisted pause may
+  have survived restart.
+- **Fix** Confirm it is safe with the change owner, then
+  [resume](#pause-and-resume) and verify the floor advances.
+- **Escalate** Contact the source owner if the maintenance window exceeds
+  available headroom.
+
+### EndpointSwapPending
+
+- **What fired** The source endpoint change has been pending for ten minutes.
+- **Impact** Replication may stay on the old source or wait for a safe handoff.
+- [**First checks**](#first-checks) Verify old and new endpoints, system ID,
+  timeline, role, slot and certificate identity.
+- **Likely causes** The new endpoint may be inaccessible or lack history or a
+  usable slot.
+- **Fix** Correct connectivity and verify the intended primary. Follow [crossing checks](#crossingwedged)
+  for a blocked proof.
+- **Escalate** Contact the source owner before changing slot or timeline state.
+
+### WalshadowErrors
+
+- **What fired** The daemon emitted an error in the last five minutes.
+- **Impact** An affected tenant or pipeline stage may be failing even with a
+  healthy scrape.
+- [**First checks**](#first-checks) Find the first error target, tenant, position
+  and corresponding stage counters.
+- **Likely causes** Configuration, I/O, decode or destination failures can raise
+  this aggregate alert.
+- **Fix** Use the more specific alert for that component and verify a later
+  successful operation at the affected position.
+- **Escalate** Contact maintainers for recurring unknown errors or any loss of
+  progress.
+
+### ConfigReloadFailed
+
+- **What fired** A reload failed within ten minutes or has never succeeded after
+  an error.
+- **Impact** Requested settings may differ from the configuration in effect.
+- [**First checks**](#first-checks) Compare the projected file revision, accepted
+  fragment, sidecar result and daemon validation error.
+- **Likely causes** Invalid values, missing mounts or a failed durable write can
+  reject the update.
+- **Fix** Correct the reviewed configuration and [reload](#reload-config). Confirm
+  the success timestamp and actual running setting.
+- **Escalate** Involve the release owner for a restart-only change or a persistent
+  write error.
+
+### ConfigReloadStalled
+
+- **What fired** Reload attempts continue without a new success for over fifteen
+  minutes and the condition persists for five minutes.
+- **Impact** Configuration or credential changes may not reach the process.
+- [**First checks**](#first-checks) Check sidecar attempts, last successful time,
+  control socket access and resolver readiness.
+- **Likely causes** The daemon may still be starting, the socket may be blocked or
+  the candidate may keep failing validation.
+- **Fix** Restore socket access or resolve the startup failure. Confirm one
+  successful reload and the expected live value.
+- **Escalate** Involve the release owner for a stuck resolver or an urgent
+  rotation.
+
+### SnowflakeAccountProbeFailed
+
+- **What fired** Account usage collection or its scrape has failed for fifteen
+  minutes.
+- **Impact** Credit and tagged query alerts may be blind.
+- [**First checks**](#first-checks) Check the account exporter, read-only role and
+  access to metering and query history.
+- **Likely causes** Expired credentials, missing history grants or scrape failures
+  can hide the account data.
+- **Fix** Restore the approved read path and verify a successful poll with recent
+  usage windows.
+- **Escalate** Contact the account owner if cost or failure coverage stays
+  unavailable.
+
+### SnowflakeWarehouseCreditBudget
+
+- **What fired** Warehouse credits reached the configured budget for the last
+  complete day ending three hours ago.
+- **Impact** Shared usage can exhaust the allocation or trigger a warehouse
+  suspension.
+- [**First checks**](#first-checks) Compare metering history, tagged workloads and
+  other users of the same warehouse over that window.
+- **Likely causes** Large initial loads, retries, competing workloads or idle
+  compute can raise spend.
+- **Fix** Coordinate with the warehouse owner to defer optional work and verify
+  current delivery capacity before changing resources.
+- **Escalate** Contact the budget owner before changing limits or suspending a
+  shared warehouse.
+
+### SnowflakeTaggedQueryFailures
+
+- **What fired** A tagged query failed in the hour ending forty-five minutes ago.
+- **Impact** A previous delivery, schema or maintenance operation may still need
+  attention.
+- [**First checks**](#first-checks) Find the tenant, query ID, kind and subsequent
+  successes in query history.
+- **Likely causes** A transient warehouse error, access denial or rejected DDL can
+  fail tagged statements.
+- **Fix** Correlate with current batch state and use [destination recovery](#destination-outage)
+  for unresolved work. Check the next complete history window.
+- **Escalate** Contact the data owner if current delivery disagrees with the
+  receipts.
+
+### ReconciliationMismatch
+
+- **What fired** A comparison found a difference after the settlement delay.
+- **Impact** Readers may see incorrect rows even after apparent delivery success.
+- [**First checks**](#first-checks) Identify the table, mismatch time and latest
+  settled result. The confirmation stays visible for at least ninety seconds under
+  normal scraping.
+- **Likely causes** Late delivery, a mapping error, a generation switch or actual
+  divergence can produce a difference.
+- **Fix** Follow [confirmed mismatch triage](#confirmed-mismatch). Preserve
+  evidence even when the next comparison is equal.
+- **Escalate** Notify the data owner and maintainers for any persistent difference
+  or affected reporting.
+
+### ReconciliationNotRunning
+
+- **What fired** Two comparison intervals elapsed without a settled result.
+- **Impact** The table has no current correctness check.
+- [**First checks**](#first-checks) Compare the inventory start time, last
+  success, scheduler, reader access and standby conflicts.
+- **Likely causes** An absent runner, a read limit, timeout or changing rows can
+  prevent settlement.
+- **Fix** Follow [scheduled comparison recovery](tenants.md#restore-scheduled-reconciliation).
+  Verify the success timestamp advances after exit 0 or 1.
+- **Escalate** Notify the data owner of repeated incomplete comparisons or a
+  missing production table.
