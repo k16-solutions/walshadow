@@ -8,7 +8,7 @@ fn failed_connections_keep_passwords_out_of_results() {
         ("split", vec!["--pg-password".to_owned(), secret.to_owned()]),
         ("joined", vec![format!("--pg-password={secret}")]),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_walshadow-ec2-bench"))
+        let output = Command::new(std::env::var("CARGO_BIN_EXE_walshadow-ec2-bench").unwrap())
             .args(["--run-name", name, "--results-dir"])
             .arg(tmp.path())
             .args(["--bench", "single-row", "--pg-host"])
@@ -46,13 +46,14 @@ async fn tries_postgres_hosts_in_order() {
         fs::create_dir(path).unwrap();
         UnixListener::bind(path.join(".s.PGSQL.5432")).unwrap()
     });
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_walshadow-ec2-bench"))
-        .args(["--bench", "single-row", "--pg-host"])
-        .arg(format!("{},{}", paths[0].display(), paths[1].display()))
-        .args(["--ch-host", "127.0.0.1"])
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut child =
+        tokio::process::Command::new(std::env::var("CARGO_BIN_EXE_walshadow-ec2-bench").unwrap())
+            .args(["--bench", "single-row", "--pg-host"])
+            .arg(format!("{},{}", paths[0].display(), paths[1].display()))
+            .args(["--ch-host", "127.0.0.1"])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         for host in [first, second] {
             tokio::select! {
