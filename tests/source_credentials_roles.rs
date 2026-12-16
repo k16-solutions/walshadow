@@ -20,9 +20,52 @@ use walshadow::shadow::{Shadow, ShadowConfig};
 
 use source_proxy::{Faults, SourceProxy};
 
+struct Cluster(Shadow);
+
+impl std::ops::Deref for Cluster {
+    type Target = Shadow;
+
+    fn deref(&self) -> &Shadow {
+        &self.0
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if self.config().data_dir.join("postmaster.pid").exists() {
+            let _ = self.stop();
+        }
+    }
+}
+
+#[test]
+fn a_failed_setup_stops_the_cluster_before_removing_its_files() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let ctl = dir.path().join("pg_ctl");
+    fs::write(
+        &ctl,
+        "#!/bin/sh\nfor action do :; done\ntest -f \"$2/postmaster.pid\" && echo \"$action\" > \"$2/../stopped\"\n",
+    )?;
+    fs::set_permissions(ctl, fs::Permissions::from_mode(0o700))?;
+    let setup = || -> Result<()> {
+        let data = tempfile::tempdir_in(dir.path())?;
+        fs::write(data.path().join("postmaster.pid"), "")?;
+        let mut config = ShadowConfig::new(data.path().to_owned(), dir.path().join("wal"));
+        config.pg_bin_dir = Some(dir.path().to_owned());
+        let _source = Cluster(Shadow::new(config));
+        bail!("schema setup failed")
+    };
+    assert_eq!(setup().unwrap_err().to_string(), "schema setup failed");
+    assert_eq!(fs::read_to_string(dir.path().join("stopped"))?, "stop\n");
+    Ok(())
+}
+
 struct Harness {
+    shadow: Cluster,
+    source: Cluster,
     tmp: tempfile::TempDir,
-    source: Shadow,
     ch: fx::ChServer,
     child: Option<Child>,
     bin: String,
@@ -31,10 +74,12 @@ struct Harness {
     frag_path: PathBuf,
     metrics_addr: SocketAddr,
     stderr_path: PathBuf,
-    shadow_data: PathBuf,
-    shadow_sock: PathBuf,
-    shadow_filter_dir: PathBuf,
-    shadow_port: u16,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.stop_daemon();
+    }
 }
 
 impl Harness {
@@ -50,7 +95,7 @@ impl Harness {
         scfg.ctl_timeout = Duration::from_secs(60);
         fs::create_dir_all(&scfg.filter_out_dir).unwrap();
         fs::create_dir_all(&scfg.socket_dir).unwrap();
-        let source = Shadow::new(scfg);
+        let source = Cluster(Shadow::new(scfg));
         source.initdb().context("initdb source")?;
         source.write_base_conf().context("source base conf")?;
         fx::append_source_conf(&source).context("append source conf")?;
@@ -170,9 +215,14 @@ impl Harness {
         .iter()
         .map(|s| s.to_string())
         .collect();
+        let mut shadow = ShadowConfig::new(shadow_data, shadow_filter_dir);
+        shadow.port = ports.shadow;
+        shadow.socket_dir = shadow_sock;
+        shadow.ctl_timeout = Duration::from_secs(60);
         Ok(Harness {
-            tmp,
+            shadow: Cluster(Shadow::new(shadow)),
             source,
+            tmp,
             ch,
             child: None,
             bin,
@@ -181,10 +231,6 @@ impl Harness {
             frag_path,
             metrics_addr,
             stderr_path,
-            shadow_data,
-            shadow_sock,
-            shadow_filter_dir,
-            shadow_port: ports.shadow,
         })
     }
 
@@ -328,11 +374,11 @@ impl Harness {
         Ok(self.source.psql_one(sql)?)
     }
 
-    fn promotion_target(&self) -> Result<Shadow> {
+    fn promotion_target(&self) -> Result<Cluster> {
         self.promotion_target_named("target", TARGET_PORT)
     }
 
-    fn promotion_target_named(&self, name: &str, port: u16) -> Result<Shadow> {
+    fn promotion_target_named(&self, name: &str, port: u16) -> Result<Cluster> {
         let data_dir = self.tmp.path().join(format!("{name}-data"));
         let socket_dir = self.tmp.path().join(format!("{name}-sock"));
         let filtered = self.tmp.path().join(format!("{name}-filtered"));
@@ -387,7 +433,7 @@ impl Harness {
         cfg.port = port;
         cfg.socket_dir = socket_dir;
         cfg.ctl_timeout = Duration::from_secs(60);
-        let target = Shadow::new(cfg);
+        let target = Cluster(Shadow::new(cfg));
         target
             .write_standby_signal()
             .context("target standby.signal")?;
@@ -435,13 +481,15 @@ impl Harness {
     }
 
     fn stop_daemon(&mut self) {
-        if let Some(mut c) = self.child.take() {
+        if let Some(mut c) = self.child.take()
+            && !matches!(c.try_wait(), Ok(Some(_)))
+        {
             fx::tools::stop_gracefully(&mut c);
         }
     }
 
     fn shadow_log(&self) -> String {
-        fs::read_to_string(self.shadow_data.join("startup.log")).unwrap_or_default()
+        fs::read_to_string(self.shadow.config().data_dir.join("startup.log")).unwrap_or_default()
     }
 
     fn daemon_log(&self) -> String {
@@ -465,18 +513,11 @@ impl Harness {
         }
     }
 
-    fn teardown(mut self) -> String {
+    fn finish(&mut self, result: Result<()>) {
         self.stop_daemon();
-        if self.shadow_data.join("postmaster.pid").exists() {
-            let mut cfg =
-                ShadowConfig::new(self.shadow_data.clone(), self.shadow_filter_dir.clone());
-            cfg.port = self.shadow_port;
-            cfg.socket_dir = self.shadow_sock.clone();
-            cfg.ctl_timeout = Duration::from_secs(60);
-            let _ = Shadow::new(cfg).stop();
+        if let Err(e) = result {
+            panic!("{e:#}\n--- daemon stderr ---\n{}", self.daemon_log());
         }
-        let _ = self.source.stop();
-        fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
 }
 
@@ -577,10 +618,7 @@ async fn check_held_slot(mut h: Harness) {
     }
     .await;
 
-    let stderr = h.teardown();
-    if let Err(e) = result {
-        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
-    }
+    h.finish(result);
 }
 async fn pause_and_stop_writes(h: &Harness, target: &Shadow) -> Result<()> {
     ensure!(
@@ -680,7 +718,6 @@ async fn reconnect_publishes_role_after_slot_repair() {
         .await
         .expect("bring up harness");
     let mut target = None;
-    let mut moved = None;
     let result = async {
         let credentials = h.tmp.path().join("source.json");
         h.psql("CREATE ROLE rotated LOGIN REPLICATION")?;
@@ -712,7 +749,7 @@ async fn reconnect_publishes_role_after_slot_repair() {
         let next = credentials.with_extension("next");
         fs::write(&next, r#"{"username":"rotated","password":""}"#)?;
         fs::rename(next, credentials)?;
-        let primary = moved.insert(take_over_source_address(&h, promoted)?);
+        take_over_source_address(&h, promoted)?;
         verify_role_during_slot_repair(&h).await?;
         ensure!(
             h.daemon_log()
@@ -727,7 +764,7 @@ async fn reconnect_publishes_role_after_slot_repair() {
             "reconnect rejected branch end:\n{}",
             h.daemon_log(),
         );
-        primary.psql_one("UPDATE demo.users SET email = 'after-promote@x' WHERE id = 1")?;
+        promoted.psql_one("UPDATE demo.users SET email = 'after-promote@x' WHERE id = 1")?;
         h.wait_ch(USER_EMAIL, "after-promote@x", Duration::from_secs(60))
             .await
             .context("write after promotion never reached ClickHouse")?;
@@ -745,13 +782,7 @@ async fn reconnect_publishes_role_after_slot_repair() {
     }
     .await;
 
-    let stderr = h.teardown();
-    if let Some(primary) = moved.or(target) {
-        let _ = primary.stop();
-    }
-    if let Err(e) = result {
-        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
-    }
+    h.finish(result);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -759,7 +790,7 @@ async fn crossing_redials_when_ending_the_historic_stream_fails() {
     if !gated() {
         return;
     }
-    let h = Harness::up(&fx::Ports::alloc(), false)
+    let mut h = Harness::up(&fx::Ports::alloc(), false)
         .await
         .expect("bring up harness");
     h.source
@@ -843,12 +874,7 @@ async fn crossing_redials_when_ending_the_historic_stream_fails() {
     }
     .await;
 
-    let stderr = h.teardown();
-    let _ = target.stop();
-    let _ = standby.stop();
-    if let Err(e) = result {
-        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
-    }
+    h.finish(result);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -970,13 +996,10 @@ async fn check_repoint_at_switchpoint(archive: bool) {
     }
     .await;
 
-    let stderr = h.teardown();
-    let _ = target.stop();
-    if let Err(e) = result {
-        panic!("{e:#}\n--- daemon stderr ---\n{stderr}");
-    }
+    h.finish(result);
 }
-fn take_over_source_address(h: &Harness, target: &Shadow) -> Result<Shadow> {
+
+fn take_over_source_address(h: &Harness, target: &mut Cluster) -> Result<()> {
     use std::io::Write as _;
     target.stop().context("stop target before it moves")?;
     let src = h.source.config();
@@ -997,9 +1020,6 @@ fn take_over_source_address(h: &Harness, target: &Shadow) -> Result<Shadow> {
     cfg.port = src.port;
     cfg.socket_dir = src.socket_dir.clone();
     cfg.ctl_timeout = Duration::from_secs(60);
-    let moved = Shadow::new(cfg);
-    moved
-        .start()
-        .context("start target at the source address")?;
-    Ok(moved)
+    target.0 = Shadow::new(cfg);
+    target.start().context("start target at the source address")
 }

@@ -319,12 +319,9 @@ async fn graceful_shutdown_releases_the_slot() -> Result<()> {
     let mut guard = fx::ChildGuard::new(run.spawn(&source, &config, ports.walsender, FLAGS)?);
     let result = async {
         wait_for(&source, STREAMING, "1")?;
+        run.wait_for_log(r#"source replication role active role="postgres""#, TIMEOUT)?;
         signal(&guard, "-TERM")?;
         exit(&mut guard, true)?;
-        ensure!(
-            run.stderr()
-                .contains(r#"source replication role active role="postgres""#)
-        );
         no_slots(&source)
     }
     .await;
