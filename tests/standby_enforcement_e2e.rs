@@ -126,6 +126,7 @@ async fn idle_slot_survives_wal_sender_timeout_before_streaming() -> Result<()> 
     primary.start()?;
     let _stop = fx::StopOnDrop { sh: &primary };
     let cfg = fx::pg_cfg(&primary, "standby-timeout");
+    let sql = open_sql_client(&cfg).await?;
     let mut probe = ReplicationConn::connect(&cfg).await?;
     ensure!(probe.query_rows("SHOW wal_sender_timeout").await?[0][0].as_deref() == Some("100ms"));
     let mut feed = SourceFeed::connect(&cfg).await?;
@@ -149,7 +150,11 @@ async fn idle_slot_survives_wal_sender_timeout_before_streaming() -> Result<()> 
     while let Ok(event) = tokio::time::timeout_at(until, feed.next_event(status, &mut buf)).await {
         ensure!(matches!(event?, SourceEvent::Wal(_)));
     }
-    primary.psql_one("SELECT pg_logical_emit_message(false, 'test', 'resumed')")?;
+    feed.with_temporary_slot_feedback(
+        TIMEOUT,
+        sql.simple_query("SELECT pg_logical_emit_message(false, 'test', 'resumed')"),
+    )
+    .await??;
     let event = tokio::time::timeout(TIMEOUT, feed.next_event(status, &mut buf)).await??;
     ensure!(matches!(event, SourceEvent::Wal(_)));
     Ok(())
