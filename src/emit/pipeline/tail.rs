@@ -347,13 +347,18 @@ pub async fn spawn_with_config(
     // As wide as the bridge: a narrower pool leaves shadow workers idle, a
     // wider one only queues on their sockets
     let width = oracle.as_ref().map_or(1, |o| o.concurrency());
-    let budget = resolver::output_pool(
-        emitter.byte_budget,
-        width,
-        oracle.is_some(),
-        stats.output_resident_bytes.clone(),
-    )
-    .with_cluster(emitter.tenant_output.as_ref());
+    let build = || {
+        resolver::output_pool(
+            emitter.byte_budget,
+            width,
+            oracle.is_some(),
+            stats.output_resident_bytes.clone(),
+        )
+    };
+    let budget = emitter
+        .tenant_output
+        .as_ref()
+        .map_or_else(build, |pool| pool.budget(build));
     let resolvers = resolver::spawn_pool(
         width,
         batches_rx,

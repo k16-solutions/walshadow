@@ -4,14 +4,11 @@
 //! session per table at once. See FORK.md.
 
 use super::*;
-use crate::budget::MemoryBudget;
-use crate::emitter_config::EmitterConfig;
 use std::sync::OnceLock;
 use tokio::time::Instant;
 
 #[derive(Clone, Default)]
 pub(super) struct Workers {
-    snapshot_output: Arc<OnceLock<MemoryBudget>>,
     seeds: watch::Sender<usize>,
 }
 
@@ -27,31 +24,6 @@ impl Workers {
     pub(super) fn seeding(&self) -> Seed<'_> {
         self.seeds.send_modify(|n| *n += 1);
         Seed(&self.seeds)
-    }
-
-    pub(super) fn snapshot_output(
-        &self,
-        cfg: &EmitterConfig,
-        stats: &EmitterStats,
-        in_flight: usize,
-    ) -> Option<MemoryBudget> {
-        let pool = cfg.tenant_output.as_ref()?;
-        let budget = self.snapshot_output.get_or_init(|| {
-            // Keep at least one batch free for peer tenants when the cluster
-            // holds more than one batch, while letting this tenant pipeline up
-            // to `in_flight` snapshot deliveries within the shared pool
-            let peer_headroom = pool
-                .admission_max()
-                .saturating_sub(pool.batch_max())
-                .max(pool.batch_max());
-            let limit = pool
-                .batch_max()
-                .saturating_mul(in_flight.max(1))
-                .min(peer_headroom);
-            MemoryBudget::gauged(limit, 0, stats.output_resident_bytes.clone())
-                .with_cluster(Some(pool))
-        });
-        Some(budget.clone())
     }
 }
 
@@ -128,14 +100,6 @@ impl CopyBackfiller {
     pub fn with_copy_slots(mut self, slots: crate::tenant::limits::CopySlots) -> Self {
         self.copy_slots = slots;
         self
-    }
-
-    pub(super) async fn open_copy_in_slot(
-        &self,
-        s_lsn: Pos<Snapshot>,
-    ) -> anyhow::Result<(tokio::sync::SemaphorePermit<'_>, standby::CopySession)> {
-        let slot = self.copy_slots.acquire().await;
-        Ok((slot, self.open_copy_client(s_lsn).await?))
     }
 }
 

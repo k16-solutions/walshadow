@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Result, ensure};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-use crate::budget::MemoryBudget;
+use crate::budget::{MemoryBudget, TenantOutput};
 use crate::emitter_config::EmitterConfig;
 use crate::ops::metrics::{TenantLoadMetrics, TenantMemoryMetrics};
 use crate::tenant::TenantsConfig;
@@ -45,8 +45,11 @@ impl LoadLimits {
             let bytes = max.get() - limits.xact_buffer_max * tenants.capacity;
             let payload = MemoryBudget::cluster(bytes / 2);
             let admission = payload.admission_max();
+            let share = payload.tenant_admission_max();
+            let toast = TOAST_BODY_SPOOL_MEM_MAX.min(share.div_ceil(3));
             let batch_max = (admission / tenants.capacity)
-                .min(admission.saturating_sub(TOAST_BODY_SPOOL_MEM_MAX) / 2);
+                .min(admission.saturating_sub(TOAST_BODY_SPOOL_MEM_MAX) / 2)
+                .min((share - toast) / 2);
             ensure!(
                 batch_max > 0,
                 "[tenants] max_resident_bytes too small for TOAST and two drain batches"
@@ -74,7 +77,7 @@ impl LoadLimits {
                     .min(m.batch_max)
                     .min((self.copy_slots.input_bytes / 2).max(1)),
             );
-            cfg.tenant_output = Some(m.output.clone());
+            cfg.tenant_output = Some(Arc::new(TenantOutput::new(m.output.clone())));
         }
     }
 
@@ -129,6 +132,7 @@ pub struct CopySlots {
 struct Slots {
     max: usize,
     permits: Semaphore,
+    seed: Semaphore,
     waits: AtomicU64,
 }
 
@@ -145,10 +149,19 @@ impl CopySlots {
             inner: Arc::new(Slots {
                 max: slots,
                 permits: Semaphore::new(slots),
+                seed: Semaphore::new(1),
                 waits: AtomicU64::new(0),
             }),
             input_bytes: usize::MAX,
         })
+    }
+
+    pub(crate) async fn acquire_seed(&self) -> SemaphorePermit<'_> {
+        self.inner
+            .seed
+            .acquire()
+            .await
+            .expect("TOAST seed slot stays open")
     }
 
     pub(crate) async fn acquire(&self) -> SemaphorePermit<'_> {
@@ -226,14 +239,18 @@ mod tests {
         limits.configure_emitter(&mut cfg);
         assert_eq!(cfg.drain_batch_bytes, 1536 << 10);
         assert_eq!(cfg.byte_budget, EmitterConfig::default().byte_budget);
-        let output = MemoryBudget::new(cfg.byte_budget).with_cluster(cfg.tenant_output.as_ref());
+        let output = cfg
+            .tenant_output
+            .as_ref()
+            .unwrap()
+            .budget(|| MemoryBudget::new(cfg.byte_budget));
         assert_eq!(output.batch_max(), 1536 << 10);
-        assert_eq!(output.admission_max(), 96 << 20);
+        assert_eq!(output.admission_max(), 48 << 20);
         assert!(output.try_admit(4 << 20).is_some());
         assert_eq!(output.overshoots_total(), 0);
         assert_eq!(cfg.toast.put_batch_bytes, NonZeroUsize::new(1536 << 10));
         assert_eq!(limits.copy_slots.input_bytes, 12 << 20);
-        assert_eq!(cfg.tenant_output.as_ref().unwrap().total(), 192 << 20);
+        assert_eq!(limits.memory.as_ref().unwrap().output.total(), 192 << 20);
         let xact = limits.xact_config("scratch".into(), None);
         assert_eq!(xact.toast_body_mem_max, cfg.drain_batch_bytes);
         assert_eq!(xact.drain_batch_bytes, cfg.drain_batch_bytes);
@@ -244,7 +261,11 @@ mod tests {
         let xact = limits.xact_config("scratch".into(), Some(&cfg));
         assert_eq!(xact.drain_batch_bytes, 4096);
         assert_eq!(cfg.byte_budget, 1024);
-        let output = MemoryBudget::new(cfg.byte_budget).with_cluster(cfg.tenant_output.as_ref());
+        let output = cfg
+            .tenant_output
+            .as_ref()
+            .unwrap()
+            .budget(|| MemoryBudget::new(cfg.byte_budget));
         assert_eq!(output.batch_max(), 1024);
         assert_eq!(cfg.toast.put_batch_bytes, NonZeroUsize::new(8192));
         let small = config("capacity = 1\nmax_resident_bytes = 125829120");
@@ -254,6 +275,36 @@ mod tests {
         assert_eq!(cfg.drain_batch_bytes, 2 << 20);
         assert_eq!(cfg.toast.put_batch_bytes, NonZeroUsize::new(1280 << 10));
         assert!(limits.pipeline_budget(&cfg, 2).is_ok());
+    }
+
+    #[tokio::test]
+    async fn one_tenant_cannot_hold_the_entire_payload_or_output_admission() {
+        let tenants = config("capacity = 64\nmax_resident_bytes = 603979776");
+        let limits = LoadLimits::new(Some(&tenants), None, 512 << 20).unwrap();
+        let mut a = EmitterConfig::default();
+        limits.configure_emitter(&mut a);
+        let copy = a.clone();
+        let mut b = EmitterConfig::default();
+        limits.configure_emitter(&mut b);
+        let output = |cfg: &EmitterConfig| {
+            cfg.tenant_output
+                .as_ref()
+                .unwrap()
+                .snowflake(Arc::default())
+        };
+        let payload = |cfg| limits.pipeline_budget(cfg, 2).unwrap();
+        for (first, second, other) in [
+            (payload(&a), None, payload(&b)),
+            (output(&a), Some(output(&copy)), output(&b)),
+        ] {
+            let held = first.admit(48 << 20).await;
+            let second = second.as_ref().unwrap_or(&first);
+            assert!(second.try_admit(1).is_none());
+            assert!(other.try_admit(48 << 20).is_some());
+            assert_eq!(first.overshoots_total(), 0);
+            drop(held);
+            assert!(second.try_admit(1).is_some());
+        }
     }
 
     #[tokio::test]
@@ -305,7 +356,8 @@ mod tests {
         let held = a.admit(a.admission_max()).await;
         let remaining = limits.memory.as_ref().unwrap().payload.admission_max() - a.admission_max();
         let other = b.admit(remaining).await;
-        assert!(b.admit(1).now_or_never().is_none());
+        let third = limits.pipeline_budget(&cfg, 2).unwrap();
+        assert!(third.admit(1).now_or_never().is_none());
         drop(b.admit(b.admission_max() + 1).await);
         let body = crate::ops::metrics::render(crate::ops::metrics::MetricsSnapshot {
             tenant_load: Some(limits.metrics(512)),
@@ -354,6 +406,10 @@ mod tests {
         let other = slots.clone();
         let first = slots.acquire().await;
         let second = other.acquire().await;
+        let seed = slots.acquire_seed().now_or_never().unwrap();
+        assert!(other.acquire_seed().now_or_never().is_none());
+        drop(seed);
+        assert!(other.acquire_seed().now_or_never().is_some());
         assert!(other.acquire().now_or_never().is_none());
         drop(first);
         let next = slots.acquire().now_or_never().unwrap();
