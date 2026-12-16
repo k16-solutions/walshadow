@@ -66,7 +66,7 @@ impl BackupSource for DirectSource {
             "DirectSource: a WAL leg replaces the archive's WAL, request WAL false"
         );
 
-        let (mut conn, _) = crate::source_credentials::connect_replication(&source)
+        let mut conn = crate::source_credentials::connect_replication(&source)
             .await
             .context("DirectSource: connect to source PG for BASE_BACKUP")?;
         if let Some(primary) = &standby {

@@ -2273,7 +2273,7 @@ async fn session_body(
         }
         if matches!(path, SourcePath::Live)
             && !crossing.pending()
-            && let Some(role) = feed.pending_replication_role.take()
+            && let Some(role) = feed.take_replication_role()
         {
             metrics.observe_source(role);
         }
