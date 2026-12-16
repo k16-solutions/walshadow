@@ -1119,7 +1119,12 @@ async fn session_body(
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return Ok(()),
-                result = ctx.boot_tenants(tcfg, &merged, raw_start, aligned) => result?,
+                result = ctx.boot_tenants(tcfg, &merged, raw_start, aligned) => {
+                    if shutdown.is_cancelled() {
+                        return Ok(());
+                    }
+                    result?;
+                }
             }
         }
     }
@@ -2209,83 +2214,82 @@ async fn session_body(
                 );
             }
         }
-        if tenants_cfg.is_none() || supervisor.metrics_due(Instant::now()) {
-            let staged_metrics = if tenants_cfg.is_some() {
-                Some(supervisor.stage_metrics(&metrics).await)
-            } else {
-                None
-            };
-            populate_metrics(
-                staged_metrics.as_ref().unwrap_or(&metrics),
-                received,
-                source_wal_end,
-                Pos::new(now_dispatched),
-                shadow_replay,
-                drain_for_metric,
-                emitter_ack_for_metric,
-                ack_commit_ts,
-                stream.filter().stats().last_commit_ts,
-                &record_sink.metrics,
-                record_sink.decoder_xact.in_flight(),
-                record_sink.decoder_xact.processed(),
-                &xact_stats,
-                drain_resident,
-                primary.and_then(|t| t.pipeline.as_ref()).map(|p| &p.budget),
-                decoder_stats,
-                &swap,
-                TimelineView {
-                    source_system_id: live_identity.system_id,
-                    source_timeline: stream.timeline(),
-                    floor_timeline: published_branch,
-                    shadow_served_timeline: shadow_served_tli,
-                    shadow_replay_timeline: shadow_agg.replay_timeline.unwrap_or(0),
-                    floor_lsn: published_floor,
-                    stats: timeline_stats,
-                    pause_frontier: pause.frontier(),
-                    pause_refrozen: pause.refrozen(),
-                    wedge: crossing.wedge().cloned(),
-                    promotion,
+        let staged_metrics = if tenants_cfg.is_some() {
+            supervisor.stage_metrics(&metrics, Instant::now()).await
+        } else {
+            Some(metrics.clone())
+        };
+        populate_metrics(
+            staged_metrics.as_ref(),
+            received,
+            source_wal_end,
+            Pos::new(now_dispatched),
+            shadow_replay,
+            drain_for_metric,
+            emitter_ack_for_metric,
+            ack_commit_ts,
+            stream.filter().stats().last_commit_ts,
+            &record_sink.metrics,
+            record_sink.decoder_xact.in_flight(),
+            record_sink.decoder_xact.processed(),
+            &xact_stats,
+            drain_resident,
+            primary.and_then(|t| t.pipeline.as_ref()).map(|p| &p.budget),
+            decoder_stats,
+            &swap,
+            TimelineView {
+                source_system_id: live_identity.system_id,
+                source_timeline: stream.timeline(),
+                floor_timeline: published_branch,
+                shadow_served_timeline: shadow_served_tli,
+                shadow_replay_timeline: shadow_agg.replay_timeline.unwrap_or(0),
+                floor_lsn: published_floor,
+                stats: timeline_stats,
+                pause_frontier: pause.frontier(),
+                pause_refrozen: pause.refrozen(),
+                wedge: crossing.wedge().cloned(),
+                promotion,
+            },
+            ShadowMetricsView {
+                apply_lag,
+                active_connections: shadow_agg.active_connections as u64,
+                socket_events: shadow_agg.socket_events,
+                backfill_bytes_total: shadow_agg.backfill_bytes_total,
+                send_queue_bytes: shadow_agg.send_queue_bytes,
+            },
+            boundary_hold_stats,
+            staged_metrics
+                .iter()
+                .flat_map(|_| &tenants)
+                .flat_map(|t| &t.metrics_dbs)
+                .map(DbMetricSources::series)
+                .collect(),
+            StageCounters {
+                emitter: emitter_stats,
+                db_name: &|oid| {
+                    tenants
+                        .iter()
+                        .find(|t| t.db_oids.contains(&oid))
+                        .map(|t| t.dbname.clone())
+                        .unwrap_or_default()
                 },
-                ShadowMetricsView {
-                    apply_lag,
-                    active_connections: shadow_agg.active_connections as u64,
-                    socket_events: shadow_agg.socket_events,
-                    backfill_bytes_total: shadow_agg.backfill_bytes_total,
-                    send_queue_bytes: shadow_agg.send_queue_bytes,
-                },
-                boundary_hold_stats,
-                tenants
-                    .iter()
-                    .flat_map(|t| &t.metrics_dbs)
-                    .map(DbMetricSources::series)
-                    .collect(),
-                StageCounters {
-                    emitter: emitter_stats,
-                    db_name: &|oid| {
-                        tenants
-                            .iter()
-                            .find(|t| t.db_oids.contains(&oid))
-                            .map(|t| t.dbname.clone())
-                            .unwrap_or_default()
-                    },
-                    oracle: [oracle_stats, bootstrap_metrics.as_ref().map(|b| &*b.oracle)],
-                    bootstrap: bootstrap_metrics.as_ref().map(|b| &b.progress),
-                    bootstrap_attempt: 0,
-                    uptime_secs: start_instant.elapsed().as_secs(),
-                },
-            )
-            .await;
-            tenant::publish_metrics(
-                &shared,
-                staged_metrics,
-                tenants_cfg.as_ref(),
-                &tenants,
-                &mut supervisor,
-                &record_sink.decoder_xact,
-                bootstrap_metrics.as_ref().map(|b| &*b.oracle),
-            )
-            .await;
-        }
+                oracle: [oracle_stats, bootstrap_metrics.as_ref().map(|b| &*b.oracle)],
+                bootstrap: bootstrap_metrics.as_ref().map(|b| &b.progress),
+                bootstrap_attempt: 0,
+                uptime_secs: start_instant.elapsed().as_secs(),
+            },
+        )
+        .await;
+        tenant::publish_metrics(
+            &shared,
+            staged_metrics,
+            tenants_cfg.as_ref(),
+            &tenants,
+            &mut supervisor,
+            &record_sink.decoder_xact,
+            bootstrap_metrics.as_ref().map(|b| &*b.oracle),
+        )
+        .await;
         if advanced {
             let new_segs = (now_dispatched - prev_dispatched) / WAL_SEG_SIZE;
             segments_shipped += new_segs;
