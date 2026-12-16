@@ -73,6 +73,7 @@ class Publish(unittest.TestCase):
                     continue
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("::add-mask::123456789012", proc.stdout)
+                self.assertIn("::add-mask::us-east-2", proc.stdout)
                 self.assertIn("::add-mask::example-publisher", proc.stdout)
                 self.assertEqual(output.read_text().splitlines(),
                                  [f"version={self.version}", "name=walshadow", "region=us-east-2"])

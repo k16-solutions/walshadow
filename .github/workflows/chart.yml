@@ -134,7 +134,7 @@ jobs:
             echo "Set CHART_PUBLISH_ROLE_ARN to a role in the registry account" >&2
             exit 1
           fi
-          printf '::add-mask::%s\n' "$account" "${ROLE_ARN##*/}"
+          printf '::add-mask::%s\n' "$account" "$region" "${ROLE_ARN##*/}"
           # Top-level keys only: dependencies have their own name and version.
           chart=$(helm show chart "$CHART_DIR")
           version=$(awk '/^version:/ {print $2}' <<<"$chart")
