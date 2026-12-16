@@ -98,7 +98,7 @@ if [ -z "${WALSHADOW_PG_URL:-}" ] && [ -n "${WALSHADOW_SOURCE_HOST:-}" ]; then
         --port "${WALSHADOW_SOURCE_PORT:-5432}" \
         --user "${WALSHADOW_SOURCE_USER:-postgres}" \
         --dbname "${WALSHADOW_SOURCE_DB:-postgres}" \
-        --sslmode "${WALSHADOW_SOURCE_SSLMODE:-disable}" \
+        --sslmode "${WALSHADOW_SOURCE_SSLMODE:-verify-full}" \
         "$@"
 fi
 

@@ -45,7 +45,6 @@ pub(crate) async fn server(
             let reason = match status {
                 200 => "OK",
                 202 => "Accepted",
-                302 => "Found",
                 503 => "Unavailable",
                 _ => "Error",
             };
@@ -588,15 +587,28 @@ async fn multi_statement_rejects_duplicate_child_handles() {
 
 #[tokio::test]
 async fn redirect_is_not_followed_with_bearer_token() {
-    let (url, task) = server(vec![(302, r#"{"code":"redirect"}"#)]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let client = client(url).await;
-    assert!(
-        client
-            .execute_sql("SELECT 1", Uuid::new_v4(), TEST_TAG)
+    let redirected = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            bearer_token(&read_http_request(&mut stream).await),
+            "test-token"
+        );
+        stream
+            .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
-            .is_err()
-    );
-    assert_eq!(task.await.unwrap().len(), 1);
+            .unwrap();
+        drop(stream);
+        listener.accept().await.unwrap()
+    };
+    tokio::select! {
+        _ = redirected => panic!("followed an authenticated redirect"),
+        result = client.execute_sql("SELECT 1", Uuid::new_v4(), TEST_TAG) => {
+            assert_eq!(result.unwrap_err().to_string(), "Snowflake redirected authenticated request");
+        }
+    }
 }
 
 #[tokio::test]

@@ -207,23 +207,19 @@ impl SnowflakeHttp {
             config.user_agent.is_ascii() && !config.user_agent.trim().is_empty(),
             "invalid Snowflake user agent"
         );
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
-        Ok(Self {
-            client,
-            config: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(config))),
-            cache: Default::default(),
-        })
+        Self::build(config, REQUEST_TIMEOUT)
     }
 
     #[cfg(test)]
     pub(crate) fn for_test(config: HttpConfig) -> Result<Self> {
         validate_endpoint(&config.account_url, true)?;
+        Self::build(config, Duration::from_secs(5))
+    }
+
+    fn build(config: HttpConfig, timeout: Duration) -> Result<Self> {
         let client = Client::builder()
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(5))
+            .timeout(timeout)
             .build()?;
         Ok(Self {
             client,
