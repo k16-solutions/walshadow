@@ -496,6 +496,10 @@ async fn sql_polls_and_reads_all_partitions_with_context() {
     let result = client.execute_sql("SELECT 1", id, TEST_TAG).await.unwrap();
     assert_eq!(result.statement_handle, handle);
     assert_eq!(result.rows.len(), 2);
+    let durations = client.traffic.snapshot().durations;
+    assert_eq!(durations.len(), 1);
+    assert_eq!(durations[0].0, "sql");
+    assert_eq!(durations[0].1.count, 3);
     let requests = task.await.unwrap();
     assert!(requests[0].contains(&format!("requestId={}", client.sql_request_id(id))));
     assert!(requests[0].contains("\"warehouse\":\"WH\""));
@@ -519,9 +523,6 @@ async fn retry_keeps_request_id_and_restart_safe_retry_flag() {
     let id = Uuid::new_v4();
     client.execute_sql("SELECT 1", id, TEST_TAG).await.unwrap();
     let stats = client.traffic.snapshot();
-    assert_eq!(stats.durations.len(), 1);
-    assert_eq!(stats.durations[0].0, ("sql", "submit"));
-    assert_eq!(stats.durations[0].1.count, 3);
     assert_eq!(
         stats.responses,
         [

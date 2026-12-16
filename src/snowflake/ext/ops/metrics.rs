@@ -366,7 +366,7 @@ fn encode_delivery(
     )?;
     gauge_series(
         enc,
-        "walshadow_snowflake_credential_mtime_seconds",
+        "walshadow_snowflake_credential_mtime_timestamp_seconds",
         "Modification time of the credential last read, in Unix seconds.",
         "tenant",
         tenants
@@ -375,7 +375,7 @@ fn encode_delivery(
     )?;
     gauge_series(
         enc,
-        "walshadow_snowflake_jwt_expiry_seconds",
+        "walshadow_snowflake_jwt_expiry_timestamp_seconds",
         "Unix expiry of the cached signing JWT, or zero without a cached JWT.",
         "tenant",
         tenants.iter().map(|(id, s)| (*id, s.traffic.jwt_expiry)),
@@ -437,9 +437,9 @@ fn encode_delivery(
         MetricType::Histogram,
     )?;
     for &(id, ref s) in tenants {
-        for ((api, op), value) in &s.traffic.durations {
+        for (api, value) in &s.traffic.durations {
             durations
-                .encode_family(&[("tenant", id), ("api", *api), ("op", *op)])?
+                .encode_family(&[("tenant", id), ("api", *api)])?
                 .encode_histogram::<NoLabelSet>(
                     value.sum,
                     value.count,

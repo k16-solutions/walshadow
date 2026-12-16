@@ -113,7 +113,7 @@ type Labels = (&'static str, &'static str);
 
 #[derive(Debug, Default)]
 pub(super) struct Traffic {
-    durations: Mutex<BTreeMap<Labels, Histogram<1, 18>>>,
+    durations: Mutex<BTreeMap<&'static str, Histogram<1, 18>>>,
     responses: Mutex<BTreeMap<(&'static str, u16), u64>>,
     retries: Mutex<BTreeMap<Labels, u64>>,
     pub rejected_rows: AtomicU64,
@@ -126,7 +126,7 @@ pub(super) struct Traffic {
 
 #[derive(Debug)]
 pub(crate) struct TrafficSnapshot {
-    pub durations: Vec<(Labels, HistogramSnapshot)>,
+    pub durations: Vec<(&'static str, HistogramSnapshot)>,
     pub responses: Vec<((&'static str, String), u64)>,
     pub retries: BTreeMap<Labels, u64>,
     pub rejected_rows: u64,
@@ -139,11 +139,11 @@ pub(crate) struct TrafficSnapshot {
 
 impl Traffic {
     pub(super) fn request(&self, request: Request, started: Instant, status: Option<u16>) {
-        let labels = request.labels();
+        let (api, _) = request.labels();
         self.durations
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(labels)
+            .entry(api)
             .or_default()
             .observe(elapsed_ms(started.elapsed()));
         if let Some(code) = status {
@@ -151,7 +151,7 @@ impl Traffic {
                 .responses
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .entry((labels.0, code))
+                .entry((api, code))
                 .or_default() += 1;
         }
     }
@@ -172,7 +172,7 @@ impl Traffic {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
-                .map(|(&labels, v)| (labels, v.snapshot(1000.0)))
+                .map(|(&api, v)| (api, v.snapshot(1000.0)))
                 .collect(),
             responses: self
                 .responses
