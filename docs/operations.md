@@ -39,6 +39,8 @@ Each replicated relation is one `[[tables]]` entry:
 Healthy steady state has `drain`, `emitter_ack`, and `shadow_replay` moving
 toward `source_received`. Short differences are expected while batches flush
 
+## Monitor with Prometheus and Grafana
+
 For tenant dashboards and alerts, see [Monitor with Prometheus and Grafana](tenants.md#monitor-with-prometheus-and-grafana).
 
 WAL positions are one family, `walshadow_position_lsn{at}`, all from
