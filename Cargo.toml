@@ -96,6 +96,8 @@ opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 prometheus-client = "0.26"
+psl = "2"
+rustix = { version = "1", features = ["fs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip"] }
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 aws-lc-rs = "1.19"

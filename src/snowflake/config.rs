@@ -1,9 +1,6 @@
 //! Destination-specific configuration. Credentials are referenced, never embedded.
-use super::http::{
-    AuthConfig, HttpConfig, match_allowed_host_suffix, resolve_credential_dir_lexical,
-    validate_credential_path_lexical,
-};
-use super::{Keyed, serde_key};
+use super::http::{AuthConfig, HttpConfig, match_allowed_host_suffix};
+use super::{Keyed, credential, serde_key};
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -20,6 +17,10 @@ pub struct SnowflakePolicy {
 
 impl SnowflakePolicy {
     pub fn from_table(root: &toml::Table) -> Result<Self> {
+        Ok(DestinationValidator::new(root)?.policy)
+    }
+
+    fn parse(root: &toml::Table) -> Result<Self> {
         let Some(value) = root.get("snowflake_policy") else {
             return Ok(Self::default());
         };
@@ -36,11 +37,37 @@ impl SnowflakePolicy {
                 Keyed::new("snowflake_policy.allowed_host_suffixes", format!("{e:#}"))
             })?;
         }
-        if let Some(dir) = &policy.credential_dir {
-            resolve_credential_dir_lexical(dir)
-                .map_err(|e| Keyed::new("snowflake_policy.credential_dir", format!("{e:#}")))?;
-        }
         Ok(policy)
+    }
+
+    fn open_directory(&self) -> Result<Option<std::fs::File>> {
+        let Some(dir) = &self.credential_dir else {
+            return Ok(None);
+        };
+        credential::directory(dir)
+            .map_err(|e| Keyed::new("snowflake_policy.credential_dir", format!("{e:#}")).into())
+    }
+}
+
+pub(crate) struct DestinationValidator {
+    policy: SnowflakePolicy,
+    directory: Option<std::fs::File>,
+}
+
+impl DestinationValidator {
+    pub(crate) fn new(root: &toml::Table) -> Result<Self> {
+        let policy = SnowflakePolicy::parse(root)?;
+        let directory = policy.open_directory()?;
+        Ok(Self { policy, directory })
+    }
+
+    pub(crate) fn destination(&self, root: &toml::Table) -> Result<DestinationConfig> {
+        let mut dest = DestinationConfig::parse_table(root)?;
+        if let Some(config) = &mut dest.snowflake {
+            config.policy = self.policy.clone();
+            config.validate_with_directory(self.directory.as_ref())?;
+        }
+        Ok(dest)
     }
 }
 
@@ -284,13 +311,12 @@ impl DestinationConfig {
     }
 
     pub fn from_table(root: &toml::Table) -> Result<Self> {
-        let policy = SnowflakePolicy::from_table(root)?;
-        let mut dest = Self::parse_table(root)?;
-        if let Some(config) = &mut dest.snowflake {
-            config.policy = policy;
-            config.validate()?;
-        }
-        Ok(dest)
+        DestinationValidator::new(root)?.destination(root)
+    }
+
+    pub async fn from_table_async(root: &toml::Table) -> Result<Self> {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || Self::from_table(&root)).await?
     }
 
     pub fn snowflake_fingerprint(root: &toml::Table) -> Result<Option<String>> {
@@ -367,6 +393,10 @@ impl DestinationConfig {
 
 impl SnowflakeConfig {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_directory(self.policy.open_directory()?.as_ref())
+    }
+
+    fn validate_with_directory(&self, directory: Option<&std::fs::File>) -> Result<()> {
         let url = url::Url::parse(&self.account_url)
             .map_err(|e| Keyed::new("snowflake.account_url", e.to_string()))?;
         let Some(host) = url.host() else {
@@ -564,16 +594,37 @@ impl SnowflakeConfig {
             }
         };
         if let Some(dir) = &self.policy.credential_dir {
-            validate_credential_path_lexical(cred_path, dir)
-                .map_err(|e| Keyed::new(cred_key, format!("{e:#}")))?;
+            credential::resolve(cred_path, dir, directory).map_err(|e| {
+                Keyed::wrap(cred_key, format!("{cred_key} {}", cred_path.display()), e)
+            })?;
         }
         Ok(())
     }
 
+    pub(crate) fn account_origin(&self) -> String {
+        url::Url::parse(&self.account_url).map_or_else(
+            |_| self.account_url.clone(),
+            |url| url.origin().ascii_serialization(),
+        )
+    }
+
     pub fn fingerprint(&self) -> String {
+        self.fingerprint_for(&self.account_origin())
+    }
+
+    pub(super) fn legacy_fingerprints(&self) -> Vec<String> {
+        let origin = self.account_origin();
+        let mut urls = vec![self.account_url.clone(), format!("{origin}/")];
+        if url::Url::parse(&origin).is_ok_and(|u| u.port().is_none()) {
+            urls.extend([format!("{origin}:443"), format!("{origin}:443/")]);
+        }
+        urls.iter().map(|url| self.fingerprint_for(url)).collect()
+    }
+
+    fn fingerprint_for(&self, account_url: &str) -> String {
         let mapping = serde_json::to_string(&self.schema_mapping).expect("serializable mapping");
         let fields = [
-            &self.account_url,
+            account_url,
             &self.database,
             &self.internal_schema,
             &mapping,
@@ -582,7 +633,7 @@ impl SnowflakeConfig {
             &self.stage.name,
         ];
         let mut hash = Sha256::new();
-        for field in fields.into_iter().chain(&self.stage.run_prefix) {
+        for field in fields.into_iter().chain(self.stage.run_prefix.as_deref()) {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field);
         }
@@ -641,10 +692,12 @@ impl SnowflakeConfig {
 fn validate_host_suffix(suffix: &str) -> Result<()> {
     let lower = suffix.to_ascii_lowercase();
     ensure!(
-        lower.contains('.')
+        lower.len() <= 253
+            && psl::domain_str(&lower).is_some()
+            && !matches!(lower.as_str(), "amazonaws.com" | "amazonaws.com.cn")
             && lower.parse::<std::net::IpAddr>().is_err()
             && lower.split('.').all(is_valid_dns_label),
-        "[snowflake_policy] invalid allowed_host_suffixes entry {suffix:?}"
+        "[snowflake_policy] invalid allowed_host_suffixes entry {suffix:?}, use a privately controlled domain below the public suffix"
     );
     Ok(())
 }
@@ -725,6 +778,123 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
             let input = format!(r#"{SNOWFLAKE}run_prefix = "{prefix}""#);
             assert!(DestinationConfig::parse(&input).is_err(), "{prefix:?}");
         }
+    }
+
+    #[test]
+    fn normalized_origin_keeps_legacy_state_and_pending_batches() {
+        use crate::snowflake::state::{DurableBatch, StateIdentity, StateStore};
+
+        let cfg = DestinationConfig::parse(SNOWFLAKE)
+            .unwrap()
+            .snowflake
+            .unwrap();
+        let mut invalid = cfg.clone();
+        invalid.account_url = "bad origin".into();
+        assert_eq!(invalid.fingerprint(), invalid.fingerprint_for("bad origin"));
+        assert!(invalid.validate().is_err());
+        let origin = &cfg.account_url;
+        let batch = DurableBatch {
+            id: "pending".into(),
+            channel: "wal".into(),
+            sequence: 1,
+            expected_rows: 1,
+            payload: b"queued".to_vec(),
+        };
+        for url in [
+            format!("{origin}/"),
+            format!("{origin}:443"),
+            format!("{origin}:443/"),
+            format!("{}:443/", origin.to_ascii_uppercase()),
+        ] {
+            let mut old = cfg.clone();
+            old.account_url = url.clone();
+            assert_eq!(old.fingerprint(), cfg.fingerprint());
+            let dir = tempfile::tempdir().unwrap();
+            let identity = |fp| StateIdentity {
+                source_system_id: 42,
+                destination_fingerprint: fp,
+            };
+            let legacy = identity(old.fingerprint_for(&url));
+            StateStore::open(dir.path(), legacy, 1024)
+                .unwrap()
+                .enqueue(&batch)
+                .unwrap();
+            let reopen = |config: &SnowflakeConfig, source_system_id| {
+                StateStore::open_with_legacy(
+                    dir.path(),
+                    StateIdentity {
+                        source_system_id,
+                        destination_fingerprint: config.fingerprint(),
+                    },
+                    1024,
+                    &config.legacy_fingerprints(),
+                    Some("original"),
+                )
+            };
+            assert!(reopen(&old, 99).is_err());
+            let mut other = old.clone();
+            other.account_url = format!("{origin}:8443");
+            assert!(reopen(&other, 42).is_err());
+            other = old.clone();
+            other.database = "OTHER_DB".into();
+            assert!(reopen(&other, 42).is_err());
+            let unchanged = if url == url.to_ascii_lowercase() {
+                &cfg
+            } else {
+                &old
+            };
+            drop(reopen(unchanged, 42).unwrap());
+            let state = StateStore::open(dir.path(), identity(cfg.fingerprint()), 1024).unwrap();
+            assert_eq!(
+                state.get_metadata("source-database").unwrap().unwrap(),
+                b"original"
+            );
+            assert_eq!(
+                state.pending().unwrap().as_slice(),
+                std::slice::from_ref(&batch)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_source_database_leaves_legacy_ownership_intact() {
+        use crate::snowflake::runtime::SnowflakeRuntime;
+        use crate::snowflake::state::{StateIdentity, StateStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DestinationConfig::parse(SNOWFLAKE)
+            .unwrap()
+            .snowflake
+            .unwrap();
+        cfg.state.directory = dir.path().to_owned();
+        cfg.auth = Authentication::Oauth {
+            token_file: dir.path().join("unused"),
+        };
+        let legacy = StateIdentity {
+            source_system_id: 42,
+            destination_fingerprint: cfg.fingerprint_for(&format!("{}:443/", cfg.account_url)),
+        };
+        StateStore::open(dir.path(), legacy.clone(), 1024)
+            .unwrap()
+            .put_metadata("source-database", b"original")
+            .unwrap();
+        let err = SnowflakeRuntime::open(cfg.clone(), 42, "different", "acme")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting durable metadata"),
+            "{err}"
+        );
+        let original = StateStore::open(dir.path(), legacy, 1024).unwrap();
+        assert_eq!(
+            original.get_metadata("source-database").unwrap().unwrap(),
+            b"original"
+        );
+        drop(original);
+        let err = SnowflakeRuntime::open(cfg, 42, "original", "acme")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("token_file"), "{err:#}");
     }
 
     /// Each of these used to load, pass preflight, and stop delivery at the
@@ -869,6 +1039,7 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
 
         for ok_url in [
             "https://acme-test.snowflakecomputing.com",
+            "https://acme-test_team.snowflakecomputing.com",
             "https://acme.privatelink.snowflakecomputing.com",
             "https://acme.cn-northwest-1.snowflakecomputing.cn",
             "https://ACME-TEST.SNOWFLAKECOMPUTING.COM",
@@ -943,6 +1114,12 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
             ".snowflake-proxy.example.internal",
             "snowflake-proxy.example.internal.",
             "com",
+            "co.uk",
+            "GITHUB.IO",
+            "amazonaws.COM",
+            "amazonaws.com.cn",
+            "s3.amazonaws.com",
+            "cloudfront.net",
             "*.snowflake-proxy.example.internal",
             "127.0.0.1",
             "a..b",
@@ -952,6 +1129,7 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
                 "https://acme-test.snowflakecomputing.com",
                 &format!("[snowflake_policy]\nallowed_host_suffixes = [\"{bad_suffix}\"]\n"),
             );
+            assert!(SnowflakePolicy::from_table(&cfg.parse().unwrap()).is_err());
             assert!(
                 DestinationConfig::parse(&cfg).is_err(),
                 "accepted bad suffix {bad_suffix:?}"
@@ -980,7 +1158,7 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
     }
 
     #[test]
-    fn credential_dir_enforces_lexical_containment_without_requiring_files() {
+    fn credential_dir_checks_existing_links_without_requiring_files() {
         let root = tempfile::tempdir().unwrap();
         let allowed = root.path().join("secrets");
         let nested = allowed.join("nested");
@@ -1055,6 +1233,20 @@ name = "REPLICA.INTERNAL.LOAD_STAGE"
             )
         );
         assert!(DestinationConfig::parse(&missing_dir_escape).is_err());
+        for (cfg, setting) in [
+            (
+                oauth_cfg(&inside_tok.join("sub")),
+                "snowflake.auth.token_file",
+            ),
+            (
+                jwt_cfg(&nested_key.join("sub")),
+                "snowflake.auth.private_key_file",
+            ),
+        ] {
+            let err = format!("{:#}", DestinationConfig::parse(&cfg).unwrap_err());
+            assert!(err.contains(setting), "{err}");
+            assert!(!err.contains("[snowflake_policy] credential_dir"), "{err}");
+        }
 
         let traversal = allowed.join("..").join("outside").join("secret");
         let deep_traversal = allowed
