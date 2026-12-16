@@ -245,7 +245,11 @@ impl SnowflakeRuntime {
                         "logical snapshot LSN changed"
                     );
                     match prior.phase {
-                        GenerationPhase::Prepared => self.abort_snapshot(desc, prior_id).await?,
+                        GenerationPhase::Prepared => {
+                            self.retries
+                                .run(Policy::Transport, |_| self.abort_snapshot(desc, prior_id))
+                                .await?;
+                        }
                         GenerationPhase::Loaded
                         | GenerationPhase::Published
                         | GenerationPhase::Replayed => {
@@ -1020,6 +1024,71 @@ mod tests {
                 .prepare_generation_journal(&schema, 20, "attempt_2")
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_copy_retries_abandonment_before_allocating_a_new_generation() -> Result<()>
+    {
+        use crate::snowflake::runtime::tests::SETUP;
+        use crate::snowflake::test_support::{attr, desc};
+
+        let dir = tempfile::tempdir()?;
+        let (runtime, requests) = SnowflakeRuntime::for_test(
+            dir.path(),
+            vec![
+                (200, SETUP),
+                (503, "unavailable"),
+                (200, SETUP),
+                (200, SETUP),
+                (403, "forbidden"),
+            ],
+        )
+        .await;
+        let mut id = attr(1, "id", 23);
+        id.not_null = true;
+        let table = desc("orders", vec![id], Some(vec![1]));
+        let schema = runtime.schema(&table)?;
+        runtime.defer_publication(&table)?;
+        runtime
+            .ready
+            .lock()
+            .await
+            .insert(table_key(&schema), serde_json::to_vec(&schema)?);
+        let first = runtime.begin_snapshot_attempt(&table, 42, "load").await?;
+        let wait = Duration::from_secs(5);
+        let next = tokio::time::timeout(wait, runtime.begin_snapshot_attempt(&table, 42, "load"))
+            .await??;
+        assert_eq!(runtime.retry_status().borrow().retries, 1);
+        assert_eq!(runtime.retry_status().borrow().transient, 0);
+        assert_eq!(
+            runtime
+                .state
+                .generation(&first.operation_id)?
+                .unwrap()
+                .phase,
+            GenerationPhase::Aborted
+        );
+        assert_eq!(next.phase, GenerationPhase::Prepared);
+        assert_ne!(first.generation_id, next.generation_id);
+        let error = tokio::time::timeout(wait, runtime.begin_snapshot_attempt(&table, 42, "load"))
+            .await?
+            .unwrap_err();
+        assert!(error.to_string().contains("403"));
+        assert_eq!(runtime.retry_status().borrow().retries, 1);
+        assert_eq!(
+            runtime.state.generation(&next.operation_id)?.unwrap().phase,
+            GenerationPhase::Prepared
+        );
+        assert_eq!(runtime.active_generation(&schema)?, 0);
+        let requests = tokio::time::timeout(wait, requests).await??;
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r.contains("SHOW VIEWS"))
+                .collect::<Vec<_>>(),
+            [false, true, true, false, true]
+        );
+        Ok(())
     }
 
     #[tokio::test]
