@@ -270,7 +270,16 @@ fn inspect_table<'a>(
             );
         }
         let oid = row.get("base_oid");
-        if row.get::<_, Option<bool>>("key_column") == Some(true) {
+        let key_uses: i32 = row.get("key_uses");
+        if key_uses > 0 {
+            if key_uses > 1 {
+                issue(
+                    Blocker,
+                    "duplicate_key_column",
+                    Some(column),
+                    "Choose a replica identity index that lists each key column once",
+                );
+            }
             if row.get("nonbinary") {
                 issue(
                     Blocker,

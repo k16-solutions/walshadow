@@ -72,6 +72,27 @@ impl<'a> Column<'a> {
     }
 }
 
+fn sample_query(name: &RelName, checks: &[Column<'_>], limit: u32) -> String {
+    let columns = checks
+        .iter()
+        .map(|c| quote_ident(c.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    let examples = checks
+        .iter()
+        .map(|c| format!("(min(ctid) FILTER (WHERE {}))::text", c.condition))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "SET LOCAL enable_seqscan = off;
+         PREPARE ws_sample AS SELECT count(*), ARRAY[{examples}] FROM
+         (SELECT {columns},ctid FROM ONLY {}.{} WHERE ctid <= '(127,65534)'::tid LIMIT {limit}) AS sample;
+         EXPLAIN (FORMAT JSON, COSTS OFF) EXECUTE ws_sample",
+        quote_ident(&name.namespace),
+        quote_ident(&name.name),
+    )
+}
+
 pub async fn inspect(
     db: &mut Client,
     name: &RelName,
@@ -79,24 +100,7 @@ pub async fn inspect(
     limit: u32,
     report: &mut Report,
 ) -> Check<()> {
-    let columns = checks
-        .iter()
-        .map(|c| quote_ident(c.name))
-        .collect::<Vec<_>>()
-        .join(",");
-    let counts = checks
-        .iter()
-        .map(|c| format!("count(*) FILTER (WHERE {})", c.condition))
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SET LOCAL enable_seqscan = off;
-         PREPARE ws_sample AS SELECT count(*), ARRAY[{counts}] FROM
-         (SELECT {columns} FROM ONLY {}.{} WHERE ctid <= '(127,65534)'::tid LIMIT {limit}) AS sample;
-         EXPLAIN (FORMAT JSON, COSTS OFF) EXECUTE ws_sample",
-        quote_ident(&name.namespace),
-        quote_ident(&name.name),
-    );
+    let sql = sample_query(name, checks, limit);
     let failed = "Sampling stopped for this database. Check SELECT privilege, row security, locks and timeout";
     let unbounded =
         "Sampling requires a Tid Range Scan. Check enable_tidscan and the table access method";
@@ -133,16 +137,35 @@ pub async fn inspect(
     tx.commit().await.map_err(|_| failed)?;
     report.sampled_tables += 1;
     report.sampled_rows += row.get::<_, i64>(0);
-    for (check, count) in checks.iter().zip(row.get::<_, Vec<i64>>(1)) {
-        if count > 0 {
-            report.finding(
+    for (check, example) in checks.iter().zip(row.get::<_, Vec<Option<String>>>(1)) {
+        let Some(ctid) = example else {
+            continue;
+        };
+        report
+            .finding(
                 check.severity,
                 check.code,
                 Some(name),
                 Some(check.name),
                 &check.fix,
-            );
-        }
+            )
+            .example_ctid = Some(ctid);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walshadow::schema::FLOAT8OID;
+
+    #[test]
+    fn sampling_quotes_names_and_stays_bounded() {
+        let name = RelName::new("s\"chema", "items");
+        let checks = [Column::new("a\"b", FLOAT8OID, -1).unwrap()];
+        let sql = sample_query(&name, &checks, 10000);
+        assert!(sql.contains("(min(ctid) FILTER (WHERE"));
+        assert!(sql.contains(r#"SELECT "a""b",ctid FROM ONLY "s""chema"."items" WHERE ctid <= '(127,65534)'::tid LIMIT 10000)"#));
+        assert!(sql.ends_with("EXPLAIN (FORMAT JSON, COSTS OFF) EXECUTE ws_sample"));
+    }
 }

@@ -60,6 +60,8 @@ struct Finding {
     table: Option<String>,
     column: Option<String>,
     fix: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    example_ctid: Option<String>,
 }
 
 #[derive(Serialize, Default)]
@@ -85,15 +87,16 @@ impl Report {
         rel: Option<&RelName>,
         column: Option<&str>,
         fix: impl Into<String>,
-    ) {
-        self.findings.push(Finding {
+    ) -> &mut Finding {
+        self.findings.push_mut(Finding {
             severity,
             code,
             schema: rel.map(|r| r.namespace.to_string()),
             table: rel.map(|r| r.name.to_string()),
             column: column.map(str::to_owned),
             fix: fix.into(),
-        });
+            example_ctid: None,
+        })
     }
 }
 

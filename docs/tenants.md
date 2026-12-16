@@ -137,6 +137,39 @@ other replication clients. Route both connections to the same standby.
 COPY checks the replication connection's identity and WAL history against
 the source and refuses to read from the primary if verification fails.
 
+## Check a Snowflake source before attaching
+
+Run `walshadow-preflight` with a read-only login. Use a standby and limit
+the check to one tenant while investigating a finding.
+
+```sh
+walshadow-preflight --config walshadow.toml --tenant acme --require-standby \
+  --sample-rows 1000
+```
+
+Read each tenant's JSON findings before attaching. Exit 0 means no
+blocker was found. Exit 1 means at least one blocker, including an
+`incomplete` database check or a `sample_failed` sample. Treat either finding
+as a partial report. Fix the reported cause and repeat the check.
+Exit 2 means the command failed before it could produce reports.
+
+Without `--sample-rows`, the check reads metadata only. Sampling checks
+at most 10,000 rows in the first 128 heap blocks of each selected table.
+A clean sample cannot rule out bad values elsewhere. Sampling requires
+`SELECT` on `ctid` and the checked columns.
+
+Each sampled value finding has `example_ctid`, the lowest physical row
+address with that problem. It holds no column values and works for tables
+without a key. Look the row up on the same standby before vacuum or an
+update moves it.
+
+```sql
+SELECT * FROM ONLY app.orders WHERE ctid = '(0,2)';
+```
+
+Rows can move or change between checks. Repeat the sample if the row no
+longer has the problem.
+
 ## Manage tenants
 
 ```bash

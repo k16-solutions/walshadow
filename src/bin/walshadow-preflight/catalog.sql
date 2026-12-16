@@ -40,7 +40,9 @@ SELECT c.oid, a.attnum, n.nspname, c.relname, c.relispartition,
            has_schema_privilege('pg_toast'::regnamespace, 'USAGE')
            AND has_table_privilege(c.reltoastrelid, 'SELECT') IS TRUE
        END AS can_copy_toast,
-       a.attname, a.attnotnull, array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts AS key_column,
+       a.attname, a.attnotnull,
+       CASE WHEN array_position(i.indkey::int2[], a.attnum) < i.indnkeyatts
+            THEN cardinality(array_positions(i.indkey::int2[], a.attnum)) ELSE 0 END AS key_uses,
        col.collisdeterministic IS FALSE AS nonbinary,
        a.attgenerated = 'v' AS virtual, b.oid AS base_oid, coalesce(d.typmod, a.atttypmod) AS typmod,
        ext.names AS extensions

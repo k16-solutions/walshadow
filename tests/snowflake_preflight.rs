@@ -626,6 +626,13 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
             if *column == "d" { "warning" } else { "blocker" }
         );
     }
+    let ctid = source
+        .psql_one(r#"SELECT ctid FROM "strange""table" WHERE id = 'hidden-value'"#)
+        .unwrap();
+    assert!(
+        findings.iter().all(|f| f["example_ctid"] == ctid.trim()),
+        "{app}"
+    );
     let limited = check(&config, &["--sample-rows", "50", "--max-tables", "0"], 1);
     assert_eq!(limited["tenants"][0]["sampled_tables"], 0);
     source
@@ -642,6 +649,37 @@ fn sampling_is_bounded_opt_in_and_reports_columns_without_customer_values() {
         refused["tenants"][0]["findings"][0]["code"],
         "sample_failed"
     );
+    source
+        .psql_one(
+            r#"
+        DROP TABLE "strange""table";
+        CREATE TABLE unkeyed (v float8);
+        INSERT INTO unkeyed VALUES ('Infinity');
+        GRANT SELECT ON unkeyed TO inspector;
+        CREATE TABLE repeated (id integer NOT NULL, v float8);
+        CREATE UNIQUE INDEX repeated_key ON repeated (id, id);
+        ALTER TABLE repeated REPLICA IDENTITY USING INDEX repeated_key;
+        INSERT INTO repeated VALUES (1, 'NaN');
+        GRANT SELECT ON repeated TO inspector
+    "#,
+        )
+        .unwrap();
+    let report = check(&config, &["--sample-rows", "100"], 1);
+    let app = &report["tenants"][0];
+    assert_eq!(app["sampled_tables"], 3, "{app}");
+    let findings = app["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["code"] == "missing_key"));
+    assert!(findings.iter().any(|f| f["code"] == "duplicate_key_column"
+        && f["column"] == "id"
+        && f["table"] == "repeated"));
+    for table in ["unkeyed", "repeated"] {
+        assert!(
+            findings.iter().any(|f| f["table"] == table
+                && f["code"] == "nonfinite_float"
+                && f["example_ctid"] == "(0,1)"),
+            "{app}"
+        );
+    }
 }
 
 #[test]
