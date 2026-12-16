@@ -33,11 +33,16 @@ impl DsnError {
         match error {
             Raw::Scheme { expected, .. } => Self::Scheme { expected },
             Raw::Invalid { reason, .. } => {
+                let mentions = |option: &str| {
+                    reason
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|word| word.eq_ignore_ascii_case(option))
+                };
                 let reason = match reason.as_str() {
                     "multiple hosts are not supported" => "multiple hosts are not supported",
                     "host is not UTF-8" => "host is not UTF-8",
-                    _ if reason.contains("sslmode") => "invalid sslmode",
-                    _ if reason.contains("port") => "invalid port",
+                    _ if mentions("sslmode") || mentions("PGSSLMODE") => "invalid sslmode",
+                    _ if mentions("port") || mentions("PGPORT") => "invalid port",
                     _ => "invalid connection settings",
                 };
                 Self::Invalid {
@@ -179,6 +184,35 @@ mod tests {
                     .contains("canary")
             );
         }
+    }
+
+    #[test]
+    fn invalid_sslmode_reports_the_option_without_its_value() {
+        let url = "postgres://u:canary@db/app?sslmode=verify_full";
+        let upstream_error = |reason: &str| {
+            DsnError::sanitized(
+                "PostgreSQL",
+                upstream::DsnError::Invalid {
+                    url: url.into(),
+                    kind: "PostgreSQL",
+                    reason: reason.into(),
+                },
+            )
+        };
+        for error in [
+            source_table(url).unwrap_err(),
+            upstream_error("unsupported PGSSLMODE=verify_full"),
+        ] {
+            assert_eq!(error.to_string(), "invalid PostgreSQL URL: invalid sslmode");
+        }
+        assert_eq!(
+            upstream_error("invalid PGPORT=canary").to_string(),
+            "invalid PostgreSQL URL: invalid port"
+        );
+        assert_eq!(
+            upstream_error("unsupported setting").to_string(),
+            "invalid PostgreSQL URL: invalid connection settings"
+        );
     }
 
     #[test]
