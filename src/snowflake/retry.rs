@@ -73,6 +73,11 @@ impl RetryStats {
     pub fn backoff_ms(&self) -> u64 {
         self.delays.last_key_value().map_or(0, |(&ms, _)| ms)
     }
+
+    /// A hard failure, or a transient one that backs off at the cap
+    pub fn sustained(&self) -> bool {
+        self.failed != 0 || self.backoff_ms() >= BASE_DELAY_MS << MAX_SHIFT
+    }
 }
 
 #[derive(Debug)]
@@ -163,8 +168,11 @@ struct Retry<'a> {
     delay_ms: u64,
 }
 
+const BASE_DELAY_MS: u64 = 500;
+const MAX_SHIFT: u32 = 5;
+
 fn delay_ms(attempt: u32) -> u64 {
-    let half = 500 << attempt.min(5);
+    let half = BASE_DELAY_MS << attempt.min(MAX_SHIFT);
     half + Uuid::new_v4().as_u64_pair().0 % (half + 1)
 }
 
@@ -277,6 +285,21 @@ mod tests {
             assert!(values.iter().all(|ms| (min..=min * 2).contains(ms)));
             assert!(values.iter().any(|ms| *ms != values[0]));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_failures_are_sustained_once_backoff_reaches_the_cap() {
+        let retries = Retries::default();
+        let mut status = retries.subscribe();
+        let start = tokio::time::Instant::now();
+        let run = retries.run(Policy::Transport, |_| async { Err::<(), _>(http(503)) });
+        let failed = tokio::select! {
+            result = run => panic!("retry ended: {result:?}"),
+            failed = async { status.wait_for(RetryStats::sustained).await.unwrap().failed } => failed,
+        };
+        assert_eq!(failed, 0);
+        let capped: u64 = (0..MAX_SHIFT).map(|shift| BASE_DELAY_MS << shift).sum();
+        assert!(start.elapsed() >= Duration::from_millis(capped));
     }
 
     #[tokio::test(start_paused = true)]

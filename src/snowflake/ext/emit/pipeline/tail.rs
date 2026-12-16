@@ -616,8 +616,10 @@ fn snowflake_append(
     let bytes: usize = input.rows.iter().map(SnowflakeRow::staged_bytes).sum();
     held.bytes = held.bytes.saturating_add(bytes);
     held.rows.extend(input.rows);
-    // A message's rows arrive together: hold its permit once per batch
-    if let Some(p) = chunk_permit
+    // A message's rows arrive together: hold its permit once per batch,
+    // unless the batch's output charge already covers its rows
+    if held.charge.is_none()
+        && let Some(p) = chunk_permit
         && !held.permits.last().is_some_and(|last| Arc::ptr_eq(last, p))
     {
         held.permits.push(p.clone());
@@ -640,9 +642,6 @@ async fn snowflake_start_delivery(
     }
     while deliveries.len() >= max_parallel {
         snowflake_delivery_result(deliveries.join_next().await)?;
-    }
-    if held.charge.is_some() {
-        held.permits.clear();
     }
     let runtime = runtime.clone();
     let ack = ack.clone();
@@ -1084,10 +1083,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(
-                input.resident_bytes(),
-                if limit.is_some() { 0 } else { 256 }
-            );
+            assert_eq!(input.resident_bytes(), 256);
             assert!(snowflake_drain_deliveries(&mut deliveries).await.is_err());
             assert_eq!(input.resident_bytes(), 0);
         }
@@ -1133,6 +1129,7 @@ mod tests {
                 Some(output.admit(output.batch_max()).await),
             )
             .unwrap();
+            assert_eq!(payload.resident_bytes(), 0);
             let mut deliveries = tokio::task::JoinSet::new();
             snowflake_start_delivery(runtime, stats, &ack, &mut batch, &mut deliveries, 1)
                 .await

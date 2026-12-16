@@ -839,10 +839,10 @@ impl SnowflakeRuntime {
                 let initial = initial.take();
                 let id = &id;
                 async move {
-                    let Some((batch, payload, _charge)) = initial else {
+                    let Some((batch, payload, charge)) = initial else {
                         return self.apply_saved(id, Replay::Retry).await;
                     };
-                    self.apply_once(&batch, &payload, true).await
+                    self.apply_once(batch, payload, charge, true).await
                 }
             })
             .await?;
@@ -990,7 +990,7 @@ impl SnowflakeRuntime {
         let Some(bytes) = self.state.pending_payload_len(id)? else {
             return Ok(());
         };
-        let _charge = acquire_opt(self.output.get(), bytes.saturating_mul(2)).await;
+        let charge = acquire_opt(self.output.get(), bytes.saturating_mul(2)).await;
         let Some(batch) = self.state.get_batch(id)? else {
             return Ok(());
         };
@@ -1003,19 +1003,26 @@ impl SnowflakeRuntime {
             return self.schedule(queue, batch.id, false);
         }
         self.ensure_schema_once(&payload.schema).await?;
-        self.apply_once(&batch, &payload, matches!(replay, Replay::Fresh))
+        self.apply_once(batch, payload, charge, matches!(replay, Replay::Fresh))
             .await
     }
 
     /// `fresh`: enqueued by this process and never sent, so no earlier
     /// attempt can have landed or applied it and the receipt probe is skipped
-    async fn apply_once(&self, batch: &DurableBatch, payload: &Payload, fresh: bool) -> Result<()> {
+    async fn apply_once(
+        &self,
+        batch: DurableBatch,
+        payload: Payload,
+        charge: Option<MemoryPermit>,
+        fresh: bool,
+    ) -> Result<()> {
         if self.state.phase(&batch.id)? == Some(super::state::BatchPhase::Applied) {
             return Ok(());
         }
         let plan = TableSqlPlan::new(&payload.schema, &self.config.internal_schema)
             .map_err(anyhow::Error::msg)?;
-        self.apply_batch(batch, payload, fresh, &plan).await?;
+        self.apply_batch(batch, payload, charge, fresh, &plan)
+            .await?;
         self.landed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1030,8 +1037,9 @@ impl SnowflakeRuntime {
 
     async fn apply_batch(
         &self,
-        batch: &DurableBatch,
-        payload: &Payload,
+        batch: DurableBatch,
+        payload: Payload,
+        charge: Option<MemoryPermit>,
         fresh: bool,
         plan: &TableSqlPlan,
     ) -> Result<()> {
@@ -1081,7 +1089,7 @@ impl SnowflakeRuntime {
                 .execute_sql(&sql, request_id(&batch.id, "copy"), tag)
                 .await?;
             drop(_permit);
-            return self.materialize_landed(batch, payload).await;
+            return self.materialize_landed(batch, payload, charge).await;
         };
         {
             let channel = ChannelRef {
@@ -1148,13 +1156,26 @@ impl SnowflakeRuntime {
             *continuation = next_token;
         }
         drop(_permit);
-        self.materialize_landed(batch, payload).await
+        self.materialize_landed(batch, payload, charge).await
     }
 
     /// Verify a batch whose rows reached the landing table, then merge it
     /// into the state its kind targets
-    async fn materialize_landed(&self, batch: &DurableBatch, payload: &Payload) -> Result<()> {
+    async fn materialize_landed(
+        &self,
+        mut batch: DurableBatch,
+        mut payload: Payload,
+        charge: Option<MemoryPermit>,
+    ) -> Result<()> {
+        let (batch, payload) = (&mut batch, &mut payload);
         if payload.snapshot.is_none() && payload.pending_generation.is_none() {
+            // The landing table holds the rows now, so free them and their
+            // output charge before waiting for siblings to coalesce
+            drop((
+                charge,
+                std::mem::take(&mut batch.payload),
+                std::mem::take(&mut payload.rows),
+            ));
             let landing_plan = TableSqlPlan::new(&payload.schema, &self.config.internal_schema)
                 .map_err(anyhow::Error::msg)?;
             self.verify_batch(batch, &landing_plan).await?;
@@ -2164,7 +2185,10 @@ pub(crate) mod tests {
             snapshot: None,
             pending_generation: None,
         };
-        runtime.apply_once(&batch, &payload, false).await.unwrap();
+        runtime
+            .apply_once(batch, payload, None, false)
+            .await
+            .unwrap();
         *runtime.last_cleanup.lock().unwrap() =
             Some(std::time::Instant::now() - Duration::from_secs(7200));
         runtime.clean_landing().await;

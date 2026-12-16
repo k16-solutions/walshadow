@@ -216,7 +216,7 @@ impl CopyBackfiller {
         let (incarnation, _) = runtime.lineage(desc)?;
 
         let (tx, rx) = mpsc::channel(self.copy_queue_depth());
-        let read = read_until_outage(runtime, async move {
+        let read = read_until_outage(runtime.retry_status(), async move {
             let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
             let client = session.checked().await.map_err(redact)?;
             let nonempty: bool = client
@@ -288,17 +288,16 @@ impl CopyBackfiller {
 }
 
 async fn read_until_outage<T>(
-    runtime: &SnowflakeRuntime,
+    mut status: tokio::sync::watch::Receiver<crate::snowflake::retry::RetryStats>,
     read: impl Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<Option<T>> {
-    let mut status = runtime.retry_status();
     status
         .wait_for(|s| s.transient == 0 && s.failed == 0)
         .await?;
     tokio::select! {
         biased;
         result = read => result.map(Some),
-        interrupted = status.wait_for(|s| s.transient != 0 || s.failed != 0) => {
+        interrupted = status.wait_for(crate::snowflake::retry::RetryStats::sustained) => {
             interrupted?;
             Ok(None)
         }
@@ -767,28 +766,20 @@ mod tests {
         ));
         let wait = Duration::from_secs(5);
         let slots = crate::tenant::limits::CopySlots::new(std::num::NonZeroUsize::new(1)).unwrap();
-        let mut source = Box::pin(read_until_outage(&runtime, async {
+        let mut source = Box::pin(read_until_outage(runtime.retry_status(), async {
             let _slot = slots.acquire().await;
             std::future::pending::<anyhow::Result<()>>().await
         }));
         assert!(futures::poll!(&mut source).is_pending());
-        let mut healthy = Box::pin(slots.acquire());
-        assert!(futures::poll!(&mut healthy).is_pending());
         tokio::select! {
             result = &mut copy => panic!("COPY finished before retry: {result:?}"),
             result = tokio::time::timeout(wait, status.wait_for(|s| s.transient == 1)) => {
                 result.unwrap().unwrap();
             }
         }
-        assert!(
-            tokio::time::timeout(wait, source)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_none()
-        );
-        drop(tokio::time::timeout(wait, healthy).await.unwrap());
-        let mut resume = Box::pin(read_until_outage(&runtime, async {
+        assert!(futures::poll!(&mut source).is_pending());
+        drop(source);
+        let mut resume = Box::pin(read_until_outage(runtime.retry_status(), async {
             let _slot = slots.acquire().await;
             Ok(42)
         }));
@@ -819,6 +810,27 @@ mod tests {
         assert!(runtime.state.pending().unwrap().is_empty());
         drop(admission);
         assert_eq!(cluster.resident_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn copy_releases_its_source_only_through_a_sustained_outage() {
+        use crate::snowflake::retry::RetryStats;
+        let (status, rx) = tokio::sync::watch::channel(RetryStats::default());
+        let mut source = Box::pin(read_until_outage(
+            rx.clone(),
+            std::future::pending::<anyhow::Result<()>>(),
+        ));
+        assert!(futures::poll!(&mut source).is_pending());
+        status.send_modify(|s| s.transient = 1);
+        assert!(futures::poll!(&mut source).is_pending());
+        status.send_modify(|s| s.failed = 1);
+        assert!(source.await.unwrap().is_none());
+        let mut resume = Box::pin(read_until_outage(rx, async { Ok(42) }));
+        assert!(futures::poll!(&mut resume).is_pending());
+        status.send_modify(|s| s.failed = 0);
+        assert!(futures::poll!(&mut resume).is_pending());
+        status.send_modify(|s| s.transient = 0);
+        assert_eq!(resume.await.unwrap(), Some(42));
     }
 
     #[tokio::test]

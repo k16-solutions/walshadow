@@ -283,13 +283,16 @@ rest:
 - A tenant whose pipeline fails, in any callback, is evicted. In the
   single-database layout a pipeline error still stops the daemon, as before.
 
-While a tenant retries a transient Snowflake or S3 outage, its full decoder
-queue spills incoming records to temporary files in the tenant directory.
-The pump keeps feeding other tenants. The worker drains the backlog in order
-when delivery resumes. Spilling never acknowledges WAL. A restart replays
-unacknowledged records from the retained WAL. Size the spill volume for this
-backlog separately from the outbox. The lag limit still applies, and a failed
-spill or a stalled tenant with a hard apply error can still cause eviction.
+While a Snowflake tenant with a `max_lag_bytes` limit retries a transient
+Snowflake or S3 outage, its full decoder queue spills incoming records to
+temporary files in the tenant's `--scratch-dir` directory. The pump keeps
+feeding other tenants. The worker drains the backlog in order when delivery
+resumes. Spilling never acknowledges WAL. A restart replays unacknowledged
+records from the retained WAL. Size the scratch volume for up to
+`max_lag_bytes` of backlog. The lag limit evicts a tenant whose outage
+outlasts it, and a failed spill or a stalled tenant with a hard apply error
+can still cause eviction. Without a lag limit the queue blocks and
+`stall_timeout_secs` applies. The tenant reads its limit when it opens.
 
 At startup the daemon retries transient source, shadow and destination
 failures in rounds. While no saved tenant can resume, it keeps the original

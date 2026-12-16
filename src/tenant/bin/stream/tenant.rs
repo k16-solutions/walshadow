@@ -126,6 +126,9 @@ pub(crate) struct TenantBoot<'a> {
     /// single-database layout only
     pub toastdb: Option<(ToastDb, SourceIdentity)>,
     pub limits: LoadLimits,
+    /// Spill a full queue during destination retries. Only lag eviction
+    /// bounds the spill, so this needs a lag limit
+    pub retry_spill: bool,
 }
 
 /// Session parts every tenant shares, cloned into each [`TenantBoot`]
@@ -226,6 +229,7 @@ impl SessionShared {
             metrics: self.metrics.clone(),
             toastdb: None,
             limits: self.limits.clone(),
+            retry_spill: false,
         }
     }
 
@@ -507,6 +511,7 @@ pub(crate) async fn open_tenant(
         metrics,
         toastdb,
         limits,
+        retry_spill,
     } = boot;
     let mut tasks = tasks;
     tokio::fs::create_dir_all(&dir)
@@ -615,7 +620,7 @@ pub(crate) async fn open_tenant(
     // pending transactions after clearing scratch at startup. Each tenant
     // clears only its own scratch, laid out like its durable dir
     let scratch = walshadow::tenant::tenant_dir(&args.scratch_dir(), &id);
-    let xact_buf_cfg = limits.xact_config(scratch, db_conns[primary].emitter.as_ref());
+    let xact_buf_cfg = limits.xact_config(scratch.clone(), db_conns[primary].emitter.as_ref());
     // Txn-span registry, shared by pump + decoder + buffer; `Some` only with OTLP on
     let span_registry = span_tracing.then(walshadow::trace::TxnSpanRegistry::new);
     let mut xact_buffer = XactBuffer::new(xact_buf_cfg)
@@ -975,10 +980,11 @@ pub(crate) async fn open_tenant(
         )
     }
     .with_prescan(prescan);
-    let pump_spans = if ready.is_some()
+    let pump_spans = if retry_spill
+        && ready.is_some()
         && let Some(runtime) = &snowflake
     {
-        decoder_xact.enable_retry_spill(dir.clone(), runtime.retry_status());
+        decoder_xact.enable_retry_spill(scratch, runtime.retry_status());
         None
     } else {
         span_registry
@@ -1201,7 +1207,7 @@ impl Supervisor {
         emitter: BootDb,
         decl: &TenantDecl,
         p0: u64,
-        reloader: &walshadow::control::Reloader,
+        lag_limited: bool,
     ) -> Result<(Tenant, BoundaryHoldSink)> {
         use walshadow::tenant::{Phase, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
@@ -1217,6 +1223,7 @@ impl Supervisor {
             Pos::new(p0),
         );
         boot.priming = true;
+        boot.retry_spill = lag_limited;
         let mut cfg = boot.source_conn.to_pg_config();
         cfg.database = decl.dbname.clone();
         let (t, sink) = open_tenant(boot, None).await?;
@@ -1225,9 +1232,6 @@ impl Supervisor {
         state.attached_lsn = p0;
         state.eviction_count = self.tracker.pending_eviction_count(&decl.id);
         state.store(&dir).await?;
-        if let Some(r) = &t.config_resolver {
-            reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
-        }
         self.priming.insert(
             decl.id.clone(),
             Priming {
@@ -1488,24 +1492,29 @@ pub(crate) async fn checkpoint_ready(
     if last.is_some_and(|at| at.elapsed() < interval) {
         return Ok(false);
     }
-    *last = Some(Instant::now());
-    for t in tenants {
-        let flush = t.mirror_resolver.flush_mirror();
-        let result = if t.snowflake.is_some() {
-            let Some(result) = tokio::task::unconstrained(flush).now_or_never() else {
-                return Ok(false);
+    for snowflake in [true, false] {
+        for t in tenants
+            .iter()
+            .filter(|t| t.snowflake.is_some() == snowflake)
+        {
+            let flush = t.mirror_resolver.flush_mirror();
+            let result = if snowflake {
+                let Some(result) = tokio::task::unconstrained(flush).now_or_never() else {
+                    return Ok(false);
+                };
+                result
+            } else {
+                flush.await
             };
-            result
-        } else {
-            flush.await
-        };
-        result.with_context(|| {
-            format!(
-                "tenant {}: flush TOAST mirror before publishing the floor",
-                t.id
-            )
-        })?;
+            result.with_context(|| {
+                format!(
+                    "tenant {}: flush TOAST mirror before publishing the floor",
+                    t.id
+                )
+            })?;
+        }
     }
+    *last = Some(Instant::now());
     Ok(true)
 }
 
@@ -1719,6 +1728,7 @@ impl SessionRefs<'_> {
         boot.expect_log = true;
         boot.min_commit_lsn = state.start_lsn;
         boot.activation_opt_ins = start_opt_ins(&state.start_tables);
+        boot.retry_spill = tenants.lag_limit(&decl.id).is_some();
         let (t, sink) = open_tenant(boot, None).await?;
         if t.db_oid != state.db_oid {
             let (id, now, was) = (t.id.clone(), t.db_oid, state.db_oid);
@@ -1835,8 +1845,20 @@ impl SessionRefs<'_> {
             publish_tenant_bridges(self.shadow_lifecycle, names).await?;
             let (t, sink) = self
                 .supervisor
-                .attach(self.shared, self.args, emitter, decl, p0, self.reloader)
+                .attach(
+                    self.shared,
+                    self.args,
+                    emitter,
+                    decl,
+                    p0,
+                    tcfg.lag_limit(&decl.id).is_some(),
+                )
                 .await?;
+            if let Some(r) = &t.config_resolver {
+                self.reloader
+                    .set_tenant_resolver(&t.id, Some(r.clone()))
+                    .await;
+            }
             anyhow::Ok(Some((t, sink, p0)))
         });
         let result = tokio::select! {
@@ -1996,11 +2018,7 @@ pub(crate) async fn evict_tenants(
     let mut evict = ctx.router.evictions();
     let head = ctx.router.last_record_end();
     for t in ctx.tenants.iter() {
-        let limit = tcfg
-            .get(&t.id)
-            .and_then(|d| d.max_lag_bytes)
-            .or(tcfg.max_lag_bytes);
-        if let Some(limit) = limit
+        if let Some(limit) = tcfg.lag_limit(&t.id)
             && !evict.iter().any(|(id, _)| id == &t.id)
             && let Some(reason) = Eviction::lag(head, t.resume_safe().await.get(), limit)
         {
