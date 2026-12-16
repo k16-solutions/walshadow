@@ -77,9 +77,8 @@ struct KeyEntry {
     expires_at: Option<String>,
     #[serde(default)]
     disabled: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    description: Option<String>,
+    #[serde(default, rename = "description")]
+    _description: Option<String>,
 }
 
 #[derive(Clone)]
@@ -167,8 +166,8 @@ fn parse(path: &Path) -> Result<HashMap<String, Key>> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
     ensure!(
-        meta.permissions().mode() & 0o077 == 0,
-        "{} is readable by group or others; chmod 600 it",
+        meta.permissions().mode() & 0o027 == 0,
+        "{} is writable by its group or open to others; chmod 600 it",
         path.display()
     );
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -475,6 +474,11 @@ pub(crate) mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let err = KeyStore::open(&path).unwrap_err().to_string();
         assert!(err.contains("chmod 600"), "{err}");
+        // A Kubernetes secret volume with fsGroup: group read is the pod's own
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o440)).unwrap();
+        KeyStore::open(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(KeyStore::open(&path).is_err(), "the group may not add keys");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let store = KeyStore::open(&path).unwrap();
         let header = format!("Bearer {}", tokens[0]);

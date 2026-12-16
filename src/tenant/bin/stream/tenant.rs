@@ -1154,6 +1154,13 @@ struct Priming {
     logged: Instant,
 }
 
+/// What a teardown records once it ends: the tenant detached, and why
+pub(crate) struct DetachRecord {
+    pub spill_dir: PathBuf,
+    pub decl: walshadow::tenant::TenantDecl,
+    pub reason: String,
+}
+
 /// Tenant lifecycle the session drives between pump iterations: attaching
 /// new tenants, priming them past partially seen transactions, activating
 /// their table scope, detaching failed or unwanted ones
@@ -1245,18 +1252,20 @@ impl Supervisor {
         (running, stuck)
     }
 
-    /// Run `t`'s teardown off the session loop
-    #[allow(clippy::too_many_arguments)]
+    /// Run `t`'s teardown off the session loop, then record why it detached
     pub fn spawn_teardown(
         &mut self,
         t: Tenant,
         sink: Option<BoundaryHoldSink>,
         graceful: bool,
         drain: Duration,
-        spill_dir: PathBuf,
-        decl: walshadow::tenant::TenantDecl,
-        reason: String,
+        record: DetachRecord,
     ) {
+        let DetachRecord {
+            spill_dir,
+            decl,
+            reason,
+        } = record;
         let id = t.id.clone();
         let handle = tokio::spawn(async move {
             let out = t.teardown(sink, graceful, drain, SHUTDOWN_JOIN_WAIT).await;
@@ -1843,9 +1852,11 @@ pub(crate) async fn detach(
         sink,
         graceful,
         drain_limit,
-        spill_dir.to_path_buf(),
-        decl.clone(),
-        reason,
+        DetachRecord {
+            spill_dir: spill_dir.to_path_buf(),
+            decl: decl.clone(),
+            reason,
+        },
     );
     true
 }
@@ -1876,9 +1887,11 @@ pub(crate) fn discard_superseded(
         Some(sink),
         false,
         Duration::ZERO,
-        spill_dir.to_path_buf(),
-        decl.clone(),
-        "superseded while opening".into(),
+        DetachRecord {
+            spill_dir: spill_dir.to_path_buf(),
+            decl: decl.clone(),
+            reason: "superseded while opening".into(),
+        },
     );
     supervisor.queue_attach(&id);
 }
@@ -2233,9 +2246,9 @@ pub(crate) async fn metrics_view(
                 for b in t.metrics_dbs.iter().filter_map(|db| db.backfiller.as_ref()) {
                     jobs.extend(b.jobs().await);
                 }
-                jobs
+                jobs.into()
             } else {
-                Vec::new()
+                Arc::default()
             },
         });
     }

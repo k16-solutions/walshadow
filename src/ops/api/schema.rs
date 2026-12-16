@@ -9,8 +9,6 @@
 //! wire: the conformance tests hold every documented response and request
 //! to what the handlers actually send and accept
 
-#![allow(dead_code)]
-
 use serde_json::Value;
 use utoipa::ToSchema;
 
