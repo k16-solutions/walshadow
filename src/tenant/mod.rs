@@ -24,6 +24,7 @@
 //! under `src/tenant/ext/` each extend the upstream module at the same path as
 //! its `tenant` child module; see FORK.md.
 
+pub(crate) mod audit;
 pub mod check;
 pub mod ctl;
 mod registry;
@@ -434,16 +435,20 @@ impl TenantDecl {
         body
     }
 
-    /// Declaration as a `[tenant.<id>]` fragment, the form `ctl tenant add`
-    /// writes and the SQL registry mirrors
-    pub fn to_fragment(&self) -> toml::Table {
+    fn fragment_body(&self) -> toml::Table {
         let mut body = self.spec();
         body.insert("dbname".into(), self.dbname.clone().into());
         if self.desired == Desired::Detached {
             body.insert("state".into(), "detached".into());
         }
+        body
+    }
+
+    /// Declaration as a `[tenant.<id>]` fragment, the form `ctl tenant add`
+    /// writes and the SQL registry mirrors
+    pub fn to_fragment(&self) -> toml::Table {
         let mut tenant = toml::Table::new();
-        tenant.insert(self.id.clone(), toml::Value::Table(body));
+        tenant.insert(self.id.clone(), toml::Value::Table(self.fragment_body()));
         let mut root = toml::Table::new();
         root.insert("tenant".into(), toml::Value::Table(tenant));
         root
