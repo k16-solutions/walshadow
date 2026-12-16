@@ -158,6 +158,12 @@ tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
 
+[profile.dev.package.librocksdb-sys]
+# RocksDB's C++ debug info is over half of each test binary, and every
+# integration test links its own copy. Cargo passes this to the build
+# script as DEBUG, so cc compiles RocksDB without -g
+debug = false
+
 [profile.release]
 # Line tables so `perf annotate` / `--sort=srcline` can attribute samples in
 # the hot pipeline stages. No optimisation change, ~no runtime cost.
