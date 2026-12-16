@@ -731,6 +731,53 @@ fn value_redaction_labels() {
     }
 }
 
+#[tokio::test]
+async fn render_chunk_batches_oracle_cells_and_stops_after_numeric_expansion() {
+    use crate::ops::bridge::{
+        Bridge, PROJECTION_VERSION, PROTO_VERSION,
+        tests::{hello_body, spawn_worker},
+    };
+    use crate::ops::oracle::Oracle;
+    use std::sync::Arc;
+
+    let (_tmp, path) = spawn_worker(vec![
+        Some(hello_body(PROTO_VERSION, PROJECTION_VERSION)),
+        Some(b"\0\0\0\0\x02\0\0\0\x01a\0\0\0\x01b".to_vec()),
+    ]);
+    let oracle = Oracle::new(Arc::new(Bridge::connect(&path).await.unwrap()));
+    let mut d = desc();
+    d.attributes[1] = attr(2, "mood", 99_999, false);
+    let schema = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
+    let id = build::int8(1);
+    let changes = [b"a", b"b", b"c"].map(|raw| insert(vec![id.view(), DatumRef::Send(raw)]));
+    let mut pending = changes.iter();
+    let (rows, ends) = render_chunk(
+        &schema,
+        &d,
+        &mut pending,
+        lineage(),
+        Some(&oracle),
+        Some((2, 4096)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ends, [1, 2]);
+    assert_eq!(pending.len(), 1);
+    assert_eq!(rows[1].values[1], SnowflakeValue::Text("b".into()));
+
+    d.attributes[1] = attr(2, "amount", NUMERICOID, false);
+    let schema = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
+    let number = crate::decode::codecs::numeric_body(false, 25_000, 0, &[1]);
+    let changes = [0, 1].map(|_| insert(vec![id.view(), DatumRef::Varlena(&number)]));
+    let mut pending = changes.iter();
+    let (rows, ends) = render_chunk(&schema, &d, &mut pending, lineage(), None, Some((2, 4096)))
+        .await
+        .unwrap();
+    assert_eq!(ends, [1]);
+    assert_eq!(pending.len(), 1);
+    assert!(rows[0].staged_bytes() > 100_000);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn oracle_render_errors_redact_remote_message_and_keep_transport_errors() {
     use crate::ops::bridge::{

@@ -30,6 +30,9 @@ dbname = "postgres"          # admin database the pump connects to
 sslmode = "verify-full"
 slot = "walshadow_cluster"
 
+[bootstrap]
+copy_concurrency = 8         # row COPY sessions across all tenants
+
 [tenants]
 stall_timeout_secs = 300     # evict a tenant whose queue refuses records this long
 max_lag_bytes = 21474836480  # evict a tenant trailing the pump by more (optional)
@@ -38,7 +41,8 @@ max_lag_bytes = 21474836480  # evict a tenant trailing the pump by more (optiona
 decoder_pool_size = 2        # per-tenant pool defaults
 inserter_pool_size = 2
 bridge_workers = 2           # shadow bridge workers per tenant database
-capacity = 64                # tenant pools shadow reserves worker slots for
+capacity = 64                # shadow bridge pools, maximum 256
+# max_resident_bytes = 2147483648  # optional shared buffer budget, 2 GiB
 ```
 
 Put each tenant in its own fragment, `<config>.d/60-tenant-<id>.toml`, so
@@ -246,6 +250,78 @@ Use `copy` (default) or `none` for tenants. `base_backup` and `object_store`
 initial loads read the whole cluster, which for one client database is
 rarely worth it.
 
+## Cluster load limits
+
+### Upgrade notes
+
+When upgrading from per-database COPY limits, check `[bootstrap] copy_concurrency`.
+The default now allows eight concurrent row COPY sessions across the entire
+daemon, even without a memory cap. New attaches, retries and backup fallbacks
+can queue behind another tenant's load. Allow one additional source session
+per tenant for TOAST seeds. Live apply waits for a table's seed at opt-in.
+Each tenant can seed one table at a time while other tenants seed or all
+row COPY slots are busy.
+
+Set `[tenants] capacity` to at most 256 before upgrading. Larger values
+exceed the bridge worker limit and now fail startup.
+
+### Memory budget
+
+Set `[tenants] max_resident_bytes` to budget transaction buffers, decoded
+payloads and insert output together. Omit it to keep independent per-tenant
+memory limits. Restart to change either shared limit, or to change
+`capacity` while a memory limit is in effect.
+
+- Each tenant spills above the smaller of `--xact-buffer-max` and one third
+  of the budget divided by `capacity`. Empty slots keep their share so a
+  live attach never has to shrink another tenant's transaction buffer.
+- The remainder splits equally between shared payload and output pools.
+  Each reserves half for work needed to finish an admitted batch. The
+  daemon reduces drain, TOAST body and live batch sizes to fit. The payload
+  admission share must exceed the 16 MiB TOAST spool threshold.
+- With `capacity = 1`, the tenant can reserve all admission bytes in each
+  pool. With higher capacity, each tenant can reserve at most half, shared
+  across its workers and concurrent loads. Smaller local limits still apply.
+  When a shared pool fills, a tenant holding less
+  memory can pass a heavier waiter once. The existing stall and lag limits
+  still apply to a tenant that stops making progress.
+
+Leave room for shadow, WAL queues, planning, COPY channels, allocator
+overhead and destination libraries when setting a pod limit. An oversized
+row or a value that grows during encoding can exceed a reservation so its
+owner can finish.
+
+### Sizing example
+
+For ClickHouse, divide shared payload admission by `capacity` to estimate
+the threshold that flushes all open tables. Divide again by
+`inserter_pool_size` for the per-table INSERT threshold. With a 2 GiB
+budget, one third reserved for transactions, `capacity = 64` and two
+inserters, these thresholds are about 5.3 MiB and 2.7 MiB. They apply
+even with one active tenant so new attaches leave running batches alone.
+High capacity can produce more small parts to merge. Local limits, TOAST
+headroom, row counts and flush timers can reduce block sizes further.
+
+A local PostgreSQL 18 and ClickHouse run used three COPY slots, one bridge
+worker per tenant, `capacity = 100`, a 2 GiB shared budget and a 3 MiB
+transaction limit. Each database seeded 50 rows, then held one transaction
+inserting 5,000 rows with a 1,000-byte text field. All tenants spilled
+before committing together. Allow roughly 2.3 MiB of buffered transaction
+data and 2.9 MiB of scratch per tenant at that point for this workload.
+
+| Active databases | Verified rows | Peak sampled budget usage | Daemon peak RSS |
+|---:|---:|---:|---:|
+| 10 | 50,500 | 22 MiB | 313 MiB |
+| 50 | 252,500 | 112 MiB | 522 MiB |
+| 100 | 505,000 | 224 MiB | 845 MiB |
+
+With 53 databases, `capacity = 64` and a 576 MiB shared budget, the
+daemon waited for memory 109 times, delivered all 267,650 rows with no
+reservation overshoots and reached 681 MiB RSS. Short peaks between
+samples can cause waits even when observed usage stays below the limit.
+Size the pod against measured RSS plus shadow and headroom. Repeat with
+representative transactions and destinations before sizing a deployment.
+
 ## Isolation and WAL retention
 
 One slot is shared, so a tenant that cannot keep up would hold WAL on the
@@ -313,6 +389,17 @@ storage. The default, `apply`, acknowledges after the verified apply
 receipt.
 
 ## Monitor
+
+Compare `walshadow_tenants_copy_active` with `walshadow_tenants_copy_limit`
+and watch the rate of `walshadow_tenants_copy_waits_total`. With a memory
+budget, compare `walshadow_tenants_resident_bytes` with
+`walshadow_tenants_max_resident_bytes`. A rising
+`walshadow_tenants_memory_waits_total` records contention for the shared
+pools. Watch `walshadow_tenants_memory_overshoots_total` for requests
+that outgrow their reservations. Check `walshadow_tenants_xact_buffer_max_bytes`,
+`walshadow_tenants_payload_limit_bytes` and
+`walshadow_tenants_output_limit_bytes` for the effective split. Track
+`walshadow_process_resident_memory_bytes` separately for pod sizing.
 
 Alert when `walshadow_tenant_registry_rejected_rows` is nonzero. This gauge
 counts rejected SQL rows at the last successful poll across all tenants.

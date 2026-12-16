@@ -3,6 +3,74 @@
 // and imports; rustfmt skips included files, so run it on this one by hand.
 // See FORK.md.
 
+#[tokio::test]
+async fn cluster_limits_are_bound_to_the_session() {
+    let config = |settings: &str| -> toml::Table {
+        toml::from_str(&format!("[tenants]\n{settings}")).unwrap()
+    };
+    let bind = |settings: &str| {
+        let root = config(settings);
+        let base = EmitterConfig::from_table(&root).unwrap();
+        let tenants = crate::tenant::TenantsConfig::from_table(&root)
+            .unwrap()
+            .unwrap();
+        let (resolver, _) = ConfigResolver::new(
+            &base,
+            CliOverrides::default(),
+            None,
+            toml::Table::new(),
+            dummy_handles(),
+            ResolverBoot::default(),
+        );
+        resolver.bind_load_limits(&tenants, &base);
+        resolver
+    };
+    let uncapped = bind("");
+    uncapped
+        .tenant_config(config("capacity = 128\n[bootstrap]\ncopy_concurrency = 8"))
+        .await
+        .unwrap();
+    let limit = "max_resident_bytes = 603979776";
+    let capped = bind(limit);
+    capped
+        .tenant_config(config(&format!("{limit}\nstall_timeout_secs = 120")))
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("walshadow.toml");
+    let reloader = crate::control::Reloader::default();
+    for (resolver, settings) in [
+        (&uncapped, "[bootstrap]\ncopy_concurrency = 2"),
+        (&uncapped, limit),
+        (&capped, ""),
+        (&capped, "max_resident_bytes = 1073741824"),
+        (&capped, "max_resident_bytes = 603979776\ncapacity = 65"),
+    ] {
+        let next = config(settings);
+        let err = resolver.tenant_config(next.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("restart"), "{err}");
+        reloader.set_resolvers(vec![resolver.clone()]).await;
+        tokio::fs::write(&path, toml::to_string(&next).unwrap())
+            .await
+            .unwrap();
+        let err = reloader
+            .load_tenants(&path, toml::Table::new())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("restart"), "{err}");
+    }
+    tokio::fs::write(
+        &path,
+        format!("[tenants]\n{limit}\nstall_timeout_secs = 120"),
+    )
+    .await
+    .unwrap();
+    reloader
+        .load_tenants(&path, toml::Table::new())
+        .await
+        .unwrap();
+}
+
 /// A tenant's start scope carries its initial load onto a table rule that
 /// names none, and leaves one that does alone
 #[test]

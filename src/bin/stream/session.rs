@@ -393,7 +393,13 @@ async fn session_body(
         Some(_) => Some(EmitterConfig::from_table(&merged).context("parse cluster config")?),
         None => None,
     };
-    let bootstrap_plan = resolve_bootstrap(args, ch_config.as_ref().or(cluster_cfg.as_ref()))?;
+    let boot_config = ch_config.as_ref().or(cluster_cfg.as_ref());
+    let limits = walshadow::tenant::limits::LoadLimits::new(
+        tenants_cfg.as_ref(),
+        boot_config,
+        args.xact_buffer_max,
+    )?;
+    let bootstrap_plan = resolve_bootstrap(args, boot_config)?;
     let shadow_start = resolve_shadow_start(args, bootstrap_plan.mode)?;
     if ch_config.as_ref().is_some_and(|c| c.toast.mode.is_shadow())
         && let ShadowStart::Resume(dir) | ShadowStart::Handoff(dir, _) = &shadow_start
@@ -927,6 +933,7 @@ async fn session_body(
             || std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok(),
         io: io.clone(),
         metrics: metrics.clone(),
+        limits,
     };
     drop(history_rx);
     let mut router = walshadow::tenant::router::TenantRouter::new(
@@ -1008,6 +1015,7 @@ async fn session_body(
                 io: io.clone(),
                 metrics: metrics.clone(),
                 toastdb: toastdb.clone().map(|db| (db, resume_source.clone())),
+                limits: shared.limits.clone(),
             };
             let (mut t, sink) = tenant::open_tenant(boot, Some(&mut tasks)).await?;
             // SIGHUP and `ctl reload` republish every database's scope
@@ -1048,6 +1056,7 @@ async fn session_body(
                 walshadow::mapping::mapping_handle(Default::default()),
                 walshadow::config::ResolverBoot::default(),
             );
+            resolver.bind_load_limits(tcfg, &cluster);
             reloader.set_resolvers(vec![resolver.clone()]).await;
             cluster_resolver = Some(resolver);
             if let (walshadow::tenant::Registry::Sql { schema, poll }, Some(path)) =
@@ -2240,7 +2249,7 @@ async fn session_body(
         )
         .await;
         tenant::publish_metrics(
-            &metrics,
+            &shared,
             staged_metrics,
             tenants_cfg.as_ref(),
             &tenants,

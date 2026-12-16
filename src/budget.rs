@@ -58,8 +58,8 @@
 //! units with 30 bits each (up to 256 GiB). Also store whether a large
 //! value slot is free and whether each queue has waiting requests.
 //! Acquiring and releasing capacity each use one atomic update when no
-//! requests are queued. Queued requests require a lock and run in arrival
-//! order. New requests cannot skip earlier requests in their queue.
+//! requests are queued. Local queues run in arrival order. Shared admission
+//! can put a lighter tenant ahead of a heavier one once per waiting request.
 //! Keep requests waiting for admission capacity in a separate queue so
 //! leaf allocations can proceed while their owners hold admission units.
 
@@ -122,6 +122,7 @@ impl Queue {
 struct Slot {
     id: u64,
     waker: Waker,
+    resident: u64,
 }
 
 #[derive(Default)]
@@ -164,6 +165,9 @@ struct Inner {
     big_leaf_waits: AtomicU64,
     admission_waiters: AtomicUsize,
     reclaimers: Mutex<Vec<Weak<dyn Reclaim>>>,
+    cluster: Option<Arc<Inner>>,
+    tenant_admission_max: usize,
+    batch_max: usize,
 }
 
 /// Shared byte pool; clone hands out the same budget
@@ -212,6 +216,9 @@ impl MemoryBudget {
                 big_leaf_waits: AtomicU64::new(0),
                 admission_waiters: AtomicUsize::new(0),
                 reclaimers: Mutex::new(Vec::new()),
+                cluster: None,
+                tenant_admission_max: admission_max,
+                batch_max: admission_max,
             }),
         }
     }
@@ -268,15 +275,15 @@ impl MemoryBudget {
         let metered = bytes.min(self.inner.leaf_max);
         let units = units_for(metered);
         if metered == bytes {
-            self.inner.take(Queue::Pool, word(units, 0)).await;
+            self.inner.reserve(Queue::Pool, word(units, 0)).await;
             return self.permit(bytes, units, 0);
         }
-        self.inner.overshoots.fetch_add(1, Ordering::Relaxed);
+        self.inner.note_overshoot();
         // Release slot if cancelled while waiting for pool units
         let mut permit = self.permit(0, 0, 0);
-        self.inner.take(Queue::Big, BIG_FREE).await;
+        self.inner.reserve(Queue::Big, BIG_FREE).await;
         permit.big_leaf = true;
-        self.inner.take(Queue::Pool, word(units, 0)).await;
+        self.inner.reserve(Queue::Pool, word(units, 0)).await;
         permit.units = units;
         permit.bytes = bytes as u64;
         self.inner.meter(permit.bytes);
@@ -291,7 +298,7 @@ impl MemoryBudget {
         }
         let units = units_for(bytes);
         self.inner
-            .try_take(word(units, 0), Queue::Pool.bit())
+            .try_reserve(word(units, 0), Queue::Pool.bit())
             .then(|| self.permit(bytes, units, 0))
     }
 
@@ -301,52 +308,36 @@ impl MemoryBudget {
     /// Requests above admission capacity proceed without reserving units:
     /// callers may already hold admission units, so waiting could deadlock
     pub async fn admit(&self, bytes: usize) -> MemoryPermit {
-        if bytes > self.inner.admission_max {
-            self.inner.overshoots.fetch_add(1, Ordering::Relaxed);
-            return self.permit(bytes, 0, 0);
-        }
         if let Some(permit) = self.try_admit(bytes) {
             return permit;
         }
-        self.inner.admission_waiters.fetch_add(1, Ordering::SeqCst);
-        let _priority = AdmissionWait(&self.inner.admission_waiters);
-        self.reclaim();
         let units = units_for(bytes);
-        // Release admission units if cancelled while waiting for pool units
-        let mut permit = self.permit(0, 0, 0);
-        self.inner.take(Queue::Admission, word(0, units)).await;
-        permit.admission_units = units;
-        self.inner.take(Queue::Pool, word(units, 0)).await;
-        permit.units = units;
-        permit.bytes = bytes as u64;
-        self.inner.meter(permit.bytes);
-        permit
+        self.inner.reserve_admission(units).await;
+        self.permit(bytes, units, units)
     }
 
     /// [`Self::admit`] without waiting: `None` when either compartment is short
     pub fn try_admit(&self, bytes: usize) -> Option<MemoryPermit> {
         if bytes > self.inner.admission_max {
-            self.inner.overshoots.fetch_add(1, Ordering::Relaxed);
+            self.inner.note_overshoot();
             return Some(self.permit(bytes, 0, 0));
         }
         let units = units_for(bytes);
         self.inner
-            .try_take(word(units, units), POOL_QUEUED | ADMISSION_QUEUED)
+            .try_reserve(word(units, units), POOL_QUEUED | ADMISSION_QUEUED)
             .then(|| self.permit(bytes, units, units))
     }
 
     /// Speculative admission never waits or overshoots, and yields to foreground waiters.
     pub(crate) fn try_speculate(&self, bytes: usize) -> Option<MemoryPermit> {
         if bytes > self.inner.admission_max
-            || bytes as u64 > (self.inner.total as u64).saturating_sub(self.resident_bytes())
-            || self.inner.admission_waiters.load(Ordering::SeqCst) != 0
+            || !self.inner.has_room(bytes)
+            || self.inner.admission_waiting()
         {
             return None;
         }
         let permit = self.try_admit(bytes)?;
-        if self.inner.admission_waiters.load(Ordering::SeqCst) != 0
-            || self.resident_bytes() > self.inner.total as u64
-        {
+        if self.inner.admission_waiting() || !self.inner.has_room(0) {
             return None;
         }
         Some(permit)
@@ -354,19 +345,9 @@ impl MemoryBudget {
 
     pub(crate) fn register_reclaimer<T: Reclaim + 'static>(&self, reclaimer: &Arc<T>) {
         let reclaimer: Arc<dyn Reclaim> = reclaimer.clone();
-        let mut reclaimers = self.inner.reclaimers.lock().expect("budget reclaimers");
-        reclaimers.retain(|r| r.strong_count() != 0);
-        reclaimers.push(Arc::downgrade(&reclaimer));
-    }
-
-    fn reclaim(&self) {
-        let reclaimers: Vec<_> = {
-            let mut reclaimers = self.inner.reclaimers.lock().expect("budget reclaimers");
-            reclaimers.retain(|r| r.strong_count() != 0);
-            reclaimers.iter().filter_map(Weak::upgrade).collect()
-        };
-        for reclaimer in reclaimers {
-            reclaimer.reclaim();
+        self.inner.register(&reclaimer);
+        if let Some(cluster) = &self.inner.cluster {
+            cluster.register(&reclaimer);
         }
     }
 
@@ -389,12 +370,18 @@ impl Inner {
         if let Some(g) = &self.gauge {
             g.fetch_add(bytes, Ordering::Relaxed);
         }
+        if let Some(cluster) = &self.cluster {
+            cluster.meter(bytes);
+        }
     }
 
     fn unmeter(&self, bytes: u64) {
         self.cur.fetch_sub(bytes, Ordering::Relaxed);
         if let Some(g) = &self.gauge {
             g.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        if let Some(cluster) = &self.cluster {
+            cluster.unmeter(bytes);
         }
     }
 
@@ -417,18 +404,7 @@ impl Inner {
         if self.try_take(want, queue.bit()) {
             return;
         }
-        if let Queue::Big = queue {
-            self.big_leaf_waits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.waits.fetch_add(1, Ordering::Relaxed);
-        }
-        Waiter {
-            inner: self,
-            queue,
-            want,
-            id: None,
-        }
-        .await;
+        self.wait_for(queue, want, 0).await;
     }
 
     fn release(&self, freed: u64) {
@@ -469,6 +445,7 @@ struct Waiter<'a> {
     queue: Queue,
     want: u64,
     id: Option<u64>,
+    resident: u64,
 }
 
 impl Future for Waiter<'_> {
@@ -483,10 +460,7 @@ impl Future for Waiter<'_> {
         } else {
             let id = list.next_id;
             list.next_id += 1;
-            list.queues[this.queue as usize].push_back(Slot {
-                id,
-                waker: cx.waker().clone(),
-            });
+            this.enqueue(&mut list.queues[this.queue as usize], id, cx.waker());
             // Later releases see queue flag and wake first request.
             // Reservation below sees capacity from earlier releases
             inner.state.0.fetch_or(this.queue.bit(), Ordering::AcqRel);
@@ -600,8 +574,8 @@ impl MemoryPermit {
             self.big_leaf = false;
             freed |= BIG_FREE;
         }
-        self.inner.release(freed);
         self.inner.unmeter(self.bytes - bytes);
+        self.inner.release_reservation(freed);
         self.bytes = bytes;
     }
 
@@ -612,20 +586,19 @@ impl MemoryPermit {
             inner: self.inner.clone(),
         };
         budget.try_admit(bytes).unwrap_or_else(|| {
-            self.inner.overshoots.fetch_add(1, Ordering::Relaxed);
+            self.inner.note_overshoot();
             budget.permit(bytes, 0, 0)
         })
     }
 
-    /// Set held bytes to `bytes` once known: shrink, or account growth past
-    /// what was reserved as overshoot. Growth never waits, so an owner can
-    /// always finish output it already started
+    /// Set held bytes once known. Growth can claim spare shared capacity
+    /// but never waits on the owner's own reservation
     pub fn settle(&mut self, bytes: u64) {
         if bytes <= self.bytes {
             self.shrink(bytes);
             return;
         }
-        self.inner.overshoots.fetch_add(1, Ordering::Relaxed);
+        self.reserve_growth(bytes);
         self.inner.meter(bytes - self.bytes);
         self.bytes = bytes;
     }
@@ -636,7 +609,7 @@ impl Drop for MemoryPermit {
         self.inner.unmeter(self.bytes);
         let big = if self.big_leaf { BIG_FREE } else { 0 };
         self.inner
-            .release(word(self.units, self.admission_units) | big);
+            .release_reservation(word(self.units, self.admission_units) | big);
     }
 }
 
@@ -685,6 +658,10 @@ fn read_mem_total(path: &str) -> Option<usize> {
 fn units_for(bytes: usize) -> u32 {
     u32::try_from(bytes.div_ceil(GRANULARITY)).expect("bytes <= total <= 256 GiB")
 }
+
+#[path = "tenant/ext/budget.rs"]
+mod tenant;
+pub use tenant::TenantOutput;
 
 #[cfg(test)]
 mod tests {

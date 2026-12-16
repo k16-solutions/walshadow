@@ -3,6 +3,8 @@
 
 use super::*;
 
+use crate::tenant::BootLimits;
+
 /// While priming, nothing is in scope whatever the config says; once primed,
 /// the tables in scope at the tenant's start carry their initial load as
 /// opt-ins, persisted by the tenant so a restart resumes unfinished loads
@@ -37,6 +39,14 @@ impl Activation {
 }
 
 impl ConfigResolver {
+    pub fn bind_load_limits(
+        &self,
+        tenants: &crate::tenant::TenantsConfig,
+        cluster: &EmitterConfig,
+    ) {
+        let _ = self.tenant_limits.set(BootLimits::new(tenants, cluster));
+    }
+
     pub(super) async fn tenant_config(
         &self,
         mut merged: toml::Table,
@@ -100,6 +110,9 @@ impl ConfigResolver {
         &self,
         destinations: &mut crate::tenant::check::Destinations,
     ) {
+        if let Some(&limits) = self.tenant_limits.get() {
+            destinations.boot_limits = Some(limits);
+        }
         if let (Some(id), Some(scopes)) = (self.tenant.get(), self.reserved.get()) {
             destinations
                 .attached_clickhouse

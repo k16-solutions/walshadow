@@ -246,6 +246,7 @@ snapshot! {
     custom {
         /// One entry per configured tenant, rendered `tenant=` labelled
         tenants: Vec<TenantMetrics>,
+        tenant_load: Option<TenantLoadMetrics>,
         /// `route` is `"to_shadow"` / `"to_decoder"`
         records_by_rm_route: BTreeMap<(String, &'static str), u64>,
         /// Raw-stash records `[dirty, marker]` x op, rendered `kind=`/`op=`
@@ -939,7 +940,7 @@ impl Collector for SnapshotCollector {
 /// `snapshot!`-declared families, then the `custom` ones
 fn encode_snapshot(snap: &MetricsSnapshot, enc: &mut DescriptorEncoder<'_>) -> fmt::Result {
     encode_fields(snap, enc)?;
-    tenant::encode_tenants(&snap.tenants, enc)?;
+    tenant::encode_tenants(snap, enc)?;
     snowflake::encode_emitter(snap, enc)?;
 
     counter_pairs(
@@ -2035,7 +2036,7 @@ mod tests {
 // k16 fork: per-tenant series and destination-labelled emitter series (see FORK.md)
 #[path = "../tenant/ext/ops/metrics.rs"]
 mod tenant;
-pub use tenant::TenantMetrics;
+pub use tenant::{TenantLoadMetrics, TenantMemoryMetrics, TenantMetrics};
 #[path = "../snowflake/ext/ops/metrics.rs"]
 mod snowflake;
 pub use snowflake::{DestinationEmitterMetrics, seed_destination};

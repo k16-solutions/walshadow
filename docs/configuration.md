@@ -599,9 +599,10 @@ to 131072 (1 GiB, PostgreSQL's segment size). A table smaller than one chunk
 issues a single unqualified COPY.
 
 `[bootstrap] copy_concurrency` bounds how many tables COPY at once, each on its
-own source session (default 8). Opt-ins that arrive together, such as a
-tenant attaching with hundreds of tables, publish every mapping first and then
-queue their loads behind this limit.
+own source session (default 8 across the daemon). Concurrent opt-ins queue
+their row loads behind this limit. Each tenant can use one additional source
+session for TOAST seeds at opt-in, independent of other tenants' seeds and
+row COPY slots.
 
 The cursor is paired with the relation's filenode. `VACUUM FULL`, `CLUSTER`,
 `TRUNCATE` and rewriting `ALTER TABLE` relocate rows, so a filenode change

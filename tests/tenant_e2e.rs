@@ -30,6 +30,7 @@ const TENANT_DBS: [&str; 3] = ["app_a", "app_b", "app_c"];
 #[derive(Clone, Copy)]
 enum Registry {
     Config,
+    Limited,
     Sql,
 }
 
@@ -83,6 +84,21 @@ impl Harness {
                  INSERT INTO app.orders SELECT g, '{db}-seed-' || g FROM generate_series(1, 50) g;\n"
             ))
             .await?;
+            if matches!(registry, Registry::Limited) && db == "app_a" {
+                c.batch_execute(
+                    "CREATE TABLE app.blocked (id bigint PRIMARY KEY);
+                     INSERT INTO app.blocked VALUES (1);",
+                )
+                .await?;
+            }
+            if matches!(registry, Registry::Limited) && db == "app_b" {
+                c.batch_execute(
+                    "CREATE TABLE app.large (id bigint PRIMARY KEY, rev integer, body text);
+                     ALTER TABLE app.large ALTER COLUMN body SET STORAGE EXTERNAL;
+                     INSERT INTO app.large VALUES (1, 1, repeat('x', 16000));",
+                )
+                .await?;
+            }
         }
         source.psql_one("CHECKPOINT")?;
 
@@ -96,6 +112,10 @@ impl Harness {
                 Registry::Config => {
                     "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 8\n"
                 }
+                Registry::Limited => {
+                    "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 64\n\
+                     max_resident_bytes = 603979776\n[bootstrap]\ncopy_concurrency = 1\n"
+                }
                 Registry::Sql => {
                     "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 8\n\
                      registry = \"sql\"\nregistry_schema = \"walshadow\"\nregistry_poll_secs = 1\n\
@@ -106,9 +126,15 @@ impl Harness {
         let frag_dir = config_path.with_extension("d");
         fs::create_dir_all(&frag_dir)?;
         let initial: &[(&str, &str)] = match registry {
-            Registry::Config => &[("a", "app_a"), ("b", "app_b")],
+            Registry::Config | Registry::Limited => &[("a", "app_a"), ("b", "app_b")],
             Registry::Sql => &[],
         };
+        if matches!(registry, Registry::Limited) {
+            fs::write(
+                frag_dir.join("70-blocked.toml"),
+                "[tenant.a.table.app.blocked]\nreplicate = false\n",
+            )?;
+        }
         for &(id, db) in initial {
             fs::write(
                 frag_dir.join(format!("60-tenant-{id}.toml")),
@@ -473,6 +499,175 @@ fn spawn_daemon(bin: &str, args: &[String], stderr_path: &Path) -> Result<Child>
         .process_group(0)
         .spawn()
         .context("spawn daemon")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn toast_seed_and_live_wal_progress_while_the_only_row_copy_slot_is_busy() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ports = fx::Ports::alloc();
+    let mut h = Harness::up_with(&ports, Registry::Limited)
+        .await
+        .expect("harness");
+    let t = Duration::from_secs(30);
+    let source_writes = async {
+        let c = connect(&h.source, "app_c").await?;
+        loop {
+            c.batch_execute("UPDATE app.orders SET note = note WHERE id = 1")
+                .await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let exercise = async {
+        for (id, db) in [("a", "app_a"), ("b", "app_b")] {
+            h.wait_phase(id, "active", t).await?;
+            h.wait_rows(id, db, 50, t).await?;
+        }
+        let a = connect(&h.source, "app_a").await?;
+        let b = connect(&h.source, "app_b").await?;
+        let lock = connect(&h.source, "app_a").await?;
+        lock.batch_execute("BEGIN; LOCK TABLE app.blocked IN ACCESS EXCLUSIVE MODE")
+            .await?;
+        fs::write(
+            h.frag_dir.join("70-blocked.toml"),
+            "[tenant.a.table.app.blocked]\nreplicate = true\ninitial_load = 'copy'\n",
+        )?;
+        h.ctl(&["reload"], "")?;
+        let deadline = Instant::now() + t;
+        loop {
+            let blocked: bool = a.query_one(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+                   AND wait_event_type = 'Lock' AND query LIKE 'SELECT EXISTS (SELECT 1 FROM ONLY %blocked%')",
+                &[],
+            ).await?.get(0);
+            if blocked {
+                break;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "COPY never waited on app.blocked"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let before = h
+            .wait_metrics(t, |m| {
+                fx::parse_metric(m, "walshadow_tenants_copy_active") == Some(1)
+            })
+            .await?;
+        ensure!(fx::parse_metric(&before, "walshadow_tenants_copy_limit") == Some(1));
+        let waits = fx::parse_metric(&before, "walshadow_tenants_copy_waits_total")
+            .context("wait counter")?;
+        fs::write(
+            h.frag_dir.join("71-large.toml"),
+            "[tenant.b.table.app.large]\nreplicate = true\ninitial_load = 'copy'\n",
+        )?;
+        h.ctl(&["reload"], "")?;
+        let pending = h
+            .wait_metrics(t, |m| {
+                fx::parse_metric(m, "walshadow_tenants_copy_waits_total").is_some_and(|n| n > waits)
+            })
+            .await?;
+        ensure!(fx::parse_metric(&pending, "walshadow_tenants_copy_active") == Some(1));
+        let seeded = || -> Result<bool> {
+            let ledger: toml::Table = toml::from_str(&fs::read_to_string(
+                h.spill_dir.join("tenants/b/backfills.toml"),
+            )?)?;
+            ledger
+                .get("backfill")
+                .and_then(toml::Value::as_array)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .find(|e| e["relname"].as_str() == Some("large"))
+                })
+                .and_then(|e| e["toast_seeded"].as_bool())
+                .context("tenant b app.large seed state")
+        };
+        ensure!(seeded()?, "TOAST seed waited for the busy row COPY slot");
+        b.batch_execute("INSERT INTO app.orders VALUES (51, 'app_b-during-copy')")
+            .await?;
+        h.wait_rows("b", "app_b", 51, t).await?;
+        a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-during-copy')")
+            .await?;
+        h.wait_rows("a", "app_a", 51, t).await?;
+        lock.batch_execute("COMMIT").await?;
+        h.wait_query("SELECT count() FROM tenant_a.app_blocked FINAL", "1", t)
+            .await?;
+        let query = "SELECT rev, length(body) FROM tenant_b.app_large FINAL WHERE id = 1";
+        h.wait_query(query, "1\t16000", t).await?;
+        ensure!(seeded()?, "row COPY finished before TOAST seed");
+        b.batch_execute("UPDATE app.large SET rev = 2 WHERE id = 1")
+            .await?;
+        h.wait_query(query, "2\t16000", t).await?;
+
+        for client in [&a, &b] {
+            client
+                .batch_execute(
+                    "BEGIN; INSERT INTO app.orders
+                 SELECT g, current_database() || '-' || repeat('y', 1000)
+                 FROM generate_series(1000, 7000) g",
+                )
+                .await?;
+        }
+        let sample = h
+            .wait_metrics(t, |m| {
+                ["a", "b"].iter().all(|id| {
+                    fx::parse_metric(
+                        m,
+                        &format!("walshadow_tenant_spill_bytes_active{{tenant=\"{id}\"}}"),
+                    )
+                    .is_some_and(|n| n > 0)
+                })
+            })
+            .await?;
+        let cap = fx::parse_metric(&sample, "walshadow_tenants_max_resident_bytes")
+            .context("cluster limit")?;
+        let share = fx::parse_metric(&sample, "walshadow_tenants_xact_buffer_max_bytes")
+            .context("xact share")?;
+        ensure!(cap == 576 << 20 && share == 3 << 20);
+        ensure!(
+            fx::parse_metric(&sample, "walshadow_tenants_resident_bytes").is_some_and(|n| n <= cap)
+        );
+        for id in ["a", "b"] {
+            let name = format!("walshadow_tenant_xact_bytes_in_memory{{tenant=\"{id}\"}}");
+            ensure!(
+                fx::parse_metric(&sample, &name).is_some_and(|n| n <= share),
+                "{name}"
+            );
+        }
+        a.batch_execute("COMMIT").await?;
+        b.batch_execute("COMMIT").await?;
+        h.wait_rows("a", "app_a", 6052, t).await?;
+        h.wait_rows("b", "app_b", 6052, t).await?;
+        let drained = h
+            .wait_metrics(t, |m| {
+                fx::parse_metric(m, "walshadow_tenants_resident_bytes") == Some(0)
+                    && fx::parse_metric(m, "walshadow_spill_bytes_active") == Some(0)
+            })
+            .await?;
+        ensure!(fx::parse_metric(&drained, "walshadow_tenants_memory_overshoots_total") == Some(0));
+        let root = fs::read_to_string(&h.config_path)?;
+        fs::write(
+            &h.config_path,
+            root.replace("capacity = 64", "capacity = 65"),
+        )?;
+        let Err(error) = h.ctl(&["reload"], "") else {
+            bail!("changing capped capacity should require a restart");
+        };
+        ensure!(error.to_string().contains("restart"), "{error}");
+        fs::write(&h.config_path, root)?;
+        h.ctl(&["reload"], "")?;
+        Ok(())
+    };
+    let result: Result<()> = tokio::select! {
+        result = source_writes => result,
+        result = exercise => result,
+    };
+    let _ = h.stop();
+    if let Err(e) = result {
+        panic!("{e:#}\n{}", h.stderr());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

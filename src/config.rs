@@ -304,6 +304,7 @@ pub struct ConfigResolver {
     /// Scope a tenant attached mid-stream holds over what the file says
     activation: std::sync::Mutex<Activation>,
     reserved: std::sync::OnceLock<Arc<crate::tenant::ChScopes>>,
+    tenant_limits: std::sync::OnceLock<crate::tenant::BootLimits>,
 }
 
 /// State fixed before the pump consumes WAL
@@ -356,6 +357,7 @@ impl ConfigResolver {
             tenant: std::sync::OnceLock::new(),
             activation: std::sync::Mutex::new(Activation::default()),
             reserved: std::sync::OnceLock::new(),
+            tenant_limits: std::sync::OnceLock::new(),
         });
         (this, rx)
     }

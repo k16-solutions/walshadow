@@ -10,7 +10,7 @@ use toml::Table;
 #[cfg(not(test))]
 pub(super) use crate::snowflake::config::DestinationValidator;
 use crate::snowflake::{Keyed, serde_key};
-use crate::tenant::{Registry, TenantDecl, TenantsConfig};
+use crate::tenant::{BootLimits, Registry, TenantDecl, TenantsConfig};
 #[cfg(test)]
 pub(super) use tests::CountingValidator as DestinationValidator;
 
@@ -55,14 +55,18 @@ fn prefix_tenant_error(id: &str, err: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(Keyed::wrap(key, format!("tenant {id}"), err))
 }
 
-pub(crate) fn validate_all(root: &Table) -> (Option<Registry>, Vec<anyhow::Error>) {
-    let (tenants, errors) = check_all(root, Destinations::default());
+pub(crate) fn validate_all(
+    root: &Table,
+    xact_buffer_max: usize,
+) -> (Option<Registry>, Vec<anyhow::Error>) {
+    let (tenants, errors) = check_all(root, Destinations::default(), xact_buffer_max);
     (tenants.map(|t| t.registry), errors)
 }
 
 fn check_all(
     root: &Table,
     mut destinations: Destinations,
+    xact_buffer_max: usize,
 ) -> (Option<TenantsConfig>, Vec<anyhow::Error>) {
     let mut errors = Vec::new();
     let clean_owned;
@@ -92,17 +96,38 @@ fn check_all(
         return (None, errors);
     };
 
+    if tenants.max_resident_bytes.is_some()
+        && let Err(error) =
+            crate::tenant::limits::LoadLimits::new(Some(&tenants), None, xact_buffer_max)
+    {
+        errors.push(anyhow::Error::new(Keyed::new(
+            "tenants.max_resident_bytes",
+            error.to_string(),
+        )));
+    }
+
     let mut cluster = clean.clone();
     cluster.remove("tenant");
     cluster.remove("tenants");
     for section in crate::tenant::TENANT_SECTIONS {
         cluster.remove(*section);
     }
-    if let Err(e) = crate::emitter_config::EmitterConfig::from_table(&cluster) {
-        // Tenants inherit the cluster sections, so checking them against a
-        // partial base reports errors that are not there and misses real ones
-        errors.push(anyhow!("{e}"));
-        return (Some(tenants), errors);
+    match crate::emitter_config::EmitterConfig::from_table(&cluster) {
+        Ok(cfg) => {
+            if let Some(boot) = destinations.boot_limits
+                && boot != BootLimits::new(&tenants, &cfg)
+            {
+                errors.push(anyhow!(
+                    "changing copy_concurrency, max_resident_bytes or capacity under a memory limit requires a daemon restart"
+                ));
+            }
+        }
+        Err(e) => {
+            // Tenants inherit the cluster sections, so checking them against a
+            // partial base reports errors that are not there and misses real ones
+            errors.push(anyhow!("{e}"));
+            return (Some(tenants), errors);
+        }
     }
     if let Some(validator) = validator {
         for decl in &tenants.decls {
@@ -164,11 +189,12 @@ pub(crate) struct Destinations {
     state: BTreeMap<PathBuf, String>,
     clickhouse: BTreeMap<(String, String), String>,
     pub(crate) attached_clickhouse: BTreeMap<(String, String), String>,
+    pub(crate) boot_limits: Option<BootLimits>,
 }
 
 impl Destinations {
     fn validate(self, root: &Table) -> Result<Option<TenantsConfig>> {
-        let (tenants, errors) = check_all(root, self);
+        let (tenants, errors) = check_all(root, self, 0);
         if let Some(err) = errors.into_iter().next() {
             return Err(err);
         }
