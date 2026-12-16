@@ -23,6 +23,12 @@ pub struct TenantMemoryMetrics {
     pub overshoots: u64,
 }
 
+impl MetricsRegistry {
+    pub(super) async fn fill_registry_metrics(&self, snapshot: &mut MetricsSnapshot) {
+        snapshot.tenant_registry_rejected_rows = self.registry_rejections.read().await.len() as u64;
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TenantMetrics {
     pub id: String,
