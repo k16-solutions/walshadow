@@ -170,7 +170,9 @@ impl SnowflakeRuntime {
             );
             tracing::info!(
                 target: "walshadow::snowflake",
-                relation = %desc.rel_name,
+                tenant = self.tenant(),
+                schema = %desc.rel_name.namespace,
+                table = %desc.rel_name.name,
                 from = stored,
                 to = %physical,
                 "relation storage rewritten; rows keep their state",
@@ -353,9 +355,9 @@ mod tests {
         let runtime = SnowflakeRuntime {
             http: SnowflakeHttp::new(config.http_config().unwrap()).unwrap(),
             config,
+            retries: Arc::new(Retries::new("acme", state.delivery.clone())),
             state,
             source_identity: "1".into(),
-            tenant: "acme".into(),
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
@@ -369,7 +371,6 @@ mod tests {
             output: std::sync::OnceLock::new(),
             outstanding: std::sync::atomic::AtomicU64::new(0),
             applied: Notify::new(),
-            retries: Arc::default(),
             landed: Default::default(),
             last_cleanup: Default::default(),
         };

@@ -358,6 +358,13 @@ pub(crate) struct Args {
     /// archiving to that same bucket.
     #[arg(long, default_value_t = false)]
     pub(crate) bootstrap_wal_from_archive: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "text",
+        help = "Format daemon logs on stderr"
+    )]
+    pub(crate) log_format: crate::logging::LogFormat,
 }
 
 /// PostgreSQL resolves relative `include_dir` paths from the including file's directory

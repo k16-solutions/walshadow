@@ -27,17 +27,11 @@ pub(crate) fn build_otlp_provider(
 pub(crate) fn init_tracing(
     otlp_endpoint: Option<&str>,
 ) -> Option<opentelemetry_sdk::trace::SdkTracerProvider> {
-    use std::io::IsTerminal;
-
     use opentelemetry::trace::TracerProvider as _;
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::prelude::*;
 
-    let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_target(true)
-        // Redirected stderr is read by tests and log collectors, not a pager
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(std::io::stderr);
+    let fmt_layer = crate::logging::fmt_layer();
 
     // Best-effort: a bad endpoint logs and degrades to no-traces rather
     // than refusing to boot — observability never blocks the pipeline.
@@ -48,7 +42,7 @@ pub(crate) fn init_tracing(
                 Some(p)
             }
             Err(e) => {
-                eprintln!("walshadow: OTLP exporter init failed for {endpoint}: {e:#}");
+                crate::logging::otlp_failure(endpoint, &e);
                 None
             }
         }

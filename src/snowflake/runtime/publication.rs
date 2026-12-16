@@ -155,7 +155,7 @@ impl SnowflakeRuntime {
         let plan = self.generation_sql_plan(&schema, record.generation_id)?;
         let tag = self.plan_tag(&plan.base, StatementKind::Ddl);
         self.retries
-            .run(Policy::Transport, |_| {
+            .run(Policy::Table(&schema.table), |_| {
                 self.http.execute_sql(
                     &plan.create_storage_sql,
                     request_id(operation_id, "prepare-storage"),
@@ -348,7 +348,9 @@ impl SnowflakeRuntime {
                     match prior.phase {
                         GenerationPhase::Prepared => {
                             self.retries
-                                .run(Policy::Transport, |_| self.abort_snapshot(desc, prior_id))
+                                .run(Policy::Table(&schema.table), |_| {
+                                    self.abort_snapshot(desc, prior_id)
+                                })
                                 .await?;
                         }
                         GenerationPhase::Loaded
@@ -532,7 +534,7 @@ impl SnowflakeRuntime {
         operation_id: &str,
     ) -> Result<()> {
         self.retries
-            .run(Policy::Transport, |_| {
+            .run(Policy::Table(&desc.rel_name.name), |_| {
                 self.publish_generation(desc, operation_id)
             })
             .await
@@ -897,7 +899,7 @@ impl SnowflakeRuntime {
         _plan: &GenerationSqlPlan,
     ) -> Result<Option<String>> {
         let tag = QueryTag {
-            tenant: &self.tenant,
+            tenant: self.tenant(),
             schema: Some(&schema.database),
             table: Some(&schema.table),
             kind: StatementKind::Verify,
@@ -1285,9 +1287,9 @@ mod tests {
         let runtime = SnowflakeRuntime {
             http: SnowflakeHttp::new(config.http_config().unwrap()).unwrap(),
             config,
+            retries: Arc::new(Retries::new("acme", state.delivery.clone())),
             state,
             source_identity: "1".into(),
-            tenant: "acme".into(),
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
@@ -1301,7 +1303,6 @@ mod tests {
             output: std::sync::OnceLock::new(),
             outstanding: std::sync::atomic::AtomicU64::new(0),
             applied: Notify::new(),
-            retries: Arc::default(),
             landed: Default::default(),
             last_cleanup: Default::default(),
         };

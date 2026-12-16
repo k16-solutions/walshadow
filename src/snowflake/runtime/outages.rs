@@ -911,6 +911,21 @@ async fn outbox_retries_a_rejected_batch_and_fences_ddl_and_producers_until_it_a
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn waiting_at_the_byte_limit_never_replaces_a_pending_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (runtime, _) = runtime(dir.path(), vec![], false).await;
+    let first = live(1);
+    runtime.state.enqueue(&first).unwrap();
+    let mut next = std::pin::pin!(runtime.enqueue_durable(live(2), "orders"));
+    assert!(futures::poll!(&mut next).is_pending());
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert!(timeout(Duration::from_secs(2), &mut next).await.is_err());
+    assert_eq!(runtime.state.pending().unwrap(), [first]);
+    runtime.stop_retries();
+    assert!(next.await.is_err());
+}
+
 #[tokio::test]
 async fn interrupted_outbox_preserves_only_durable_rows_and_probes_receipts_on_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -1043,7 +1058,7 @@ async fn ctl_reports_hard_failures_and_only_an_accepted_reload_wakes_the_applier
         let mut attempts = 0;
         runtime
             .retries
-            .run(Policy::Outbox, |_| {
+            .run(Policy::Outbox("queued"), |_| {
                 attempts += 1;
                 async move {
                     ensure!(attempts > 6, Failure::RejectedRows(1));

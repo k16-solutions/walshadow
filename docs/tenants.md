@@ -397,6 +397,31 @@ directory then holds rows no other copy has: put it on durable, backed-up
 storage. The default, `apply`, acknowledges after the verified apply
 receipt.
 
+## Collect daemon logs
+
+`walshadow-stream` writes text logs to stderr by default. Add
+`--log-format json` to the daemon command for one JSON object per line.
+Use `--log-format text` to select text explicitly. Both formats use
+`RUST_LOG` (default `warn,walshadow=info`). OTLP trace export is independent.
+
+Filter on `target` and `level`. Tenant lifecycle events carry `fields.tenant`.
+Snowflake delivery events add `fields.table` and `fields.batch` when known.
+Match the durable batch ID across retries and recovery. Retry events carry
+`fields.reason_class` and, for HTTP responses, `fields.status`. For example,
+`receipt_missing` means no apply receipt was found after commit.
+`receipt_mismatch` means the row counts disagree. A tenant-wide preflight
+has neither a table nor a batch. Check `fields.sanitized_error` for the
+cause of a retry, cleanup or prewarm failure. To see each successful batch,
+set `RUST_LOG=warn,walshadow=info,walshadow::snowflake=debug`.
+
+```sh
+jq 'select(.fields.tenant == "acme") | [.timestamp, .level, .fields.table, .fields.batch, .fields.message]' daemon.jsonl
+```
+
+JSON omits raw errors, SQL, and dependency message bodies. Use `ctl status`
+for tenant state. The flag leaves `ctl`, `init`, validation and command-line
+usage diagnostics unchanged.
+
 ## Monitor
 
 Compare `walshadow_tenants_copy_active` with `walshadow_tenants_copy_limit`

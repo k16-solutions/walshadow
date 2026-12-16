@@ -6,6 +6,8 @@ use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::tenant::reason::sanitized_detail;
+
 tokio::task_local! {
     pub(super) static DELIVERY_ATTEMPT: ();
 }
@@ -43,6 +45,19 @@ impl Failure {
         };
         *status == StatusCode::UNAUTHORIZED || matches!(code.as_deref(), Some("390144" | "390114"))
     }
+}
+
+pub(super) fn log_detail(error: &anyhow::Error) -> String {
+    let chain = error.chain().map(|cause| {
+        let Some(Failure::Http { status, code, .. }) = cause.downcast_ref::<Failure>() else {
+            return cause.to_string();
+        };
+        format!(
+            "Snowflake HTTP {status}, code {}",
+            code.as_deref().unwrap_or("unknown")
+        )
+    });
+    sanitized_detail(&chain.collect::<Vec<_>>().join(": "))
 }
 
 pub(super) fn retry_reason(error: &anyhow::Error) -> &'static str {
@@ -104,6 +119,7 @@ impl RetryStats {
 
 #[derive(Debug)]
 pub struct Retries {
+    pub(super) tenant: String,
     status: watch::Sender<RetryStats>,
     pub(super) admission_stop: CancellationToken,
     pub(super) stop: CancellationToken,
@@ -114,6 +130,7 @@ impl Default for Retries {
     fn default() -> Self {
         let stop = CancellationToken::new();
         Self {
+            tenant: String::new(),
             status: watch::Sender::default(),
             admission_stop: stop.child_token(),
             stop,
@@ -123,14 +140,24 @@ impl Default for Retries {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Policy {
+pub(super) enum Policy<'a> {
     Transport,
-    Outbox,
+    Table(&'a str),
+    Batch(&'a str),
+    Outbox(&'a str),
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Snowflake table {0}")]
+pub(super) struct BatchTable(pub String);
+
 impl Retries {
-    pub(super) fn new(delivery: std::sync::Arc<super::delivery_stats::DeliveryStats>) -> Self {
+    pub(super) fn new(
+        tenant: &str,
+        delivery: std::sync::Arc<super::delivery_stats::DeliveryStats>,
+    ) -> Self {
         Self {
+            tenant: tenant.to_owned(),
             status: watch::Sender::new(RetryStats {
                 delivery: Some(delivery),
                 ..Default::default()
@@ -164,7 +191,7 @@ impl Retries {
 
     pub(super) async fn run<T, F: Future<Output = Result<T>>>(
         &self,
-        policy: Policy,
+        policy: Policy<'_>,
         mut operation: impl FnMut(bool) -> F,
     ) -> Result<T> {
         let mut retry = Retry {
@@ -183,20 +210,20 @@ impl Retries {
                 return outcome;
             };
             let hard = !transient(&error);
-            if (hard && policy != Policy::Outbox)
+            if (hard && !matches!(policy, Policy::Outbox(_)))
                 || matches!(error.downcast_ref::<Failure>(), Some(Failure::Shutdown))
             {
                 return Err(error);
             }
             if let Some(stats) = &self.status.borrow().delivery {
-                let op = if policy == Policy::Outbox {
+                let op = if matches!(policy, Policy::Outbox(_) | Policy::Batch(_)) {
                     "batch"
                 } else {
                     "operation"
                 };
                 stats.traffic.retry(op, retry_reason(&error));
             }
-            retry.wait(hard, &error).await?;
+            retry.wait(policy, hard, &error).await?;
         }
     }
 }
@@ -217,7 +244,7 @@ fn delay_ms(attempt: u32) -> u64 {
 }
 
 impl Retry<'_> {
-    async fn wait(&mut self, hard: bool, error: &anyhow::Error) -> Result<()> {
+    async fn wait(&mut self, policy: Policy<'_>, hard: bool, error: &anyhow::Error) -> Result<()> {
         let ms = delay_ms(self.attempt);
         let wake = self.state.wake.notified();
         self.state.status.send_modify(|s| {
@@ -235,11 +262,36 @@ impl Retry<'_> {
         });
         self.delay_ms = ms;
         self.attempt = self.attempt.saturating_add(1);
+        let tenant = self.state.tenant.as_str();
+        let (table, batch) = match policy {
+            Policy::Transport => (None, None),
+            Policy::Table(table) => (Some(table), None),
+            Policy::Batch(id) | Policy::Outbox(id) => (
+                error.downcast_ref::<BatchTable>().map(|t| t.0.as_str()),
+                Some(id),
+            ),
+        };
+        let status = error.downcast_ref::<Failure>().and_then(|failure| {
+            let Failure::Http { status, .. } = failure else {
+                return None;
+            };
+            Some(status.as_u16())
+        });
+        let reason_class = match error.downcast_ref::<Failure>() {
+            Some(Failure::ReceiptMissing) => "receipt_missing",
+            Some(Failure::ReceiptMismatch) => "receipt_mismatch",
+            Some(Failure::IncompleteBatch) => "incomplete_batch",
+            Some(Failure::SchemaMismatch) => "schema_mismatch",
+            Some(Failure::RejectedRows(_)) => "rejected_rows",
+            Some(Failure::CommitTimeout) => "commit_timeout",
+            _ => retry_reason(error),
+        };
+        let sanitized_error = log_detail(error);
         if hard {
-            tracing::error!(target: "walshadow::snowflake", error = %format!("{error:#}"), delay_ms = ms,
+            tracing::error!(target: "walshadow::snowflake", tenant, table, batch, status, reason_class, %sanitized_error, delay_ms = ms,
                 "outbox apply needs attention, fix the cause and run ctl reload to retry now");
         } else {
-            tracing::warn!(target: "walshadow::snowflake", error = %format!("{error:#}"), delay_ms = ms,
+            tracing::warn!(target: "walshadow::snowflake", tenant, table, batch, status, reason_class, %sanitized_error, delay_ms = ms,
                 "transient destination failure, retrying");
         }
         tokio::select! {
@@ -294,6 +346,20 @@ mod tests {
     }
 
     #[test]
+    fn http_logs_keep_context_and_code_without_statement_handles() {
+        let error = anyhow::Error::new(Failure::Http {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: Some("100038".into()),
+            detail: "100038 sqlState 22018 statement private-handle".into(),
+        })
+        .context("apply batch");
+        assert_eq!(
+            log_detail(&error),
+            "apply batch: Snowflake HTTP 422 Unprocessable Entity, code 100038"
+        );
+    }
+
+    #[test]
     fn only_typed_transient_failures_retry() {
         for code in [408, 429, 500, 502, 503, 504] {
             assert!(transient(&http(code)));
@@ -325,6 +391,63 @@ mod tests {
             assert!(values.iter().all(|ms| (min..=min * 2).contains(ms)));
             assert!(values.iter().any(|ms| *ms != values[0]));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delivery_logs_distinguish_failures_and_sanitize_diagnostics() {
+        use tracing_subscriber::prelude::*;
+
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let _guard = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.reopen().unwrap())
+            .finish()
+            .set_default();
+        let retries = Retries::default();
+        for (failure, kind) in [
+            (Failure::ReceiptMissing, "receipt_missing"),
+            (Failure::ReceiptMismatch, "receipt_mismatch"),
+            (Failure::IncompleteBatch, "incomplete_batch"),
+            (Failure::SchemaMismatch, "schema_mismatch"),
+            (Failure::RejectedRows(1), "rejected_rows"),
+            (Failure::CommitTimeout, "commit_timeout"),
+            (
+                Failure::Http {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    code: Some("code-canary".to_owned()),
+                    detail: "detail-canary".to_owned(),
+                },
+                "server",
+            ),
+        ] {
+            let mut failure = Some(anyhow::Error::new(failure).context("token=context-canary"));
+            retries
+                .run(Policy::Outbox("test-batch"), |_| {
+                    std::future::ready(failure.take().map_or(Ok(()), Err))
+                })
+                .await
+                .unwrap();
+            let log = std::fs::read_to_string(output.path()).unwrap();
+            assert!(!log.contains("canary"));
+            let line = log.lines().last().unwrap();
+            assert!(line.contains(&format!("reason_class=\"{kind}\"")), "{line}");
+            assert!(line.contains("sanitized_error=token='***'"), "{line}");
+            if kind == "server" {
+                assert!(line.contains("status=503"), "{line}");
+            }
+        }
+        let mut failure = Some(anyhow::anyhow!("disk full").context("write batch"));
+        retries
+            .run(Policy::Outbox("test-batch"), |_| {
+                std::future::ready(failure.take().map_or(Ok(()), Err))
+            })
+            .await
+            .unwrap();
+        let log = std::fs::read_to_string(output.path()).unwrap();
+        let line = log.lines().last().unwrap();
+        assert!(line.contains(r#"reason_class="hard""#), "{line}");
+        assert!(line.contains("write batch: disk full"), "{line}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -384,7 +507,7 @@ mod tests {
             let retries = retries.clone();
             crate::task_scope::spawn(async move {
                 retries
-                    .run(Policy::Outbox, |first| async move {
+                    .run(Policy::Outbox("queued"), |first| async move {
                         if first { Err(http(status)) } else { Ok(()) }
                     })
                     .await

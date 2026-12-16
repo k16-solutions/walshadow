@@ -108,7 +108,7 @@ pub(super) async fn publish_snowflake_greenfield(
     )
     .await
     .context("record Snowflake greenfield loads in backfill ledger")?;
-    tracing::info!(target: "walshadow::bootstrap", recorded,
+    tracing::info!(target: "walshadow::bootstrap", tenant = runtime.tenant(), recorded,
         "greenfield loads recorded as completed initial loads");
     let mut ledger = walshadow::visibility_pending::PendingLedger::load(&args.spill_dir, system_id)
         .await
@@ -211,8 +211,59 @@ pub(super) async fn snowflake_build_mapping(
         .buffer_unordered(runtime.config.metadata_concurrency)
         .try_collect::<Vec<_>>()
         .await?;
-    tracing::info!(target: "walshadow::bootstrap",
+    tracing::info!(target: "walshadow::bootstrap", tenant = runtime.tenant(),
         tables = mapping.with(|m| m.len()),
         "Snowflake bootstrap table setup complete");
     Ok((mapping, resolved))
+}
+
+#[tokio::test]
+async fn empty_bootstrap_reports_the_bound_tenant_without_requesting_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = crate::logging::snowflake_fixture(dir.path()).await;
+    assert!(!format!("{runtime:?}").contains("canary"));
+    let emitter = EmitterConfig {
+        snowflake: walshadow::snowflake::slot::RuntimeSlot::of(runtime.clone()),
+        ..Default::default()
+    };
+    let mut args = crate::args::args_from(&[]);
+    args.spill_dir = dir.path().to_owned();
+    let (output, _guard) = crate::logging::capture_json();
+    let catalog = walshadow::backup_page_walk::CatalogMap::new();
+    let (mapping, resolved) = bootstrap_build_mapping(&emitter, &catalog, &args)
+        .await
+        .unwrap();
+    let plan = walshadow::backfill_bootstrap::prepare_greenfield_snapshots(
+        &runtime,
+        &emitter,
+        &mapping,
+        &catalog,
+        &HashSet::default(),
+        &resolved,
+        1,
+    )
+    .await
+    .unwrap();
+    let greenfield = SnowflakeGreenfield {
+        plan,
+        runtime,
+        floor: 1,
+        emitter: Arc::new(emitter),
+        mapping,
+    };
+    publish_snowflake_greenfield(&args, 1, &greenfield, &EmitterStats::default())
+        .await
+        .unwrap();
+    let log = std::fs::read_to_string(output.path()).unwrap();
+    for message in [
+        "Snowflake bootstrap table setup complete",
+        "Snowflake snapshot generations prepared",
+        "greenfield loads recorded as completed initial loads",
+    ] {
+        let line = log.lines().find(|line| line.contains(message)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"]["tenant"],
+            "acme"
+        );
+    }
 }

@@ -1148,9 +1148,9 @@ mod tests {
         let runtime = SnowflakeRuntime {
             http: SnowflakeHttp::new(config.http_config().unwrap()).unwrap(),
             config,
+            retries: Arc::new(Retries::new("acme", state.delivery.clone())),
             state,
             source_identity: "1".into(),
-            tenant: "acme".into(),
             stage: OnceCell::new(),
             tables: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
@@ -1164,7 +1164,6 @@ mod tests {
             output: std::sync::OnceLock::new(),
             outstanding: std::sync::atomic::AtomicU64::new(0),
             applied: Notify::new(),
-            retries: Arc::default(),
             landed: Default::default(),
             last_cleanup: Default::default(),
         };
@@ -1398,6 +1397,22 @@ mod tests {
         );
         assert_eq!(runtime.active_generation(&record.new).unwrap(), 1);
         assert!(requests.await.unwrap()[5].contains("MERGE INTO"));
+    }
+
+    #[tokio::test]
+    async fn rename_without_a_commit_position_never_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let mut new = desc();
+        new.rel_name = RelName::new("public", "renamed");
+        let rename = SchemaEvent::Changed {
+            old: Arc::new(desc()),
+            new: Arc::new(new),
+            diff: SchemaDiff::default(),
+        };
+        let error = runtime.apply_schema(&rename).await.unwrap_err();
+        assert!(error.to_string().contains("source commit LSN"));
+        assert_eq!(runtime.retry_status().borrow().retries, 0);
     }
 
     #[tokio::test]

@@ -49,6 +49,8 @@ mod source_recovery;
 mod tracing_setup;
 
 // k16 fork: the tenant feature's half of the binary; see FORK.md
+#[path = "../../tenant/bin/stream/logging.rs"]
+mod logging;
 #[path = "../../tenant/bin/stream/tenant.rs"]
 mod tenant;
 #[path = "../../tenant/bin/stream/validate.rs"]
@@ -92,7 +94,8 @@ fn main() -> Result<()> {
         return r;
     }
     let args = Args::parse();
-    runtime(args.worker_threads)?.block_on(daemon(args))
+    args.log_format
+        .run(|| runtime(args.worker_threads)?.block_on(daemon(args)))
 }
 
 fn runtime(workers: Option<NonZeroUsize>) -> std::io::Result<tokio::runtime::Runtime> {

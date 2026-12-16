@@ -115,7 +115,7 @@ pub async fn prepare_snowflake_with_kind(
             async move {
                 let name = &req.desc.rel_name;
                 let Some(mapping) = live_map.get(name) else {
-                    tracing::warn!(target: "walshadow::backfill_staging", qname = %name,
+                    tracing::warn!(target: "walshadow::backfill_staging", tenant = runtime.tenant(), schema = %name.namespace, table = %name.name,
                 "Snowflake snapshot relation unmapped at pass start");
                     return Ok::<_, anyhow::Error>(None);
                 };
@@ -158,7 +158,7 @@ pub async fn prepare_snowflake_with_kind(
             phase: generation.phase,
         });
     }
-    tracing::info!(target: "walshadow::backfill_staging", tables = rels.len(),
+    tracing::info!(target: "walshadow::backfill_staging", tenant = runtime.tenant(), tables = rels.len(),
         "Snowflake snapshot generations prepared");
     Ok(SnowflakeSnapshotPlan {
         mapping: crate::mapping::mapping_handle(walk_map),
@@ -177,6 +177,28 @@ impl StagingSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unmapped_snapshot_has_no_generation_or_remote_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let req = BackupRequest {
+            desc: Arc::new(crate::snowflake::test_support::desc("orders", vec![], None)),
+            s_lsn: 42,
+        };
+        let plan = prepare_snowflake_with_kind(
+            &runtime,
+            &EmitterConfig::default(),
+            &crate::mapping::mapping_handle(Default::default()),
+            &[req],
+            "greenfield",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(plan.rels.is_empty() && plan.operations.is_empty());
+    }
 
     #[test]
     fn route_config_fence_ignores_unrelated_tables_but_rejects_own_opt_out() {

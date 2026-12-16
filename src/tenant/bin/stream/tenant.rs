@@ -569,7 +569,7 @@ pub(crate) async fn open_tenant(
         // a stand-in for it
         let mut primary_cfg = source_conn.to_pg_config();
         primary_cfg.database = root_db.clone();
-        let source_sql = open_sql_client_waiting(&primary_cfg, connect_budget)
+        let source_sql = open_sql_client_waiting(&id, &primary_cfg, connect_budget)
             .await
             .with_context(|| format!("tenant {id}: source SQL session on database {root_db}"))?;
         let shadow_sql = open_shadow_sql_client(
@@ -1107,6 +1107,7 @@ pub(crate) async fn open_tenant(
 /// A tenant's SQL session can race the source becoming reachable after a
 /// restart; retry within the shadow connect budget
 async fn open_sql_client_waiting(
+    tenant: &str,
     cfg: &PgConfig,
     budget: Duration,
 ) -> Result<tokio_postgres::Client> {
@@ -1117,8 +1118,9 @@ async fn open_sql_client_waiting(
             Err(e) if Instant::now() < deadline => {
                 tracing::warn!(
                     target: "walshadow::tenant",
+                    tenant,
                     database = %cfg.database,
-                    error = %sanitized_detail(&format!("{e:#}")),
+                    sanitized_error = %sanitized_detail(&format!("{e:#}")),
                     "source SQL session failed; retrying",
                 );
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1275,7 +1277,7 @@ impl Supervisor {
                     tracing::warn!(
                         target: "walshadow::tenant",
                         tenant = %id,
-                        error = %sanitized_detail(&format!("{e:#}")),
+                        sanitized_error = %sanitized_detail(&format!("{e:#}")),
                         "resolving the start point failed; retrying",
                     );
                     p.start = spawn_start_resolution(p.cfg.clone());
@@ -1331,7 +1333,7 @@ impl Supervisor {
             tracing::error!(
                 target: "walshadow::tenant",
                 tenant = %decl.id,
-                error = %sanitized_detail(&format!("{e:#}")),
+                sanitized_error = %sanitized_detail(&format!("{e:#}")),
                 "could not persist detached state",
             );
         }
@@ -1682,13 +1684,13 @@ impl SessionRefs<'_> {
                     Err(e) => {
                         if retries.requeue(decl, state, &e) {
                             tracing::warn!(target: "walshadow::tenant", tenant = %decl.id,
-                                error = %sanitized_detail(&format!("{e:#}")),
+                                sanitized_error = %sanitized_detail(&format!("{e:#}")),
                                 "tenant resume waiting for a dependency");
                             continue;
                         }
                         failed = true;
                         let ev = Eviction::new(DetachReason::Open, format!("open failed: {e:#}"));
-                        tracing::error!(target: "walshadow::tenant", tenant = %decl.id, error = %ev.detail,
+                        tracing::error!(target: "walshadow::tenant", tenant = %decl.id, sanitized_error = %ev.detail,
                             "tenant failed to open, other tenants continue");
                         self.supervisor
                             .record_detached(&self.args.spill_dir, tcfg, decl, ev)
@@ -1781,7 +1783,7 @@ impl SessionRefs<'_> {
 
     async fn refresh_bridges(&self) {
         if let Err(e) = publish_tenant_bridges(self.shadow_owner, self.bridge_databases()).await {
-            tracing::warn!(target: "walshadow::tenant", error = %sanitized_detail(&format!("{e:#}")),
+            tracing::warn!(target: "walshadow::tenant", sanitized_error = %sanitized_detail(&format!("{e:#}")),
                 "publishing tenant bridges failed");
         }
     }
@@ -1884,13 +1886,13 @@ impl SessionRefs<'_> {
                 }
                 if transient_dependency(&e) {
                     tracing::warn!(target: "walshadow::tenant", tenant = %id,
-                        error = %sanitized_detail(&format!("{e:#}")),
+                        sanitized_error = %sanitized_detail(&format!("{e:#}")),
                         "tenant attachment waiting for a dependency");
                     self.supervisor.retry_attach(&id, Duration::from_secs(5));
                 } else {
                     let ev = Eviction::new(DetachReason::Attach, format!("attach failed: {e:#}"));
                     tracing::error!(target: "walshadow::tenant", tenant = %id,
-                        error = %ev.detail, "tenant attach failed; it stays detached");
+                        sanitized_error = %ev.detail, "tenant attach failed; it stays detached");
                     self.supervisor
                         .record_detached(&self.args.spill_dir, tcfg, decl, ev)
                         .await;
@@ -1937,7 +1939,7 @@ pub(crate) async fn apply_reconcile(
                 tracing::error!(
                     target: "walshadow::tenant",
                     tenant = %d.id,
-                    error = %sanitized_detail(&format!("{e:#}")),
+                    sanitized_error = %sanitized_detail(&format!("{e:#}")),
                     "could not load tenant state during reconcile; repair it or run `ctl tenant attach`",
                 );
                 persisted.insert(d.id.clone(), PersistedState::Unreadable);
@@ -2079,7 +2081,7 @@ pub(crate) async fn activate_primed(
                 tracing::error!(
                     target: "walshadow::tenant",
                     tenant = %id,
-                    error = %sanitized_detail(&format!("{e:#}")),
+                    sanitized_error = %sanitized_detail(&format!("{e:#}")),
                     "tenant activation failed; evicting",
                 );
                 router.mark_evicted(
@@ -2144,7 +2146,7 @@ async fn detach(
             Ok(Err(e)) => tracing::warn!(
                 target: "walshadow::tenant",
                 tenant = %id,
-                error = %sanitized_detail(&format!("{e:#}")),
+                sanitized_error = %sanitized_detail(&format!("{e:#}")),
                 "tenant drain failed while detaching",
             ),
             Err(_) => tracing::warn!(
@@ -2501,13 +2503,13 @@ pub(crate) fn spawn_registry_poller(
             {
                 Ok(true) => {
                     if let Err(e) = reloader.reload().await {
-                        tracing::warn!(target: "walshadow::tenant", error = %sanitized_detail(&format!("{e:#}")), "reload after registry change failed");
+                        tracing::warn!(target: "walshadow::tenant", sanitized_error = %sanitized_detail(&format!("{e:#}")), "reload after registry change failed");
                     }
                 }
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
                     target: "walshadow::tenant",
-                    error = %sanitized_detail(&format!("{e:#}")),
+                    sanitized_error = %sanitized_detail(&format!("{e:#}")),
                     "tenant registry poll failed; keeping the last mirror",
                 ),
             }
@@ -2545,14 +2547,6 @@ async fn prewarm_start_tables(t: &Tenant, tables: &[walshadow::tenant::StartTabl
                 runtime
                     .prepare_start_table(&desc, &mode, ready)
                     .await
-                    .inspect_err(|e| {
-                        tracing::warn!(
-                            target: "walshadow::tenant",
-                            table = %desc.rel_name,
-                            error = %sanitized_detail(&format!("{e:#}")),
-                            "start table prewarm failed; its opt-in retries",
-                        )
-                    })
                     .is_err()
             }
         })
@@ -2589,8 +2583,9 @@ fn spawn_snowflake_maintenance(
             if let Err(e) = runtime.maintain(cut.get()).await {
                 tracing::warn!(
                     target: "walshadow::snowflake",
+                    tenant = runtime.tenant(),
                     floor = %cut,
-                    error = %sanitized_detail(&format!("{e:#}")),
+                    sanitized_error = %sanitized_detail(&format!("{e:#}")),
                     "Snowflake state maintenance failed; retrying next interval",
                 );
             }
@@ -2731,6 +2726,33 @@ mod tests {
                 .unattached_metrics(cfg.get("a").unwrap())
                 .phase,
             "detached"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_failure_identifies_the_tenant_and_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(crate::logging::snowflake_fixture(dir.path()).await);
+        let db = rocksdb::DB::open_default(dir.path().join("index")).unwrap();
+        db.put(b"toast-truncate/invalid", 1u64.to_le_bytes())
+            .unwrap();
+        drop(db);
+        let runtime = crate::logging::snowflake_fixture(dir.path()).await;
+        let (output, _guard) = crate::logging::capture_json();
+        let floor = Monotone::default();
+        let task = spawn_snowflake_maintenance(runtime, floor.watch());
+        tokio::task::yield_now().await;
+        floor.publish(Durable::assume_for_test(Pos::new(42)));
+        drop(floor);
+        task.await.unwrap();
+        let log = std::fs::read_to_string(output.path()).unwrap();
+        let event: serde_json::Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(event["fields"]["tenant"], "acme");
+        assert_eq!(event["fields"]["floor"], "0/2A");
+        assert!(
+            event["fields"]["sanitized_error"]
+                .as_str()
+                .is_some_and(|s| s.contains("corrupt TOAST truncate key"))
         );
     }
 
