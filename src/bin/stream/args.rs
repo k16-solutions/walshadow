@@ -548,17 +548,18 @@ pub(crate) async fn build_emitter_config(
         }
     }
     if let Some(snowflake) = destination.snowflake {
-        let tenant_id = tenant.map_or(walshadow::tenant::LEGACY_TENANT, |(id, _)| id);
+        use walshadow::snowflake::runtime::SnowflakeRuntime;
         walshadow::snowflake::config::check_snowflake_routing(&cfg)?;
         cfg.row_budget = snowflake.batch_rows;
         cfg.byte_budget = snowflake.batch_bytes;
         cfg.flush_timeout = std::time::Duration::from_millis(snowflake.flush_interval_ms);
-        cfg.snowflake = walshadow::snowflake::slot::RuntimeSlot::of(
-            walshadow::snowflake::runtime::SnowflakeRuntime::open(
-                snowflake, sysid, dbname, tenant_id,
-            )
-            .await?,
-        );
+        let runtime = if let Some((id, _)) = tenant {
+            SnowflakeRuntime::bind(snowflake, sysid, dbname, id)?
+        } else {
+            SnowflakeRuntime::open(snowflake, sysid, dbname, walshadow::tenant::LEGACY_TENANT)
+                .await?
+        };
+        cfg.snowflake = walshadow::snowflake::slot::RuntimeSlot::of(runtime);
     }
     Ok(Some(finish_ch_config(cfg, args)?))
 }

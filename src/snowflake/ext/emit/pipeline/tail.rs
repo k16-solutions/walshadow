@@ -137,7 +137,7 @@ fn spawn_snowflake_tail(
     };
     if let Some(pool) = &emitter.tenant_output {
         budgets.bytes = budgets.bytes.min(pool.batch_max());
-        budgets.output = Some(pool.tenant_output(stats.output_resident_bytes.clone()));
+        budgets.output = Some(runtime.output_budget(pool, stats.output_resident_bytes.clone()));
     }
     let worker = tokio::spawn(async move {
         let mut router = SnowflakeRouter {
@@ -641,8 +641,8 @@ async fn snowflake_start_delivery(
     while deliveries.len() >= max_parallel {
         snowflake_delivery_result(deliveries.join_next().await)?;
     }
-    if let Some(charge) = held.charge {
-        held.permits.push(Arc::new(charge));
+    if held.charge.is_some() {
+        held.permits.clear();
     }
     let runtime = runtime.clone();
     let ack = ack.clone();
@@ -652,13 +652,14 @@ async fn snowflake_start_delivery(
             async {
                 let n_rows = held.rows.len() as u64;
                 let started = std::time::Instant::now();
-                let res = match &held.snapshot {
-                    Some(operation) => runtime
-                        .deliver_snapshot(held.schema, held.rows, operation)
-                        .await
-                        .map(|_| ()),
-                    None => runtime.deliver(held.schema, held.rows).await,
-                };
+                let res = runtime
+                    .deliver_batch(
+                        held.schema,
+                        held.rows,
+                        held.snapshot.as_deref(),
+                        held.charge,
+                    )
+                    .await;
                 stats.snowflake_delivery_nanos.fetch_add(
                     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                     std::sync::atomic::Ordering::Relaxed,
@@ -926,7 +927,8 @@ mod tests {
                 rows: 1,
                 bytes: 256,
                 timeout: wait,
-                output: capped.then(|| cluster.tenant_output(stats.output_resident_bytes.clone())),
+                output: capped
+                    .then(|| runtime.output_budget(&cluster, stats.output_resident_bytes.clone())),
             };
             let watermark = Arc::new(Monotone::<EmitterAck>::new(crate::pos::Pos::ZERO));
             let (ack, collector) = ack::spawn(watermark.clone(), Fatal::new());
@@ -1045,7 +1047,7 @@ mod tests {
             })
         };
         let mut deliveries = tokio::task::JoinSet::new();
-        let output = cluster.tenant_output(sf_stats.output_resident_bytes.clone());
+        let output = runtime.output_budget(&cluster, sf_stats.output_resident_bytes.clone());
         let mut batch = make_batch(0, Some(output.admit(16).await));
         snowflake_start_delivery(&runtime, &sf_stats, &ack, &mut batch, &mut deliveries, 1)
             .await
@@ -1064,24 +1066,138 @@ mod tests {
         drop(outbox_rx);
         let seq2 = seqs.open(200, None, ack::Publish::Commit);
         seqs.place(seq2, 1);
-        let mut failed_batch = make_batch(1, Some(output.admit(16).await));
-        snowflake_start_delivery(
-            &runtime,
-            &sf_stats,
-            &ack,
-            &mut failed_batch,
-            &mut deliveries,
-            1,
-        )
-        .await
-        .unwrap();
-        assert!(snowflake_drain_deliveries(&mut deliveries).await.is_err());
+        let input = MemoryBudget::new(256);
+        for limit in [Some(&output), None] {
+            let mut failed_batch = make_batch(1, limit.map(|pool| pool.try_admit(16).unwrap()));
+            failed_batch
+                .as_mut()
+                .unwrap()
+                .permits
+                .push(Arc::new(input.admit(256).await));
+            snowflake_start_delivery(
+                &runtime,
+                &sf_stats,
+                &ack,
+                &mut failed_batch,
+                &mut deliveries,
+                1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                input.resident_bytes(),
+                if limit.is_some() { 0 } else { 256 }
+            );
+            assert!(snowflake_drain_deliveries(&mut deliveries).await.is_err());
+            assert_eq!(input.resident_bytes(), 0);
+        }
         assert_eq!(cluster.resident_bytes(), 0);
         assert!(sf_stats.snowflake_delivery_nanos.load(Ordering::Relaxed) > after_ok_nanos);
         assert_eq!(sf_stats.rows_emitted.load(Ordering::Relaxed), 1);
         assert_eq!(sf_stats.blocks_sent.load(Ordering::Relaxed), 1);
         drop((ack, seqs));
         collector.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_batches_release_output_before_retry_and_leave_healthy_tenants_running() {
+        use crate::snowflake::runtime::tests::{SETUP, test_outbox_runtime};
+        use crate::snowflake::stage::tests::{row, schema};
+        use std::sync::atomic::Ordering;
+        use tokio::time::timeout;
+        use tokio_util::sync::CancellationToken;
+
+        let pool = MemoryBudget::cluster(4096).with_batch_max(1024);
+        let payload = MemoryBudget::cluster(4096);
+        let shutdown = CancellationToken::new();
+        let start = async |runtime: &Arc<SnowflakeRuntime>, stats: &Arc<EmitterStats>| {
+            let decoded = payload.try_admit(payload.admission_max()).unwrap();
+            let output = runtime.output_budget(&pool, stats.output_resident_bytes.clone());
+            let watermark = Arc::new(Monotone::default());
+            let (ack, collector) = ack::spawn(watermark.clone(), Fatal::new());
+            let mut seqs = ack.seqs(0);
+            let seq = seqs.open(100, None, ack::Publish::Commit);
+            seqs.place(seq, 1);
+            let mut batch = None;
+            snowflake_append(
+                &mut batch,
+                None,
+                &schema(),
+                SnowflakeInputRows {
+                    seq: 0,
+                    weight: 1,
+                    rows: vec![row()],
+                },
+                Some(&Arc::new(decoded)),
+                Duration::from_secs(1),
+                Some(output.admit(output.batch_max()).await),
+            )
+            .unwrap();
+            let mut deliveries = tokio::task::JoinSet::new();
+            snowflake_start_delivery(runtime, stats, &ack, &mut batch, &mut deliveries, 1)
+                .await
+                .unwrap();
+            (deliveries, collector, watermark)
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut responses = vec![(200, SETUP); 8];
+        let count = pool.admission_max() / row().staged_bytes().next_multiple_of(256);
+        assert!(count >= 2);
+        responses.extend(vec![(503, "offline"); count]);
+        let (offline, requests) =
+            SnowflakeRuntime::for_test(&dir.path().join("offline"), responses).await;
+        let offline = Arc::new(offline);
+        offline.stop_retries_on_shutdown(shutdown.clone());
+        let mut status = offline.retry_status();
+        let stats = Arc::new(EmitterStats::default());
+        let wait = Duration::from_secs(5);
+        let mut retrying = Vec::new();
+        for n in 1..=count {
+            retrying.push(timeout(wait, start(&offline, &stats)).await.unwrap());
+            timeout(wait, status.wait_for(|s| s.transient == n as u64))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        requests.await.unwrap();
+        assert_eq!(payload.resident_bytes(), 0);
+        let pending = offline.state.pending().unwrap();
+        assert_eq!(pending.len(), count);
+
+        let (healthy, queued) = test_outbox_runtime(&dir.path().join("healthy"), &schema()).await;
+        let other = Arc::new(EmitterStats::default());
+        let (mut deliveries, done, advanced) = timeout(wait, start(&healthy, &other))
+            .await
+            .expect("offline tenant blocked healthy output");
+        snowflake_drain_deliveries(&mut deliveries).await.unwrap();
+        done.await.unwrap();
+        assert!(queued.try_recv().unwrap().1);
+        assert_eq!(advanced.get(), 100);
+        assert_eq!(other.output_resident_bytes.load(Ordering::Relaxed), 0);
+        let admission = timeout(wait, pool.admit(pool.admission_max()))
+            .await
+            .unwrap();
+        let reserve = timeout(wait, pool.acquire(pool.leaf_max())).await.unwrap();
+        assert_eq!(stats.output_resident_bytes.load(Ordering::Relaxed), 0);
+        shutdown.cancel();
+        for (mut deliveries, collector, watermark) in retrying {
+            let err = timeout(wait, snowflake_drain_deliveries(&mut deliveries))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(err.contains("shutdown"), "{err}");
+            collector.await.unwrap();
+            assert_eq!(watermark.get(), 0);
+        }
+        assert_eq!(offline.state.pending().unwrap(), pending);
+        assert_eq!(status.borrow().transient, 0);
+        assert_eq!(status.borrow().backoff_ms(), 0);
+        drop(reserve);
+        drop(admission);
+        assert_eq!(stats.output_resident_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.resident_bytes(), 0);
+        assert_eq!(pool.overshoots_total(), 0);
     }
 
     #[tokio::test]

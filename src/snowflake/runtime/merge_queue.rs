@@ -1,15 +1,16 @@
 //! Bounded selection of fully ingested live batches for one state-table MERGE.
 
 use crate::snowflake::{
-    state::{DurableBatch, decode_payload},
+    state::{DurableBatch, StateStore, VerifiedBatch},
     types::TableSchema,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct SnapshotTarget {
     pub(super) operation_id: String,
     pub(super) generation_id: u64,
@@ -17,65 +18,59 @@ pub(super) struct SnapshotTarget {
 
 pub(super) const MAX_MERGE_BYTES: usize = 64 << 20;
 
-pub(super) fn select(
+pub(super) async fn select(
+    state: Arc<StateStore>,
     first: &DurableBatch,
-    candidates: Vec<DurableBatch>,
     schema: &TableSchema,
-) -> Result<Vec<DurableBatch>> {
+    snapshot: Option<&SnapshotTarget>,
+) -> Result<Vec<VerifiedBatch>> {
+    let channel = first.channel.clone();
+    let first_id = first.id.clone();
+    let first_sequence = first.sequence;
+    let schema = schema.clone();
+    let snapshot = snapshot.cloned();
     let mut selected = Vec::new();
-    let mut bytes = 0usize;
-    for batch in candidates {
-        if batch.sequence < first.sequence || batch.channel != first.channel {
-            continue;
-        }
-        let header: PayloadHeader = decode_payload("batch", &batch.id, &batch.payload)?;
-        if header.schema != *schema
-            || header.snapshot.is_some()
-            || header.pending_generation.is_some()
-        {
-            continue;
-        }
-        if !selected.is_empty() && bytes.saturating_add(batch.payload.len()) > MAX_MERGE_BYTES {
-            break;
-        }
-        bytes = bytes.saturating_add(batch.payload.len());
-        selected.push(batch);
-    }
-    ensure!(
-        selected.iter().any(|batch| batch.id == first.id),
-        "verified Snowflake batch missing from its merge candidates"
-    );
-    Ok(selected)
-}
-
-/// Verified batches of `first`'s snapshot generation, `first` always
-/// included and leading so the byte budget can never starve it.
-pub(super) fn select_snapshot(
-    first: &DurableBatch,
-    candidates: Vec<DurableBatch>,
-    schema: &TableSchema,
-    target: &SnapshotTarget,
-) -> Result<Vec<DurableBatch>> {
-    let mut bytes = first.payload.len();
-    let mut selected = vec![first.clone()];
-    for batch in candidates {
-        if batch.id == first.id || batch.channel != first.channel {
-            continue;
-        }
-        let header: PayloadHeader = decode_payload("batch", &batch.id, &batch.payload)?;
-        let same_generation = header.snapshot.as_ref().is_some_and(|t| {
-            t.operation_id == target.operation_id && t.generation_id == target.generation_id
+    let mut bytes = 0;
+    let min_sequence = if snapshot.is_some() {
+        selected.push(VerifiedBatch {
+            id: first.id.clone(),
+            sequence: first.sequence,
+            expected_rows: first.expected_rows,
         });
-        if header.schema != *schema || !same_generation || header.pending_generation.is_some() {
-            continue;
-        }
-        if bytes.saturating_add(batch.payload.len()) > MAX_MERGE_BYTES {
-            break;
-        }
-        bytes = bytes.saturating_add(batch.payload.len());
-        selected.push(batch);
-    }
-    Ok(selected)
+        bytes = first.payload.len();
+        0
+    } else {
+        first.sequence
+    };
+    tokio::task::spawn_blocking(move || {
+        state.visit_verified(
+            &channel,
+            min_sequence,
+            MAX_MERGE_BYTES,
+            |batch, size, header: PayloadHeader| {
+                if header.schema != schema
+                    || header.snapshot != snapshot
+                    || header.pending_generation.is_some()
+                    || (snapshot.is_some() && batch.id == first_id)
+                {
+                    return;
+                }
+                bytes = bytes.saturating_add(size);
+                if selected.is_empty() || bytes <= MAX_MERGE_BYTES {
+                    selected.push(batch);
+                }
+            },
+        )?;
+        ensure!(
+            selected
+                .first()
+                .is_some_and(|batch| batch.id == first_id && batch.sequence == first_sequence),
+            "verified Snowflake batch missing from its merge candidates"
+        );
+        Ok(selected)
+    })
+    .await
+    .context("Snowflake merge candidate task")?
 }
 
 /// Routing fields of a durable payload; serde skips the row array.
@@ -88,7 +83,7 @@ struct PayloadHeader {
     pending_generation: Option<u64>,
 }
 
-pub(super) fn request_id(state_table: &str, batches: &[DurableBatch]) -> Uuid {
+pub(super) fn request_id(state_table: &str, batches: &[VerifiedBatch]) -> Uuid {
     let mut ids = batches.iter().map(|b| b.id.as_str()).collect::<Vec<_>>();
     ids.sort_unstable();
     let mut hash = Sha256::new();
@@ -136,37 +131,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn live_group_excludes_snapshot_and_has_stable_request_id() {
+    fn verified(dir: &std::path::Path, batches: &[&DurableBatch]) -> Arc<StateStore> {
+        let identity = crate::snowflake::state::StateIdentity {
+            source_system_id: 1,
+            destination_fingerprint: "test".into(),
+        };
+        let state = StateStore::open(dir, identity, 1 << 20).unwrap();
+        for batch in batches {
+            state.enqueue(batch).unwrap();
+            state.mark_verified(&batch.id).unwrap();
+        }
+        Arc::new(state)
+    }
+
+    #[tokio::test]
+    async fn live_group_excludes_snapshot_and_has_stable_request_id() {
+        let dir = tempfile::tempdir().unwrap();
         let first = batch("first", 1, false);
         let second = batch("second", 2, false);
         let snapshot = batch("snapshot", 3, true);
-        let selected = select(
-            &first,
-            vec![first.clone(), second.clone(), snapshot],
-            &schema(),
-        )
-        .unwrap();
+        let state = verified(dir.path(), &[&first, &second, &snapshot]);
+        let mut selected = select(state.clone(), &first, &schema(), None)
+            .await
+            .unwrap();
         assert_eq!(selected.len(), 2);
-        assert_eq!(
-            request_id("state", &selected),
-            request_id("state", &[second, first])
-        );
+        let id = request_id("state", &selected);
+        selected.reverse();
+        assert_eq!(id, request_id("state", &selected));
         assert_ne!(
             request_id("state", &selected),
             request_id("other", &selected)
         );
+        assert!(select(state, &snapshot, &schema(), None).await.is_err());
     }
 
-    #[test]
-    fn malformed_candidate_payload_decode_omits_stored_values() {
+    #[tokio::test]
+    async fn malformed_candidate_payload_decode_omits_stored_values() {
+        let dir = tempfile::tempdir().unwrap();
         let first = batch("first", 1, false);
-        let snap = batch("snap", 1, true);
+        let snap = batch("snap", 2, true);
         let secret = "secret-sentinel";
         let malformed = DurableBatch {
             id: "bad-candidate".into(),
             channel: "pipe".into(),
-            sequence: 2,
+            sequence: 3,
             expected_rows: 1,
             payload: format!(r#"{{"schema":"{secret}"}}"#).into_bytes(),
         };
@@ -174,14 +182,12 @@ mod tests {
             operation_id: "snapshot".into(),
             generation_id: 1,
         };
-        for err in [
-            select(&first, vec![first.clone(), malformed.clone()], &schema())
+        let state = verified(dir.path(), &[&first, &snap, &malformed]);
+        for (leader, target) in [(&first, None), (&snap, Some(&target))] {
+            let err = select(state.clone(), leader, &schema(), target)
+                .await
                 .unwrap_err()
-                .to_string(),
-            select_snapshot(&snap, vec![snap.clone(), malformed], &schema(), &target)
-                .unwrap_err()
-                .to_string(),
-        ] {
+                .to_string();
             assert!(!err.contains(secret), "{err}");
             assert!(
                 err.contains(

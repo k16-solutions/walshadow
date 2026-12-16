@@ -1,4 +1,5 @@
 //! Snowflake SQL API and Snowpipe Streaming Named Channel transport.
+use super::retry::{DELIVERY_ATTEMPT, Failure, transient};
 use anyhow::{Context, Result, bail, ensure};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::{Client, Method, StatusCode, Url, redirect::Policy};
@@ -151,22 +152,6 @@ struct IngestCredentials {
     auth_token: String,
     minted: std::time::Instant,
     config: std::sync::Arc<HttpConfig>,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{message}")]
-struct HttpStatusError {
-    status: StatusCode,
-    code: Option<String>,
-    message: String,
-}
-
-impl HttpStatusError {
-    /// 401 Unauthorized, or Snowflake's JWT-invalid (390144) / token-expired (390114) codes
-    fn is_auth_failure(&self) -> bool {
-        self.status == StatusCode::UNAUTHORIZED
-            || matches!(self.code.as_deref(), Some("390144" | "390114"))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -384,7 +369,11 @@ impl SnowflakeHttp {
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let response = req.send().await.context("Snowflake HTTP request")?;
+        let response = req
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Snowflake HTTP request")?;
         let status = response.status();
         ensure!(
             !status.is_redirection(),
@@ -393,8 +382,7 @@ impl SnowflakeHttp {
         if !status.is_success() {
             return Err(http_status_error(response, None).await.into());
         }
-        let bytes = response.bytes().await?;
-        Ok((status, bytes.to_vec()))
+        Ok((status, response_bytes(response).await?.to_vec()))
     }
 
     async fn sql_get(&self, url: Url) -> Result<(StatusCode, Value)> {
@@ -413,7 +401,7 @@ impl SnowflakeHttp {
                     }
                     refreshed_auth = true;
                 }
-                Err(error) if attempt + 1 < MAX_ATTEMPTS && retryable(&error) => {
+                Err(error) if retry_request(attempt, &error) => {
                     tokio::time::sleep(backoff(attempt)).await;
                 }
                 Err(error) => return Err(error),
@@ -600,9 +588,7 @@ impl SnowflakeHttp {
                     }
                     refreshed_auth = true;
                 }
-                Err(e) if attempt + 1 < MAX_ATTEMPTS && retryable(&e) => {
-                    tokio::time::sleep(backoff(attempt)).await
-                }
+                Err(e) if retry_request(attempt, &e) => tokio::time::sleep(backoff(attempt)).await,
                 Err(e) => return Err(e),
             }
         }
@@ -778,15 +764,14 @@ impl SnowflakeHttp {
             if let Some(role) = &self.cfg().role {
                 request = request.header("X-Snowflake-Role", role);
             }
-            let response = request.send().await?;
+            let response = request.send().await.map_err(reqwest::Error::without_url)?;
             let status = response.status();
             ensure!(!status.is_redirection(), "Snowflake scoped-token redirect");
             if status.is_success() {
-                let bytes = response.bytes().await?;
+                let bytes = response_bytes(response).await?;
                 return Ok((streaming_scalar(&bytes, "token")?, token));
             }
-            let err =
-                http_status_error(response, Some("Snowflake scoped-token exchange failed")).await;
+            let err = http_status_error(response, Some("scoped-token exchange failed")).await;
             if err.is_auth_failure() {
                 self.invalidate_jwt();
                 if !refreshed_auth {
@@ -868,7 +853,7 @@ impl SnowflakeHttp {
                     refreshed_auth = true;
                 }
                 // Channel open and status reads are idempotent
-                Err(e) if attempt + 1 < MAX_ATTEMPTS && retryable(&e) => {
+                Err(e) if retry_request(attempt, &e) => {
                     tokio::time::sleep(backoff(attempt)).await;
                 }
                 Err(e) => return Err(e),
@@ -995,18 +980,19 @@ impl SnowflakeHttp {
             if let Some(role) = &self.cfg().role {
                 request = request.header("X-Snowflake-Role", role);
             }
-            let response = request.send().await?;
+            let response = request.send().await.map_err(reqwest::Error::without_url)?;
             let status = response.status();
             ensure!(
                 !status.is_redirection(),
                 "Snowflake streaming append redirected"
             );
             if status == StatusCode::OK {
-                let bytes = response.bytes().await?;
-                let body: Value = serde_json::from_slice(&bytes)?;
+                let bytes = response_bytes(response).await?;
+                let body: Value = serde_json::from_slice(&bytes)
+                    .context("Snowflake streaming append response was not JSON")?;
                 return Ok(required_str(&body, "next_continuation_token")?.to_owned());
             }
-            let err = http_status_error(response, Some("Snowflake streaming append failed")).await;
+            let err = http_status_error(response, Some("streaming append failed")).await;
             if err.is_auth_failure() {
                 self.invalidate_credentials().await;
                 if !refreshed_auth {
@@ -1069,7 +1055,7 @@ fn parse_status(body: &Value) -> Result<ChannelStatus> {
         .or_else(|| body.get("rows_errors"))
         .and_then(Value::as_u64)
         .context("missing channel error count")?;
-    ensure!(errors == 0, "Snowflake channel rejected {errors} rows");
+    ensure!(errors == 0, Failure::RejectedRows(errors));
     Ok(ChannelStatus {
         last_committed_offset_token: body
             .get("last_committed_offset_token")
@@ -1106,25 +1092,24 @@ fn required_str<'a>(body: &'a Value, key: &str) -> Result<&'a str> {
 /// Error code, SQLSTATE and query id of a failure response. The message is
 /// left out because it can quote row values; the query id finds it in
 /// Snowflake's query history
+fn safe_error_field<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
+    body.get(key).and_then(Value::as_str).filter(|value| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 fn safe_error(body: &Value) -> String {
-    let field = |key: &str| {
-        body.get(key).and_then(Value::as_str).filter(|value| {
-            !value.is_empty()
-                && value.len() <= 64
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    };
-    let mut out = body
-        .get("code")
-        .and_then(Value::as_str)
+    let mut out = safe_error_field(body, "code")
         .unwrap_or("unknown")
         .to_owned();
-    if let Some(state) = field("sqlState") {
+    if let Some(state) = safe_error_field(body, "sqlState") {
         out.push_str(&format!(" sqlState {state}"));
     }
-    if let Some(handle) = field("statementHandle") {
+    if let Some(handle) = safe_error_field(body, "statementHandle") {
         out.push_str(&format!(" statement {handle}"));
     }
     out
@@ -1169,7 +1154,7 @@ fn parse_rsa_key_and_fingerprint(pem_bytes: &[u8]) -> Result<(EncodingKey, Strin
     Ok((key, fingerprint))
 }
 
-async fn http_status_error(response: reqwest::Response, label: Option<&str>) -> HttpStatusError {
+async fn http_status_error(response: reqwest::Response, label: Option<&str>) -> Failure {
     let status = response.status();
     let body = response
         .bytes()
@@ -1177,33 +1162,30 @@ async fn http_status_error(response: reqwest::Response, label: Option<&str>) -> 
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .unwrap_or(Value::Null);
-    let code = body.get("code").and_then(Value::as_str).map(str::to_owned);
-    let message = label.map_or_else(
-        || format!("Snowflake HTTP {status}: {}", safe_error(&body)),
-        |label| format!("{label}: {status}"),
-    );
-    HttpStatusError {
+    Failure::Http {
         status,
-        code,
-        message,
+        code: safe_error_field(&body, "code").map(str::to_owned),
+        detail: label.map_or_else(|| safe_error(&body), str::to_owned),
     }
 }
 
 fn auth_error(error: &anyhow::Error) -> bool {
     error
-        .downcast_ref::<HttpStatusError>()
-        .is_some_and(HttpStatusError::is_auth_failure)
+        .downcast_ref::<Failure>()
+        .is_some_and(Failure::is_auth_failure)
 }
 
-fn retryable(error: &anyhow::Error) -> bool {
-    if let Some(e) = error.downcast_ref::<reqwest::Error>() {
-        return e.is_timeout() || e.is_connect() || e.is_request();
-    }
-    let msg = error.to_string();
-    ["HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504"]
-        .iter()
-        .any(|code| msg.contains(code))
+async fn response_bytes(response: reqwest::Response) -> Result<bytes::Bytes, Failure> {
+    response
+        .bytes()
+        .await
+        .map_err(|error| Failure::InterruptedBody(error.without_url()))
 }
+
+fn retry_request(attempt: usize, error: &anyhow::Error) -> bool {
+    attempt + 1 < MAX_ATTEMPTS && DELIVERY_ATTEMPT.try_with(|_| ()).is_err() && transient(error)
+}
+
 fn backoff(attempt: usize) -> Duration {
     Duration::from_millis((200u64 << attempt.min(6)).min(10_000))
 }

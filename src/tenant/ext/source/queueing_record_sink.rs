@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "retry_spill.rs"]
+mod retry_spill;
+pub(super) use retry_spill::Overflow;
+
 #[derive(Clone)]
 pub struct QueueCounters {
     processed: Arc<AtomicU64>,
@@ -72,6 +76,81 @@ mod tests {
             source_lsn: lsn,
             next_lsn: lsn + 8,
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spilled_transaction_opens_its_span_only_on_replay() {
+        let _guard = crate::ops::trace::SAMPLE_TEST_GUARD.lock().await;
+        crate::ops::trace::set_sample_ratio(1.0);
+        let reg = TxnSpanRegistry::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let mut sink = QueueingRecordSink::spawn(
+            GatedSink {
+                gate: gate.clone(),
+                fail: false,
+            },
+            1,
+            1,
+            Some(reg.clone()),
+        )
+        .with_prescan(Arc::new(|r| {
+            assert_eq!(r.source_lsn, r.parsed.header.xact_id as u64)
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, status) =
+            tokio::sync::watch::channel(crate::snowflake::retry::RetryStats::default());
+        tx.send_modify(|s| s.transient = 1);
+        sink.enable_retry_spill(dir.path().to_owned(), status);
+        for xid in 1..=3 {
+            let mut record = rec(xid);
+            record.parsed.header.xact_id = xid as u32;
+            sink.on_record(&record).await.unwrap();
+        }
+        assert!(!reg.is_sampled(3));
+        gate.add_permits(3);
+        sink.close().await.unwrap();
+        for xid in 1..=3 {
+            assert!(reg.txn_span(xid).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn spill_and_decoder_errors_leave_failed_records_unprocessed() {
+        for directory_exists in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let gate = Arc::new(Semaphore::new(0));
+            let mut sink = QueueingRecordSink::spawn(
+                GatedSink {
+                    gate: gate.clone(),
+                    fail: true,
+                },
+                1,
+                1,
+                None,
+            );
+            let (tx, status) =
+                tokio::sync::watch::channel(crate::snowflake::retry::RetryStats::default());
+            tx.send_modify(|s| s.transient = 1);
+            let directory = if directory_exists {
+                dir.path().to_owned()
+            } else {
+                dir.path().join("missing")
+            };
+            sink.enable_retry_spill(directory, status);
+            sink.on_record(&rec(1)).await.unwrap();
+            tokio::task::yield_now().await;
+            sink.on_record(&rec(2)).await.unwrap();
+            let result = sink.on_record(&rec(3)).await;
+            assert_eq!(result.is_ok(), directory_exists);
+            assert_eq!(sink.in_flight(), if directory_exists { 3 } else { 2 });
+            gate.add_permits(1);
+            while sink.worker_alive() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(sink.in_flight(), 0);
+            assert_eq!(sink.processed(), 0);
+            assert!(sink.flush().await.unwrap_err().to_string().contains("boom"));
         }
     }
 

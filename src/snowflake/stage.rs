@@ -45,12 +45,22 @@ pub struct StageWriter {
 #[error("transient S3 stage failure")]
 pub struct TransientUpload;
 
+#[derive(Debug, thiserror::Error)]
+#[error("staged object key collision or corrupt existing object")]
+pub struct StageCollision;
+
 fn retryable_s3<E, R>(error: &aws_sdk_s3::error::SdkError<E, R>, status: Option<u16>) -> bool {
     use aws_sdk_s3::error::SdkError;
-    matches!(
-        error,
-        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) | SdkError::ResponseError(_)
-    ) || status.is_some_and(|code| code == 429 || code >= 500)
+    if let Some(code) = status
+        && !(200..300).contains(&code)
+    {
+        return matches!(code, 408 | 429 | 500 | 502..=504);
+    }
+    match error {
+        SdkError::DispatchFailure(e) => !e.is_user(),
+        SdkError::TimeoutError(_) | SdkError::ResponseError(_) => true,
+        _ => false,
+    }
 }
 
 impl StageWriter {
@@ -123,7 +133,7 @@ impl StageWriter {
                 ensure!(
                     existing.len() == file.len()
                         && Sha256::digest(&existing) == Sha256::digest(&file),
-                    "staged object key collision or corrupt existing object"
+                    StageCollision
                 );
                 Ok(descriptor)
             }
@@ -478,4 +488,4 @@ pub(crate) fn validate_config(config: &StageConfig) -> Result<()> {
 
 #[cfg(test)]
 #[path = "stage_tests.rs"]
-mod tests;
+pub(crate) mod tests;

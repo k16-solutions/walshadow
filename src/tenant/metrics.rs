@@ -2072,6 +2072,7 @@ mod tests {
                 },
             )]),
             snowflake_delivery_seconds_total: 1.0,
+            snowflake_retries: BTreeMap::new(),
             emitter_deletes_discarded: 1,
             emitter_retries_attempted_total: 1,
             emitter_reconnects_total: 1,

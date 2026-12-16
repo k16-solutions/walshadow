@@ -38,8 +38,8 @@ impl MemoryBudget {
         self
     }
 
-    pub(crate) fn tenant_output(&self, gauge: Arc<AtomicU64>) -> Self {
-        Self::gauged(self.total(), self.leaf_max(), gauge).with_cluster(Some(self))
+    pub(crate) fn tenant_output(&self, admission: usize, gauge: Arc<AtomicU64>) -> Self {
+        Self::gauged(admission + self.leaf_max(), self.leaf_max(), gauge).with_cluster(Some(self))
     }
 }
 

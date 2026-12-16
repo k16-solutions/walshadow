@@ -333,6 +333,7 @@ snapshot! {
             DestinationEmitterMetrics,
         >,
         snowflake_delivery_seconds_total: f64,
+        snowflake_retries: BTreeMap<String, tokio::sync::watch::Receiver<crate::snowflake::retry::RetryStats>>,
     }
 
     gauge xact_active: u64 = "Active transactions buffered in memory or on spill.",

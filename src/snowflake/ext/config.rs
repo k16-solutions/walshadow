@@ -3,6 +3,23 @@
 
 use super::*;
 
+impl DestEmitter {
+    pub(crate) fn snowflake_queue_full(
+        &self,
+        budget: Option<&crate::budget::MemoryBudget>,
+        bytes: usize,
+    ) -> bool {
+        if self.base.snowflake.is_none() {
+            return false;
+        }
+        let Some((pool, decoded)) = self.base.tenant_output.as_ref().zip(budget) else {
+            return false;
+        };
+        let held = decoded.resident_bytes();
+        held != 0 && held.saturating_add(bytes as u64) > pool.batch_max() as u64
+    }
+}
+
 impl ConfigResolver {
     /// Install a destination-validated opt-in mapping. Snowflake callers
     /// prepare this from source identity and neutral types before remote DDL,

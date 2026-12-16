@@ -1889,14 +1889,15 @@ impl CopyBackfiller {
             quote_ident(&desc.rel_name.name)
         );
         self.seed_toast(desc, s_lsn).await?;
-        let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
-
         if let Some(runtime) = self.dest.current().snowflake.get() {
-            return self
-                .copy_once_snowflake(&session, desc, s_lsn, runtime)
-                .await;
+            loop {
+                if let Some(outcome) = self.copy_once_snowflake(desc, s_lsn, &runtime).await? {
+                    return Ok(outcome);
+                }
+            }
         }
 
+        let (_slot, session) = self.open_copy_in_slot(s_lsn).await?;
         // Empty table ⇒ streaming alone suffices, skip COPY + tail entirely
         let client = &session.client;
         let nonempty: bool = client

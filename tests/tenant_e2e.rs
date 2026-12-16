@@ -14,6 +14,8 @@
 
 #[path = "common/bootstrap_ch_fixture.rs"]
 mod fx;
+#[path = "tenant_e2e/snowflake.rs"]
+mod snowflake;
 
 use std::fs;
 use std::net::SocketAddr;
@@ -205,7 +207,7 @@ impl Harness {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let child = spawn_daemon(&bin, &args, &stderr_path)?;
+        let child = daemon_command(&bin, &args, &stderr_path)?.spawn()?;
         let mut shadow = ShadowConfig::new(shadow_data, shadow_filter_dir);
         shadow.socket_dir = shadow_sock;
         shadow.port = ports.shadow;
@@ -287,7 +289,7 @@ impl Harness {
     }
 
     fn start(&mut self) -> Result<()> {
-        self.child = Some(spawn_daemon(&self.bin, &self.args, &self.stderr_path)?);
+        self.child = Some(daemon_command(&self.bin, &self.args, &self.stderr_path)?.spawn()?);
         fx::wait_for_listen(self.metrics_addr, Duration::from_secs(120))
             .with_context(|| format!("daemon did not come back\n{}", self.stderr()))
     }
@@ -507,19 +509,19 @@ async fn connect(source: &Shadow, db: &str) -> Result<tokio_postgres::Client> {
     Ok(client)
 }
 
-fn spawn_daemon(bin: &str, args: &[String], stderr_path: &Path) -> Result<Child> {
+fn daemon_command(bin: &str, args: &[String], stderr_path: &Path) -> Result<Command> {
     let stderr_file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(stderr_path)?;
-    Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(args)
         .env("RUST_LOG", "warn,walshadow=info")
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file))
-        .process_group(0)
-        .spawn()
-        .context("spawn daemon")
+        .process_group(0);
+    Ok(command)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

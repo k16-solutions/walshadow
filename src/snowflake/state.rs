@@ -5,11 +5,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use rocksdb::{DB, Direction, IteratorMode, Options, WriteBatch, WriteOptions};
@@ -35,19 +36,28 @@ pub struct DurableBatch {
     pub payload: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub(super) struct VerifiedBatch {
+    pub id: String,
+    pub sequence: u64,
+    pub expected_rows: u64,
+}
+
 pub(crate) fn decode_payload<T: serde::de::DeserializeOwned>(
     kind: &str,
     id: &str,
     bytes: &[u8],
 ) -> anyhow::Result<T> {
-    serde_json::from_slice(bytes).map_err(|e| {
-        anyhow::anyhow!(
-            "decode durable Snowflake {kind} {id}: {:?} at line {} column {}",
-            e.classify(),
-            e.line(),
-            e.column(),
-        )
-    })
+    serde_json::from_slice(bytes).map_err(|error| decode_error(kind, id, error))
+}
+
+fn decode_error(kind: &str, id: &str, error: serde_json::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "decode durable Snowflake {kind} {id}: {:?} at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,12 +154,33 @@ pub struct StateStore {
     gc_grace: Mutex<HashSet<String>>,
     /// Signalled whenever outbound or pending bytes are released
     space: Arc<tokio::sync::Notify>,
+    pub(super) admission_stop: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
+    foreground: Arc<AtomicUsize>,
+}
+
+pub(super) struct ForegroundApply<'a>(&'a StateStore);
+
+impl Drop for ForegroundApply<'_> {
+    fn drop(&mut self) {
+        if self.0.foreground.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.space.notify_waiters();
+        }
+    }
 }
 
 /// Outbound payloads cannot fit until applied batches release space
 #[derive(Debug, thiserror::Error)]
 #[error("Snowflake state byte budget exceeded")]
 pub struct BudgetExceeded;
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Snowflake batch of {bytes} bytes cannot fit the {available} bytes left by TOAST and pending rows, reduce batch size or increase state.max_bytes"
+)]
+pub struct BatchTooLarge {
+    bytes: u64,
+    available: u64,
+}
 
 impl StateStore {
     pub fn open(
@@ -197,6 +228,8 @@ impl StateStore {
             outstanding: Mutex::new(HashMap::new()),
             gc_grace: Mutex::new(HashSet::new()),
             space: Arc::new(tokio::sync::Notify::new()),
+            admission_stop: std::sync::OnceLock::new(),
+            foreground: Arc::default(),
         };
         match store.db.get(b"identity")? {
             Some(prior) => {
@@ -228,6 +261,23 @@ impl StateStore {
         Ok(store)
     }
 
+    fn check_capacity(&self, bytes: u64) -> anyhow::Result<(u64, u64)> {
+        let total = self.occupied()?;
+        let pending = read_u64(&self.db, b"pending/occupied")?;
+        let available = self
+            .max_bytes
+            .saturating_sub(pending)
+            .saturating_sub(read_u64(&self.db, b"toast/occupied")?);
+        anyhow::ensure!(bytes <= available, BatchTooLarge { bytes, available });
+        anyhow::ensure!(total <= available - bytes, BudgetExceeded);
+        Ok((total, pending))
+    }
+
+    pub(super) fn foreground_apply(&self) -> ForegroundApply<'_> {
+        self.foreground.fetch_add(1, Ordering::AcqRel);
+        ForegroundApply(self)
+    }
+
     pub fn enqueue(&self, batch: &DurableBatch) -> anyhow::Result<()> {
         let _guard = self.mutation.lock().unwrap();
         validate_id(&batch.id)?;
@@ -256,18 +306,7 @@ impl StateStore {
             self.db.get(&seq_key)?.is_none(),
             "channel sequence already belongs to a different batch"
         );
-        let total = self.occupied()?;
-        let pending_total = read_u64(&self.db, b"pending/occupied")?;
-        let fits = total
-            .checked_add(pending_total)
-            .and_then(|n| n.checked_add(read_u64(&self.db, b"toast/occupied").unwrap_or(u64::MAX)))
-            .and_then(|n| n.checked_add(batch.payload.len() as u64))
-            .is_some_and(|n| n <= self.max_bytes);
-        // An empty outbox must still admit one batch, else nothing could
-        // ever release space; TOAST is bounded by its own check
-        if !fits && (total > 0 || pending_total > 0) {
-            return Err(BudgetExceeded.into());
-        }
+        let (total, _) = self.check_capacity(batch.payload.len() as u64)?;
         // The manifest is the commit point: a final payload without one is
         // a crashed enqueue that restart deletes, so no rename is needed
         let result = (|| -> anyhow::Result<()> {
@@ -357,6 +396,13 @@ impl StateStore {
         Ok(rows.into_iter().map(|(_, _, id)| id).collect())
     }
 
+    pub(super) fn pending_payload_len(&self, id: &str) -> anyhow::Result<Option<usize>> {
+        self.manifest(id)?
+            .filter(|m| m.phase != BatchPhase::Applied)
+            .map(|m| usize::try_from(m.payload_len).map_err(Into::into))
+            .transpose()
+    }
+
     pub fn get_batch(&self, id: &str) -> anyhow::Result<Option<DurableBatch>> {
         let _guard = self.mutation.lock().unwrap();
         validate_id(id)?;
@@ -376,27 +422,35 @@ impl StateStore {
         }))
     }
 
-    /// Read verified batches in channel sequence order within a bounded
-    /// payload budget. The first batch may exceed the budget so it can still
-    /// make progress; manifests for other channels are never loaded.
-    pub fn verified_candidates(
+    pub(super) fn visit_verified<H: serde::de::DeserializeOwned>(
         &self,
         channel: &str,
         min_sequence: u64,
         max_bytes: usize,
-    ) -> anyhow::Result<Vec<DurableBatch>> {
-        self.verified_candidates_with_fullness(channel, min_sequence, max_bytes)
-            .map(|(batches, _)| batches)
+        mut visit: impl FnMut(VerifiedBatch, usize, H),
+    ) -> anyhow::Result<bool> {
+        self.scan_verified(channel, min_sequence, max_bytes, |m, size| {
+            let header = with_payload(&self.payload_path(&m.id), &m, |reader| {
+                serde_json::from_reader(BufReader::new(reader))
+                    .map_err(|error| decode_error("batch", &m.id, error))
+            })?;
+            let batch = VerifiedBatch {
+                id: m.id,
+                sequence: m.sequence,
+                expected_rows: m.expected_rows,
+            };
+            visit(batch, size, header);
+            Ok(())
+        })
     }
 
-    /// Also report when another verified manifest would exceed the budget,
-    /// without loading its payload. The apply timer can then fire immediately.
-    pub fn verified_candidates_with_fullness(
+    fn scan_verified(
         &self,
         channel: &str,
         min_sequence: u64,
         max_bytes: usize,
-    ) -> anyhow::Result<(Vec<DurableBatch>, bool)> {
+        mut visit: impl FnMut(Manifest, usize) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
         let _guard = self.mutation.lock().unwrap();
         anyhow::ensure!(
             !channel.is_empty() && max_bytes > 0,
@@ -409,12 +463,11 @@ impl StateStore {
             .get(channel)
             .and_then(|seqs| seqs.first().copied())
         else {
-            return Ok((Vec::new(), false));
+            return Ok(false);
         };
         let min_sequence = min_sequence.max(oldest);
         let mut prefix = sequence_key(channel, 0)?;
         prefix.truncate(prefix.len() - 8);
-        let mut out = Vec::new();
         let mut total = 0usize;
         for item in self
             .db
@@ -441,25 +494,16 @@ impl StateStore {
                 continue;
             }
             let size = usize::try_from(manifest.payload_len)?;
-            if !out.is_empty() && total.checked_add(size).is_none_or(|n| n > max_bytes) {
-                return Ok((out, true));
+            if total != 0 && size > max_bytes - total {
+                return Ok(true);
             }
-            let payload = read_payload(&self.payload_path(&manifest.id), &manifest)?;
-            total = total
-                .checked_add(size)
-                .ok_or_else(|| anyhow::anyhow!("candidate payload budget overflow"))?;
-            out.push(DurableBatch {
-                id: manifest.id,
-                channel: manifest.channel,
-                sequence,
-                expected_rows: manifest.expected_rows,
-                payload,
-            });
+            visit(manifest, size)?;
+            total += size;
             if total >= max_bytes {
-                return Ok((out, true));
+                return Ok(true);
             }
         }
-        Ok((out, false))
+        Ok(false)
     }
 
     /// Whether the verified batches of a channel at or after `min_sequence`
@@ -471,43 +515,7 @@ impl StateStore {
         min_sequence: u64,
         max_bytes: usize,
     ) -> anyhow::Result<bool> {
-        let _guard = self.mutation.lock().unwrap();
-        anyhow::ensure!(
-            !channel.is_empty() && max_bytes > 0,
-            "invalid verified candidate budget"
-        );
-        let Some(oldest) = self
-            .outstanding
-            .lock()
-            .unwrap()
-            .get(channel)
-            .and_then(|seqs| seqs.first().copied())
-        else {
-            return Ok(false);
-        };
-        let mut prefix = sequence_key(channel, 0)?;
-        prefix.truncate(prefix.len() - 8);
-        let mut total = 0u64;
-        for item in self
-            .db
-            .prefix_iterator(sequence_key(channel, min_sequence.max(oldest))?)
-        {
-            let (key, value) = item?;
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            let manifest = self
-                .manifest(std::str::from_utf8(&value)?)?
-                .ok_or_else(|| anyhow::anyhow!("channel sequence lacks a batch manifest"))?;
-            if manifest.phase != BatchPhase::Verified {
-                continue;
-            }
-            total = total.saturating_add(manifest.payload_len);
-            if total >= max_bytes as u64 {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.scan_verified(channel, min_sequence, max_bytes, |_, _| Ok(()))
     }
 
     pub fn phase(&self, id: &str) -> anyhow::Result<Option<BatchPhase>> {
@@ -727,17 +735,8 @@ impl StateStore {
             anyhow::ensure!(pending_matches(&old, row), "conflicting pending row retry");
             return Ok(());
         }
-        let occupied = self.occupied()?;
-        let pending_occupied = read_u64(&self.db, b"pending/occupied")?;
         let new_bytes = row.payload.len() as u64;
-        let fits = occupied
-            .checked_add(pending_occupied)
-            .and_then(|n| n.checked_add(read_u64(&self.db, b"toast/occupied").unwrap_or(u64::MAX)))
-            .and_then(|n| n.checked_add(new_bytes))
-            .is_some_and(|n| n <= self.max_bytes);
-        if !fits && (occupied > 0 || pending_occupied > 0) {
-            return Err(BudgetExceeded.into());
-        }
+        let (_, pending_occupied) = self.check_capacity(new_bytes)?;
         let stored = StoredPending {
             id: row.id.clone(),
             relation_oid: row.relation_oid,
@@ -912,6 +911,9 @@ impl StateStore {
     pub fn toast_store(&self) -> DurableToastStore {
         DurableToastStore {
             max_bytes: self.max_bytes,
+            space: self.space.clone(),
+            admission_stop: self.admission_stop.get().cloned(),
+            foreground: self.foreground.clone(),
             db: self.db.clone(),
             mutation: self.mutation.clone(),
             _lock: self._lock.clone(),
@@ -929,7 +931,7 @@ impl StateStore {
         );
         let path = self.payload_path(id);
         if m.phase != BatchPhase::Applied || path.exists() {
-            read_payload(&path, &m)?;
+            copy_payload(&path, &m, std::io::sink())?;
         }
         if m.phase == from {
             m.phase = to;
@@ -1075,12 +1077,11 @@ impl StateStore {
             let path = self.payload_path(&m.id);
             if m.phase != BatchPhase::Applied && !path.exists() {
                 let temporary = self.root.join("payloads").join(format!("{}.tmp", m.id));
-                read_payload(&temporary, m)?;
+                copy_payload(&temporary, m, std::io::sink())?;
                 fs::rename(temporary, &path)?;
                 sync_dir(&self.root.join("payloads"))?;
-            }
-            if m.phase != BatchPhase::Applied || path.exists() {
-                read_payload(&path, m)?;
+            } else if m.phase != BatchPhase::Applied || path.exists() {
+                copy_payload(&path, m, std::io::sink())?;
             }
         }
         let occupied = manifests
@@ -1326,25 +1327,45 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
 fn read_payload(path: &Path, m: &Manifest) -> anyhow::Result<Vec<u8>> {
-    let mut f = File::open(path)?;
+    let mut data = Vec::new();
+    copy_payload(path, m, &mut data)?;
+    Ok(data)
+}
+
+fn copy_payload(path: &Path, m: &Manifest, mut dest: impl Write) -> anyhow::Result<()> {
+    with_payload(path, m, |reader| {
+        std::io::copy(reader, &mut dest)?;
+        Ok(())
+    })
+}
+
+fn with_payload<T>(
+    path: &Path,
+    m: &Manifest,
+    read: impl FnOnce(&mut dyn Read) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let f = File::open(path)?;
     anyhow::ensure!(
         f.metadata()?.len() == m.payload_len,
         "batch payload size mismatch: {}",
         m.id
     );
-    let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
+    let mut reader = crc32c::Crc32cReader::new(f.take(m.payload_len));
+    let value = read(&mut reader)?;
     anyhow::ensure!(
-        crc32c::crc32c(&data) == m.payload_crc32c,
+        reader.crc32c() == m.payload_crc32c && reader.into_inner().limit() == 0,
         "batch payload checksum mismatch: {}",
         m.id
     );
-    Ok(data)
+    Ok(value)
 }
 
 #[derive(Clone)]
 pub struct DurableToastStore {
     max_bytes: u64,
+    space: Arc<tokio::sync::Notify>,
+    admission_stop: Option<tokio_util::sync::CancellationToken>,
+    foreground: Arc<AtomicUsize>,
     db: Arc<DB>,
     mutation: Arc<Mutex<()>>,
     _lock: Arc<File>,
@@ -1413,10 +1434,38 @@ fn toast_error(e: impl std::fmt::Display) -> ChunkStoreError {
     ChunkStoreError::Clickhouse(format!("durable toast: {e}"))
 }
 impl DurableToastStore {
+    async fn write_when_ready(
+        &self,
+        attempt: impl Fn() -> Result<bool, ChunkStoreError>,
+    ) -> Result<(), ChunkStoreError> {
+        loop {
+            let released = self.space.notified();
+            {
+                let _guard = self
+                    .mutation
+                    .lock()
+                    .map_err(|_| toast_error("state lock poisoned"))?;
+                if attempt()? {
+                    return Ok(());
+                }
+            }
+            if let Some(stop) = &self.admission_stop {
+                tokio::select! {
+                    () = stop.cancelled() => return Err(toast_error("outbox admission stopped")),
+                    () = released => {},
+                }
+            } else if self.foreground.load(Ordering::Acquire) != 0 {
+                released.await;
+            } else {
+                return Err(toast_error(BudgetExceeded));
+            }
+        }
+    }
+
     fn write_rows(
         &self,
         rows: impl Iterator<Item = StoredToastRow>,
-    ) -> Result<(), ChunkStoreError> {
+    ) -> Result<bool, ChunkStoreError> {
         let mut batch = WriteBatch::default();
         let mut within = HashMap::<Vec<u8>, Vec<u8>>::new();
         let mut added = 0u64;
@@ -1456,16 +1505,19 @@ impl DurableToastStore {
         let next = prior
             .checked_add(added)
             .ok_or_else(|| toast_error("TOAST byte accounting overflow"))?;
-        // History is bounded on its own: outbound batches drain and wait for
-        // space, but a TOAST write that waited on them could deadlock the
-        // pipeline that releases it. Garbage collection keeps history small
-        if next > self.max_bytes {
+        let pending = read_u64(&self.db, b"pending/occupied").map_err(toast_error)?;
+        let available = self.max_bytes.saturating_sub(pending);
+        if next > available {
             return Err(toast_error(
                 "Snowflake TOAST history exceeds the state byte budget",
             ));
         }
+        if read_u64(&self.db, b"occupied").map_err(toast_error)? > available - next {
+            return Ok(false);
+        }
         batch.put(b"toast/occupied", next.to_le_bytes());
-        self.write(batch)
+        self.write(batch)?;
+        Ok(true)
     }
 
     /// Remove history no read at or above `floor` can observe. Every later
@@ -1607,8 +1659,8 @@ impl ChunkStore for DurableToastStore {
     }
 
     async fn put(&self, rows: &[ToastRow]) -> Result<(), ChunkStoreError> {
-        let _guard = self.mutation.lock().unwrap();
-        self.write_rows(rows.iter().map(StoredToastRow::from))
+        self.write_when_ready(|| self.write_rows(rows.iter().map(StoredToastRow::from)))
+            .await
     }
 
     async fn fetch(
@@ -1789,40 +1841,42 @@ impl ChunkStore for DurableToastStore {
         marker_lsn: u64,
         commit_lsn: u64,
     ) -> Result<(), ChunkStoreError> {
-        let _guard = self.mutation.lock().unwrap();
-        if commit_lsn <= marker_lsn {
-            return Err(toast_error("rewrite commit must follow marker"));
-        }
-        let Some(rows) = self.rows(relid)? else {
-            return Ok(());
-        };
-        let mut below = HashMap::<(u32, u16), StoredToastRow>::new();
-        let mut past = HashSet::new();
-        for row in rows {
-            let tid = (row.blkno, row.offnum);
-            if row.lsn > marker_lsn {
-                past.insert(tid);
-            } else if below.get(&tid).is_none_or(|old| old.lsn < row.lsn) {
-                below.insert(tid, row);
+        self.write_when_ready(|| {
+            if commit_lsn <= marker_lsn {
+                return Err(toast_error("rewrite commit must follow marker"));
             }
-        }
-        let mut tombstones = Vec::new();
-        for (tid, row) in below {
-            if row.chunk_id == 0 || past.contains(&tid) {
-                continue;
-            }
-            let tomb = StoredToastRow {
-                toast_relid: relid,
-                blkno: tid.0,
-                offnum: tid.1,
-                chunk_id: 0,
-                chunk_seq: 0,
-                chunk_data: Vec::new(),
-                lsn: commit_lsn,
+            let Some(rows) = self.rows(relid)? else {
+                return Ok(true);
             };
-            tombstones.push(tomb);
-        }
-        self.write_rows(tombstones.into_iter())
+            let mut below = HashMap::<(u32, u16), StoredToastRow>::new();
+            let mut past = HashSet::new();
+            for row in rows {
+                let tid = (row.blkno, row.offnum);
+                if row.lsn > marker_lsn {
+                    past.insert(tid);
+                } else if below.get(&tid).is_none_or(|old| old.lsn < row.lsn) {
+                    below.insert(tid, row);
+                }
+            }
+            let mut tombstones = Vec::new();
+            for (tid, row) in below {
+                if row.chunk_id == 0 || past.contains(&tid) {
+                    continue;
+                }
+                let tomb = StoredToastRow {
+                    toast_relid: relid,
+                    blkno: tid.0,
+                    offnum: tid.1,
+                    chunk_id: 0,
+                    chunk_seq: 0,
+                    chunk_data: Vec::new(),
+                    lsn: commit_lsn,
+                };
+                tombstones.push(tomb);
+            }
+            self.write_rows(tombstones.into_iter())
+        })
+        .await
     }
 }
 

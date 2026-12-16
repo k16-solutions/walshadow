@@ -283,6 +283,14 @@ rest:
 - A tenant whose pipeline fails, in any callback, is evicted. In the
   single-database layout a pipeline error still stops the daemon, as before.
 
+While a tenant retries a transient Snowflake or S3 outage, its full decoder
+queue spills incoming records to temporary files in the tenant directory.
+The pump keeps feeding other tenants. The worker drains the backlog in order
+when delivery resumes. Spilling never acknowledges WAL. A restart replays
+unacknowledged records from the retained WAL. Size the spill volume for this
+backlog separately from the outbox. The lag limit still applies, and a failed
+spill or a stalled tenant with a hard apply error can still cause eviction.
+
 At startup all tenants with active cursors share one `stall_timeout_secs`
 budget for retrying transient ClickHouse, source and shadow failures. A
 successful retry preserves the cursor. When another retry would exceed the
@@ -324,8 +332,8 @@ attach or retry until a reload reads the state or an operator runs `ctl tenant a
 
 `ack_after = "outbox"` (Snowflake) acknowledges a batch once it is fsynced
 in the tenant's local outbox and applies it in the background. A Snowflake
-outage then fills that tenant's state directory, bounded by
-`state.max_bytes`, instead of holding the primary's WAL. The state
+outage then fills that tenant's state directory up to `state.max_bytes`.
+Once full, further batches wait and the primary retains their WAL. The state
 directory then holds rows no other copy has: put it on durable, backed-up
 storage. The default, `apply`, acknowledges after the verified apply
 receipt.
