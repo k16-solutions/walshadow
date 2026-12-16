@@ -86,23 +86,42 @@ impl Mock {
                     () = tx.closed() => break,
                     accepted = listener.accept() => accepted?,
                 };
-                let mut socket = BufReader::new(socket);
-                let mut line = String::new();
-                socket.read_line(&mut line).await?;
-                ensure!(line.starts_with("CONNECT mock.walshadow.invalid:443 "));
-                headers(&mut socket).await?;
-                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
-                let mut tls = BufReader::new(acceptor.accept(socket).await?);
-                line.clear();
-                tls.read_line(&mut line).await?;
-                let len = headers(&mut tls).await?;
-                if line.starts_with("GET /v2/streaming/hostname ") {
-                    let _ = tls.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
-                    let _ = tls.shutdown().await;
-                    continue;
-                }
-                let mut body = vec![0; len];
-                tls.read_exact(&mut body).await?;
+                let connection = async {
+                    let mut socket = BufReader::new(socket);
+                    let line = request_line(&mut socket).await?;
+                    ensure!(line.starts_with("CONNECT mock.walshadow.invalid:443 "));
+                    headers(&mut socket).await?;
+                    socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+                    let mut tls = BufReader::new(acceptor.accept(socket).await?);
+                    let line = request_line(&mut tls).await?;
+                    let len = headers(&mut tls).await?;
+                    if line.starts_with("GET /v2/streaming/hostname ") {
+                        let _ = tls.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                        let _ = tls.shutdown().await;
+                        return Ok(None);
+                    }
+                    let mut body = vec![0; len];
+                    tls.read_exact(&mut body).await?;
+                    Ok::<_, anyhow::Error>(Some((tls, body)))
+                }.await;
+                let (mut tls, body) = match connection {
+                    Ok(Some(request)) => request,
+                    Ok(None) => continue,
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                            use std::io::ErrorKind;
+                            matches!(
+                                io.kind(),
+                                ErrorKind::ConnectionReset
+                                    | ErrorKind::BrokenPipe
+                                    | ErrorKind::UnexpectedEof
+                            )
+                        }) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 let request: serde_json::Value = serde_json::from_slice(&body)?;
                 let sql = request["statement"].as_str().context("SQL statement")?;
                 let mut status = "200 OK";
@@ -192,12 +211,18 @@ impl Mock {
     }
 }
 
+async fn request_line(socket: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Result<String> {
+    let mut line = String::new();
+    if socket.read_line(&mut line).await? == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok(line)
+}
+
 async fn headers(socket: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Result<usize> {
     let mut length = 0;
-    let mut line = String::new();
     loop {
-        line.clear();
-        ensure!(socket.read_line(&mut line).await? != 0);
+        let line = request_line(socket).await?;
         if line == "\r\n" {
             return Ok(length);
         }
@@ -205,6 +230,41 @@ async fn headers(socket: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Result<
             length = n.trim().parse()?;
         }
     }
+}
+
+#[tokio::test]
+async fn recovery_proxy_accepts_a_new_daemon_after_a_cancelled_handshake() -> Result<()> {
+    if !fx::tools::on_path("openssl", "version") {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mock = Mock::listen(dir.path()).await?;
+    tokio::time::timeout(WAIT, async {
+        for reset in [true, false] {
+            let mut socket = tokio::net::TcpStream::connect(mock.proxy).await?;
+            socket
+                .write_all(b"CONNECT mock.walshadow.invalid:443 HTTP/1.1\r\n\r\n")
+                .await?;
+            const OK: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+            let mut response = [0; OK.len()];
+            socket.read_exact(&mut response).await?;
+            ensure!(response == OK);
+            if reset {
+                socket2::SockRef::from(&socket).set_linger(Some(Duration::ZERO))?;
+            }
+        }
+        let mut invalid = tokio::net::TcpStream::connect(mock.proxy).await?;
+        invalid
+            .write_all(b"CONNECT wrong.example:443 HTTP/1.1\r\n\r\n")
+            .await?;
+        let error = mock.server.await?.unwrap_err();
+        ensure!(
+            error.to_string().contains("mock.walshadow.invalid"),
+            "{error:#}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
