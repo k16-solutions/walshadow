@@ -322,9 +322,7 @@ async fn session_body(
         "source identified",
     );
 
-    walshadow::tenant::check::validate(&merged)?;
-    let mut tenants_cfg = walshadow::tenant::TenantsConfig::from_table(&merged)
-        .context("parse [tenants] / [tenant.*]")?;
+    let mut tenants_cfg = tenant::boot_tenants(args, &mut merged, reloader, &metrics).await?;
     anyhow::ensure!(
         !args.temporary_slot || tenants_cfg.is_some(),
         "--temporary-slot requires the [tenants] layout"
@@ -1061,6 +1059,7 @@ async fn session_body(
                     schema.clone(),
                     *poll,
                     reloader.clone(),
+                    metrics.clone(),
                     io,
                 ));
             }
@@ -1464,13 +1463,7 @@ async fn session_body(
             if let Some(force_attach) = reloader.take_reconcile()
                 && let Some(path) = args.ch_config.as_deref()
             {
-                match walshadow::emitter_config::load_effective(path, cli_base(args))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-                    .and_then(|m| {
-                        walshadow::tenant::check::validate(&m)?;
-                        walshadow::tenant::TenantsConfig::from_table(&m).map(|t| (m, t))
-                    }) {
+                match reloader.load_tenants(path, cli_base(args)).await {
                     Ok((next_merged, Some(next))) => {
                         let Some(()) = tenant::apply_reconcile(
                             &mut tenants_cfg,
