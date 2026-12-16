@@ -291,7 +291,10 @@ Prometheus Operator CRDs for ServiceMonitor, PodMonitor and PrometheusRule.
 Create the daemon namespaces and `walshadow-tenant-api-<environment>`.
 Use encrypted CSI storage with ReadWriteOncePod support. Assign distinct IAM
 roles to the API and its External Secrets reader. Set the network policy
-CIDRs for Kubernetes, PostgreSQL, HTTPS and Prometheus. Set
+CIDRs for Kubernetes, PostgreSQL, HTTPS and Prometheus. Map each cluster ID in
+`networkPolicy.sourceCIDRs` to its PostgreSQL CIDRs. GitOps builds this map
+from `source_cidrs` and limits each rule to the matching cluster port. Use a
+single list only if every source range should allow every source port. Set
 `networkPolicy.prometheusPort` if the Prometheus endpoint uses a port other
 than 443.
 
