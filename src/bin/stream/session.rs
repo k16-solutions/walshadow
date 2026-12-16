@@ -996,8 +996,7 @@ async fn session_body(
                 decoder_queue_capacity,
                 span_tracing: shared.span_tracing,
                 min_commit_lsn: 0,
-                priming: false,
-                activation_opt_ins: Default::default(),
+                activation: Default::default(),
                 pending: PendingDatabases::new(
                     std::mem::take(&mut pending_dbs),
                     connect_budget,
@@ -1033,6 +1032,9 @@ async fn session_body(
             tenants.push(t);
         }
         Some(tcfg) => {
+            supervisor
+                .reconcile_detached(&args.spill_dir, tcfg, None)
+                .await;
             let cluster = cluster_cfg.clone().unwrap_or_default();
             let (resolver, _rx) = ConfigResolver::new(
                 &cluster,
@@ -1099,7 +1101,12 @@ async fn session_body(
                             "tenant failed to open; detaching it, other tenants continue",
                         );
                         supervisor
-                            .record_detached(&args.spill_dir, decl, format!("open failed: {e:#}"))
+                            .record_detached(
+                                &args.spill_dir,
+                                decl,
+                                format!("open failed: {e:#}"),
+                                None,
+                            )
                             .await;
                     }
                 }
@@ -1514,6 +1521,9 @@ async fn session_body(
                         for id in plan.attach {
                             supervisor.queue_attach(&id);
                         }
+                        supervisor
+                            .reconcile_detached(&args.spill_dir, tcfg, Some(&old))
+                            .await;
                         if let Err(e) = tenant::publish_tenant_bridges(
                             &shadow_lifecycle,
                             tenant::wanted_databases(tcfg),
@@ -1654,7 +1664,12 @@ async fn session_body(
                             "tenant attach failed; it stays detached",
                         );
                         supervisor
-                            .record_detached(&args.spill_dir, decl, format!("attach failed: {e:#}"))
+                            .record_detached(
+                                &args.spill_dir,
+                                decl,
+                                format!("attach failed: {e:#}"),
+                                None,
+                            )
                             .await;
                     }
                 }
@@ -1779,6 +1794,9 @@ async fn session_body(
             horizon_saved,
         );
         if last_cursor_write.is_none_or(|t| t.elapsed() >= cursor_write_interval) {
+            if let Some(tcfg) = &tenants_cfg {
+                supervisor.retry_drains(&args.spill_dir, tcfg).await;
+            }
             for t in &tenants {
                 t.mirror_resolver.flush_mirror().await.with_context(|| {
                     format!(
@@ -2416,8 +2434,14 @@ async fn session_body(
         )
         .await;
         if let Some(tcfg) = &tenants_cfg {
-            let view =
-                tenant::metrics_view(&tenants, tcfg, &supervisor, &record_sink.decoder_xact).await;
+            let view = tenant::metrics_view(
+                &tenants,
+                tcfg,
+                &supervisor,
+                &record_sink.decoder_xact,
+                &metrics,
+            )
+            .await;
             metrics.update(|snap| snap.tenants = view).await;
         }
         if advanced {

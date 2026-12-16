@@ -2,10 +2,53 @@
 //! `tenant` child module. See FORK.md.
 
 use super::*;
+use crate::tenant::{Registry as TenantRegistry, TenantDecl};
+
+#[derive(Default)]
+pub(crate) struct RegistryStatus {
+    pub schema: String,
+    pub accepted: BTreeMap<String, (String, TenantDecl)>,
+    pub rejected: BTreeMap<String, &'static str>,
+}
+
+impl fmt::Debug for RegistryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryStatus")
+            .field("schema", &self.schema)
+            .field("accepted", &self.accepted.keys())
+            .field("rejected", &self.rejected)
+            .finish()
+    }
+}
 
 impl MetricsRegistry {
     pub(super) async fn fill_registry_metrics(&self, snapshot: &mut MetricsSnapshot) {
-        snapshot.tenant_registry_rejected_rows = self.registry_rejections.read().await.len() as u64;
+        let registry = self.registry.read().await;
+        snapshot.tenant_registry_rejected_rows = registry.rejected.len() as u64;
+        for tenant in &mut snapshot.tenants {
+            if let Some((schema, revision)) = &tenant.registry_applied
+                && (schema != &registry.schema
+                    || registry
+                        .accepted
+                        .get(&tenant.id)
+                        .is_none_or(|(current, _)| current != revision))
+            {
+                tenant.registry_applied = None;
+            }
+        }
+    }
+
+    pub async fn registry_revision(
+        &self,
+        registry: &TenantRegistry,
+        decl: &TenantDecl,
+    ) -> Option<(String, String)> {
+        let TenantRegistry::Sql { schema, .. } = registry else {
+            return None;
+        };
+        let rows = self.registry.read().await;
+        let (revision, accepted) = rows.accepted.get(&decl.id)?;
+        (schema == &rows.schema && accepted == decl).then(|| (schema.clone(), revision.clone()))
     }
 }
 
@@ -16,6 +59,7 @@ pub struct TenantMetrics {
     pub dbname: String,
     /// `priming`, `active` or `detached`
     pub phase: &'static str,
+    pub registry_applied: Option<(String, String)>,
     pub ack_lsn: u64,
     pub resume_safe_lsn: u64,
     /// Bytes between the pump's routing position and the tenant's resume floor
@@ -49,6 +93,23 @@ pub(super) fn encode_tenants(
             ("phase", t.phase),
         ])?
         .encode_gauge(&1u64)?;
+    }
+    let mut applied = declare(
+        enc,
+        "walshadow_tenant_registry_applied",
+        "SQL registry row applied to the running tenant or reconciled after drain.",
+        MetricType::Gauge,
+    )?;
+    for t in tenants {
+        if let Some((schema, revision)) = &t.registry_applied {
+            applied
+                .encode_family(&[
+                    ("tenant", t.id.as_str()),
+                    ("registry_schema", schema),
+                    ("revision", revision),
+                ])?
+                .encode_gauge(&1u64)?;
+        }
     }
     type Pick = fn(&TenantMetrics) -> u64;
     let gauges: [(&str, &str, Pick); 6] = [
@@ -140,6 +201,62 @@ mod tests {
     use crate::pos::Monotone;
 
     #[test]
+    fn tenant_families_propagate_a_refused_flush() {
+        #[derive(Debug)]
+        struct Pad(String);
+        impl Collector for Pad {
+            fn encode(&self, mut enc: DescriptorEncoder) -> fmt::Result {
+                gauge(&mut enc, "walshadow_pad", &self.0, 0u64)?;
+                encode_tenants(
+                    &[TenantMetrics {
+                        id: "acme".into(),
+                        dbname: "finance".into(),
+                        phase: "active",
+                        registry_applied: Some(("walshadow".into(), "42:1700000000.000000".into())),
+                        ..Default::default()
+                    }],
+                    &mut enc,
+                )
+            }
+        }
+        struct Refuse {
+            allow: usize,
+            offered: usize,
+        }
+        impl fmt::Write for Refuse {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.offered += s.len();
+                if self.allow == 0 {
+                    return Err(fmt::Error);
+                }
+                self.allow -= 1;
+                Ok(())
+            }
+        }
+        let name_at = |text: &str| text.split(' ').next().unwrap().to_owned();
+        let mut families = std::collections::BTreeSet::new();
+        let mut refused_in = std::collections::BTreeSet::new();
+        for pad in (0..4096).step_by(8) {
+            let mut registry = Registry::default();
+            registry.register_collector(Box::new(Pad("p".repeat(pad))));
+            let mut whole = String::new();
+            text::encode(&mut whole, &registry).unwrap();
+            families.extend(whole.split("# HELP ").skip(1).map(name_at));
+            for allow in 0.. {
+                let mut refuse = Refuse { allow, offered: 0 };
+                if text::encode(&mut refuse, &registry).is_ok() {
+                    break;
+                }
+                let (head, _) = whole[..refuse.offered].rsplit_once("# HELP ").unwrap();
+                refused_in.insert(name_at(&whole[head.len() + "# HELP ".len()..]));
+            }
+        }
+        refused_in.remove("walshadow_pad");
+        families.remove("walshadow_pad");
+        assert_eq!(refused_in, families);
+    }
+
+    #[test]
     fn render_labels_every_tenant_series() {
         let hist = ReplicationLatency::default();
         hist.observe(2_500_000);
@@ -149,6 +266,7 @@ mod tests {
                     id: "acme".into(),
                     dbname: "acme_db".into(),
                     phase: "active",
+                    registry_applied: Some(("order".into(), "42:1700000000.000000".into())),
                     lag_bytes: 7,
                     rows_emitted: 3,
                     ack_commit_ts: Some(1_500_000),
@@ -167,6 +285,10 @@ mod tests {
         assert!(out.contains(
             "walshadow_tenant_info{tenant=\"acme\",dbname=\"acme_db\",phase=\"active\"} 1"
         ));
+        assert!(out.contains(
+            r#"walshadow_tenant_registry_applied{tenant="acme",registry_schema="order",revision="42:1700000000.000000"} 1"#
+        ));
+        assert!(!out.contains(r#"walshadow_tenant_registry_applied{tenant="globex""#));
         assert!(out.contains("walshadow_tenant_lag_bytes{tenant=\"acme\"} 7"));
         assert!(out.contains("walshadow_tenant_rows_emitted_total{tenant=\"acme\"} 3"));
         assert!(out.contains("phase=\"detached\""));

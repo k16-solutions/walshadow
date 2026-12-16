@@ -73,30 +73,8 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
     let reserved = (input.tenant.is_some() && cfg.snowflake.is_none())
         .then(|| Arc::new(walshadow::tenant::clickhouse_scopes(&cfg)));
     let priming = input.activation.priming;
-    if priming {
-        // Nothing in scope until every transaction the tenant saw only
-        // part of has finished; the session then publishes its tables
-        cfg.replicate_all = false;
-        cfg.table_opt_ins.clear();
-        cfg.table_initial_loads.clear();
-        cfg.table_entries.clear();
-    }
-    for (rel, row) in &input.activation.opt_ins {
-        let entry = cfg
-            .table_opt_ins
-            .entry(rel.clone())
-            .or_insert_with(|| row.clone());
-        // Same fill as `Activation`: a rule naming no load takes the start's
-        if entry.initial_load.is_none() {
-            entry.initial_load.clone_from(&row.initial_load);
-        }
-    }
-    // Live routing map shared by DDL applicator + route planning. The
-    // refresher below rewrites it on every republished snapshot.
+    input.activation.prepare(&mut cfg);
     let mapping = walshadow::mapping::mapping_handle(cfg.tables.clone());
-    // Resolver merges CLI over TOML and publishes ResolvedConfig on
-    // the watch substrate; SIGHUP re-reads TOML and republishes. The
-    // mapping refresher + DDL applicator subscribe.
     let cli_overrides = CliOverrides {
         drop_table_strategy: args.drop_table_strategy,
         flush_timeout: args
@@ -135,12 +113,11 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         },
     );
     if let Some(id) = input.tenant {
-        resolver.bind_tenant(id);
+        resolver.bind_tenant(id, input.activation).await;
     }
     if let Some(scopes) = &reserved {
         resolver.reserve_destinations(scopes.clone())?;
     }
-    resolver.set_activation(input.activation);
     if let Some(held) = input.shadow_toast_held {
         // Check configured tables here because they bypass opt-in
         // Preserve exclusions across SIGHUP reloads
@@ -156,14 +133,13 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             resolver.exclude_table(&rel).await;
         }
     }
-    let refresher = refresh_mapping(config_rx.clone(), mapping.clone());
-    match input.tasks {
-        Some(tasks) => tasks.spawn("mapping refresher", refresher),
-        // Ends once the tenant drops its resolver
-        None => drop(tokio::spawn(refresher)),
+    if let Some(tasks) = input.tasks {
+        let refresher = refresh_mapping(config_rx.clone(), mapping.clone());
+        tasks.spawn("mapping refresher", refresher);
     }
     {
         let rc = config_rx.borrow();
+        cfg.table_opt_ins.clone_from(&rc.table_opt_ins);
         cfg.row_budget = rc.row_budget;
         cfg.byte_budget = rc.byte_budget;
         cfg.flush_timeout = rc.flush_timeout;

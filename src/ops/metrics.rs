@@ -747,7 +747,7 @@ db_snapshot! {
 #[derive(Debug, Clone, Default)]
 pub struct MetricsRegistry {
     inner: Arc<RwLock<MetricsSnapshot>>,
-    pub(crate) registry_rejections: Arc<RwLock<BTreeMap<String, &'static str>>>,
+    pub(crate) registry: Arc<RwLock<tenant::RegistryStatus>>,
 }
 
 impl MetricsRegistry {

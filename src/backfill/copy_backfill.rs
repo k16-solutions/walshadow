@@ -804,6 +804,7 @@ struct Inner {
     queued: HashMap<InitialLoadMode, Vec<BackupRequest>>,
     preflight_retry: (Duration, Duration),
     preflight_backoff: HashMap<InitialLoadMode, Duration>,
+    drained: watch::Sender<bool>,
 }
 
 /// Owns the resume ledger and dispatches per-mode backfills: `'copy'` spawns
@@ -914,6 +915,7 @@ impl CopyBackfiller {
                 queued: HashMap::new(),
                 preflight_retry: (PREFLIGHT_RETRY_FIRST, PREFLIGHT_RETRY_MAX),
                 preflight_backoff: HashMap::new(),
+                drained: watch::Sender::default(),
             }),
             pending,
             pending_by_mode,

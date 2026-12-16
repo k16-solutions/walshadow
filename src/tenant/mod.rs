@@ -533,6 +533,12 @@ pub struct TenantState {
     /// different tenant
     pub db_oid: u32,
     pub phase: Phase,
+    #[serde(default)]
+    pub drained: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snowflake_dir: Option<PathBuf>,
     /// First record position routed to the tenant; its descriptor history
     /// starts here, so earlier records are never routed to it
     pub attached_lsn: u64,
@@ -562,11 +568,19 @@ impl TenantState {
             dbname: dbname.into(),
             db_oid,
             phase: Phase::Priming,
+            drained: false,
+            attachment: None,
+            snowflake_dir: None,
             attached_lsn: 0,
             start_lsn: 0,
             reason: None,
             start_tables: Vec::new(),
         }
+    }
+
+    pub fn data_dir(&self, dir: &Path) -> PathBuf {
+        self.attachment
+            .map_or_else(|| dir.to_owned(), |id| dir.join(format!("attachment-{id}")))
     }
 
     pub async fn load(dir: &Path) -> Result<Option<Self>> {
@@ -610,6 +624,8 @@ impl TenantState {
         Ok(())
     }
 }
+
+pub const REGISTRY_REVISION_SQL: &str = "xmin::text || ':' || extract(epoch FROM updated_at)::text";
 
 /// Registry table the SQL registry reads and `ctl tenant` writes, in the
 /// source's admin database (`[source] dbname`)

@@ -672,10 +672,11 @@ impl SnowflakeRuntime {
     /// schema change, truncate or drop must not race an older batch
     pub async fn quiesce(&self) -> Result<()> {
         loop {
+            let outstanding = self.outbox_outstanding();
             if let Some(e) = self.apply_failed.get() {
                 bail!("Snowflake apply failed: {e}");
             }
-            if self.outstanding.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            if outstanding == 0 {
                 return Ok(());
             }
             let _ = tokio::time::timeout(Duration::from_millis(200), self.applied.notified()).await;
@@ -1521,6 +1522,128 @@ impl SnowflakeRuntime {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn tenant_drain_waits_for_the_last_outbox_apply_and_propagates_failure() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        for failed in [false, true] {
+            runtime.outstanding.store(1, Ordering::Release);
+            let drain = runtime.quiesce();
+            tokio::pin!(drain);
+            assert!(futures::poll!(&mut drain).is_pending());
+            if failed {
+                runtime.apply_failed.set("failed batch".into()).unwrap();
+            }
+            runtime.outstanding.fetch_sub(1, Ordering::AcqRel);
+            runtime.applied.notify_waiters();
+            assert_eq!(drain.await.is_err(), failed);
+        }
+        assert!(requests.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn tenant_acknowledges_a_warehouse_only_after_the_transport_switches() {
+        use crate::config::ConfigResolver;
+        use crate::emitter_config::EmitterConfig;
+        use crate::tenant::TenantsConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let path = dir.path().join("config.toml");
+        let (mut runtime, requests) = SnowflakeRuntime::for_test(&state, vec![]).await;
+        let allowed = dir.path().join("allowed");
+        let token = allowed.join("token");
+        runtime.config.policy.credential_dir = Some(dir.path().to_owned());
+        runtime.config.auth = crate::snowflake::config::Authentication::Oauth {
+            token_file: dir.path().join("old"),
+        };
+        runtime
+            .http
+            .edit_config(|c| *c = runtime.config.http_config().unwrap());
+        let runtime = Arc::new(runtime);
+        let document =
+            |warehouse: &str, max_bytes: i64, credentials: &std::path::Path, file: &str| {
+                let token_file = credentials.join(file);
+                let root = toml::toml! {
+                    [source]
+                    dbname = "postgres"
+                    [tenants]
+                    registry = "sql"
+                    [snowflake_policy]
+                    credential_dir = (credentials.to_str().unwrap())
+                    [tenant.acme]
+                    dbname = "finance"
+                    [tenant.acme.destination]
+                    kind = "snowflake"
+                    [tenant.acme.snowflake]
+                    account_url = "https://test.snowflakecomputing.com"
+                    user = "USER"
+                    role = "ROLE"
+                    warehouse = (warehouse)
+                    database = "DB"
+                    [tenant.acme.snowflake.auth]
+                    method = "oauth"
+                    token_file = (token_file.to_str().unwrap())
+                    [tenant.acme.snowflake.state]
+                    directory = (state.to_str().unwrap())
+                    max_bytes = (max_bytes)
+                    [tenant.acme.snowflake.stage]
+                    bucket = "test"
+                    region = "us-east-1"
+                    prefix = "test/"
+                    name = "DB.INTERNAL.STAGE"
+                };
+                std::fs::write(&path, toml::to_string(&root).unwrap()).unwrap();
+                let decl = TenantsConfig::from_table(&root)
+                    .unwrap()
+                    .unwrap()
+                    .decls
+                    .remove(0);
+                (decl, root)
+            };
+        let (old, root) = document("WH", 1_000_000, dir.path(), "old");
+        let mut base = EmitterConfig::from_table(&old.effective_table(&root)).unwrap();
+        base.snowflake = RuntimeSlot::of(runtime.clone());
+        let (resolver, _rx) = ConfigResolver::new(
+            &base,
+            Default::default(),
+            Some(path.clone()),
+            toml::Table::new(),
+            crate::mapping::mapping_handle(Default::default()),
+            Default::default(),
+        );
+        resolver.bind_tenant(&old.id, Default::default()).await;
+        resolver.tenant_opened(&old);
+        let (invalid, _) = document("LARGE", 2_000_000, &allowed, "token");
+        assert!(
+            resolver
+                .reload()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("on restart")
+        );
+        assert!(!resolver.tenant_applied(&invalid));
+        assert!(resolver.tenant_applied(&old));
+        let live = runtime.http.cfg();
+        assert_eq!(live.warehouse.as_deref(), Some("WH"));
+        assert_eq!(live.credential_dir.as_ref(), Some(&allowed));
+        assert!(
+            matches!(&live.auth, crate::snowflake::http::AuthConfig::OAuthTokenFile { path } if path == &token)
+        );
+        let (next, _) = document("LARGE", 1_000_000, &allowed, "token");
+        assert!(!resolver.tenant_applied(&next));
+        resolver.reload().await.unwrap();
+        assert!(resolver.tenant_applied(&next));
+        runtime
+            .http
+            .edit_config(|c| assert_eq!(c.warehouse.as_deref(), Some("LARGE")));
+        assert!(requests.await.unwrap().is_empty());
+    }
+
     #[test]
     fn streaming_pipe_name_survives_case_insensitive_rest_resolution() {
         let schema = TableSchema {

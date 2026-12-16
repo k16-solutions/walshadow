@@ -220,6 +220,43 @@ The `ctl` commands validate changes in the SQL transaction. If publishing the
 mirror or reloading fails after commit, the error says the change was saved
 in SQL. Check the row before retrying.
 
+### Check registry changes before offboarding
+
+Match the tenant's `walshadow_tenant_registry_applied` sample to the current
+SQL row. For the default schema, read its revision with
+
+```sql
+SELECT id, state, xmin::text || ':' || extract(epoch FROM updated_at)::text AS revision
+FROM walshadow.tenant
+WHERE id = 'acme';
+```
+
+An active row needs an active route and the matching live configuration.
+A priming tenant, a rejected revision or a drain that times out has no
+acknowledgment. If the daemon cannot read and validate a registry snapshot,
+it clears all acknowledgments until a successful poll. If publishing a
+validated snapshot fails, only unchanged, accepted rows keep theirs.
+A detached row needs a completed drain recorded on durable storage. A new
+tenant with no prior state can start detached. An old `tenant.toml` without
+a drain result gives no evidence that pending data reached its destination.
+
+Before handing a previously detached tenant to the API, check that its
+original source, destination, credentials and outbox are available. Plan
+for a full initial load. Run `walshadow-stream ctl tenant attach acme`.
+Wait for the active revision, verify initial loads and delivery at the
+destination, then run `walshadow-stream ctl tenant detach acme`. Wait for
+the matching detached revision before offboarding. If recovery or drain
+fails, keep the registry row, credentials and storage for recovery. Never
+edit the marker to assert delivery. A pending API operation tracks a
+specific revision. Finish migration before starting that operation.
+
+New attachments store descriptor logs and ledgers in an
+`attachment-<uuid>` directory below the tenant root. The previous binary
+looks for them at the root and can discard the directory and resync the
+tenant on rollback. Snapshot the state volume before upgrading. Roll
+forward to recover a new attachment. Budget for fresh initial loads if
+you must revert to the old binary.
+
 ### Audit changes
 
 Route the daemon's INFO target `walshadow::audit` to separate retention.
@@ -310,6 +347,7 @@ Every tenant reports under a `tenant` label:
 | Metric | Meaning |
 |---|---|
 | `walshadow_tenant_info{tenant,dbname,phase}` | `priming`, `active`, `pending` or `detached` |
+| `walshadow_tenant_registry_applied{tenant,registry_schema,revision}` | Current SQL row took effect, including a durable drain for detached tenants |
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |

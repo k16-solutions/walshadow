@@ -9,11 +9,11 @@ use super::*;
 #[derive(Debug, Default, Clone)]
 pub struct Activation {
     pub priming: bool,
-    pub opt_ins: HashMap<RelName, TableRow>,
+    pub initial_loads: HashMap<RelName, String>,
 }
 
 impl Activation {
-    pub(super) fn apply(&self, base: &mut EmitterConfig) {
+    pub fn prepare(&self, base: &mut EmitterConfig) {
         if self.priming {
             // Table rules scope relations too (`[table.*] replicate = true`),
             // not only opt-ins: clear them all until the start scope publishes
@@ -22,25 +22,38 @@ impl Activation {
             base.table_initial_loads.clear();
             base.table_entries.clear();
         }
-        for (rel, row) in &self.opt_ins {
-            let entry = base
-                .table_opt_ins
-                .entry(rel.clone())
-                .or_insert_with(|| row.clone());
-            // A table rule naming no initial load takes the start scope's,
-            // so `[tenant.<id>] initial_load` covers explicit tables too
-            if entry.initial_load.is_none() {
-                entry.initial_load.clone_from(&row.initial_load);
-            }
+    }
+
+    pub(super) fn apply(&self, resolved: &mut ResolvedConfig, schema: Option<&str>) {
+        for (rel, load) in &self.initial_loads {
+            let Some(rule) = resolved.tenant_rule(rel, schema) else {
+                resolved.table_opt_ins.remove(rel);
+                resolved.tables.remove(rel);
+                continue;
+            };
+            let entry = resolved.table_opt_ins.entry(rel.clone()).or_default();
+            entry.replicate = Some(true);
+            entry.initial_load = Some(rule.initial_load.unwrap_or_else(|| load.clone()));
         }
+    }
+}
+
+impl ResolvedConfig {
+    pub fn tenant_rule(&self, rel: &RelName, schema: Option<&str>) -> Option<TableRule> {
+        let rule = self.rule(rel);
+        rule.replicate
+            .unwrap_or_else(|| {
+                self.replicate_all && !crate::pg::is_system_namespace(&rel.namespace, schema)
+            })
+            .then_some(rule)
     }
 }
 
 impl ConfigResolver {
     pub(super) async fn tenant_config(
         &self,
-        mut merged: toml::Table,
-    ) -> Result<Option<toml::Table>, EmitterError> {
+        merged: toml::Table,
+    ) -> Result<Option<(toml::Table, Option<crate::tenant::TenantDecl>)>, EmitterError> {
         crate::tenant::reject_database_sections(&merged)
             .map_err(|e| EmitterError::Config(format!("{e:#}")))?;
         let tenants = if merged.contains_key("tenants") || merged.contains_key("tenant") {
@@ -61,15 +74,15 @@ impl ConfigResolver {
             let Some(decl) = tenants.get(id) else {
                 return Ok(None);
             };
-            merged = decl.effective_table(&merged);
+            return Ok(Some((decl.effective_table(&merged), Some(decl.clone()))));
         }
-        Ok(Some(merged))
+        Ok(Some((merged, None)))
     }
 
     /// Replace the activation layer; the next [`reload`](Self::reload)
     /// publishes it
-    pub fn set_activation(&self, activation: Activation) {
-        *self.activation.lock().unwrap() = activation;
+    pub async fn set_activation(&self, activation: Activation) {
+        self.inner.lock().await.opt_in.activation = activation;
     }
 
     /// What `base` would resolve to under this resolver's overlay and CLI
@@ -77,13 +90,55 @@ impl ConfigResolver {
     /// the full config before any of it takes effect
     pub async fn preview(&self, base: &EmitterConfig) -> ResolvedConfig {
         let inner = self.inner.lock().await;
+        self.resolve_live(base, &inner).0
+    }
+
+    pub(super) fn resolve_live(
+        &self,
+        base: &EmitterConfig,
+        inner: &MergeInputs,
+    ) -> (ResolvedConfig, u64) {
         let prev = self.tx.borrow().column_rules.clone();
-        Self::resolve(base, &inner.overlay, &self.cli, &inner.opt_in, &prev).0
+        let (mut resolved, rejections) =
+            Self::resolve(base, &inner.overlay, &self.cli, &inner.opt_in, &prev);
+        if self.tenant.get().is_some() {
+            let schema = base.runtime_config_schema.as_deref();
+            for rel in inner
+                .opt_in
+                .derived
+                .keys()
+                .chain(inner.opt_in.mappings.keys())
+            {
+                if !base.tables.contains_key(rel)
+                    && !resolved
+                        .namespaces
+                        .get(&*rel.namespace)
+                        .is_some_and(|ns| ns.auto_create)
+                    && resolved.tenant_rule(rel, schema).is_none()
+                {
+                    resolved.tables.remove(rel);
+                }
+            }
+        }
+        (resolved, rejections)
     }
 
     /// Serve tenant `id`: reloads see only its effective config
-    pub fn bind_tenant(&self, id: &str) {
+    pub async fn bind_tenant(&self, id: &str, activation: Activation) {
         let _ = self.tenant.set(id.to_string());
+        let mut inner = self.inner.lock().await;
+        inner.opt_in.activation = activation;
+        if !inner.opt_in.activation.initial_loads.is_empty() {
+            self.republish(&inner).await;
+        }
+    }
+
+    pub fn tenant_opened(&self, decl: &crate::tenant::TenantDecl) {
+        *self.applied_tenant.write().unwrap() = Some(decl.clone());
+    }
+
+    pub fn tenant_applied(&self, decl: &crate::tenant::TenantDecl) -> bool {
+        self.applied_tenant.read().unwrap().as_ref() == Some(decl)
     }
 
     /// Bind before any mapping is published; seeded runtime rows obey the

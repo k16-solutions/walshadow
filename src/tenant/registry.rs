@@ -9,7 +9,9 @@ use toml::{Table, Value};
 
 use super::audit;
 use super::check::{DestinationValidator, Destinations, extract_error_key};
-use super::{RegistryRow, TenantDecl, TenantsConfig, decl_from_row, registry_ddl};
+use super::{
+    REGISTRY_REVISION_SQL, RegistryRow, TenantDecl, TenantsConfig, decl_from_row, registry_ddl,
+};
 use crate::emitter_config::{load_merged_with, merge_tables};
 use crate::metrics::MetricsRegistry;
 use crate::snowflake::Keyed;
@@ -24,7 +26,7 @@ pub(super) enum Change<'a> {
     State(&'a str, &'a str),
 }
 
-fn registry_row(row: Row) -> RegistryRow {
+fn registry_row(row: &Row) -> RegistryRow {
     (row.get(0), row.get(1), row.get(2), row.get(3))
 }
 
@@ -97,7 +99,7 @@ impl<'a> Change<'a> {
         ensure!(count == 1, "no tenant {id} in SQL registry");
         Ok(audit::SqlEdit {
             id: id.into(),
-            before: before.map(registry_row),
+            before: before.as_ref().map(registry_row),
         })
     }
 }
@@ -164,11 +166,17 @@ pub(super) async fn snapshot(
             };
             let rows = tx
                 .query(
-                    &format!("SELECT id, dbname, spec, state FROM {s}.tenant ORDER BY id"),
+                    &format!(
+                        "SELECT id, dbname, spec, state, {} FROM {s}.tenant ORDER BY id",
+                        const { REGISTRY_REVISION_SQL },
+                    ),
                     &[],
                 )
                 .await?;
-            let rows = rows.into_iter().map(registry_row).collect();
+            let rows = rows
+                .iter()
+                .map(|row| (registry_row(row), row.get(4)))
+                .collect();
             let poll = edit.is_none();
             let prepare = Mirror::prepare(config, cli_base, schema, root, rows, destinations, edit);
             if poll {
@@ -208,11 +216,13 @@ pub(super) async fn snapshot(
 type Rejections = BTreeMap<String, &'static str>;
 
 pub(super) struct Mirror {
+    schema: String,
     text: Option<String>,
     prior: audit::Pending,
     fragment: Table,
     edit: Option<audit::SqlEdit>,
-    pub(super) rejected: Rejections,
+    accepted: BTreeMap<String, (String, TenantDecl)>,
+    rejected: Rejections,
 }
 
 impl Mirror {
@@ -221,7 +231,7 @@ impl Mirror {
         cli_base: &Table,
         schema: &str,
         root: Table,
-        rows: Vec<RegistryRow>,
+        rows: Vec<(RegistryRow, String)>,
         destinations: Destinations,
         edit: Option<audit::SqlEdit>,
     ) -> Result<Self> {
@@ -234,10 +244,12 @@ impl Mirror {
         let prior: Table = toml::from_str(&previous).context("parse registry mirror")?;
         let mut proposed = Table::new();
         let mut declarations = BTreeMap::new();
-        for row in rows {
+        let mut accepted = BTreeMap::new();
+        for (row, revision) in rows {
             let decl = decl_from_row(&row);
             if let Ok(decl) = &decl {
                 merge_tables(&mut proposed, decl.to_fragment());
+                accepted.insert(row.0.clone(), (revision, decl.clone()));
             }
             declarations.insert(row.0, decl);
         }
@@ -256,6 +268,7 @@ impl Mirror {
         })
         .await??;
         if !rejected.is_empty() {
+            accepted.retain(|id, _| !rejected.contains_key(id));
             let mut preview = cli_base.clone();
             merge_tables(
                 &mut preview,
@@ -268,10 +281,12 @@ impl Mirror {
             toml::to_string(&mirror)?
         );
         Ok(Self {
+            schema: schema.to_owned(),
             text: (text != previous).then_some(text),
             prior,
             fragment: mirror,
             edit,
+            accepted,
             rejected,
         })
     }
@@ -289,6 +304,11 @@ impl Mirror {
             audit::tenant_saved(|_| diff);
         }
         if changed {
+            let mut last = metrics.registry.write().await;
+            let same_schema = last.schema == self.schema;
+            last.accepted
+                .retain(|id, row| same_schema && self.accepted.get(id) == Some(row));
+            drop(last);
             let dir = config.with_extension("d");
             if let Some(text) = self.text {
                 tokio::fs::create_dir_all(&dir).await?;
@@ -299,13 +319,15 @@ impl Mirror {
             publication.published(&self.fragment);
         }
         *pending = None;
-        let mut last = metrics.registry_rejections.write().await;
+        let mut last = metrics.registry.write().await;
         for (id, reason) in &self.rejected {
-            if last.get(id) != Some(reason) {
+            if last.rejected.get(id) != Some(reason) {
                 tracing::warn!(target: "walshadow::tenant", tenant = ?id, reason, "rejected tenant registry row");
             }
         }
-        *last = self.rejected;
+        last.schema = self.schema;
+        last.accepted = self.accepted;
+        last.rejected = self.rejected;
         Ok(changed)
     }
 }
@@ -595,6 +617,8 @@ mod tests {
                 tokio::time::sleep(delay).await;
                 Ok(Mirror {
                     text: Some(body.to_owned()),
+                    schema: "walshadow".into(),
+                    accepted: BTreeMap::new(),
                     prior: audit::Pending::new(Table::new()),
                     fragment: Table::new(),
                     edit: None,

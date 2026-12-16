@@ -17,6 +17,7 @@ mod fx;
 
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -237,6 +238,24 @@ impl Harness {
         fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
 
+    fn put_spec(&self, action: &str, id: &str, spec: &str) -> Result<String> {
+        let db = format!("app_{id}");
+        self.ctl(
+            &["tenant", action, id, "--dbname", &db, "--spec", "-"],
+            spec,
+        )
+    }
+
+    fn registry_ack(&self, id: &str) -> Result<String> {
+        let sql = format!(
+            "SELECT concat(xmin, ':', extract(epoch FROM updated_at)) FROM walshadow.tenant WHERE id='{id}'"
+        );
+        let revision = self.source.psql_one(&sql)?;
+        Ok(format!(
+            r#"walshadow_tenant_registry_applied{{tenant="{id}",registry_schema="walshadow",revision="{revision}"}} 1"#
+        ))
+    }
+
     fn sighup(&self) -> Result<()> {
         let pid = self.child.as_ref().context("daemon gone")?.id();
         let ok = Command::new("kill")
@@ -356,6 +375,24 @@ impl Harness {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    async fn wait_registry_failures(&self, error: &str, count: usize) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self
+            .stderr()
+            .lines()
+            .filter(|line| line.contains("tenant registry poll failed") && line.contains(error))
+            .count()
+            < count
+        {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "missing {count} polls with {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(())
     }
 }
 
@@ -740,6 +777,402 @@ async fn registry_validation_can_outlast_a_statement_but_not_the_transaction() -
         result.context(tail(&h.stderr()))?;
     }
     Ok(())
+}
+
+async fn with_sql_registry(run: impl AsyncFnOnce(&mut Harness) -> Result<()>) {
+    if fx::tools::requirements_available() {
+        let ports = fx::Ports::alloc();
+        let mut h = Harness::up_with(&ports, Registry::Sql { poll_secs: 1 })
+            .await
+            .unwrap();
+        let result = run(&mut h).await;
+        result.unwrap_or_else(|e| panic!("{e:#}\n{}", tail(&h.stderr())));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_waits_for_transactions_older_than_the_attachment() {
+    with_sql_registry(async |h| {
+        let t = Duration::from_secs(30);
+        let spec = spec_of("a", "app_a", h.ch_tcp);
+        h.put_spec("add", "a", &format!("state='detached'\n{spec}"))?;
+        let detached = h.registry_ack("a")?;
+        h.wait_metrics(|m| m.contains(&detached), "initial detach", t)
+            .await?;
+        let db = connect(&h.source, "app_a").await?;
+        db.batch_execute("BEGIN; INSERT INTO app.orders VALUES (51, 'app_a-before')")
+            .await?;
+        h.ctl(&["tenant", "attach", "a"], "")?;
+        let active = h.registry_ack("a")?;
+        let priming = h
+            .wait_metrics(
+                |m| m.contains(r#"tenant="a",dbname="app_a",phase="priming""#),
+                "waiting for the open transaction",
+                t,
+            )
+            .await?;
+        anyhow::ensure!(
+            !priming.contains(&active) && !priming.contains(&detached),
+            "acknowledged while priming"
+        );
+        db.batch_execute("COMMIT").await?;
+        h.advance_after_priming("a", t).await?;
+        let applied = h
+            .wait_metrics(|m| m.contains(&active), "published start scope", t)
+            .await?;
+        anyhow::ensure!(applied.contains(r#"tenant="a",dbname="app_a",phase="active""#));
+        h.wait_rows("a", "app_a", 51, t).await?;
+        h.stop()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_waits_for_durable_detach_across_restart() {
+    with_sql_registry(async |h| {
+        let t = Duration::from_secs(30);
+        h.put_spec("add", "a", &spec_of("a", "app_a", h.ch_tcp))?;
+        h.wait_rows("a", "app_a", 50, t).await?;
+        let dir = walshadow::tenant::tenant_dir(&h.spill_dir, "a");
+        let permissions = fs::metadata(&dir)?.permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300))?;
+        h.ctl(&["tenant", "detach", "a"], "")?;
+        let ack = h.registry_ack("a")?;
+        let detached = r#"tenant="a",dbname="app_a",phase="detached""#;
+        let blocked = h
+            .wait_metrics(|m| m.contains(detached), "renamed marker", t)
+            .await?;
+        anyhow::ensure!(h.state("a")?["drained"].as_bool() == Some(true));
+        anyhow::ensure!(h.stderr().contains("could not persist detached state"));
+        h.stop()?;
+        h.start()?;
+        let restarted = h
+            .wait_metrics(|m| m.contains(detached), "unsynced marker on restart", t)
+            .await?;
+        fs::set_permissions(&dir, permissions)?;
+        anyhow::ensure!(
+            !blocked.contains(&ack),
+            "acknowledged before directory sync"
+        );
+        anyhow::ensure!(
+            !restarted.contains(&ack),
+            "trusted unsynced marker after restart"
+        );
+        h.wait_metrics(|m| m.contains(&ack), "directory sync retry", t)
+            .await?;
+        h.stop()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_registry_polls_keep_unchanged_acknowledgments() {
+    with_sql_registry(async |h| {
+        let t = Duration::from_secs(30);
+        for id in ["a", "b"] {
+            let spec = spec_of(id, &format!("app_{id}"), h.ch_tcp);
+            h.put_spec("add", id, &format!("state='detached'\n{spec}"))?;
+        }
+        let old = h.registry_ack("a")?;
+        let b = h.registry_ack("b")?;
+        h.wait_metrics(|m| m.contains(&old) && m.contains(&b), "both revisions", t)
+            .await?;
+        let blocked = h.frag_dir.join("70-registry.toml.tmp");
+        fs::create_dir(&blocked)?;
+        let failure = h
+            .ctl(&["tenant", "attach", "a"], "")
+            .err()
+            .context("mirror write succeeded")?;
+        anyhow::ensure!(failure.to_string().contains("saved in SQL"), "{failure}");
+        let new = h.registry_ack("a")?;
+        anyhow::ensure!(new != old);
+        h.wait_registry_failures("Is a directory", 2).await?;
+        let metrics = fx::http_get(h.metrics_addr, "/metrics")?;
+        anyhow::ensure!(!metrics.contains(&old) && !metrics.contains(&new));
+        anyhow::ensure!(metrics.contains(&b), "failed polls lost b's acknowledgment");
+        fs::remove_dir(blocked)?;
+        h.wait_metrics(
+            |m| m.contains(&new) && m.contains(&b),
+            "recovered revisions",
+            t,
+        )
+        .await?;
+        h.stop()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_retries_directory_sync_before_auditing_and_reloading() {
+    with_sql_registry(async |h| {
+        let t = Duration::from_secs(30);
+        let b = spec_of("b", "app_b", h.ch_tcp);
+        h.put_spec("add", "b", &format!("state='detached'\n{b}"))?;
+        let ack = h.registry_ack("b")?;
+        h.wait_metrics(|m| m.contains(&ack), "original revision", t)
+            .await?;
+        let db = connect(&h.source, "postgres").await?;
+        let spec = spec_of("a", "app_a", h.ch_tcp).replace("[ch]", "[ch]\npassword='CANARY_SYNC'");
+        let dir = &h.frag_dir;
+        let permissions = fs::metadata(dir)?.permissions();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o300))?;
+        db.execute(
+            "INSERT INTO walshadow.tenant (id, dbname, spec, state) \
+             VALUES ('a', 'app_a', $1, 'detached')",
+            &[&spec],
+        )
+        .await?;
+        let a = h.registry_ack("a")?;
+        h.wait_registry_failures("Permission denied", 1).await?;
+        let blocked = fx::http_get(h.metrics_addr, "/metrics")?;
+        let renamed = fs::read_to_string(dir.join("70-registry.toml"))?;
+        let log = h.stderr();
+        fs::set_permissions(dir, permissions)?;
+        anyhow::ensure!(renamed.contains("[tenant.a]"));
+        anyhow::ensure!(!blocked.contains(&a));
+        anyhow::ensure!(!log.contains(r#"command="registry-sync""#));
+        let metrics = h
+            .wait_metrics(|m| m.contains(&a), "reload after directory sync", t)
+            .await?;
+        anyhow::ensure!(blocked.contains(&ack) && metrics.contains(&ack));
+        anyhow::ensure!(metrics.contains(r#"tenant="a",dbname="app_a",phase="detached""#));
+        db.execute(
+            "UPDATE walshadow.tenant SET updated_at = now() WHERE id = 'a'",
+            &[],
+        )
+        .await?;
+        let next = h.registry_ack("a")?;
+        anyhow::ensure!(next != a);
+        h.wait_metrics(|m| m.contains(&next), "unchanged follow-up poll", t)
+            .await?;
+        h.stop()?;
+        let log = h.stderr();
+        anyhow::ensure!(log.matches(r#"command="registry-sync""#).count() == 1);
+        anyhow::ensure!(
+            log.contains(r#"command="registry-sync" tenant="a" outcome="ok" diff="create""#)
+        );
+        anyhow::ensure!(!log.contains("CANARY_SYNC"));
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_attach_with_no_mirror_keeps_unrecovered_work_unacknowledged() {
+    use walshadow::snowflake::state::{DurableBatch, StateIdentity, StateStore};
+    use walshadow::tenant::{Phase, TenantState, tenant_dir};
+
+    with_sql_registry(async |h| {
+        let dir = tenant_dir(&h.spill_dir, "a");
+        let mut state = TenantState::new("a", "app_a", 42);
+        state.phase = Phase::Active;
+        state.attached_lsn = 100;
+        state.store(&dir).await?;
+        let ledger = dir.join(walshadow::desc_log::TAIL_FILE);
+        fs::write(&ledger, b"old descriptor history")?;
+        let outbox = h.tmp.path().join("snowflake");
+        let open = || {
+            StateStore::open(
+                &outbox,
+                StateIdentity {
+                    source_system_id: 1,
+                    destination_fingerprint: "prior".into(),
+                },
+                1024,
+            )
+        };
+        let batch = DurableBatch {
+            id: "pending".into(),
+            channel: "orders".into(),
+            sequence: 1,
+            expected_rows: 1,
+            payload: b"unapplied".to_vec(),
+        };
+        open()?.enqueue(&batch)?;
+        let mut spec: toml::Table = toml::from_str(include_str!("../config/snowflake.toml"))?;
+        spec.remove("source");
+        spec.remove("bootstrap");
+        spec["snowflake"]["state"]["directory"] = outbox.to_str().unwrap().into();
+        let t = Duration::from_secs(30);
+        h.put_spec("add", "a", &toml::to_string(&spec)?)?;
+        let failed = h.wait_phase("a", "detached", t).await?;
+        anyhow::ensure!(
+            failed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("ownership identity mismatch")
+        );
+        anyhow::ensure!(failed["drained"].as_bool() == Some(false), "{failed:?}");
+        anyhow::ensure!(failed["attached_lsn"].as_integer() == Some(100));
+        h.ctl(&["tenant", "detach", "a"], "")?;
+        let detached = r#"walshadow_tenant_info{tenant="a",dbname="app_a",phase="detached"} 1"#;
+        for restart in [false, true] {
+            if restart {
+                h.stop()?;
+                fs::remove_file(h.frag_dir.join("70-registry.toml"))?;
+                h.start()?;
+            }
+            let metrics = h
+                .wait_metrics(|body| body.contains(detached), "detached", t)
+                .await?;
+            anyhow::ensure!(!metrics.contains(r#"walshadow_tenant_registry_applied{tenant="a""#));
+            anyhow::ensure!(fs::read(&ledger)? == b"old descriptor history");
+            anyhow::ensure!(open()?.pending()?.as_slice() == std::slice::from_ref(&batch));
+        }
+        h.stop()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_registry_attach_discards_only_its_unpublished_history() {
+    use walshadow::tenant::{Phase, TenantState, tenant_dir};
+
+    with_sql_registry(async |h| {
+        let dir = tenant_dir(&h.spill_dir, "a");
+        let mut old = TenantState::new("a", "app_a", 42);
+        old.phase = Phase::Active;
+        old.attachment = Some(uuid::Uuid::new_v4());
+        let data = old.data_dir(&dir);
+        fs::create_dir_all(&data)?;
+        let ledger = data.join(walshadow::desc_log::TAIL_FILE);
+        fs::write(&ledger, b"prior history")?;
+        old.store(&dir).await?;
+        let spec = format!(
+            "{}\n[runtime_config]\nschema = 'unavailable'\n",
+            spec_of("a", "app_a", h.ch_tcp)
+        );
+        h.put_spec("add", "a", &spec)?;
+        let failed = h
+            .wait_phase("a", "detached", Duration::from_secs(30))
+            .await?;
+        anyhow::ensure!(
+            failed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("seed runtime config"),
+            "{failed:?}"
+        );
+        anyhow::ensure!(failed["drained"].as_bool() == Some(false));
+        anyhow::ensure!(TenantState::load(&dir).await?.unwrap().attachment == old.attachment);
+        anyhow::ensure!(fs::read_dir(&dir)?.count() == 2);
+        fs::create_dir(dir.join("tenant.toml.tmp"))?;
+        h.put_spec("update", "a", &spec_of("a", "app_a", h.ch_tcp))?;
+        h.wait_metrics(
+            |_| h.stderr().contains("could not persist detached state"),
+            "failed attachment publication",
+            Duration::from_secs(30),
+        )
+        .await?;
+        let saved = TenantState::load(&dir).await?.unwrap();
+        anyhow::ensure!(saved.attachment == old.attachment && !saved.drained);
+        anyhow::ensure!(fs::read_dir(&dir)?.count() == 3);
+        anyhow::ensure!(fs::read(ledger)? == b"prior history");
+        h.stop()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_registry_reopen_requires_reattach_and_drain_before_acknowledging_detach() {
+    use walshadow::tenant::{TenantState, tenant_dir};
+
+    with_sql_registry(async |h| {
+        let t = Duration::from_secs(30);
+        let dir = tenant_dir(&h.spill_dir, "a");
+        h.put_spec("add", "a", &spec_of("a", "app_a", h.ch_tcp))?;
+        h.wait_rows("a", "app_a", 50, t).await?;
+        h.stop()?;
+        let state = TenantState::load(&dir)
+            .await?
+            .context("missing active state")?;
+        let prior = state.data_dir(&dir);
+        let unavailable = h.tmp.path().join("unavailable");
+        fs::rename(&prior, &unavailable)?;
+        h.start()?;
+        let failed = h.wait_phase("a", "detached", t).await?;
+        anyhow::ensure!(
+            failed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("descriptor log missing")
+        );
+        anyhow::ensure!(failed["drained"].as_bool() == Some(false));
+        h.ctl(&["tenant", "detach", "a"], "")?;
+        let detached = r#"walshadow_tenant_info{tenant="a",dbname="app_a",phase="detached"} 1"#;
+        let metrics = h
+            .wait_metrics(|body| body.contains(detached), "failed reopen", t)
+            .await?;
+        anyhow::ensure!(!metrics.contains(r#"walshadow_tenant_registry_applied{tenant="a""#));
+        fs::rename(unavailable, &prior)?;
+        connect(&h.source, "app_a")
+            .await?
+            .batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-pending')")
+            .await?;
+        h.ctl(&["tenant", "attach", "a"], "")?;
+        h.wait_rows("a", "app_a", 51, t).await?;
+        anyhow::ensure!(!prior.exists());
+        h.ctl(&["tenant", "detach", "a"], "")?;
+        let ack = h.registry_ack("a")?;
+        let metrics = h
+            .wait_metrics(|body| body.contains(&ack), "drained detach", t)
+            .await?;
+        anyhow::ensure!(metrics.contains(detached));
+        anyhow::ensure!(h.state("a")?["drained"].as_bool() == Some(true));
+        h.stop()
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registry_reload_narrows_an_active_tenant_across_restart() {
+    with_sql_registry(async |h| {
+        let db = connect(&h.source, "app_b").await?;
+        db.batch_execute(
+            "CREATE TABLE app.lines (id bigint PRIMARY KEY); INSERT INTO app.lines VALUES (1)",
+        )
+        .await?;
+        let one =
+            spec_of("b", "app_b", h.ch_tcp).replace("auto_create = true", "auto_create = false");
+        let all = format!("{one}\n[table.app.lines]\nreplicate = true\ninitial_load = 'copy'\n")
+            .replace("replicate_all = false", "replicate_all = true");
+        h.put_spec("add", "b", &all)?;
+        let t = Duration::from_secs(30);
+        let lines = "SELECT count() FROM tenant_b.app_lines FINAL WHERE _is_deleted = 0";
+        h.wait_rows("b", "app_b", 50, t).await?;
+        h.wait_query(lines, "1", t).await?;
+        db.batch_execute(
+            "CREATE TABLE app.late (id bigint PRIMARY KEY); INSERT INTO app.late VALUES (1)",
+        )
+        .await?;
+        let late = "SELECT count() FROM tenant_b.app_late FINAL WHERE _is_deleted = 0";
+        h.wait_query(late, "1", t).await?;
+        h.put_spec("update", "b", &one)?;
+        let ack = h.registry_ack("b")?;
+        for id in [51, 52] {
+            if id == 52 {
+                h.start()?;
+            }
+            h.wait_metrics(|body| body.contains(&ack), "narrowed selection", t)
+                .await?;
+            db.batch_execute(&format!(
+                "INSERT INTO app.lines VALUES ({id}); INSERT INTO app.late VALUES ({id}); \
+                 INSERT INTO app.orders VALUES ({id}, 'app_b-kept')"
+            ))
+            .await?;
+            h.wait_rows("b", "app_b", id, t).await?;
+            h.stop()?;
+            for query in [lines, late] {
+                let count = h.ch.query(query)?;
+                anyhow::ensure!(
+                    count.trim() == "1",
+                    "deselected table received writes: {query}: {count}"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1428,8 +1861,9 @@ async fn audit_separates_committed_sql_edits_from_the_command_that_publishes_the
         let put = ["tenant", "add", "a", "--dbname", "app_a", "--spec", "-"];
         let detach = ["tenant", "detach", "a"];
         h.ctl(&put, &spec)?;
-        h.wait_rows("a", "app_a", 50, Duration::from_secs(120))
-            .await?;
+        let t = Duration::from_secs(120);
+        h.advance_after_priming("a", t).await?;
+        h.wait_rows("a", "app_a", 50, t).await?;
         admin.batch_execute("BEGIN").await?;
         admin
             .execute(
@@ -1466,6 +1900,14 @@ async fn audit_separates_committed_sql_edits_from_the_command_that_publishes_the
             &put,
             &format!("state='detached'\nmax_lag_bytes=1000\n{spec}"),
         )?;
+        let prior = h.registry_ack("a")?;
+        let independent = h.registry_ack("b")?;
+        h.wait_metrics(
+            |m| m.contains(&prior) && m.contains(&independent),
+            "both detached revisions",
+            t,
+        )
+        .await?;
         admin
             .execute(
                 "UPDATE walshadow.tenant SET spec = $1, state = 'active' WHERE id = 'a'",
@@ -1477,8 +1919,38 @@ async fn audit_separates_committed_sql_edits_from_the_command_that_publishes_the
         let failed = h.ctl(&detach, "").err().context("mirror write succeeded")?;
         anyhow::ensure!(failed.to_string().contains("saved in SQL"), "{failed}");
         anyhow::ensure!(h.stderr().matches(r#"command="registry-sync""#).count() == 3);
+        let metrics = fx::http_get(h.metrics_addr, "/metrics")?;
+        anyhow::ensure!(!metrics.contains(&prior), "published a stale revision after a failed mirror write");
+        anyhow::ensure!(metrics.contains(&independent), "lost an unrelated revision");
         fs::remove_dir(blocked)?;
         h.ctl(&detach, "")?;
+        h.ctl(&detach, "")?;
+        admin
+            .execute(
+                "UPDATE walshadow.tenant SET spec = $1 WHERE id = 'a'",
+                &[&format!("max_lag_bytes=1000\n{spec}")],
+            )
+            .await?;
+        admin
+            .execute(
+                "UPDATE walshadow.tenant SET spec = $1 WHERE id = 'b'",
+                &[&format!("max_lag_bytes=500\n{b}")],
+            )
+            .await?;
+        let permissions = fs::metadata(&h.frag_dir)?.permissions();
+        fs::set_permissions(&h.frag_dir, fs::Permissions::from_mode(0o300))?;
+        let saved = h.ctl(&put, &format!("state='detached'\nmax_lag_bytes=2000\n{spec}"));
+        admin
+            .execute("UPDATE walshadow.tenant SET spec = $1 WHERE id = 'b'", &[&b])
+            .await?;
+        let superseded = h.ctl(&detach, "");
+        let retry = h.ctl(&detach, "");
+        fs::set_permissions(&h.frag_dir, permissions)?;
+        for reply in [saved, superseded, retry] {
+            let failure = reply.err().context("unsynced mirror reported success")?;
+            anyhow::ensure!(failure.to_string().contains("saved in SQL"), "{failure}");
+        }
+        anyhow::ensure!(h.stderr().matches(r#"command="registry-sync""#).count() == 4);
         h.ctl(&detach, "")?;
         for state in ["active", "detached"] {
             admin
@@ -1541,6 +2013,11 @@ async fn audit_separates_committed_sql_edits_from_the_command_that_publishes_the
             ("registry-sync", "a", "ok", "~ch"),
             ("tenant-state", "a", "ok", "none"),
             ("tenant-state", "a", "ok", "none"),
+            ("tenant-put", "a", "saved_error", "~max_lag_bytes"),
+            ("tenant-state", "a", "saved_error", "none"),
+            ("tenant-state", "a", "saved_error", "none"),
+            ("registry-sync", "a", "ok", "~ch"),
+            ("tenant-state", "a", "ok", "none"),
             ("registry-sync", "b", "ok", "-state"),
             ("tenant-put", "b", "ok", "~other"),
             ("registry-sync", "b", "ok", "+state"),
@@ -1568,7 +2045,6 @@ async fn audit_separates_committed_sql_edits_from_the_command_that_publishes_the
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn audit_records_each_control_mutation_once_without_request_data() {
-    use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     if !fx::tools::requirements_available() {
