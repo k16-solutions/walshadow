@@ -2,7 +2,7 @@
 //! statuses each comes with
 //!
 //! The error producers ([`error_response`](super::error_response), the
-//! handlers' `fail`, [`ServiceError::new`](crate::ops::tenant_service::ServiceError::new))
+//! handlers' `fail`, [`ServiceError::new`](crate::tenant::service::ServiceError::new))
 //! check membership in debug builds, the OpenAPI document's `code` enum
 //! and per-route error responses come from here, and a test holds
 //! `docs/api.md`'s table to it row for row. Test-enforced, not by
@@ -184,7 +184,7 @@ pub fn codes() -> Vec<&'static str> {
 pub fn check(code: &str, status: u16) {
     debug_assert!(
         known(code, status),
-        "error ({code}, {status}) is missing from ops::api::errors::ERROR_CODES"
+        "error ({code}, {status}) is missing from api::errors::ERROR_CODES"
     );
 }
 
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "missing from ops::api::errors::ERROR_CODES")]
+    #[should_panic(expected = "missing from api::errors::ERROR_CODES")]
     fn an_unlisted_pair_panics_in_debug_builds() {
         check("no_such_code", 418);
     }

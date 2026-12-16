@@ -16,9 +16,9 @@ use super::keys::{KeyStore, Principal};
 use super::rate_limit::{Limiter, Rate};
 use super::routes::Route;
 use super::{deleted, docs_html, errors, health, openapi};
+use crate::api::crash::CrashStore;
 use crate::control::SharedCtx;
-use crate::ops::crash::CrashStore;
-use crate::ops::tenant_service::{EtagKey, TenantService};
+use crate::tenant::service::{EtagKey, TenantService};
 
 /// Rate-limit settings, per class
 #[derive(Clone, Debug)]
@@ -261,8 +261,8 @@ impl RequestCtx {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub fn actor(&self) -> crate::ops::audit::Actor {
-        crate::ops::audit::Actor::api_key(
+    pub fn actor(&self) -> crate::api::audit::Actor {
+        crate::api::audit::Actor::api_key(
             self.principal.as_ref().map_or("", |p| p.key_id.as_str()),
             Some(self.ip.to_string()),
         )
@@ -272,7 +272,7 @@ impl RequestCtx {
 /// The error body every route returns
 pub fn error_response(status: StatusCode, code: &str, message: &str, request_id: &str) -> Response {
     errors::check(code, status.as_u16());
-    let message = crate::ops::redact::redact_text(message);
+    let message = crate::api::redact::redact_text(message);
     (
         status,
         axum::Json(json!({"error": {"code": code, "message": message, "request_id": request_id}})),

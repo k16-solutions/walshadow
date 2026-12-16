@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use walshadow::ops::api::keys::Scope;
-use walshadow::ops::api::{ApiConfig, Cidr, Rates};
+use walshadow::api::keys::Scope;
+use walshadow::api::{ApiConfig, Cidr, Rates};
 
 use crate::args::{ApiDocsArgs, ApiKeyCommand, Args};
 
@@ -58,15 +58,15 @@ pub(crate) fn config(args: &Args) -> Result<Option<ApiConfig>> {
 pub(crate) async fn start(
     cfg: ApiConfig,
     ctx: walshadow::control::SharedCtx,
-    crashes: Option<Arc<walshadow::ops::crash::CrashStore>>,
+    crashes: Option<Arc<walshadow::api::crash::CrashStore>>,
 ) -> Result<tokio::task::JoinHandle<()>> {
-    let keys = walshadow::ops::api::keys::KeyStore::open(&cfg.keys_file)
-        .context("load --api-keys-file")?;
+    let keys =
+        walshadow::api::keys::KeyStore::open(&cfg.keys_file).context("load --api-keys-file")?;
     keys.spawn_watcher(Duration::from_secs(5));
     let reloader = ctx.reloader.clone();
-    let state = walshadow::ops::api::ApiState::new(cfg, ctx, keys, crashes).await?;
+    let state = walshadow::api::ApiState::new(cfg, ctx, keys, crashes).await?;
     state.deletes.spawn_invalidator(reloader);
-    let (_, handle) = walshadow::ops::api::serve(state).await?;
+    let (_, handle) = walshadow::api::serve(state).await?;
     Ok(handle)
 }
 
@@ -86,8 +86,7 @@ pub(crate) fn mint(cmd: ApiKeyCommand) -> Result<()> {
                     other => bail!("--scope {other:?}: read or admin"),
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let (token, stanza) =
-                walshadow::ops::api::keys::generate(&id, &scopes, expires.as_deref())?;
+            let (token, stanza) = walshadow::api::keys::generate(&id, &scopes, expires.as_deref())?;
             eprintln!(
                 "# Add to the --api-keys-file (chmod 600). The token below shows once.\n{stanza}"
             );
@@ -102,14 +101,14 @@ pub(crate) fn mint(cmd: ApiKeyCommand) -> Result<()> {
 /// `walshadow-stream api-docs`: the same document and page a daemon serves
 pub(crate) fn docs(args: ApiDocsArgs) -> Result<()> {
     use std::io::Write;
-    let exposure = walshadow::ops::api::openapi::Exposure {
+    let exposure = walshadow::api::openapi::Exposure {
         public_livez: args.public_livez,
         public_docs: args.public_docs,
     };
-    let doc = walshadow::ops::api::openapi::document(exposure);
+    let doc = walshadow::api::openapi::document(exposure);
     // The page byte for byte as `/v1/docs` serves it
     let out = match args.format.as_str() {
-        "html" => walshadow::ops::api::docs_html::render(&doc),
+        "html" => walshadow::api::docs_html::render(&doc),
         _ => serde_json::to_string_pretty(&doc)? + "\n",
     };
     std::io::stdout().lock().write_all(out.as_bytes())?;

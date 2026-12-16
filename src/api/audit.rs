@@ -269,7 +269,7 @@ impl AuditLog {
     }
 
     fn append_blocking(&self, mut draft: Draft) -> Result<Record> {
-        draft.error = draft.error.map(|e| crate::ops::redact::redact_text(&e));
+        draft.error = draft.error.map(|e| crate::api::redact::redact_text(&e));
         let mut tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
         let mut record = Record {
             v: VERSION,

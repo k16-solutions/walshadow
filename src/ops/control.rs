@@ -23,7 +23,7 @@ use crate::metrics::MetricsRegistry;
 use crate::schema::RelName;
 use crate::source_feed::open_sql_client;
 
-pub use crate::ops::reload::{
+pub use crate::api::reload::{
     ConfigRevision, PublishError, PublishOpts, Published, ReloadCause, ReloadTx, Reloader,
 };
 
@@ -46,16 +46,16 @@ pub struct SharedCtx {
     pub reloader: Arc<Reloader>,
     /// One control-plane mutation at a time, socket and HTTP API alike.
     /// Ranks above the reload lock, which every config write also holds
-    pub mutation_lock: Arc<crate::ops::lock_rank::RankedMutex<()>>,
+    pub mutation_lock: Arc<crate::api::lock_rank::RankedMutex<()>>,
     /// Daemon `--spill-dir`: tenant directories, their recovery fences.
     /// `None` where no daemon runs
     pub spill_dir: Option<PathBuf>,
 }
 
 /// The mutation lock a [`SharedCtx`] holds
-pub fn mutation_lock() -> Arc<crate::ops::lock_rank::RankedMutex<()>> {
-    Arc::new(crate::ops::lock_rank::RankedMutex::new(
-        crate::ops::lock_rank::MUTATION,
+pub fn mutation_lock() -> Arc<crate::api::lock_rank::RankedMutex<()>> {
+    Arc::new(crate::api::lock_rank::RankedMutex::new(
+        crate::api::lock_rank::MUTATION,
         "mutation",
         (),
     ))
@@ -164,7 +164,7 @@ async fn handle_conn(mut stream: UnixStream, ctx: &SharedCtx) -> std::io::Result
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await?;
     // Who is on the other end, for the audit log
-    let actor = crate::ops::audit::Actor::unix(stream.peer_cred().ok().map(|c| c.uid()));
+    let actor = crate::api::audit::Actor::unix(stream.peer_cred().ok().map(|c| c.uid()));
     let resp = dispatch(&buf, ctx, &actor).await;
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
@@ -172,7 +172,7 @@ async fn handle_conn(mut stream: UnixStream, ctx: &SharedCtx) -> std::io::Result
     Ok(())
 }
 
-async fn dispatch(buf: &[u8], ctx: &SharedCtx, actor: &crate::ops::audit::Actor) -> String {
+async fn dispatch(buf: &[u8], ctx: &SharedCtx, actor: &crate::api::audit::Actor) -> String {
     let req = match Request::parse(buf) {
         Ok(r) => r,
         Err(e) => return err(format!("{e:#}")),
@@ -205,7 +205,7 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx, actor: &crate::ops::audit::Actor)
 async fn apply(
     ctx: &SharedCtx,
     req: &Request<'_>,
-    actor: &crate::ops::audit::Actor,
+    actor: &crate::api::audit::Actor,
 ) -> Result<String> {
     if req.config.is_empty() {
         bail!("empty apply (send a TOML fragment as the body)");
@@ -223,7 +223,7 @@ async fn apply(
 async fn unset(
     ctx: &SharedCtx,
     req: &Request<'_>,
-    actor: &crate::ops::audit::Actor,
+    actor: &crate::api::audit::Actor,
 ) -> Result<String> {
     let mask = req.config.clone();
     let unfollowed = apply_fragment(ctx, actor, "config.unset", None, move |root| {
@@ -242,12 +242,12 @@ pub type Origin = Option<(String, String, String)>;
 /// or an attempt before the write and a result after
 pub async fn apply_fragment(
     ctx: &SharedCtx,
-    actor: &crate::ops::audit::Actor,
+    actor: &crate::api::audit::Actor,
     action: &str,
     origin: Origin,
     edit: impl FnOnce(&mut Table),
-) -> std::result::Result<Vec<String>, crate::ops::service_error::ServiceError> {
-    use crate::ops::service_error::ServiceError;
+) -> std::result::Result<Vec<String>, crate::api::service_error::ServiceError> {
+    use crate::api::service_error::ServiceError;
     let request_id = origin
         .as_ref()
         .map(|o| o.0.clone())
@@ -259,8 +259,8 @@ pub async fn apply_fragment(
         .map_err(|e| ServiceError::new(500, "internal", format!("{e:#}")))?;
     let mut root = before.clone();
     edit(&mut root);
-    let (b, a) = crate::ops::redact::redact_pair(Some(&before), Some(&root));
-    let draft = |phase: &str| crate::ops::audit::Draft {
+    let (b, a) = crate::api::redact::redact_pair(Some(&before), Some(&root));
+    let draft = |phase: &str| crate::api::audit::Draft {
         request_id: request_id.clone(),
         phase: phase.into(),
         actor: actor.clone(),
@@ -272,7 +272,7 @@ pub async fn apply_fragment(
         ..Default::default()
     };
     let audit = ctx.reloader.audit().cloned();
-    let record = |mut d: crate::ops::audit::Draft, outcome: &str, error: Option<String>| {
+    let record = |mut d: crate::api::audit::Draft, outcome: &str, error: Option<String>| {
         d.outcome = outcome.into();
         d.error = error;
         d
@@ -341,9 +341,9 @@ pub async fn apply_fragment(
 /// `reload`, audited
 pub async fn reload_audited(
     ctx: &SharedCtx,
-    actor: &crate::ops::audit::Actor,
+    actor: &crate::api::audit::Actor,
     origin: Origin,
-) -> std::result::Result<Vec<String>, crate::ops::service_error::ServiceError> {
+) -> std::result::Result<Vec<String>, crate::api::service_error::ServiceError> {
     apply_fragment(ctx, actor, "config.reload", origin, |_| {}).await
 }
 
@@ -429,7 +429,7 @@ pub async fn tenant_tables(ctx: &SharedCtx, tenant: &str) -> Result<Table> {
 
 /// The merged config, every secret masked by the API's redactor
 pub async fn config_redacted(ctx: &SharedCtx) -> Result<serde_json::Value> {
-    Ok(crate::ops::redact::redact_toml(&get_config(ctx).await?))
+    Ok(crate::api::redact::redact_toml(&get_config(ctx).await?))
 }
 
 async fn tables_list<'a>(ctx: &SharedCtx, req: &Request<'a>) -> Result<String> {

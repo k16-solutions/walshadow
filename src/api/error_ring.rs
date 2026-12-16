@@ -64,7 +64,7 @@ fn cut(mut s: String) -> String {
         s.truncate(at);
         s.push('…');
     }
-    crate::ops::redact::redact_text(&s)
+    crate::api::redact::redact_text(&s)
 }
 
 impl Visit for Collect {

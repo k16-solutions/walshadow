@@ -96,8 +96,8 @@ fn api_docs(args: &[&str]) -> String {
 
 #[test]
 fn api_docs_prints_what_the_daemon_serves() {
-    use walshadow::ops::api::docs_html;
-    use walshadow::ops::api::openapi::{self, Exposure};
+    use walshadow::api::docs_html;
+    use walshadow::api::openapi::{self, Exposure};
     for (flags, exposure) in [
         (&[][..], Exposure::default()),
         (

@@ -11,13 +11,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 
 use super::{Api, concrete, generous};
+use crate::api::errors::{self, ERROR_CODES};
+use crate::api::keys::Scope;
+use crate::api::openapi::{self, DOCS_PATHS, Exposure, OPEN};
+use crate::api::rate_limit::Rate;
+use crate::api::routes::{Class, ROUTES, Route};
+use crate::api::{Rates, docs_html};
 use crate::metrics::MetricsSnapshot;
-use crate::ops::api::errors::{self, ERROR_CODES};
-use crate::ops::api::keys::Scope;
-use crate::ops::api::openapi::{self, DOCS_PATHS, Exposure, OPEN};
-use crate::ops::api::rate_limit::Rate;
-use crate::ops::api::routes::{Class, ROUTES, Route};
-use crate::ops::api::{Rates, docs_html};
 
 /// Where the retriever serves the document under test from
 const DOC_URI: &str = "https://walshadow.invalid/openapi.json";
@@ -26,15 +26,15 @@ const DIALECT_URI: &str = "https://spec.openapis.org/oas/3.1/dialect/base";
 const VENDORED: [(&str, &str); 3] = [
     (
         OAS_URI,
-        include_str!("../../../tests/openapi/schema-2022-10-07.json"),
+        include_str!("../../tests/openapi/schema-2022-10-07.json"),
     ),
     (
         DIALECT_URI,
-        include_str!("../../../tests/openapi/dialect-base.json"),
+        include_str!("../../tests/openapi/dialect-base.json"),
     ),
     (
         "https://spec.openapis.org/oas/3.1/meta/base",
-        include_str!("../../../tests/openapi/meta-base.json"),
+        include_str!("../../tests/openapi/meta-base.json"),
     ),
 ];
 
@@ -501,7 +501,7 @@ async fn the_router_serves_exactly_what_the_document_lists() {
 /// [`ERROR_CODES`] are the same list
 #[test]
 fn the_error_reference_is_the_table() {
-    let md = include_str!("../../../docs/api.md");
+    let md = include_str!("../../docs/api.md");
     let start = md
         .find("| Status | Code | Meaning |")
         .expect("docs/api.md has the error table");
@@ -1192,8 +1192,8 @@ async fn public_docs_charge_both_ip_limits_through_trusted_proxies() {
             .await;
             if trusted {
                 Arc::make_mut(&mut api.state.cfg).trusted_proxies =
-                    vec![crate::ops::api::Cidr::parse("10.0.0.0/8").unwrap()];
-                api.router = crate::ops::api::router(api.state.clone());
+                    vec![crate::api::Cidr::parse("10.0.0.0/8").unwrap()];
+                api.router = crate::api::router(api.state.clone());
             }
             for (forwarded, want) in [
                 ("192.0.2.9, 192.0.2.1", StatusCode::OK),

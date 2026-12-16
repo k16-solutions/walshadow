@@ -576,11 +576,11 @@ impl MappingCell {
             .then_some(fence)
     }
 
-    /// Write side ranks [`MAPPING_WRITE`](crate::ops::lock_rank::MAPPING_WRITE):
+    /// Write side ranks [`MAPPING_WRITE`](crate::api::lock_rank::MAPPING_WRITE):
     /// taken alone or under a resolver, and its holders take nothing ranked
     pub async fn mutate<R>(&self, f: impl FnOnce(&mut MappingSnapshot) -> R) -> R {
-        let _rank = crate::ops::lock_rank::RankToken::enter(
-            crate::ops::lock_rank::MAPPING_WRITE,
+        let _rank = crate::api::lock_rank::RankToken::enter(
+            crate::api::lock_rank::MAPPING_WRITE,
             "mapping.write",
         );
         let _fence = self.fence.write().await;
@@ -588,8 +588,8 @@ impl MappingCell {
     }
 
     pub async fn publish(&self, tables: MappingSnapshot) {
-        let _rank = crate::ops::lock_rank::RankToken::enter(
-            crate::ops::lock_rank::MAPPING_WRITE,
+        let _rank = crate::api::lock_rank::RankToken::enter(
+            crate::api::lock_rank::MAPPING_WRITE,
             "mapping.write",
         );
         let _fence = self.fence.write().await;

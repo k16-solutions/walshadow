@@ -854,7 +854,7 @@ pub struct CopyBackfiller {
     pending_rows: SharedPendingLedger,
     /// COPY, resumed-swap and backup passes, owned so a tenant teardown can
     /// stop and join every pass before another tenant takes the destination
-    writers: crate::ops::writers::WriterSet,
+    writers: crate::tenant::writers::WriterSet,
 }
 
 impl CopyBackfiller {
@@ -925,12 +925,12 @@ impl CopyBackfiller {
                 emitter_copy_concurrency.unwrap_or(tenant::DEFAULT_COPY_CONCURRENCY),
             ),
             pending_rows,
-            writers: crate::ops::writers::WriterSet::new(),
+            writers: crate::tenant::writers::WriterSet::new(),
         })
     }
 
     /// Every pass this backfiller runs, for a teardown to stop and join
-    pub fn writers(&self) -> &crate::ops::writers::WriterSet {
+    pub fn writers(&self) -> &crate::tenant::writers::WriterSet {
         &self.writers
     }
 

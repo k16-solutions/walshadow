@@ -3,8 +3,8 @@
 //!
 //! The OpenAPI document ([`super::openapi`]) takes these with the types
 //! handlers serialize directly ([`Principal`], [`Report`](super::health::Report),
-//! [`CrashRecord`](crate::ops::crash::CrashRecord), [`ErrorEvent`],
-//! [`Record`](crate::ops::audit::Record), [`Tombstone`]). Object schemas are closed
+//! [`CrashRecord`](crate::api::crash::CrashRecord), [`ErrorEvent`],
+//! [`Record`](crate::api::audit::Record), [`Tombstone`]). Object schemas are closed
 //! unless [`super::openapi`] lists them as open. Nothing here is on the
 //! wire: the conformance tests hold every documented response and request
 //! to what the handlers actually send and accept
@@ -15,7 +15,7 @@ use utoipa::ToSchema;
 use super::deleted::Tombstone;
 use super::health::Status;
 use super::keys::Principal;
-use crate::ops::error_ring::ErrorEvent;
+use crate::api::error_ring::ErrorEvent;
 
 /// A tenant's desired state
 #[derive(ToSchema)]
@@ -146,7 +146,7 @@ pub struct ErrorsPage {
 /// backtraces
 #[derive(ToSchema)]
 pub struct CrashList {
-    pub crashes: Vec<crate::ops::crash::CrashRecord>,
+    pub crashes: Vec<crate::api::crash::CrashRecord>,
 }
 
 /// One job: an initial load of a table, a tenant priming, or a teardown
@@ -326,7 +326,7 @@ pub struct OpenApiDocument {
 
 #[derive(ToSchema)]
 pub struct AuditPage {
-    pub records: Vec<crate::ops::audit::Record>,
+    pub records: Vec<crate::api::audit::Record>,
     /// Whether every record links to the one before it
     pub chain_ok: bool,
 }

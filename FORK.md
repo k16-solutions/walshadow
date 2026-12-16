@@ -15,7 +15,8 @@ code:
 | Feature | Directory | What it holds |
 |---------|-----------|---------------|
 | Snowflake destination | `src/snowflake/` | Delivery, staging, durable state, recovery, destination selection (`snowflake::config`); the Snowflake branches of the tail, planner, WAL replay, DDL, COPY loads, pending visibility, snapshot generations and greenfield bootstrap |
-| Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`) and the config checks behind them (`tenant::check`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
+| Tenants | `src/tenant/` | The tenant registry, the WAL router (`tenant::router`), the `ctl tenant` handlers (`tenant::ctl`) and the config checks behind them (`tenant::check`), the tenant service the socket and the HTTP API both mutate through (`tenant::service`), the writer sets a teardown joins (`tenant::writers`), the stream binary's tenant half; tenant activation, reserved destinations and `tenant=` metrics |
+| HTTP API | `src/api/` | The authenticated API (`--api-bind`): routes, handlers, keys, rate limits and its OpenAPI document, the audit log, crash and error records, credential redaction, the revisioned reload pipeline (`api::reload`) and the lock ranks control-plane mutations take |
 | Standby reads | `src/standby/` | Bulk loads read from a standby (`[source] replica_host`): the backup window's WAL leg and standby COPY reads |
 
 Two pieces in `src/tenant/` apply to every opt-in, not only to tenants:
@@ -29,13 +30,13 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 
 | Path | What it holds |
 |------|---------------|
-| `src/snowflake/**`, `src/tenant/**`, `src/standby/**` | The fork's features (see [above](#the-forks-features)) |
-| `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs` | Fork integration tests |
+| `src/snowflake/**`, `src/tenant/**`, `src/standby/**`, `src/api/**` | The fork's features (see [above](#the-forks-features)) |
+| `tests/snowflake_*.rs`, `tests/tenant_*.rs`, `tests/standby_*.rs`, `tests/api_e2e.rs`, `tests/openapi/**` | Fork integration tests |
 | `tests/container_entrypoint.rs` | Tests of the fork's `docker/entrypoint.sh` options |
 | `bench/src/snowflake.rs`, `bench/src/qualification.rs`, `bench/src/bin/snowflake_qualify.rs` | Snowflake benchmarks |
 | `charts/walshadow/**`, `.github/workflows/chart.yml` | Helm chart |
 | `.github/dependabot.yml` | Digest and SHA bumps for the image's base images and builder workflow |
-| `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |
+| `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/api.md`, `docs/branching.md`, `plans/snowflake*.md`, `plans/http_api.md`, `FORK.md` | Fork config examples and docs |
 
 Every other file is upstream-owned. Change it only to add a hook, and keep the
 hook as small as you can.

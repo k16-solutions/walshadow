@@ -150,7 +150,7 @@ const OUTCOME_DELETED: Reply = Reply {
     ..OUTCOME_ACCEPTED
 };
 
-/// What [`TenantService::mutate`](crate::ops::tenant_service::TenantService)
+/// What [`TenantService::mutate`](crate::tenant::service::TenantService)
 /// can refuse with
 macro_rules! service_errors {
     ($($extra:expr),* $(,)?) => {
@@ -315,7 +315,7 @@ pub const CRASH: RouteDoc = RouteDoc {
     body: None,
     replies: &[ok(
         "The record",
-        component::<crate::ops::crash::CrashRecord>,
+        component::<crate::api::crash::CrashRecord>,
     )],
     errors: &[("not_found", 404)],
 };

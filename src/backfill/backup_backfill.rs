@@ -1180,7 +1180,7 @@ impl RecordSink for PrescanSink {
 /// Spawn a child of a backup pass: aborted when the pass drops it, and
 /// holding `writer` until its future ends
 fn spawn_owned<F>(
-    writer: Option<crate::ops::writers::WriterToken>,
+    writer: Option<crate::tenant::writers::WriterToken>,
     fut: F,
 ) -> tokio_util::task::AbortOnDropHandle<F::Output>
 where

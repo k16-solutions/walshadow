@@ -79,7 +79,7 @@ impl Api {
         .unwrap();
         let state_dir = dir.path().join("api");
         let reloader = Arc::new(Reloader::new(Some(config.clone()), toml::Table::new()));
-        reloader.set_audit(crate::ops::audit::AuditLog::open(&state_dir, 1 << 20, 3).unwrap());
+        reloader.set_audit(crate::api::audit::AuditLog::open(&state_dir, 1 << 20, 3).unwrap());
         let metrics = MetricsRegistry::new();
         metrics
             .set(MetricsSnapshot {
@@ -124,7 +124,7 @@ impl Api {
             ],
         );
         let keys = KeyStore::open(&keys_file).unwrap();
-        let crashes = crate::ops::crash::CrashStore::open(&state_dir).unwrap();
+        let crashes = crate::api::crash::CrashStore::open(&state_dir).unwrap();
         crashes
             .record_exit("connect failed: password=hunter2")
             .unwrap();
@@ -204,13 +204,13 @@ impl Api {
         h["etag"].to_str().unwrap().trim_matches('"').to_string()
     }
 
-    fn audit(&self) -> Vec<crate::ops::audit::Record> {
+    fn audit(&self) -> Vec<crate::api::audit::Record> {
         self.state
             .ctx
             .reloader
             .audit()
             .unwrap()
-            .read(&crate::ops::audit::Filter {
+            .read(&crate::api::audit::Filter {
                 limit: 1000,
                 ..Default::default()
             })
@@ -400,7 +400,7 @@ async fn reads_report_without_leaking_secrets() {
     tracing::subscriber::with_default(
         {
             use tracing_subscriber::prelude::*;
-            tracing_subscriber::registry().with(crate::ops::error_ring::ErrorRingLayer)
+            tracing_subscriber::registry().with(crate::api::error_ring::ErrorRingLayer)
         },
         || tracing::warn!(target: "walshadow::api_test", tenant = "a", "something odd"),
     );
@@ -537,7 +537,7 @@ async fn every_mutation_is_audited() {
         );
     }
     let records = api.audit();
-    let of = |rid: &str| -> Vec<&crate::ops::audit::Record> {
+    let of = |rid: &str| -> Vec<&crate::api::audit::Record> {
         records
             .iter()
             .filter(|r| r.draft.request_id == rid)
@@ -1327,7 +1327,7 @@ async fn pending_rebind_is_refused_by_api_and_socket_after_detach() {
         let err = crate::tenant::ctl::put(
             &api.state.ctx,
             &body,
-            &crate::ops::audit::Actor::unix(Some(42)),
+            &crate::api::audit::Actor::unix(Some(42)),
         )
         .await
         .unwrap_err();
@@ -1559,7 +1559,7 @@ async fn trusted_proxy_preauth_and_busy_limits_are_enforced() {
 async fn config_and_socket_failures_are_audited_without_unwanted_writes() {
     use crate::config::{CliOverrides, ConfigResolver, ResolverBoot};
     let api = Api::new(false, generous()).await;
-    let actor = crate::ops::audit::Actor::unix(Some(42));
+    let actor = crate::api::audit::Actor::unix(Some(42));
     let unknown: toml::Table = "id = 'unknown'".parse().unwrap();
     let err = crate::tenant::ctl::remove(&api.state.ctx, &unknown, &actor)
         .await
@@ -2206,7 +2206,7 @@ async fn an_unrecordable_detach_changes_nothing() {
     let err = crate::tenant::ctl::set_state(
         &api.state.ctx,
         &body,
-        &crate::ops::audit::Actor::unix(Some(42)),
+        &crate::api::audit::Actor::unix(Some(42)),
     )
     .await
     .unwrap_err();
@@ -2304,7 +2304,7 @@ async fn the_socket_removes_an_existing_tenant() {
     crate::tenant::ctl::remove(
         &api.state.ctx,
         &body,
-        &crate::ops::audit::Actor::unix(Some(42)),
+        &crate::api::audit::Actor::unix(Some(42)),
     )
     .await
     .unwrap();

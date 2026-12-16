@@ -28,7 +28,9 @@ pub mod check;
 pub mod ctl;
 pub mod registry;
 pub mod router;
+pub mod service;
 pub mod validate;
+pub mod writers;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -95,7 +95,7 @@ SIGHUP / SQL registry poller / wiring sweep ─────► L2 only          
               → publish reconciled (epoch, gen)
 ```
 
-New lib module `src/ops/api/`:
+New lib module `src/api/`:
 
 - `mod.rs`, `routes.rs`, `auth.rs`, `keys.rs`, `rate_limit.rs`, `audit.rs`
 - `tenants.rs`, `service.rs` (`TenantService`, classifier)
@@ -802,7 +802,7 @@ merged TOML.
 
 - **None in code or the repo.** Test keys, certs and the ETag key are generated
   at test runtime.
-- **API redactor** (`src/ops/api/json.rs`), **used only on API output and new
+- **API redactor** (`src/api/json.rs`), **used only on API output and new
   API files**: `GET /v1/tenants*`, `GET /v1/config`, audit `before`/`after`,
   and crash and error records. At any depth, keys matching `password`,
   `secret`, `secret_key`, `access_key`, `token`, `api_key`, `passphrase` or
@@ -1118,7 +1118,7 @@ OpenAPI document, docs route or UI on `main` or this branch, only
   base-uri 'none'; form-action 'none'; frame-ancestors 'none'`. No Swagger
   UI or Scalar: a vendored JavaScript bundle to review and keep current,
   and "try it out" invites pasting admin keys into a page.
-- **Tests** (`src/ops/api/docs_tests.rs`, `tests/api_e2e.rs`):
+- **Tests** (`src/api/docs_tests.rs`, `tests/api_e2e.rs`):
 
   | Test | Holds |
   |---|---|

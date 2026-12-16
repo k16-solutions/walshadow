@@ -17,9 +17,9 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use toml::{Table, Value};
 
+use crate::api::audit::Actor;
 use crate::control::{SharedCtx, ok, ok_toml};
-use crate::ops::audit::Actor;
-use crate::ops::tenant_service::{Mutation, ServiceError, TenantService};
+use crate::tenant::service::{Mutation, ServiceError, TenantService};
 use crate::tenant::{TenantDecl, TenantsConfig, validate_id};
 
 async fn merged(ctx: &SharedCtx) -> Result<Table> {
@@ -127,7 +127,7 @@ async fn parsed<T>(ctx: &SharedCtx, actor: &Actor, action: &str, result: Result<
     if let Err(e) = &result
         && let Some(log) = ctx.reloader.audit()
     {
-        let draft = crate::ops::audit::Draft {
+        let draft = crate::api::audit::Draft {
             request_id: uuid::Uuid::new_v4().simple().to_string(),
             phase: "result".into(),
             actor: actor.clone(),

@@ -295,7 +295,7 @@ pub struct ConfigResolver {
     /// boot's `load_effective`).
     cli_base: toml::Table,
     cli: CliOverrides,
-    inner: crate::ops::lock_rank::RankedMutex<MergeInputs>,
+    inner: crate::api::lock_rank::RankedMutex<MergeInputs>,
     tx: watch::Sender<Arc<ResolvedConfig>>,
     /// Live routing map shared with the decode pool. A WAL config apply writes
     /// it synchronously under the barrier fence (plan §6) so trailing rows in
@@ -362,8 +362,8 @@ impl ConfigResolver {
             toml_path,
             cli_base,
             cli,
-            inner: crate::ops::lock_rank::RankedMutex::new(
-                crate::ops::lock_rank::RESOLVER,
+            inner: crate::api::lock_rank::RankedMutex::new(
+                crate::api::lock_rank::RESOLVER,
                 "resolver.inner",
                 MergeInputs {
                     base: base.clone(),

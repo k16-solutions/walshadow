@@ -1900,8 +1900,8 @@ pub(crate) fn discard_superseded(
 /// backfill passes write through the Snowflake runtime, so its writers join
 /// only once no pass is left to start another. `true` when all joined
 pub(crate) async fn join_writers(
-    producers: &[&walshadow::ops::writers::WriterSet],
-    consumer: Option<&walshadow::ops::writers::WriterSet>,
+    producers: &[&walshadow::tenant::writers::WriterSet],
+    consumer: Option<&walshadow::tenant::writers::WriterSet>,
     wait: Duration,
 ) -> bool {
     let mut joined = true;
@@ -2048,14 +2048,14 @@ pub(crate) fn audit_external(
         if a == b {
             continue;
         }
-        let (before, after) = walshadow::ops::redact::redact_pair(
+        let (before, after) = walshadow::api::redact::redact_pair(
             a.map(|d| d.to_table()).as_ref(),
             b.map(|d| d.to_table()).as_ref(),
         );
-        drafts.push(walshadow::ops::audit::Draft {
+        drafts.push(walshadow::api::audit::Draft {
             request_id: format!("{}-{}", rev.epoch, rev.generation),
             phase: "result".into(),
-            actor: walshadow::ops::audit::Actor::external(source),
+            actor: walshadow::api::audit::Actor::external(source),
             action: "tenant_set.external_change".into(),
             tenant: Some(id.to_string()),
             before,
@@ -2501,7 +2501,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn producers_join_before_the_runtime_they_write_through() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use walshadow::ops::writers::WriterSet;
+        use walshadow::tenant::writers::WriterSet;
         let producers = WriterSet::new();
         let runtime = Arc::new(WriterSet::new());
         let (writes, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -2588,7 +2588,7 @@ mod tests {
         assert!(!supervisor.is_waiting("a"));
         let dir = tempfile::tempdir().unwrap();
         let reloader = walshadow::control::Reloader::default();
-        let log = walshadow::ops::audit::AuditLog::open(dir.path(), 1 << 20, 3).unwrap();
+        let log = walshadow::api::audit::AuditLog::open(dir.path(), 1 << 20, 3).unwrap();
         reloader.set_audit(log.clone());
         let next_root: toml::Table = toml::to_string(&root)
             .unwrap()

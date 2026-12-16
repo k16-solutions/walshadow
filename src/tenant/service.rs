@@ -2,7 +2,7 @@
 //!
 //! A mutation holds the mutation lock, then the reload lock, from reading
 //! the authoritative declaration until its revision publishes or rolls back
-//! ([`ops::reload`](crate::ops::reload)). In between it checks the caller's
+//! ([`api::reload`](crate::api::reload)). In between it checks the caller's
 //! precondition, validates the would-be config, classifies the change
 //! ([`classify_change`]), enforces acknowledgement of a resync, fences a
 //! re-bind on disk ([`RebindFence`]), persists conditionally and publishes
@@ -26,7 +26,7 @@ use crate::tenant::{
     TenantsConfig, classify_change, decls_from_rows, tenant_dir, validate_id,
 };
 
-pub use crate::ops::service_error::{ServiceError, ServiceResult};
+pub use crate::api::service_error::{ServiceError, ServiceResult};
 
 /// Opaque ETags: HMAC-SHA256 under a key only the daemon holds, so a
 /// declaration's inline secrets never surface as a guessable hash
@@ -84,7 +84,7 @@ pub enum Precondition {
 pub struct Mutation {
     pub request_id: String,
     /// Who asks, for the audit record
-    pub actor: crate::ops::audit::Actor,
+    pub actor: crate::api::audit::Actor,
     /// Audit action, eg `tenant.update`
     pub action: String,
     /// HTTP method and path, `None` from the control socket
@@ -102,7 +102,7 @@ impl Mutation {
     pub fn new(request_id: impl Into<String>) -> Self {
         Self {
             request_id: request_id.into(),
-            actor: crate::ops::audit::Actor::default(),
+            actor: crate::api::audit::Actor::default(),
             action: "tenant.update".into(),
             method: None,
             path: None,
@@ -199,7 +199,7 @@ impl TenantService {
                 draft.generation = Some(out.generation);
             }
             if let Err(e) = log.append(draft).await {
-                crate::ops::api::metrics::API_AUDIT_WRITE_FAILURES
+                crate::api::metrics::API_AUDIT_WRITE_FAILURES
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::error!(
                     target: "walshadow::audit",
@@ -218,8 +218,8 @@ impl TenantService {
         m: &Mutation,
         phase: &str,
         audit: &AuditState,
-    ) -> crate::ops::audit::Draft {
-        crate::ops::audit::Draft {
+    ) -> crate::api::audit::Draft {
+        crate::api::audit::Draft {
             request_id: m.request_id.clone(),
             phase: phase.into(),
             actor: m.actor.clone(),
@@ -364,7 +364,7 @@ impl TenantService {
             generation: revision.generation,
             dry_run: m.dry_run,
         };
-        let (before, after) = crate::ops::redact::redact_pair(
+        let (before, after) = crate::api::redact::redact_pair(
             current.as_ref().map(TenantDecl::to_table).as_ref(),
             next.as_ref().map(TenantDecl::to_table).as_ref(),
         );

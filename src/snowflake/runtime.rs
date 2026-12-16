@@ -67,7 +67,7 @@ pub struct SnowflakeRuntime {
     /// Outbox appliers and the blocking state calls the runtime makes,
     /// owned so a tenant teardown stops and joins them before another
     /// tenant takes this destination or state directory
-    writers: crate::ops::writers::WriterSet,
+    writers: crate::tenant::writers::WriterSet,
 }
 
 impl std::fmt::Debug for SnowflakeRuntime {
@@ -136,7 +136,7 @@ impl SnowflakeRuntime {
             apply_failed: std::sync::OnceLock::new(),
             landed: Default::default(),
             last_cleanup: Default::default(),
-            writers: crate::ops::writers::WriterSet::new(),
+            writers: crate::tenant::writers::WriterSet::new(),
         });
         runtime.preflight().await?;
         runtime.recover_schema_changes().await?;
@@ -651,7 +651,7 @@ impl SnowflakeRuntime {
 
     /// Outbox appliers and blocking state calls, for a teardown to stop and
     /// join
-    pub fn writers(&self) -> &crate::ops::writers::WriterSet {
+    pub fn writers(&self) -> &crate::tenant::writers::WriterSet {
         &self.writers
     }
 
@@ -1507,7 +1507,7 @@ impl SnowflakeRuntime {
             apply_failed: std::sync::OnceLock::new(),
             landed: Default::default(),
             last_cleanup: Default::default(),
-            writers: crate::ops::writers::WriterSet::new(),
+            writers: crate::tenant::writers::WriterSet::new(),
         };
         (runtime, requests)
     }

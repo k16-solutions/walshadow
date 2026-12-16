@@ -1,5 +1,5 @@
 //! Route handlers. Reads take a snapshot and the config; mutations run in a
-//! spawned task through [`TenantService`](crate::ops::tenant_service::TenantService), so a dropped connection never
+//! spawned task through [`TenantService`](crate::tenant::service::TenantService), so a dropped connection never
 //! cancels one midway, and record their outcome under
 //! `/v1/operations/{request_id}`.
 
@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 
 use super::routes::Route;
 use super::state::{ApiState, RequestCtx, error_response};
-use crate::ops::redact::{json_to_toml, redact_toml, toml_to_json};
-use crate::ops::tenant_service::{Mutation, Outcome, Precondition, ServiceError, ServiceResult};
+use crate::api::redact::{json_to_toml, redact_toml, toml_to_json};
+use crate::tenant::service::{Mutation, Outcome, Precondition, ServiceError, ServiceResult};
 use crate::tenant::{Desired, TenantDecl, TenantState, TenantsConfig, tenant_dir};
 
 type Reply = std::result::Result<Response, ApiError>;
@@ -429,7 +429,7 @@ pub struct ErrorsQuery {
 }
 
 async fn errors(Query(q): Query<ErrorsQuery>) -> Json<Value> {
-    let events = crate::ops::error_ring::recent(&crate::ops::error_ring::Filter {
+    let events = crate::api::error_ring::recent(&crate::api::error_ring::Filter {
         level: q.level,
         tenant: q.tenant,
         target: q.target,
@@ -670,7 +670,7 @@ async fn tenant_errors(
     Query(q): Query<ErrorsQuery>,
 ) -> Reply {
     let (decl, _) = find_tenant(&st, &ctx, &id).await?;
-    let events = crate::ops::error_ring::recent(&crate::ops::error_ring::Filter {
+    let events = crate::api::error_ring::recent(&crate::api::error_ring::Filter {
         level: q.level,
         tenant: Some(decl.id.clone()),
         target: q.target,
@@ -724,7 +724,7 @@ async fn audit(
     let Some(log) = st.ctx.reloader.audit().cloned() else {
         return Err(fail(&ctx, 503, "audit_unavailable", "no audit log"));
     };
-    let filter = crate::ops::audit::Filter {
+    let filter = crate::api::audit::Filter {
         since_seq: q.since_seq,
         tenant: q.tenant,
         action: q.action,
@@ -1022,7 +1022,7 @@ async fn delete_intent(
     if let Some(log) = st.ctx.reloader.audit() {
         ctx.audit_handled();
         let _ = log
-            .append(crate::ops::audit::Draft {
+            .append(crate::api::audit::Draft {
                 request_id: ctx.request_id.clone(),
                 phase: "result".into(),
                 actor: ctx.actor(),

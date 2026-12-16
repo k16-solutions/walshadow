@@ -19,8 +19,8 @@ use anyhow::anyhow;
 use tokio::sync::watch;
 use toml::Table;
 
+use crate::api::lock_rank::{RELOAD, RankedGuard, RankedMutex};
 use crate::config::ConfigResolver;
-use crate::ops::lock_rank::{RELOAD, RankedGuard, RankedMutex};
 
 /// What prompted a reload, carried on the revision it publishes
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +121,7 @@ pub struct Reloader {
     reservations: Arc<crate::tenant::Reservations>,
     /// Where every control-plane mutation is recorded, once the daemon set
     /// it up
-    audit: std::sync::OnceLock<Arc<crate::ops::audit::AuditLog>>,
+    audit: std::sync::OnceLock<Arc<crate::api::audit::AuditLog>>,
     /// The daemon's spill directory: no tenant's Snowflake state may
     /// resolve among the tenants' spill directories under it
     spill_dir: std::sync::OnceLock<PathBuf>,
@@ -168,11 +168,11 @@ impl Reloader {
         self.spill_dir.get().map(PathBuf::as_path)
     }
 
-    pub fn set_audit(&self, log: Arc<crate::ops::audit::AuditLog>) {
+    pub fn set_audit(&self, log: Arc<crate::api::audit::AuditLog>) {
         let _ = self.audit.set(log);
     }
 
-    pub fn audit(&self) -> Option<&Arc<crate::ops::audit::AuditLog>> {
+    pub fn audit(&self) -> Option<&Arc<crate::api::audit::AuditLog>> {
         self.audit.get()
     }
 

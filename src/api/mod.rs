@@ -6,23 +6,30 @@
 //! `--api-public-livez`, and the two docs GETs with `--api-public-docs`.
 //! Requests are rate-limited per client IP and per
 //! key ([`rate_limit`]). Mutations go through
-//! [`TenantService`](crate::ops::tenant_service::TenantService) and the
+//! [`TenantService`](crate::tenant::service::TenantService) and the
 //! audit log. A non-loopback bind needs TLS unless `--api-allow-plaintext`
 //! says a proxy in front terminates it.
 
+pub mod audit;
+pub mod crash;
 pub mod deleted;
 pub mod docs_html;
+pub mod error_ring;
 pub mod errors;
 pub mod handlers;
 pub mod health;
 pub mod keys;
+pub mod lock_rank;
 pub mod metrics;
 pub mod openapi;
 pub mod rate_limit;
+pub mod redact;
+pub mod reload;
 pub mod route_doc;
 pub mod route_docs;
 pub mod routes;
 pub mod schema;
+pub mod service_error;
 pub mod state;
 
 use std::net::{IpAddr, SocketAddr};
@@ -129,7 +136,7 @@ async fn guard(State(state): State<ApiState>, mut req: Request, next: Next) -> R
                     && resp.status().is_client_error()
                     && let Some(log) = state.ctx.reloader.audit()
                 {
-                    let draft = crate::ops::audit::Draft {
+                    let draft = crate::api::audit::Draft {
                         request_id: request_id.clone(),
                         phase: "result".into(),
                         actor: ctx.actor(),
@@ -256,10 +263,10 @@ async fn authorize(
     }
     if !principal.allows(route.scope) {
         if let (Class::Mutate, Some(log)) = (route.class, state.ctx.reloader.audit()) {
-            let draft = crate::ops::audit::Draft {
+            let draft = crate::api::audit::Draft {
                 request_id: request_id.to_string(),
                 phase: "result".into(),
-                actor: crate::ops::audit::Actor::api_key(&principal.key_id, Some(ip.to_string())),
+                actor: crate::api::audit::Actor::api_key(&principal.key_id, Some(ip.to_string())),
                 action: route.action.unwrap_or("unknown").into(),
                 method: Some(req.method().as_str().into()),
                 path: Some(req.uri().path().into()),

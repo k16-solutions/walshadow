@@ -246,7 +246,7 @@ snapshot! {
     custom {
         /// One entry per configured tenant, rendered `tenant=` labelled
         tenants: Vec<TenantMetrics>,
-        /// Revision stream the session follows, see `ops::reload`
+        /// Revision stream the session follows, see `api::reload`
         config_epoch: String,
         /// Last revision the session reconciled: tenants attached, detached
         /// or re-bound, and every resolver brought up to it
@@ -1166,7 +1166,7 @@ pub fn render(snap: MetricsSnapshot) -> String {
     registry.register_collector(Box::new(SnapshotCollector(snap)));
     registry.register_collector(Box::new(crate::ops::stages::StageCollector));
     registry.register_collector(Box::new(crate::ops::log_events::LogEventCollector));
-    registry.register_collector(Box::new(crate::ops::api::metrics::ApiCollector));
+    registry.register_collector(Box::new(crate::api::metrics::ApiCollector));
     let mut out = String::with_capacity(16 << 10);
     text::encode(&mut out, &registry).expect("String write cannot fail");
     out

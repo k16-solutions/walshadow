@@ -1,6 +1,6 @@
 # Vendored OpenAPI 3.1 schemas
 
-Used only by the API docs tests (`src/ops/api/docs_tests.rs`) to validate the
+Used only by the API docs tests (`src/api/docs_tests.rs`) to validate the
 OpenAPI document the HTTP API serves, offline. Nothing here ships in the
 binary.
 

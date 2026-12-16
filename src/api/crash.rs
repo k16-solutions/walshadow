@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::ops::redact::redact_text;
+use crate::api::redact::redact_text;
 
 pub const KEEP: usize = 100;
 pub const KEEP_BYTES: u64 = 10 << 20;

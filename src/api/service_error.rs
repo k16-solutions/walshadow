@@ -11,11 +11,11 @@ pub struct ServiceError {
 
 impl ServiceError {
     pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        crate::ops::api::errors::check(code, status);
+        crate::api::errors::check(code, status);
         Self {
             status,
             code,
-            message: crate::ops::redact::redact_text(&message.into()),
+            message: crate::api::redact::redact_text(&message.into()),
         }
     }
 

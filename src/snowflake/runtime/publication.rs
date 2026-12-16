@@ -915,7 +915,7 @@ mod tests {
             apply_failed: std::sync::OnceLock::new(),
             landed: Default::default(),
             last_cleanup: Default::default(),
-            writers: crate::ops::writers::WriterSet::new(),
+            writers: crate::tenant::writers::WriterSet::new(),
         };
         let schema = TableSchema {
             database: "PUBLIC".into(),

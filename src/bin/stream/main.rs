@@ -125,7 +125,7 @@ async fn daemon(args: Args) -> Result<()> {
     // the API; nothing is kept without one
     let crashes = match args.api_bind {
         Some(_) => {
-            let crashes = walshadow::ops::crash::CrashStore::open(&api::state_dir(&args))?;
+            let crashes = walshadow::api::crash::CrashStore::open(&api::state_dir(&args))?;
             crashes.install_panic_hook();
             if let Some(prior) = crashes.mark_running()? {
                 tracing::warn!(target: "walshadow", record = %prior.id, "{}", prior.message);
@@ -193,7 +193,7 @@ async fn run_ctl(socket: &Path, cmd: walshadow::ctl::Command) -> Result<()> {
 /// restart. SIGINT/SIGTERM break the pump loop and drain gracefully.
 async fn run(
     mut args: Args,
-    crashes: Option<Arc<walshadow::ops::crash::CrashStore>>,
+    crashes: Option<Arc<walshadow::api::crash::CrashStore>>,
 ) -> Result<()> {
     use walshadow::control::{Reloader, SharedCtx};
 
@@ -213,7 +213,7 @@ async fn run(
     // alike, is audited; a log that cannot be written then refuses them
     if args.api_bind.is_some() {
         reloader.set_audit(
-            walshadow::ops::audit::AuditLog::open(&api::state_dir(&args), 64 << 20, 10)
+            walshadow::api::audit::AuditLog::open(&api::state_dir(&args), 64 << 20, 10)
                 .context("open the audit log")?,
         );
     }
