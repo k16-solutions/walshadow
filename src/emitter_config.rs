@@ -1601,7 +1601,7 @@ pub async fn load_effective(
 
 #[path = "hardening/ext/emitter_config.rs"]
 mod hardening;
-#[path = "live/ext/config.rs"]
+#[path = "live/ext/emitter_config.rs"]
 pub(crate) mod live;
 
 #[cfg(test)]
