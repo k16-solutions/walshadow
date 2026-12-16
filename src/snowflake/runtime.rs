@@ -1,7 +1,7 @@
 //! Durable delivery coordinator. A source row is acknowledged only after a
 //! verified, transactional current-state apply receipt exists in Snowflake.
 use super::{
-    http::{ChannelRef, QueryTag, SnowflakeHttp, StatementKind},
+    http::{ChannelRef, HttpConfig, QueryTag, SnowflakeHttp, StatementKind},
     slot::RuntimeSlot,
     sql::{TableSqlPlan, quote_ident, quote_qualified_ident},
     stage::{self, StageWriter},
@@ -97,20 +97,26 @@ impl SnowflakeRuntime {
         source_database: &str,
         tenant: &str,
     ) -> Result<Arc<Self>> {
-        config.validate()?;
         ensure!(
             !source_database.is_empty(),
             "Snowflake replication requires an explicit source database"
         );
-        let state = Arc::new(StateStore::open(
-            &config.state.directory,
-            StateIdentity {
-                source_system_id,
-                destination_fingerprint: config.fingerprint(),
-            },
-            config.state.max_bytes,
-        )?);
-        state.put_metadata("source-database", source_database.as_bytes())?;
+        let database = source_database.to_owned();
+        let (config, state) = tokio::task::spawn_blocking(move || -> Result<_> {
+            config.validate()?;
+            let state = StateStore::open_with_legacy(
+                &config.state.directory,
+                StateIdentity {
+                    source_system_id,
+                    destination_fingerprint: config.fingerprint(),
+                },
+                config.state.max_bytes,
+                &config.legacy_fingerprints(),
+                Some(&database),
+            )?;
+            Ok((config, Arc::new(state)))
+        })
+        .await??;
         let http = SnowflakeHttp::new(config.http_config()?)?;
         let runtime = Arc::new(Self {
             in_flight: Semaphore::new(config.max_in_flight),
@@ -149,25 +155,43 @@ impl SnowflakeRuntime {
     /// in-flight and merge pools, state directory and budget) are refused
     pub fn update_settings(&self, next: &SnowflakeConfig) -> Result<()> {
         next.validate()?;
+        self.apply_validated_settings(next)
+    }
+
+    pub(crate) fn apply_validated_settings(&self, next: &SnowflakeConfig) -> Result<()> {
         ensure!(
             next.fingerprint() == self.config.fingerprint(),
             "Snowflake account, database, internal schema, stage (including run_prefix), schema mapping and \
              primary_role_only are bound to durable state. Detach and re-attach the tenant to change them"
         );
         let current = &self.config;
-        ensure!(
-            next.channels_per_table == current.channels_per_table
-                && next.max_in_flight == current.max_in_flight
-                && next.merge_concurrency == current.merge_concurrency
-                && next.metadata_concurrency == current.metadata_concurrency
-                && next.state == current.state
-                && next.merge_interval_ms == current.merge_interval_ms
-                && next.ack_after == current.ack_after
-                && next.landing_tables == current.landing_tables,
+        let reloadable = next.channels_per_table == current.channels_per_table
+            && next.max_in_flight == current.max_in_flight
+            && next.merge_concurrency == current.merge_concurrency
+            && next.metadata_concurrency == current.metadata_concurrency
+            && next.state == current.state
+            && next.merge_interval_ms == current.merge_interval_ms
+            && next.ack_after == current.ack_after
+            && next.landing_tables == current.landing_tables;
+        let next = next.http_config()?;
+        if reloadable {
+            return self.http.update_config(next);
+        }
+        let live = self.http.cfg();
+        if next.credential_dir != live.credential_dir
+            || next.allowed_host_suffixes != live.allowed_host_suffixes
+        {
+            self.http.update_config(HttpConfig {
+                auth: next.auth,
+                credential_dir: next.credential_dir,
+                allowed_host_suffixes: next.allowed_host_suffixes,
+                ..(*live).clone()
+            })?;
+        }
+        bail!(
             "Snowflake channel, pool, merge-interval, landing-table and state settings take \
              effect on restart"
-        );
-        self.http.update_config(next.http_config()?)
+        )
     }
 
     pub(super) fn tag(&self, kind: StatementKind) -> QueryTag<'_> {
@@ -1685,6 +1709,49 @@ pub(crate) mod tests {
         };
         let plan = TableSqlPlan::new(&schema, "INTERNAL").unwrap();
         (dir, runtime, batch, schema, plan, requests)
+    }
+
+    #[tokio::test]
+    async fn restart_only_change_cannot_keep_revoked_credentials_live() {
+        use crate::snowflake::config::Authentication;
+        use crate::snowflake::http::AuthConfig;
+
+        let (dir, mut runtime, batch, _, _, _) = fixture(vec![]).await;
+        let allowed = dir.path().join("allowed");
+        let token = allowed.join("token");
+        runtime.config.policy.credential_dir = Some(allowed.clone());
+        runtime.config.auth = Authentication::Oauth {
+            token_file: token.clone(),
+        };
+        runtime.http = SnowflakeHttp::new(runtime.config.http_config().unwrap()).unwrap();
+        let mut previous = runtime.config.clone();
+        previous.policy.credential_dir = Some(dir.path().to_owned());
+        previous.auth = Authentication::Oauth {
+            token_file: dir.path().join("old"),
+        };
+        runtime.update_settings(&previous).unwrap();
+
+        let mut next = runtime.config.clone();
+        next.max_in_flight += 1;
+        next.role = "OTHER".into();
+        let err = runtime.update_settings(&next).unwrap_err();
+        assert!(err.to_string().contains("restart"), "{err}");
+        let active = runtime.http.cfg();
+        assert_eq!(active.credential_dir.as_ref(), Some(&allowed));
+        assert!(matches!(&active.auth, AuthConfig::OAuthTokenFile { path } if path == &token));
+        assert_eq!(active.role.as_ref(), Some(&previous.role));
+        assert!(runtime.update_settings(&next).is_err());
+        previous.primary_role_only = !previous.primary_role_only;
+        assert!(runtime.update_settings(&previous).is_err());
+        assert!(Arc::ptr_eq(&active, &runtime.http.cfg()));
+        next.policy.allowed_host_suffixes = vec!["proxy.example.internal".into()];
+        assert!(runtime.update_settings(&next).is_err());
+        assert_eq!(
+            runtime.http.cfg().allowed_host_suffixes,
+            next.policy.allowed_host_suffixes
+        );
+        assert_ne!(runtime.config.max_in_flight, next.max_in_flight);
+        assert_eq!(runtime.state.pending().unwrap(), vec![batch]);
     }
 
     /// Answers every table-setup statement: a zero count for the ownership

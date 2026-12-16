@@ -95,6 +95,10 @@ lock is ever shared. The daemon and `ctl` refuse a config where two tenants:
   database`, a namespace or table `target_database`, a named instance or a
   tee. Two tenants left at the default database collide, so give each its own
 
+Snowflake accounts compare by HTTPS origin. Host case, a trailing `/` and
+an explicit `:443` neither create a distinct destination nor trigger a fresh
+initial load. See [Snowflake state ownership](snowflake.md) before upgrading.
+
 A route a tenant's runtime config rows (`config_table`, `config_namespace`)
 resolve outside its reserved ClickHouse databases is refused before publishing
 an existing mapping. The prior snapshot remains in effect and the rejection is
@@ -156,9 +160,10 @@ run the config-parsing and destination checks boot and reload run against root
 config, `.d` fragments and tenant declarations offline; with `registry = "sql"`,
 it validates the mirrored `70-registry.toml` if present without connecting to
 PostgreSQL. It fails when neither the path nor its `.d` fragments exist, so a
-mistyped path does not pass. Checks needing CLI arguments, files or connections
-(key and state files, the TOAST dir, the bridge database seat limit, bootstrap
-resolution) run only at startup.
+mistyped path does not pass. With `credential_dir`, validation checks existing
+path components and symlinks without reading credentials. Credential contents,
+state files, the TOAST dir, the bridge database seat limit and bootstrap
+resolution are checked at startup or when used.
 
 | Change | Effect |
 |---|---|
@@ -182,11 +187,38 @@ registry_schema = "walshadow"   # table walshadow.tenant, created on first use
 registry_poll_secs = 10
 ```
 
-`ctl tenant` then writes rows; rows written directly take effect within one
-poll. Columns: `id`, `dbname`, `spec` (the tenant table as TOML, without
-`dbname`), `state` (`active` or `detached`). The daemon mirrors the rows into
-`<config>.d/70-registry.toml`; edit the table, not the mirror. Keep
-credentials as file references in the spec, as in config.
+`ctl tenant` writes rows with `id`, `dbname`, `spec` (the tenant table as
+TOML, without `dbname` or `state`) and `state` (`active` or `detached`). Edit
+the table directly or use `ctl tenant`. The daemon owns the generated
+`<config>.d/70-registry.toml` mirror. Keep credentials as file references
+and set the operator's [Snowflake policy](snowflake.md).
+
+Treat registry writers as trusted operators. The daemon creates the table
+and revokes table privileges from `PUBLIC` on creation and whenever a later
+sync observes a public grant. Audit existing grants and role
+memberships separately. If another role provisions tenants, grant only that
+role `USAGE` on the schema and the required `SELECT`, `INSERT`, `UPDATE` and
+`DELETE` privileges on the table.
+
+A poll commits its SQL snapshot before checking files or publishing the
+mirror. A control command keeps validation inside its five-second transaction
+budget so invalid changes roll back. Statements have a two-second timeout.
+
+Each poll checks the rows against the current policy, tenant limits, other
+destinations and operator fragments before replacing the mirror. An invalid
+new row stays out. An invalid edit keeps the previous declaration in effect
+only while it still passes validation. Valid changes to other tenants still
+apply. Deleting a row removes its mirrored declaration. If the current policy
+invalidates the mirror while the daemon is down, startup polls SQL and checks
+the rebuilt mirror before attaching tenants.
+
+Check `ctl tenant list` for `REGISTRY_ERROR`. A new rejected row shows
+`rejected` as its phase. A tenant still running its previous declaration
+keeps its live phase. The daemon logs the tenant id and a reason without the
+spec. Correct or remove the row to clear the error on the next successful poll.
+The `ctl` commands validate changes in the SQL transaction. If publishing the
+mirror or reloading fails after commit, the error says the change was saved
+in SQL. Check the row before retrying.
 
 ## How attaching works
 
@@ -239,6 +271,9 @@ storage. The default, `apply`, acknowledges after the verified apply
 receipt.
 
 ## Monitor
+
+Alert when `walshadow_tenant_registry_rejected_rows` is nonzero. This gauge
+counts rejected SQL rows at the last successful poll across all tenants.
 
 Tenant mode samples pipeline metrics at most once a second. Each tenant has
 a `tenant` label. Daemon-wide pipeline metrics aggregate across tenants.
