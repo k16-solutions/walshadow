@@ -13,7 +13,7 @@ from unittest.mock import patch
 import tomllib
 import yaml
 from inventory import Invalid, load, validate
-from render import API, check_storage, daemon_values, helm
+from render import API, check_storage, daemon_values, helm, verify_images
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
@@ -57,6 +57,27 @@ def daemon_manifests(text):
 
 
 class Inventory(unittest.TestCase):
+    def test_release_variants_cover_the_deployed_majors(self):
+        root = HERE.parents[1]
+        jobs = yaml.safe_load((root / ".github/workflows/docker.yml").read_text())["jobs"]
+        chart = load(root / "charts/walshadow/values.schema.json")
+        majors = chart["properties"]["source"]["properties"]["pgMajor"]["enum"]
+        for job in ("image", "publish"):
+            variants = jobs[job]["strategy"]["matrix"]["variant"]
+            self.assertEqual(
+                {entry["name"]: entry["build"] for entry in variants},
+                {**{f"pg{major}": major for major in majors}, "tenant-api": "tenant-api"},
+            )
+
+    def test_release_canary_includes_its_prerelease_suffix(self):
+        data = load(FIXTURES / "inventory/staging.json")
+        cluster = data["clusters"]["west"]
+        cluster.update(pg_major=19, revision="0.1.7-k16.1")
+        tag = "0.1.7-k16.1-pg19"
+        data["daemon"]["digests"][tag] = "sha256:" + "9" * 64
+        validate(data, "staging")
+        self.assertEqual(daemon_values(data, "west", cluster)["image"]["tag"], tag)
+
     def test_require_digest_for_each_deployed_tag(self):
         data = load(FIXTURES / "inventory/staging.json")
         pins = data["daemon"].pop("digests")
@@ -91,7 +112,7 @@ class Inventory(unittest.TestCase):
             image = daemon_values(data, key, cluster)["image"]
             self.assertEqual(image["tag"], f"{revision}-pg{cluster['pg_major']}")
             self.assertEqual(image["digest"], data["daemon"]["digests"][image["tag"]])
-        for bad in ("", "latest", "v1:DO-NOT-PRINT", None):
+        for bad in ("", "latest", "1.2.3-", "1.2.3-rc..2", "1.2.3+build", "v1:DO-NOT-PRINT", None):
             west["revision"] = bad
             with self.subTest(bad=bad), self.assertRaisesRegex(Invalid, "revision"):
                 validate(data, "staging")
@@ -315,6 +336,172 @@ class Contract(unittest.TestCase):
         self.rejected("check", "staging", *option)
         self.rejected("check", *option)
         self.rejected("tfvars", "staging", *option)
+
+    def test_reject_substituted_images_before_verification(self):
+        inventory = load(self.inventory)
+        docs = resources((self.root / "manifests.yaml").read_text())
+        for key, group in (
+            (("Deployment", API_NS, "tenant-api"), "containers"),
+            (("StatefulSet", "walshadow", "alpha-walshadow"), "initContainers"),
+            (("StatefulSet", "walshadow", "beta-walshadow"), "containers"),
+        ):
+            with self.subTest(key=key, group=group), patch("render.subprocess.run") as cosign:
+                changed = copy.deepcopy(docs)
+                changed[key]["spec"]["template"]["spec"][group][0]["image"] = "DO-NOT-PRINT"
+                with self.assertRaisesRegex(Invalid, "^Unexpected workload image$"):
+                    verify_images(changed, inventory)
+                cosign.assert_not_called()
+        with patch("render.subprocess.run") as cosign:
+            changed = copy.deepcopy(docs)
+            changed["Deployment", API_NS, "tenant-api"]["spec"]["template"]["spec"]["ephemeralContainers"] = [
+                {"name": "debug", "image": "DO-NOT-PRINT"}
+            ]
+            with self.assertRaisesRegex(Invalid, "^Unexpected workload image$"):
+                verify_images(changed, inventory)
+            cosign.assert_not_called()
+        for kind in (
+            "CronJob",
+            "DaemonSet",
+            "Deployment",
+            "Job",
+            "Pod",
+            "PodTemplate",
+            "ReplicaSet",
+            "ReplicationController",
+            "StatefulSet",
+        ):
+            with self.subTest(kind=kind), patch("render.subprocess.run") as cosign:
+                changed = copy.deepcopy(docs)
+                changed[kind, "walshadow", "extra"] = {
+                    "kind": kind,
+                    "metadata": {"namespace": "walshadow", "name": "extra"},
+                }
+                with self.assertRaisesRegex(Invalid, "^Unexpected workload set$"):
+                    verify_images(changed, inventory)
+                cosign.assert_not_called()
+
+    def test_apply_requires_approval_and_signed_workloads(self):
+        path = self.root / "storage.json"
+        storage = {
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {"name": "encrypted-gp3"},
+            "provisioner": "ebs.csi.aws.com",
+            "allowVolumeExpansion": True,
+            "reclaimPolicy": "Retain",
+            "parameters": {"type": "gp3", "encrypted": "true"},
+        }
+        catalog = {"apiVersion": "v1", "kind": "List", "items": [storage]}
+        path.write_text(json.dumps(catalog))
+        approved = self.root / "manifests.yaml"
+        args = (
+            "apply",
+            "staging",
+            "--context",
+            "demo",
+            "--approved-render",
+            approved,
+        )
+        trace = self.root / "trace"
+        applied = self.root / "applied"
+        kubectl_body = (
+            'echo "$*" >> "$trace"\n'
+            'if [ "$3" = "get" ]; then\n'
+            '  if [ -n "$storage_err" ]; then echo "$storage_err" >&2; fi\n'
+            '  if [ "$storage_status" -ne 0 ]; then exit "$storage_status"; fi\n'
+            '  cat "$storage_file"\n'
+            "  exit 0\n"
+            "fi\n"
+            'cat > "$applied"\n'
+            'if [ -n "$apply_err" ]; then echo "$apply_err" >&2; fi\n'
+            'exit "$apply_status"'
+        )
+        for command, body in {
+            "cosign": 'echo "$*" >> "$trace"\necho DO-NOT-PRINT >&2\ncase "$*" in *"$reject"*) exit 1;; esac',
+            "kubectl": kubectl_body,
+        }.items():
+            tool = self.root / command
+            tool.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            tool.chmod(0o700)
+        env = {
+            "PATH": f"{self.root}:{os.environ['PATH']}",
+            "trace": str(trace),
+            "applied": str(applied),
+            "storage_file": str(path),
+            "storage_err": "",
+            "storage_status": "0",
+            "apply_err": "DO-NOT-PRINT",
+            "apply_status": "0",
+            "reject": "unused",
+        }
+        with patch.dict(os.environ, env):
+            original = approved.read_bytes()
+            approved.write_bytes(original + b"\n")
+            self.rejected(*args)
+            approved.write_bytes(original)
+            self.rejected(*args[:-2])
+            self.rejected(*args[:-1], self.root / "missing.yaml")
+            self.rejected("render", "staging", *args[2:])
+            self.rejected(*args, "--storage-classes", path)
+            self.rejected(*args[:2], *args[4:])
+            self.assertFalse(trace.exists())
+            for variant in ("pg17", "pg18", "tenant-api"):
+                with (
+                    self.subTest(variant=variant),
+                    patch.dict(os.environ, reject="walshadow.variant=" + variant),
+                ):
+                    self.rejected(*args)
+                    self.assertFalse(applied.exists())
+            with patch.dict(os.environ, storage_status="1", storage_err="storageclass lookup denied"):
+                result = run(self.root, *args, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("storageclass lookup denied", result.stderr)
+                self.assertIn("kubectl get storageclasses failed", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(applied.exists())
+            path.write_text("not-json")
+            self.rejected(*args)
+            self.assertFalse(applied.exists())
+            insecure = copy.deepcopy(catalog)
+            insecure["items"][0]["parameters"]["encrypted"] = "false"
+            path.write_text(json.dumps(insecure))
+            self.rejected(*args)
+            self.assertFalse(applied.exists())
+            path.write_text(json.dumps(catalog))
+            trace.write_text("")
+            result = run(self.root, *args)
+            self.assertNotIn("DO-NOT-PRINT", result.stderr)
+            self.assertEqual(applied.read_bytes(), original)
+            *verified, get_storage, command = trace.read_text().splitlines()
+            self.assertEqual(get_storage, "--context demo get storageclasses -o json")
+            self.assertEqual(command, "--context demo apply -f -")
+            self.assertEqual(len(verified), 3)
+            identity = (
+                "https://github.com/k16-solutions/walshadow/.github/workflows/docker.yml@refs/heads/main"
+            )
+            for line in verified:
+                self.assertIn("--certificate-oidc-issuer https://token.actions.githubusercontent.com", line)
+                self.assertIn(f"--certificate-identity {identity} ", line)
+                self.assertNotIn("--certificate-identity-regexp", line)
+                self.assertNotIn("--insecure", line)
+            expected = {
+                "pg17": "example.invalid/walshadow@sha256:" + "7" * 64,
+                "pg18": "example.invalid/walshadow@sha256:" + "8" * 64,
+                "tenant-api": load(self.inventory)["api"]["image"],
+            }
+            for variant, image in expected.items():
+                (line,) = [item for item in verified if item.endswith(" " + image)]
+                self.assertIn(f"-a walshadow.variant={variant} ", line)
+                if variant != "tenant-api":
+                    self.assertIn(f"-a walshadow.tag=sha-0000000-{variant} ", line)
+            with patch.dict(os.environ, apply_status="1", apply_err="Error from server: StatefulSet invalid"):
+                result = run(self.root, *args, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Error from server: StatefulSet invalid", result.stderr)
+                self.assertIn("kubectl apply failed, check for partially applied resources", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_private_rollout_review(self):
         previous = self.root / "manifests.yaml"

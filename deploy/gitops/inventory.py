@@ -17,7 +17,7 @@ LABEL = r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?"
 LABEL_VALUE = r"[a-zA-Z0-9](?:[-.a-zA-Z0-9_]{0,61}[a-zA-Z0-9])?"
 PLACEMENT_KEY = rf"{LABEL}(?:\.{LABEL})+/{LABEL_VALUE}"
 SEGMENT = r"[a-zA-Z0-9_-]+"
-REVISION = r"sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+"
+REVISION = r"sha-[0-9a-f]{7,40}|[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 ACTIONS = {"read", "create", "update", "detach", "attach", "offboard"}
 
 

@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$1"
 case $2 in
-  16|17|18) variant=pg$2 ;;
+  16|17|18|19) variant=pg$2 ;;
   tenant-api) variant=tenant-api ;;
   *) echo "Expected PostgreSQL major or tenant-api" >&2; exit 1 ;;
 esac
@@ -34,11 +34,12 @@ echo "Log in to ECR"
 echo "Push the scanned index"
 oras cp --from-oci-layout "$amd64@$digest" "$IMAGE" >/dev/null 2>&1
 echo "Sign the index"
-cosign sign --yes --oidc-provider github-actions "$ref" >/dev/null 2>&1
+annotations=(-a "walshadow.variant=$variant" -a "walshadow.tag=${tags[-1]}")
+cosign sign --yes --oidc-provider github-actions "${annotations[@]}" "$ref" >/dev/null 2>&1
 echo "Verify the signature"
 cosign verify --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-github-workflow-sha "$GITHUB_SHA" "$ref" >/dev/null 2>&1
+  --certificate-github-workflow-sha "$GITHUB_SHA" "${annotations[@]}" "$ref" >/dev/null 2>&1
 echo "Tag the verified index"
 oras tag "$ref" "${tags[@]}" >/dev/null 2>&1
 echo "Verified and published $digest as ${tags[*]}" >> "$GITHUB_STEP_SUMMARY"
