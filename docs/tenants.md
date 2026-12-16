@@ -193,7 +193,10 @@ the table directly or use `ctl tenant`. The daemon owns the generated
 `<config>.d/70-registry.toml` mirror. Keep credentials as file references
 and set the operator's [Snowflake policy](snowflake.md).
 
-Treat registry writers as trusted operators. The daemon creates the table
+Before onboarding a tenant, [review configuration writers](configuration.md#review-configuration-writers)
+for its database and the admin database. Revoke application grants on the
+registry, including those inherited through group roles. Keep direct writes
+for audited emergency access. The daemon creates the table
 and revokes table privileges from `PUBLIC` on creation and whenever a later
 sync observes a public grant. Audit existing grants and role
 memberships separately. If another role provisions tenants, grant only that
