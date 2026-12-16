@@ -179,6 +179,44 @@ fn ownership_lock_checksum_and_sequence_fail_closed() {
 }
 
 #[test]
+fn legacy_ownership_migrates_only_after_verifying_the_exact_record_and_payloads() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    let mut extra = serde_json::to_value(identity()).unwrap();
+    extra["unknown"] = true.into();
+    state
+        .db
+        .put(b"identity", serde_json::to_vec(&extra).unwrap())
+        .unwrap();
+    drop(state);
+    let migrate = || {
+        let mut next = identity();
+        next.destination_fingerprint = "normalized".into();
+        StateStore::open_with_legacy(
+            dir.path(),
+            next,
+            1024,
+            &[identity().destination_fingerprint],
+            Some("original"),
+        )
+    };
+    assert!(migrate().is_err());
+    let db = DB::open_default(dir.path().join("index")).unwrap();
+    db.put(b"identity", serde_json::to_vec(&identity()).unwrap())
+        .unwrap();
+    drop(db);
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    state.enqueue(&batch()).unwrap();
+    drop(state);
+    let path = dir.path().join("payloads/b-1.bin");
+    fs::write(&path, b"corrupt").unwrap();
+    assert!(migrate().is_err());
+    fs::write(&path, batch().payload).unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    assert_eq!(state.pending().unwrap(), vec![batch()]);
+}
+
+#[test]
 fn toast_clone_keeps_exclusive_owner_lock() {
     let dir = tempdir().unwrap();
     let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
@@ -654,6 +692,21 @@ fn candidate_scan_starts_at_the_oldest_outstanding_sequence() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn toast_gc_rejects_short_truncate_keys() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1 << 20).unwrap();
+    let toast = state.toast_store();
+    let marker = b"toast-truncate/00000001/0000000000000001";
+    for len in 15..marker.len() {
+        let key = &marker[..len];
+        state.db.put(key, 1u64.to_le_bytes()).unwrap();
+        let error = toast.gc_below(1).unwrap_err();
+        assert!(error.to_string().contains("corrupt TOAST truncate key"));
+        state.db.delete(key).unwrap();
+    }
 }
 
 #[tokio::test]

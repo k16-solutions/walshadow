@@ -157,6 +157,16 @@ impl StateStore {
         identity: StateIdentity,
         max_bytes: u64,
     ) -> anyhow::Result<Self> {
+        Self::open_with_legacy(path, identity, max_bytes, &[], None)
+    }
+
+    pub(super) fn open_with_legacy(
+        path: impl AsRef<Path>,
+        identity: StateIdentity,
+        max_bytes: u64,
+        legacy_fingerprints: &[String],
+        source_database: Option<&str>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !identity.destination_fingerprint.is_empty(),
             "empty destination fingerprint"
@@ -198,16 +208,24 @@ impl StateStore {
             gc_grace: Mutex::new(HashSet::new()),
             space: Arc::new(tokio::sync::Notify::new()),
         };
+        let current = serde_json::to_vec(&identity)?;
+        let mut migrate = false;
         match store.db.get(b"identity")? {
             Some(prior) => {
                 anyhow::ensure!(
                     read_u64(&store.db, b"format-version")? == STATE_FORMAT_VERSION,
                     "unsupported Snowflake state format; restore a compatible binary or reinitialize from the source"
                 );
-                anyhow::ensure!(
-                    prior.as_slice() == serde_json::to_vec(&identity)?.as_slice(),
-                    "Snowflake state ownership identity mismatch"
-                );
+                if prior != current {
+                    let owner: StateIdentity = serde_json::from_slice(&prior)?;
+                    anyhow::ensure!(
+                        owner.source_system_id == identity.source_system_id
+                            && legacy_fingerprints.contains(&owner.destination_fingerprint)
+                            && prior == serde_json::to_vec(&owner)?,
+                        "Snowflake state ownership identity mismatch"
+                    );
+                    migrate = true;
+                }
             }
             None => {
                 anyhow::ensure!(
@@ -215,7 +233,7 @@ impl StateStore {
                     "state index lacks ownership identity"
                 );
                 let mut batch = WriteBatch::default();
-                batch.put(b"identity", serde_json::to_vec(&identity)?);
+                batch.put(b"identity", &current);
                 batch.put(b"format-version", STATE_FORMAT_VERSION.to_le_bytes());
                 store.write_sync(batch)?;
             }
@@ -224,6 +242,14 @@ impl StateStore {
         sync_dir(&store.root)?;
         if let Some(parent) = store.root.parent().filter(|p| !p.as_os_str().is_empty()) {
             sync_dir(parent)?;
+        }
+        if let Some(database) = source_database {
+            store.put_metadata("source-database", database.as_bytes())?;
+        }
+        if migrate {
+            let mut batch = WriteBatch::default();
+            batch.put(b"identity", current);
+            store.write_sync(batch)?;
         }
         Ok(store)
     }
@@ -1486,9 +1512,13 @@ impl DurableToastStore {
                 break;
             }
             let lsn = u64::from_le_bytes(value.as_ref().try_into().map_err(toast_error)?);
-            let relid = std::str::from_utf8(&key[15..23])
-                .ok()
+            let relid = key
+                .get(15..23)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .filter(|relid| {
+                    key.as_ref() == format!("toast-truncate/{relid:08x}/{lsn:016x}").as_bytes()
+                })
                 .ok_or_else(|| toast_error("corrupt TOAST truncate key"))?;
             if lsn <= floor
                 && let Some(prev) = truncate_floor.insert(relid, lsn)

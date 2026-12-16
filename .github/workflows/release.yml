@@ -1,7 +1,6 @@
 name: Release
 
-# Build the walshadow-stream / walshadow-classify / walshadow-filter binaries
-# and the pgext loadable module for linux x86_64 + aarch64, and publish them.
+# Build and publish the walshadow binaries and pgext for Linux x86_64 and aarch64.
 #
 #   main push   -> one tar.gz per target as workflow artifacts
 #   v* tag push -> same archives + SHA256SUMS attached to a GitHub Release,
@@ -120,21 +119,20 @@ jobs:
       - name: Build
         run: cargo build --release --locked -p walshadow --bins --target ${{ matrix.image.target }}
 
-      - name: Smoke test
-        run: |
-          set -euo pipefail
-          for bin in walshadow-stream walshadow-classify walshadow-filter; do
-            "target/${{ matrix.image.target }}/release/$bin" --version
-          done
-
-      - name: Package
+      - name: Package and smoke-test the staged binaries
         env:
           ARCHIVE: ${{ steps.version.outputs.archive }}
+          TARGET: ${{ matrix.image.target }}
         run: |
           set -euo pipefail
           mkdir -p "dist/$ARCHIVE"
-          cp target/${{ matrix.image.target }}/release/walshadow-{stream,classify,filter} \
-             LICENSE README.md "dist/$ARCHIVE/"
+          for bin in walshadow-{stream,classify,filter,preflight}; do
+            cp "target/$TARGET/release/$bin" "dist/$ARCHIVE/"
+            version=$("dist/$ARCHIVE/$bin" --version)
+            echo "$version"
+            [[ "$version" == "$bin "* ]]
+          done
+          cp LICENSE README.md "dist/$ARCHIVE/"
           cp vendor/mimalloc/LICENSE "dist/$ARCHIVE/LICENSE-mimalloc"
           tar -czf "dist/$ARCHIVE.tar.gz" -C dist "$ARCHIVE"
           ls -l dist/*.tar.gz

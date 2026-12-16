@@ -115,7 +115,7 @@ fn spawn_snowflake_tail(
     fatal: Fatal,
     oracle: Option<Arc<Oracle>>,
 ) -> (mpsc::Sender<BatcherMsg>, AckHandle, TailParts) {
-    let (ack, collector) = ack::spawn(emitter_ack, fatal.clone());
+    let (ack, collector) = ack::spawn_observed(emitter_ack, fatal.clone(), Some(stats.clone()));
     let (msg_tx, mut rx) = mpsc::channel::<BatcherMsg>(256);
     let worker_ack = ack.clone();
     let snapshot_operations = emitter.snowflake_snapshots.clone();
@@ -746,5 +746,60 @@ mod tests {
         assert_eq!(watermark.get(), 200);
         drop((ack, seqs));
         collector.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn snowflake_tail_observes_commit_ts_and_replication_latency() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, _requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let stats = Arc::new(EmitterStats::default());
+        let watermark = Arc::new(Monotone::<EmitterAck>::new(crate::pos::Pos::ZERO));
+        let (msg_tx, ack, parts) = spawn_snowflake_tail(
+            &EmitterConfig::default(),
+            Arc::new(runtime),
+            stats.clone(),
+            watermark.clone(),
+            Fatal::new(),
+            None,
+        );
+        let probe = ack.probe();
+        assert_eq!(probe.borrow().ack_commit_ts, None);
+
+        let now_pg_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as i64
+            - walrus::pg::replication::PG_EPOCH_USEC;
+        let commit_ts = now_pg_us - 2_000_000;
+
+        let mut seqs = ack.seqs(0);
+        let first = seqs.open(100, Some(commit_ts), ack::Publish::Commit);
+        seqs.place(first, 1);
+        complete_after_delivery(async { Ok(()) }, &ack, vec![(0, 1)], vec![])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), ack.wait_through(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(watermark.get(), 100);
+        assert_eq!(probe.borrow().ack_commit_ts, Some(commit_ts));
+        let latency = stats.replication_latency.snapshot(1e6);
+        assert_eq!(latency.count, 1);
+        assert!(latency.sum >= 2.0);
+
+        ack.trailing(500);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let rx = watermark.watch();
+            rx.wait(crate::pos::Pos::new(500)).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(probe.borrow().ack_commit_ts, Some(commit_ts));
+        assert_eq!(stats.replication_latency.snapshot(1e6).count, 1);
+
+        drop((seqs, probe));
+        parts.close(msg_tx, ack).await;
     }
 }

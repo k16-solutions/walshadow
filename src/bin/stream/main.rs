@@ -51,6 +51,8 @@ mod tracing_setup;
 // k16 fork: the tenant feature's half of the binary; see FORK.md
 #[path = "../../tenant/bin/stream/tenant.rs"]
 mod tenant;
+#[path = "../../tenant/bin/stream/validate.rs"]
+mod validate;
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -58,7 +60,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use tokio::sync::Mutex;
 use walshadow::boundary_hold::AttachSlot;
 use walshadow::metrics::MetricsRegistry;
 use walshadow::mimalloc;
@@ -86,6 +87,9 @@ fn main() -> Result<()> {
             init_tracing(None);
             walshadow::init::run(opts).await
         });
+    }
+    if let Some(r) = validate::dispatch(&argv) {
+        return r;
     }
     let args = Args::parse();
     runtime(args.worker_threads)?.block_on(daemon(args))
@@ -193,7 +197,6 @@ async fn run(mut args: Args) -> Result<()> {
             cli_base: cli_base(&args),
             metrics: metrics.clone(),
             reloader: reloader.clone(),
-            frag_lock: Arc::new(Mutex::new(())),
         };
         Some(walshadow::control::serve(sock, ctx).context("bind control socket")?)
     } else {

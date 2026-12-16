@@ -17,6 +17,7 @@ pub struct StageConfig {
     pub bucket: String,
     /// S3 prefix of the external Snowflake stage, without leading slash.
     pub prefix: String,
+    pub run_prefix: Option<String>,
     pub region: String,
     /// Fully qualified Snowflake stage identifier, e.g. DB.SCHEMA.WS_STAGE.
     pub stage_name: String,
@@ -397,7 +398,10 @@ pub fn encode_batch(
         "Snowflake Parquet file exceeds configured size limit"
     );
     let sha256 = hex::encode(Sha256::digest(&file));
-    let relative_path = format!("{}/{}-{}.parquet", schema.relation_oid, batch_id, sha256);
+    let mut relative_path = format!("{}/{}-{}.parquet", schema.relation_oid, batch_id, sha256);
+    if let Some(prefix) = &config.run_prefix {
+        relative_path = format!("{prefix}/{relative_path}");
+    }
     let key = if config.prefix.is_empty() {
         relative_path.clone()
     } else {
@@ -415,13 +419,14 @@ pub fn encode_batch(
 }
 
 pub(crate) fn validate_config(config: &StageConfig) -> Result<()> {
+    use super::Keyed;
     ensure!(
         !config.bucket.is_empty()
             && config
                 .bucket
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'),
-        "invalid S3 bucket"
+        Keyed::new("snowflake.stage.bucket", "invalid S3 bucket")
     );
     ensure!(
         !config.region.is_empty()
@@ -429,9 +434,18 @@ pub(crate) fn validate_config(config: &StageConfig) -> Result<()> {
                 .region
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-        "invalid AWS region"
+        Keyed::new("snowflake.stage.region", "invalid AWS region")
     );
-    ensure!(config.stage_name.split('.').count() == 3 && config.stage_name.split('.').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')), "invalid qualified Snowflake stage name");
+    ensure!(
+        config.stage_name.split('.').count() == 3
+            && config.stage_name.split('.').all(|s| {
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            }),
+        Keyed::new(
+            "snowflake.stage.name",
+            "invalid qualified Snowflake stage name"
+        )
+    );
     ensure!(
         config.prefix.is_empty()
             || (!config.prefix.starts_with('/')
@@ -441,8 +455,20 @@ pub(crate) fn validate_config(config: &StageConfig) -> Result<()> {
                     && s != ".."
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))),
-        "unsafe S3 stage prefix"
+        Keyed::new("snowflake.stage.prefix", "unsafe S3 stage prefix")
     );
+    if let Some(prefix) = &config.run_prefix {
+        ensure!(
+            !prefix.is_empty()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+            Keyed::new(
+                "snowflake.stage.run_prefix",
+                "expected one safe S3 path segment"
+            )
+        );
+    }
     ensure!(
         (1..=HARD_MAX_FILE_BYTES).contains(&config.max_file_bytes),
         "invalid staged file size limit"

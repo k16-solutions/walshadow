@@ -441,6 +441,18 @@ jobs:
         working-directory: walshadow
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Checkout defensive lint base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: lint-base
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Reject new defensive lint findings
+        working-directory: walshadow
+        run: ci/defensive/run.sh ../lint-base
+
       - name: cargo doc
         working-directory: walshadow
         env:

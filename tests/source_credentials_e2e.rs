@@ -125,9 +125,6 @@ impl<'a> Harness<'a> {
                  [stream]\n\
                  replicate_all = false\n\
                  \n\
-                 [toast]\n\
-                 mode = \"shadow\"\n\
-                 \n\
                  [table.demo.users]\n\
                  columns = [\n  \
                    {{ attnum = 1, target = \"id\",    type = \"Int64\"  }},\n  \
@@ -331,6 +328,10 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
             "the open stream keeps the role it started with"
         );
 
+        ensure!(
+            h.ctl(&["schemas"])?.lines().any(|name| name == "demo"),
+            "the rotated login could not list the source schema"
+        );
         let shown = h.ctl(&["show"])?;
         ensure!(
             shown.contains(&format!(
@@ -365,7 +366,6 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
             !rejected.contains(role_a) && !rejected.contains(password_a),
             "failed login disclosed the file's contents"
         );
-        run.wait_for_log("horizon sampler failed", Duration::from_secs(10))?;
         h.psql("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_replication")?;
         run.wait_for_log(
             "source cannot serve the resume point",
@@ -424,17 +424,13 @@ async fn rotation_reaches_the_next_connection_without_swapping_the_feed() {
             "a rotated secret swapped the feed"
         );
         let log = run.stderr();
-        for failure in [
-            "horizon sampler failed",
-            "source cannot serve the resume point",
-        ] {
-            ensure!(
-                log.lines().any(|line| line.contains(failure)
+        ensure!(
+            log.lines()
+                .any(|line| line.contains("source cannot serve the resume point")
                     && line.contains("SQLSTATE 28P01")
                     && line.contains(h.credentials.to_str().unwrap())),
-                "{failure} lost its SQLSTATE or credentials file"
-            );
-        }
+            "replication failure lost its SQLSTATE or credentials file"
+        );
         ensure!(
             !log.contains("source changed"),
             "a rotated secret read as a [source] change"

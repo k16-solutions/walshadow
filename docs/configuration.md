@@ -25,30 +25,9 @@ export WALSHADOW_PG_URL='postgres://replicator:secret@source/app?sslmode=require
 export WALSHADOW_CH_URL='clickhouses://default:secret@clickhouse.example/cdc'
 ```
 
-Use `WALSHADOW_PG_URL` for development. In production, put the source
-username and password in a [credentials file](#source-credentials-file): an
-environment variable is visible in the process environment and the pod spec,
-and can't change without a restart.
-
-## Source credentials file
-
-Name a JSON file holding `username` and `password`, the shape AWS Secrets
-Manager stores database secrets in, and leave `user` and `password` out:
-
-```toml
-[source]
-host = "source.internal"
-dbname = "app"
-credentials_file = "/run/secrets/walshadow/source.json"
-```
-
-walshadow reads the file for every new source connection, so a rotated secret
-needs no reload or restart, and a rotation never swaps the replication feed.
-Open connections keep the login they started with. `credentials_file` replaces
-a user or password from flags or `WALSHADOW_PG_URL`, and is refused beside
-`user`, `password` or a fixed `replica_user` in config. For PlanetScale,
-set `replica_user = "|replica"` to route the file's current login. See
-[source credentials file](source-credentials.md)
+Use `WALSHADOW_PG_URL` for development. In production, set
+[`[source] credentials_file`](source-credentials.md) to rotate the login
+without a reload or restart.
 
 ## Config file
 

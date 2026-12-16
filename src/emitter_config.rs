@@ -117,18 +117,17 @@ impl SourceConn {
     /// (`PGSSLROOTCERT` / `PGSSLCERT` / `PGSSLKEY`), never from TOML, so it is
     /// resolved per connect rather than carried here.
     pub fn to_pg_config(&self) -> PgConfig {
-        let cfg = PgConfig {
+        let (user, password) = self.pg_login();
+        PgConfig {
             host: self.host.clone(),
             port: self.port,
-            user: self.user.clone(),
-            password: self.password.clone(),
+            user,
+            password,
             database: self.dbname.clone(),
             application_name: "walshadow".into(),
             sslmode: self.sslmode,
             tls: TlsParams::resolve(&walrus::config::Vars::default()),
-        };
-        // k16 fork: `credentials_file` supplies the login at each connect
-        self.defer_credentials(cfg)
+        }
     }
 
     /// Credential-free endpoint for logs, metrics labels, and `ctl status`
@@ -568,7 +567,7 @@ fn backup_err(msg: impl std::fmt::Display) -> EmitterError {
 }
 
 /// `[backup]` fields shared across storage backends
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct BackupSection {
     archive: Option<String>,
     region: Option<String>,
@@ -885,7 +884,7 @@ fn reject_backup_loads(db: &str, entries: &DbEntries) -> Result<(), EmitterError
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InstanceConfig {
     pub host: String,
@@ -1600,13 +1599,11 @@ pub async fn load_effective(
     ch_config: &std::path::Path,
     base: toml::Table,
 ) -> Result<toml::Table, EmitterError> {
-    let mut root = base;
-    let files = load_merged(ch_config).await?;
-    // k16 fork: a `[source] credentials_file` replaces the CLI login
-    SourceConn::yield_credentials(&mut root, &files);
-    merge_tables(&mut root, files);
-    Ok(root)
+    load_effective_with(ch_config, base, None).await
 }
+
+#[path = "hardening/ext/emitter_config.rs"]
+mod hardening;
 
 #[cfg(test)]
 mod tests {
@@ -2850,3 +2847,4 @@ mod tests {
 // k16 fork: source credentials file (see FORK.md)
 #[path = "source_credentials/ext/emitter_config.rs"]
 mod source_credentials;
+pub(crate) use source_credentials::load_effective_with;

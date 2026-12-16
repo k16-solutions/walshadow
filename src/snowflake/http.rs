@@ -1,4 +1,5 @@
 //! Snowflake SQL API and Snowpipe Streaming Named Channel transport.
+use super::credential;
 use anyhow::{Context, Result, bail, ensure};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use reqwest::{Client, Method, StatusCode, Url, redirect::Policy};
@@ -17,6 +18,33 @@ const MAX_ATTEMPTS: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Refresh cached credentials this long before they would expire
 const CREDENTIAL_LIFETIME: Duration = Duration::from_secs(45 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatementKind {
+    Merge,
+    Copy,
+    Ddl,
+    Receipt,
+    Verify,
+    Cleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct QueryTag<'a> {
+    pub tenant: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<&'a str>,
+    pub kind: StatementKind,
+}
+
+impl QueryTag<'_> {
+    pub fn encode(&self) -> serde_json::Result<String> {
+        serde_json::to_string(self)
+    }
+}
 
 #[derive(Clone)]
 pub enum AuthConfig {
@@ -57,6 +85,10 @@ pub struct HttpConfig {
     /// result, instead of letting Snowflake answer a fast read or idempotent
     /// DDL in the submission itself
     pub sql_async: bool,
+    pub primary_role_only: bool,
+    pub run_prefix: Option<String>,
+    pub credential_dir: Option<PathBuf>,
+    pub allowed_host_suffixes: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -86,13 +118,6 @@ impl KeyFileStamp {
             ino: meta.ino(),
             size: meta.len(),
         }
-    }
-
-    async fn read(path: &std::path::Path) -> Result<Self> {
-        let meta = tokio::fs::metadata(path)
-            .await
-            .context("stat Snowflake private key")?;
-        Ok(Self::from_metadata(&meta))
     }
 }
 
@@ -208,7 +233,7 @@ impl SnowflakeHttp {
     }
 
     /// Settings snapshot; cheap, and never held across an await
-    fn cfg(&self) -> std::sync::Arc<HttpConfig> {
+    pub(super) fn cfg(&self) -> std::sync::Arc<HttpConfig> {
         self.config.read().unwrap().clone()
     }
 
@@ -221,8 +246,10 @@ impl SnowflakeHttp {
         ensure!(
             next.account_url == current.account_url
                 && next.database == current.database
-                && next.schema == current.schema,
-            "Snowflake endpoint, database and schema are bound to durable state"
+                && next.schema == current.schema
+                && next.primary_role_only == current.primary_role_only
+                && next.run_prefix == current.run_prefix,
+            "Snowflake endpoint, database, schema, primary_role_only and stage.run_prefix are bound to durable state"
         );
         *self.config.write().unwrap() = std::sync::Arc::new(next);
         Ok(())
@@ -236,16 +263,23 @@ impl SnowflakeHttp {
     }
 
     async fn token(&self) -> Result<(String, &'static str)> {
+        use tokio::io::AsyncReadExt;
         let config = self.cfg();
         match &config.auth {
             AuthConfig::OAuthTokenFile { path } => {
-                let token = tokio::fs::read_to_string(path)
+                let context = || format!("read Snowflake OAuth token_file {}", path.display());
+                let (mut file, _) = credential::open_file(path, config.credential_dir.as_deref())
                     .await
-                    .context("read Snowflake OAuth token file")?;
+                    .with_context(context)?;
+                let mut token = String::new();
+                file.read_to_string(&mut token)
+                    .await
+                    .with_context(context)?;
                 let token = token.trim();
                 ensure!(
                     !token.is_empty() && !token.chars().any(char::is_whitespace),
-                    "invalid Snowflake OAuth token file"
+                    "invalid Snowflake OAuth token file {}",
+                    path.display()
                 );
                 Ok((token.to_owned(), "OAUTH"))
             }
@@ -255,7 +289,13 @@ impl SnowflakeHttp {
                 private_key_path,
                 public_key_fingerprint,
             } => {
-                let stamp = KeyFileStamp::read(private_key_path).await?;
+                let key_context =
+                    || format!("Snowflake private_key_file {}", private_key_path.display());
+                let (mut file, meta) =
+                    credential::open_file(private_key_path, config.credential_dir.as_deref())
+                        .await
+                        .with_context(key_context)?;
+                let stamp = KeyFileStamp::from_metadata(&meta);
                 if let Some(entry) = self.cache.jwt.lock().unwrap().as_ref()
                     && entry.minted.elapsed() < CREDENTIAL_LIFETIME
                     && std::sync::Arc::ptr_eq(&entry.config, &config)
@@ -267,8 +307,12 @@ impl SnowflakeHttp {
                     !account.is_empty() && !user.is_empty(),
                     "invalid Snowflake JWT identity"
                 );
-                let (key_bytes, read_stamp) = read_key_file(private_key_path).await?;
-                let (key, fingerprint) = parse_rsa_key_and_fingerprint(&key_bytes)?;
+                let mut key_bytes = Vec::new();
+                file.read_to_end(&mut key_bytes)
+                    .await
+                    .with_context(key_context)?;
+                let (key, fingerprint) =
+                    parse_rsa_key_and_fingerprint(&key_bytes).with_context(key_context)?;
                 let identity = format!("{}.{}", account.to_uppercase(), user.to_uppercase());
                 if let Some(expected) = public_key_fingerprint {
                     ensure!(
@@ -288,7 +332,7 @@ impl SnowflakeHttp {
                     token: token.clone(),
                     minted: std::time::Instant::now(),
                     config,
-                    stamp: read_stamp,
+                    stamp,
                 });
                 Ok((token, "KEYPAIR_JWT"))
             }
@@ -378,15 +422,20 @@ impl SnowflakeHttp {
     }
 
     /// The UUID must be durable across process restarts and retries of this SQL statement.
-    pub async fn execute_sql(&self, sql: &str, request_id: Uuid) -> Result<SqlResult> {
-        self.execute_single(sql, request_id, false).await
+    pub async fn execute_sql(
+        &self,
+        sql: &str,
+        request_id: Uuid,
+        tag: QueryTag<'_>,
+    ) -> Result<SqlResult> {
+        self.execute_single(sql, request_id, false, tag).await
     }
 
     /// A statement no restart resubmits: a read, or DDL that is idempotent
     /// by itself. Its request id is new, so the first attempt skips the
     /// statement-history match Snowflake runs for `retry=true`
-    pub async fn execute_sql_once(&self, sql: &str) -> Result<SqlResult> {
-        self.execute_single(sql, Uuid::new_v4(), true).await
+    pub async fn execute_sql_once(&self, sql: &str, tag: QueryTag<'_>) -> Result<SqlResult> {
+        self.execute_single(sql, Uuid::new_v4(), true, tag).await
     }
 
     async fn execute_single(
@@ -394,13 +443,12 @@ impl SnowflakeHttp {
         sql: &str,
         request_id: Uuid,
         one_shot: bool,
+        tag: QueryTag<'_>,
     ) -> Result<SqlResult> {
-        let (handle, body) = self.submit_sql(sql, None, request_id, one_shot).await?;
-        ensure!(
-            body.get("statementHandles").is_none(),
-            "multi-statement response requires execute_sql_multi"
-        );
-        self.result_for_handle(&handle, Some(body)).await
+        self.execute_statements(sql, 1, request_id, one_shot, tag)
+            .await?
+            .pop()
+            .context("missing SQL statement result")
     }
 
     /// Executes an explicit multi-statement request in one Snowflake session.
@@ -409,46 +457,71 @@ impl SnowflakeHttp {
         &self,
         statements: &[String],
         request_id: Uuid,
+        tag: QueryTag<'_>,
     ) -> Result<Vec<SqlResult>> {
         ensure!(
             statements.len() >= 2 && statements.iter().all(|s| !s.trim().is_empty()),
             "invalid multi-statement SQL"
         );
-        let sql = statements.join(";\n");
+        self.execute_statements(
+            &statements.join(";\n"),
+            statements.len(),
+            request_id,
+            false,
+            tag,
+        )
+        .await
+    }
+
+    async fn execute_statements(
+        &self,
+        sql: &str,
+        count: usize,
+        request_id: Uuid,
+        one_shot: bool,
+        tag: QueryTag<'_>,
+    ) -> Result<Vec<SqlResult>> {
+        ensure!(!sql.trim().is_empty(), "empty Snowflake SQL");
+        let primary_role_only = self.cfg().primary_role_only;
+        let prefixed = primary_role_only.then(|| format!("USE SECONDARY ROLES NONE;\n{sql}"));
+        let statement = prefixed.as_deref().unwrap_or(sql);
+        let total = count + usize::from(primary_role_only);
         let (handle, body) = self
-            .submit_sql(&sql, Some(statements.len()), request_id, false)
+            .submit_sql(statement, total, request_id, one_shot, tag)
             .await?;
+        if total == 1 {
+            ensure!(
+                body.get("statementHandles").is_none(),
+                "multi-statement response requires execute_sql_multi"
+            );
+            return Ok(vec![self.result_for_handle(&handle, Some(body)).await?]);
+        }
         let handles = body
             .get("statementHandles")
             .and_then(Value::as_array)
             .context("missing individual SQL statement handles")?;
         ensure!(
-            handles.len() == statements.len(),
+            handles.len() == total,
             "SQL statement handle count mismatch"
         );
         let mut seen = std::collections::HashSet::new();
+        let parent = Uuid::parse_str(&handle)?;
         let mut individual_handles = Vec::with_capacity(handles.len());
         for value in handles {
             let individual = value
                 .as_str()
                 .context("invalid individual statement handle")?;
-            ensure!(
-                Uuid::parse_str(individual).is_ok(),
-                "invalid individual statement UUID"
-            );
-            ensure!(
-                individual != handle,
-                "invalid duplicate parent statement handle"
-            );
-            ensure!(
-                seen.insert(individual),
-                "duplicate individual statement handle"
-            );
+            let id = Uuid::parse_str(individual).context("invalid individual statement UUID")?;
+            ensure!(id != parent, "invalid duplicate parent statement handle");
+            ensure!(seen.insert(id), "duplicate individual statement handle");
             individual_handles.push(individual);
         }
-        let mut results = Vec::with_capacity(individual_handles.len());
-        for individual in individual_handles {
-            results.push(self.result_for_handle(individual, None).await?);
+        let mut results = Vec::with_capacity(count);
+        for (index, individual) in individual_handles.into_iter().enumerate() {
+            let result = self.result_for_handle(individual, None).await?;
+            if !primary_role_only || index > 0 {
+                results.push(result);
+            }
         }
         Ok(results)
     }
@@ -456,12 +529,13 @@ impl SnowflakeHttp {
     async fn submit_sql(
         &self,
         sql: &str,
-        count: Option<usize>,
+        count: usize,
         request_id: Uuid,
         one_shot: bool,
+        tag: QueryTag<'_>,
     ) -> Result<(String, Value)> {
-        ensure!(!sql.trim().is_empty(), "empty Snowflake SQL");
-        let request_id = self.sql_request_id(request_id);
+        let query_tag = tag.encode()?;
+        let request_id = self.sql_request_id(request_id)?;
         let mut response = None;
         let mut submitted = std::time::Instant::now();
         let mut refreshed_auth = false;
@@ -490,10 +564,23 @@ impl SnowflakeHttp {
             if !one_shot || attempt > 0 {
                 url.query_pairs_mut().append_pair("retry", "true");
             }
-            let mut body = json!({"statement":sql,"timeout":0,"database":config.database,"schema":config.schema,"warehouse":config.warehouse,"role":config.role});
-            if let Some(count) = count {
-                body["parameters"] = json!({"MULTI_STATEMENT_COUNT":count.to_string()});
+            let mut parameters = serde_json::Map::new();
+            parameters.insert("query_tag".into(), Value::String(query_tag.clone()));
+            if count > 1 {
+                parameters.insert(
+                    "MULTI_STATEMENT_COUNT".into(),
+                    Value::String(count.to_string()),
+                );
             }
+            let body = json!({
+                "statement": sql,
+                "timeout": 0,
+                "database": config.database,
+                "schema": config.schema,
+                "warehouse": config.warehouse,
+                "role": config.role,
+                "parameters": parameters,
+            });
             match self
                 .send(Method::POST, url, Some(body), Some(&token), Some(kind))
                 .await
@@ -540,21 +627,30 @@ impl SnowflakeHttp {
             attempt += 1;
             let url = self.url(&format!("/api/v2/statements/{handle}"))?;
             (status, body) = self.sql_get(url).await?;
+            ensure!(
+                required_str(&body, "statementHandle")? == handle,
+                "SQL parent statement handle mismatch"
+            );
         }
         Ok((handle, body))
     }
 
-    fn sql_request_id(&self, operation: Uuid) -> Uuid {
+    fn sql_request_id(&self, operation: Uuid) -> serde_json::Result<Uuid> {
         use sha2::{Digest, Sha256};
         // The same source operation can be tested against multiple isolated
         // destinations by one Snowflake user. SQL API retries are account-side;
         // their IDs must not reuse a receipt from a different database/schema.
-        let context = serde_json::to_vec(&(operation, &self.cfg().database, &self.cfg().schema))
-            .expect("serializable SQL request context");
-        let digest = Sha256::digest(context);
+        let config = self.cfg();
+        let context = serde_json::to_vec(&(operation, &config.database, &config.schema))?;
+        let mut hash = Sha256::new();
+        hash.update(context);
+        if config.primary_role_only {
+            hash.update(b"primary_role_only");
+        }
+        let digest = super::scoped_digest(hash, config.run_prefix.as_deref());
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&digest[..16]);
-        Uuid::from_bytes(bytes)
+        Ok(Uuid::from_bytes(bytes))
     }
 
     async fn result_for_handle(&self, handle: &str, initial: Option<Value>) -> Result<SqlResult> {
@@ -566,7 +662,15 @@ impl SnowflakeHttp {
             loop {
                 let url = self.url(&format!("/api/v2/statements/{handle}"))?;
                 let (status, body) = self.sql_get(url).await?;
+                ensure!(
+                    required_str(&body, "statementHandle")? == handle,
+                    "SQL result handle mismatch"
+                );
                 if status == StatusCode::OK {
+                    ensure!(
+                        body.get("statementHandles").is_none(),
+                        "unexpected nested SQL statement handles"
+                    );
                     break body;
                 }
                 ensure!(
@@ -582,10 +686,6 @@ impl SnowflakeHttp {
                 attempt += 1;
             }
         };
-        ensure!(
-            required_str(&body, "statementHandle")? == handle,
-            "SQL result handle mismatch"
-        );
         let metadata = body
             .get("resultSetMetaData")
             .context("missing SQL result metadata")?;
@@ -605,6 +705,10 @@ impl SnowflakeHttp {
                 .append_pair("partition", &i.to_string());
             let (part_status, part) = self.sql_get(url).await?;
             ensure!(part_status == StatusCode::OK, "SQL partition not ready");
+            ensure!(
+                part.get("statementHandle").is_none_or(|id| id == handle),
+                "SQL partition handle mismatch"
+            );
             rows.extend(parse_rows(&part)?);
         }
         Ok(SqlResult {
@@ -640,12 +744,14 @@ impl SnowflakeHttp {
             }
         };
         let host = streaming_scalar(&body, "hostname")?.replace('_', "-");
-        validate_ingest_host(&host, &self.cfg().account_url)?;
+        let config = self.cfg();
+        validate_ingest_host(&host, &config.account_url, &config.allowed_host_suffixes)?;
         Ok(host)
     }
 
     async fn scoped_token(&self, host: &str) -> Result<(String, String)> {
-        validate_ingest_host(host, &self.cfg().account_url)?;
+        let config = self.cfg();
+        validate_ingest_host(host, &config.account_url, &config.allowed_host_suffixes)?;
         let mut refreshed_auth = false;
         loop {
             let (token, kind) = self.token().await?;
@@ -1021,22 +1127,6 @@ fn safe_error(body: &Value) -> String {
     }
     out
 }
-async fn read_key_file(path: &std::path::Path) -> Result<(Vec<u8>, KeyFileStamp)> {
-    use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .context("read Snowflake private key")?;
-    let meta = file
-        .metadata()
-        .await
-        .context("stat Snowflake private key")?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .await
-        .context("read Snowflake private key")?;
-    Ok((bytes, KeyFileStamp::from_metadata(&meta)))
-}
-
 /// Snowflake identifies an RSA key pair by `SHA256:` plus base64 SHA-256 of
 /// the SubjectPublicKeyInfo DER (`RSA_PUBLIC_KEY_FP`)
 fn parse_rsa_key_and_fingerprint(pem_bytes: &[u8]) -> Result<(EncodingKey, String)> {
@@ -1146,7 +1236,27 @@ fn streaming_scalar(bytes: &[u8], field: &str) -> Result<String> {
     Ok(value)
 }
 
-fn validate_ingest_host(host: &str, account: &Url) -> Result<()> {
+const DEFAULT_ALLOWED_HOST_SUFFIXES: &[&str] = &["snowflakecomputing.com", "snowflakecomputing.cn"];
+
+pub(super) fn match_allowed_host_suffix(host: &str, extra_suffixes: &[String]) -> Option<String> {
+    let lower = host.to_ascii_lowercase();
+    if !lower.split('.').all(|label| !label.is_empty()) {
+        return None;
+    }
+    DEFAULT_ALLOWED_HOST_SUFFIXES
+        .iter()
+        .copied()
+        .chain(extra_suffixes.iter().map(String::as_str))
+        .map(str::to_ascii_lowercase)
+        .find(|suffix| {
+            lower
+                .strip_suffix(suffix.as_str())
+                .and_then(|prefix| prefix.strip_suffix('.'))
+                .is_some_and(|prefix| !prefix.is_empty())
+        })
+}
+
+fn validate_ingest_host(host: &str, account: &Url, allowed_host_suffixes: &[String]) -> Result<()> {
     ensure!(
         !host.is_empty()
             && host
@@ -1159,24 +1269,20 @@ fn validate_ingest_host(host: &str, account: &Url) -> Result<()> {
     if account.scheme() == "http" && host == account_host {
         return Ok(());
     }
-    ensure!(
-        account_host.ends_with(".snowflakecomputing.com")
-            || account_host.ends_with(".snowflakecomputing.cn"),
-        "invalid Snowflake account hostname"
-    );
-    let suffix = if account_host.ends_with(".snowflakecomputing.cn") {
-        ".snowflakecomputing.cn"
-    } else {
-        ".snowflakecomputing.com"
+    let Some(suffix) = match_allowed_host_suffix(account_host, allowed_host_suffixes) else {
+        bail!("invalid Snowflake account hostname");
     };
     let host = host.to_ascii_lowercase();
+    let Some(prefix) = host
+        .strip_suffix(suffix.as_str())
+        .and_then(|p| p.strip_suffix('.'))
+    else {
+        bail!("Snowflake ingest hostname outside ingest domain");
+    };
     ensure!(
-        host.ends_with(suffix)
-            && host[..host.len() - suffix.len()]
-                .split('.')
-                .skip(1)
-                .any(|label| label == "ingest")
-            && host.split('.').all(|label| !label.is_empty()),
+        !prefix.is_empty()
+            && host.split('.').all(|label| !label.is_empty())
+            && prefix.split('.').skip(1).any(|label| label == "ingest"),
         "Snowflake ingest hostname outside ingest domain"
     );
     Ok(())

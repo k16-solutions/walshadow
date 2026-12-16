@@ -257,6 +257,7 @@ fn build_start_replication_cmd(slot: Option<&str>, start_lsn: u64, timeline: u32
     let lsn = format_pg_lsn(start_lsn);
     match slot {
         Some(slot) => {
+            let slot = crate::pg::quote_ident(slot);
             format!("START_REPLICATION SLOT {slot} PHYSICAL {lsn} TIMELINE {timeline}")
         }
         None => format!("START_REPLICATION {lsn} TIMELINE {timeline}"),
@@ -384,7 +385,7 @@ impl SourceFeed {
     }
 
     pub fn with_status_interval(mut self, interval: Duration) -> Self {
-        self.status_interval = interval;
+        self.status_interval = interval.clamp(Duration::from_millis(50), RECEIVE_TIMEOUT / 2);
         self
     }
 
@@ -412,7 +413,7 @@ impl SourceFeed {
     }
 
     /// `START_REPLICATION PHYSICAL <slot>? <start_lsn> TIMELINE <tli>`.
-    /// `Some(slot)` references a permanent physical slot (PG ≥ 9.4).
+    /// `Some(slot)` references a physical slot.
     /// Connection enters CopyBoth mode.
     pub async fn start_physical_replication(
         &mut self,
@@ -455,9 +456,12 @@ impl SourceFeed {
                 "source replication receive timeout"
             );
             self.report(status, false).await;
-            let wake = self
-                .status_due()
-                .max(Instant::now() + Duration::from_millis(50));
+            let wake = if self.parked_status_error.is_some() {
+                self.status_due()
+                    .max(Instant::now() + Duration::from_millis(50))
+            } else {
+                self.status_due()
+            };
             let Ok(msg) =
                 tokio::time::timeout_at(deadline.min(wake), self.conn.recv_message()).await
             else {
@@ -541,10 +545,7 @@ impl SourceFeed {
     }
 
     fn status_due(&self) -> Instant {
-        self.last_status
-            + self
-                .status_interval
-                .clamp(Duration::from_millis(50), RECEIVE_TIMEOUT / 2)
+        self.last_status + self.status_interval
     }
 
     pub fn parked_status_due(&self) -> Option<Instant> {
@@ -800,6 +801,19 @@ pub async fn seed_all_databases(
 /// with `/`, TLS-or-plain TCP otherwise. Shared with the COPY backfiller
 /// ([`crate::backfill::copy_backfill`]), which opens its own session per backfill.
 pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
+    let (client, conn) = sql_connection(cfg).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(client)
+}
+
+pub(crate) async fn sql_connection(
+    cfg: &PgConfig,
+) -> Result<(
+    Client,
+    impl Future<Output = Result<(), tokio_postgres::Error>> + use<>,
+)> {
     // k16 fork: the login of `[source] credentials_file`, read now
     let login = crate::source_credentials::resolve(cfg).await?;
     let mut tp_cfg = tokio_postgres::Config::new();
@@ -836,14 +850,10 @@ pub async fn open_sql_client(cfg: &PgConfig) -> Result<Client> {
         }
     };
 
-    let (client, conn) = tp_cfg
+    tp_cfg
         .connect_raw(stream, NoTls)
         .await
-        .map_err(|err| crate::source_credentials::connect_error(cfg, err.into()))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    Ok(client)
+        .map_err(|err| crate::source_credentials::connect_error(cfg, err.into()))
 }
 
 #[cfg(test)]
@@ -913,6 +923,24 @@ mod tests {
         let (started, ()) = tokio::join!(feed.start_physical_replication(None, 0, 1), server);
         started.unwrap();
         (feed, socket)
+    }
+
+    #[tokio::test]
+    async fn feedback_deadline_does_not_move_after_a_recent_read() {
+        let (mut feed, _server) = mock_feed().await;
+        tokio::time::pause();
+        feed.status_interval = Duration::from_millis(33);
+        let previous = Instant::now();
+        feed.last_status = previous;
+        tokio::time::advance(Duration::from_millis(30)).await;
+        let mut buf = Vec::new();
+        let read = feed.next_event(StandbyStatus::default(), &mut buf);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), read)
+                .await
+                .is_err()
+        );
+        assert!(feed.last_status > previous);
     }
 
     #[tokio::test]
@@ -1174,7 +1202,7 @@ mod tests {
 
         let with_slot = build_start_replication_cmd(Some("phys"), lsn, 1);
         assert_eq!(
-            with_slot, "START_REPLICATION SLOT phys PHYSICAL B/4C000000 TIMELINE 1",
+            with_slot, "START_REPLICATION SLOT \"phys\" PHYSICAL B/4C000000 TIMELINE 1",
             "high word must be hex (B), not decimal (11)"
         );
 
@@ -1322,3 +1350,6 @@ mod tests {
         );
     }
 }
+
+#[path = "../temporary_slot/ext/source/source_feed.rs"]
+mod temporary_slot;

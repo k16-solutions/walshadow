@@ -49,6 +49,7 @@ separate validation.
 cargo build --release --bin walshadow-stream
 cp config/snowflake.toml /etc/walshadow/snowflake.toml
 # Edit PostgreSQL/Snowflake identifiers, paths, stage location, and selected tables.
+walshadow-stream validate --config /etc/walshadow/snowflake.toml
 ```
 
 The example is [config/snowflake.toml](../config/snowflake.toml). Select exactly
@@ -56,6 +57,15 @@ one destination with `[destination] kind = "snowflake"`; do not include `[ch]`.
 `walshadow-stream init` currently writes ClickHouse configuration, so edit the
 Snowflake TOML directly. Use `--config` (the existing `--ch-config` spelling is
 an alias) to supply the file.
+
+`walshadow-stream validate --config <path>` loads root config, sibling `.d`
+fragments in lexical order and tenant declarations, running the config-parsing
+and destination checks boot and reload run without connecting to PostgreSQL or
+Snowflake. Checks needing CLI arguments, files or connections (key and state
+files, the TOAST dir, the bridge database seat limit, bootstrap resolution) run
+only at startup. It prints errors with file and key to stderr and exits
+non-zero on failure, including when neither the path nor its `.d` fragments
+exist.
 
 `database` and `internal_schema` take ASCII letters, digits and underscores
 only, because Snowpipe Streaming addresses them by name. The stage bucket,
@@ -70,6 +80,13 @@ warehouse, user, credential file paths, `statement_timeout_secs` and
 `sql_async` reload live; channel, pool, merge-interval, state, `ack_after`
 and `landing_tables` settings apply on restart. Credential file contents can rotate without restarting. Source
 endpoint changes retain the existing planned-switchover checks.
+
+The account identity is the HTTPS origin. Changing host case, a trailing
+`/` or an explicit `:443` keeps the same state. A different port changes the
+identity. When upgrading from a version that hashes the literal URL, keep
+`account_url` spelled exactly as before for the first start. The daemon
+checks the source and destination ownership record and pending data before
+updating the record in place. Subsequent starts accept equivalent spellings.
 
 Reads and idempotent DDL (receipt probes, batch completeness checks, view
 listings, `CREATE … IF NOT EXISTS`) run synchronously: Snowflake answers one
@@ -119,6 +136,43 @@ Keep Snowflake credentials out of TOML. Choose one of:
   re-signing when the key file changes or Snowflake rejects the token. Set
   `public_key_fingerprint` only to pin an expected `SHA256:` fingerprint;
   omitting it lets the key file rotate without changing config.
+
+`account_url` accepts only HTTPS hosts with at least one DNS label under
+`snowflakecomputing.com` or `snowflakecomputing.cn` by default, rejecting bare
+suffixes and IP literals. Standard PrivateLink hosts
+(`<account>.<region>.privatelink.snowflakecomputing.com`) are already allowed by
+default; add `allowed_host_suffixes` only for custom DNS or proxies; Snowpipe
+Streaming ingest-host discovery requires the ingest host to sit under the same
+suffix that `account_url` matched.
+
+Allow only suffixes whose subdomains you control. A registry writer can
+choose any host under an allowed suffix and send credentials to it. Config
+validation rejects public suffixes in the bundled Public Suffix List, including
+private entries such as `cloudfront.net`, and the shared `amazonaws.com` and
+`amazonaws.com.cn` domains. The list cannot identify every shared domain.
+
+`[snowflake_policy]` can be set only from operator config files and the control
+socket (which is operator-trusted, like the files), never from tenant specs
+(`[tenant.<id>]`, `ctl tenant`) or SQL registry rows:
+
+```toml
+[snowflake_policy]
+allowed_host_suffixes = ["snowflake-proxy.example.internal"] # extra DNS suffixes for custom DNS or proxies
+credential_dir = "/run/secrets/walshadow"                    # confine token_file and private_key_file
+```
+
+Set `credential_dir` in production. Without it, credential paths are
+unrestricted. With it, the directory, `token_file` and `private_key_file`
+must be absolute paths. Config validation and reads walk existing components
+under the configured directory, following symlinks before processing `..`.
+Each step must stay inside the directory. Validation allows a missing mount or
+file, but rejects `..` after a missing component and existing targets other
+than regular files. Validation does not read credential contents.
+
+Each read repeats the check, including before reusing a cached JWT. The
+daemon opens the checked file through Linux `/proc/self/fd` and reads that
+same file even if Kubernetes replaces the Secret symlink and removes the old
+version. A missing file during lookup gets one retry. Keep procfs mounted.
 
 Use the AWS SDK's renewable credential chain (instance/task role, web identity,
 or configured profile) for S3; no AWS access key belongs in the Snowflake
@@ -194,13 +248,10 @@ required by the [SQL API](https://docs.snowflake.com/en/developer-guide/sql-api/
 
 ## Run and observe
 
-Keep the PostgreSQL username and password in the file `[source]
-credentials_file` names, `/run/secrets/walshadow/source.json` in the example: a
-JSON object with `username` and `password`, the shape AWS Secrets Manager stores
-database secrets in. walshadow reads it for every new source connection, so a
-rotated secret needs no restart. See
-[source credentials file](source-credentials.md).
-`WALSHADOW_PG_URL` also works, for development.
+Set `[source] credentials_file` to `/run/secrets/walshadow-source/source.json`
+as in the example. Keep this PostgreSQL login separate from Snowflake keys.
+Each new connection reads the current [source credentials](source-credentials.md).
+Use `WALSHADOW_PG_URL` for development.
 
 Start with the configured slot:
 
@@ -228,6 +279,14 @@ state together across restarts. A new daemon must use the same source identity,
 configuration fingerprint, and state directory; do not delete a staged object
 while its batch may still be retried.
 
+In the single-database Snowflake layout, `walshadow_replication_latency_seconds`
+and `walshadow_commit_timestamp_seconds{at="ack"}` measure commit-to-acknowledgment
+latency and freshness as on ClickHouse. With `ack_after = "outbox"`, acknowledgment
+happens on local outbox fsync, so those metrics measure commit to outbox durability
+rather than commit to Snowflake apply; they can keep advancing during a Snowflake
+outage while the outbox accepts batches, and acknowledgments stall once the outbox
+reaches `state.max_bytes`.
+
 Snowflake plans each committed transaction in memory before it ships. Its WAL
 records and resolved TOAST values must fit the memory budget's admission share:
 `[memory] resident_payload_max` less its value reserve, or `[ch] plan_disk_max`
@@ -236,6 +295,27 @@ ClickHouse spills larger plans to disk as ClickHouse column chunks, which
 Snowflake can't read, so a larger transaction stops the daemon with an error
 naming `resident_payload_max`. Raise it, with memory to match, if your source
 commits transactions that large.
+
+### Query tags
+
+Every SQL API request sets `parameters.query_tag` to a compact JSON object for
+`QUERY_HISTORY` cost attribution:
+
+```json
+{"tenant":"acme","schema":"public","table":"orders","kind":"merge"}
+```
+
+- `tenant` is the configured tenant id (`default` in the single-database layout).
+- `schema` and `table` are the unquoted target schema and table names, omitted
+  on statements not tied to one table (preflight, shared schema and receipts
+  DDL, receipts pruning).
+- `kind` classifies the SQL API request: `merge`, `copy`, `ddl`, `receipt`,
+  `verify` or `cleanup`. A MERGE transaction's receipt write carries `merge`,
+  and the separate receipt readback carries `receipt`. Row values never appear
+  in the tag.
+
+Snowpipe Streaming ingest is not a SQL statement, so its cost shows in Snowpipe
+Streaming usage rather than `QUERY_HISTORY`.
 
 ## Verification and qualification
 

@@ -38,6 +38,7 @@ pub struct Reloader {
     resolvers: Mutex<Vec<Arc<crate::config::ConfigResolver>>>,
     tenants: Mutex<std::collections::BTreeMap<String, Arc<crate::config::ConfigResolver>>>,
     reconcile: std::sync::atomic::AtomicBool,
+    pub(crate) fragment_lock: Mutex<Option<crate::tenant::audit::Pending>>,
 }
 
 impl Reloader {
@@ -110,7 +111,7 @@ impl Reloader {
                     target: "walshadow::control",
                     tenant = %id,
                     error = %e,
-                    "tenant reload failed; its last config stays in effect",
+                    "tenant reload failed, keeping the last routing snapshot",
                 );
                 first_err.get_or_insert(anyhow::anyhow!("reload tenant {id}: {e}"));
             }
@@ -153,8 +154,6 @@ pub struct SharedCtx {
     pub cli_base: Table,
     pub metrics: MetricsRegistry,
     pub reloader: Arc<Reloader>,
-    /// Prevents concurrent fragment updates from overwriting each other
-    pub frag_lock: Arc<Mutex<()>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -259,7 +258,7 @@ async fn handle_conn(mut stream: UnixStream, ctx: &SharedCtx) -> std::io::Result
     // EOF framing allows newlines in TOML values
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await?;
-    let resp = dispatch(&buf, ctx).await;
+    let resp = crate::tenant::audit::control(&stream, &buf, dispatch(&buf, ctx)).await;
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
@@ -271,6 +270,7 @@ async fn dispatch(buf: &[u8], ctx: &SharedCtx) -> String {
         Ok(r) => r,
         Err(e) => return err(format!("{e:#}")),
     };
+    crate::tenant::audit::target(req.verb, &req.config);
     let res: Result<String> = match req.verb {
         "apply" => apply(ctx, &req).await,
         "unset" => unset(ctx, &req).await,
@@ -297,17 +297,19 @@ async fn apply(ctx: &SharedCtx, req: &Request<'_>) -> Result<String> {
     if req.config.is_empty() {
         bail!("empty apply (send a TOML fragment as the body)");
     }
-    let _guard = ctx.frag_lock.lock().await;
+    let _guard = ctx.reloader.fragment_lock.lock().await;
     let mut root = load(&ctx.fragment.path()).await?;
-    crate::emitter_config::merge_tables(&mut root, req.config.clone());
+    crate::tenant::audit::edit(&mut root, |root| {
+        crate::emitter_config::merge_tables(root, req.config.clone())
+    });
     commit(ctx, &ctx.fragment, &root).await
 }
 
 /// Removes named keys without touching operator-owned base config
 async fn unset(ctx: &SharedCtx, req: &Request<'_>) -> Result<String> {
-    let _guard = ctx.frag_lock.lock().await;
+    let _guard = ctx.reloader.fragment_lock.lock().await;
     let mut root = load(&ctx.fragment.path()).await?;
-    apply_mask(&mut root, &req.config);
+    crate::tenant::audit::edit(&mut root, |root| apply_mask(root, &req.config));
     commit(ctx, &ctx.fragment, &root).await
 }
 
@@ -330,21 +332,23 @@ async fn commit(ctx: &SharedCtx, frag: &Fragment, root: &Table) -> Result<String
         .await
         .context("rejected: merged config invalid")?;
     save(frag, root).await?;
+    crate::tenant::audit::saved();
     let unfollowed = ctx.reloader.reload().await?;
     Ok(ok_note(&unfollowed))
 }
 
 /// Matches startup validation so accepted fragments remain restart-safe
-async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
-    let mut merged = ctx.cli_base.clone();
-    let files = crate::emitter_config::load_merged_with(&ctx.ch_config, Some((frag, root))).await?;
-    // k16 fork: a `[source] credentials_file` replaces the CLI login
-    SourceConn::yield_credentials(&mut merged, &files);
-    crate::emitter_config::merge_tables(&mut merged, files);
+pub(crate) async fn validate(ctx: &SharedCtx, frag: &Path, root: &Table) -> Result<()> {
+    let merged = crate::emitter_config::load_effective_with(
+        &ctx.ch_config,
+        ctx.cli_base.clone(),
+        Some((frag, root)),
+    )
+    .await?;
     crate::emitter_config::EmitterConfig::from_table(&merged)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    crate::tenant::check::validate(&merged)
+    ctx.reloader.validate_destinations(&merged).await
 }
 
 /// A request naming `tenant = "<id>"` reads through that tenant's view:
@@ -823,7 +827,7 @@ pub(crate) fn masked(mut root: Table) -> Table {
 
 // ---- TOML file + postgres helpers -----------------------------------------
 
-async fn load(path: &Path) -> Result<Table> {
+pub(crate) async fn load(path: &Path) -> Result<Table> {
     match tokio::fs::read_to_string(path).await {
         Ok(s) => s
             .parse::<Table>()
@@ -844,12 +848,17 @@ async fn save(frag: &Fragment, root: &Table) -> Result<()> {
     .with_context(|| format!("write {}", frag.path().display()))
 }
 
-/// `dbname` names one of the config's databases; `None` takes `[source] dbname`
-pub(crate) async fn pg_connect(root: &Table, dbname: Option<&str>) -> Result<Client> {
+pub(crate) fn pg_source(root: &Table) -> Result<SourceConn> {
     let conn = SourceConn::from_table(root).map_err(|e| anyhow::anyhow!("[source] {e}"))?;
     if conn.host.is_empty() {
         bail!("source host not set");
     }
+    Ok(conn)
+}
+
+/// `dbname` names one of the config's databases; `None` takes `[source] dbname`
+pub(crate) async fn pg_connect(root: &Table, dbname: Option<&str>) -> Result<Client> {
+    let conn = pg_source(root)?;
     let mut cfg = conn.to_pg_config();
     if let Some(db) = dbname {
         cfg.database = db.to_string();
@@ -1241,7 +1250,6 @@ mod tests {
             cli_base: Table::new(),
             metrics: MetricsRegistry::new(),
             reloader: Arc::new(Reloader::default()),
-            frag_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1561,3 +1569,6 @@ mod tests {
         assert!(resp.starts_with("OK"), "{resp}");
     }
 }
+
+#[path = "../tenant/ext/ops/control.rs"]
+mod tenant;

@@ -20,6 +20,7 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use tokio::io::AsyncReadExt;
 use walrus::pg::replication::conn::{PgConfig, ReplicationConn};
 
 /// Starts the username of a [`PgConfig`] whose login is read from the file
@@ -44,10 +45,19 @@ impl std::fmt::Debug for Credentials {
 
 /// Read the credentials file as it is now
 pub async fn read(path: &Path) -> Result<Credentials> {
+    const MAX_BYTES: usize = 64 * 1024;
     let shown = path.display();
-    let bytes = tokio::fs::read(path)
+    let context = || format!("read source credentials file {shown}");
+    let file = tokio::fs::File::open(path).await.with_context(context)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
         .await
-        .with_context(|| format!("read source credentials file {shown}"))?;
+        .with_context(context)?;
+    ensure!(
+        bytes.len() <= MAX_BYTES,
+        "source credentials file {shown} exceeds 64 KiB"
+    );
     parse(&bytes).with_context(|| format!("source credentials file {shown}"))
 }
 
@@ -76,11 +86,14 @@ fn parse(bytes: &[u8]) -> Result<Credentials> {
     Ok(Credentials { username, password })
 }
 
+pub(crate) fn file_login(path: &Path) -> (String, Option<String>) {
+    (format!("{DEFERRED_USER}{}", path.display()), None)
+}
+
 /// `cfg` taking its login from `file` at each connect, unchanged without one
 pub fn defer(mut cfg: PgConfig, file: Option<&Path>) -> PgConfig {
     if let Some(path) = file {
-        cfg.user = format!("{DEFERRED_USER}{}", path.display());
-        cfg.password = None;
+        (cfg.user, cfg.password) = file_login(path);
     }
     cfg
 }
@@ -162,16 +175,15 @@ mod tests {
     use super::*;
 
     fn pg(user: &str, password: Option<&str>) -> PgConfig {
-        PgConfig {
+        crate::emitter_config::SourceConn {
             host: "db".into(),
-            port: 5432,
             user: user.into(),
             password: password.map(Into::into),
-            database: "app".into(),
-            application_name: "walshadow".into(),
+            dbname: "app".into(),
             sslmode: walrus::pg::replication::tls::SslMode::Disable,
-            tls: Default::default(),
+            ..Default::default()
         }
+        .to_pg_config()
     }
 
     #[test]
@@ -244,6 +256,22 @@ mod tests {
             !held.contains("pw-") && !held.contains("walshadow_"),
             "{held}"
         );
+    }
+
+    #[tokio::test]
+    async fn credentials_file_size_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("login.json");
+        let mut doc = br#"{"username":"role","password":"pw-canary"}"#.to_vec();
+        doc.resize(64 * 1024, b' ');
+        std::fs::write(&path, &doc).unwrap();
+        assert_eq!(read(&path).await.unwrap().username, "role");
+        doc.push(b' ');
+        std::fs::write(&path, doc).unwrap();
+        let err = format!("{:#}", read(&path).await.unwrap_err());
+        assert!(err.contains("login.json") && err.contains("64 KiB"));
+        assert!(!err.contains("pw-canary"));
+        assert!(read(dir.path()).await.is_err());
     }
 
     #[tokio::test]

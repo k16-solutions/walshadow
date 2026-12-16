@@ -7,7 +7,7 @@ host = "postgres.example.internal"
 port = 5432
 # JSON {"username": ..., "password": ...}, read for every new connection.
 # Replaces user and password; see docs/source-credentials.md.
-credentials_file = "/run/secrets/walshadow/source.json"
+credentials_file = "/run/secrets/walshadow-source/source.json"
 dbname = "app"
 sslmode = "verify-full"
 slot = "walshadow_snowflake"
@@ -21,6 +21,13 @@ mode = "off"
 [table.public.orders]
 replicate = true
 initial_load = "copy"
+
+# Daemon-level Snowflake allowlists (rejected inside [tenant.<id>]).
+# Standard PrivateLink hosts (*.privatelink.snowflakecomputing.com) are allowed
+# by default; add allowed_host_suffixes only for custom DNS or proxies.
+# [snowflake_policy]
+# allowed_host_suffixes = ["snowflake-proxy.example.internal"]
+# credential_dir = "/run/secrets/walshadow"
 
 [snowflake]
 account_url = "https://org-account.snowflakecomputing.com/"

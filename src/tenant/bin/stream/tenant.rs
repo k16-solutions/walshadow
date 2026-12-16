@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
+use walshadow::atomic_stats::HistogramSnapshot;
 use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
@@ -214,7 +215,10 @@ impl SessionShared {
             &effective,
             self.sysid_num,
             &decl.dbname,
-            Some((tenants.decoder_pool_size, tenants.inserter_pool_size)),
+            Some((
+                decl.id.as_str(),
+                (tenants.decoder_pool_size, tenants.inserter_pool_size),
+            )),
         )
         .await
         .with_context(|| format!("tenant {}: config", decl.id))?;
@@ -1663,12 +1667,17 @@ pub(crate) async fn metrics_view(
             let safe = b.resume_safe_lsn(t.emitter_ack.get()).get();
             (b.stats().xacts_active, safe)
         };
-        let emitted = t.emitter_stats.as_ref().map_or((0, 0), |s| {
-            (
-                s.rows_emitted.load(Ordering::Relaxed),
-                s.backfill_copy_rows.load(Ordering::Relaxed),
-            )
-        });
+        let ack_commit_ts = t.ack_probe.borrow().ack_commit_ts;
+        let (rows_emitted, backfill_copy_rows, replication_latency) = t
+            .emitter_stats
+            .as_ref()
+            .map_or((0, 0, HistogramSnapshot::default()), |s| {
+                (
+                    s.rows_emitted.load(Ordering::Relaxed),
+                    s.backfill_copy_rows.load(Ordering::Relaxed),
+                    s.replication_latency.snapshot(1e6),
+                )
+            });
         let queue_depth = router
             .tenants()
             .iter()
@@ -1687,11 +1696,45 @@ pub(crate) async fn metrics_view(
             lag_bytes: head.saturating_sub(resume_safe),
             queue_depth,
             xacts_active,
-            rows_emitted: emitted.0,
-            backfill_copy_rows: emitted.1,
+            rows_emitted,
+            backfill_copy_rows,
+            ack_commit_ts,
+            replication_latency,
         });
     }
     out
+}
+
+pub(crate) async fn boot_tenants(
+    args: &Args,
+    merged: &mut toml::Table,
+    reloader: &walshadow::control::Reloader,
+    metrics: &walshadow::metrics::MetricsRegistry,
+) -> Result<Option<walshadow::tenant::TenantsConfig>> {
+    use walshadow::tenant::{Registry, TenantsConfig, check, ctl};
+
+    let Err(error) = check::validate_async(merged).await else {
+        return TenantsConfig::from_table(merged);
+    };
+    let mut cluster = merged.clone();
+    cluster.remove("tenant");
+    let (Some(path), Some(Registry::Sql { schema, .. })) = (
+        args.ch_config.as_deref(),
+        TenantsConfig::from_table(&cluster)?.map(|t| t.registry),
+    ) else {
+        return Err(error);
+    };
+    if !tokio::fs::try_exists(ctl::registry_mirror_path(path)).await? {
+        return Err(error);
+    }
+    check::validate_async(&cluster).await?;
+    let base = crate::args::cli_base(args);
+    reloader
+        .mirror_registry(path, &base, &schema, metrics)
+        .await?;
+    let (next, tenants) = check::load_validated(path, base).await?;
+    *merged = next;
+    Ok(tenants)
 }
 
 /// Mirror the SQL registry into its config fragment every poll, reloading
@@ -1702,16 +1745,17 @@ pub(crate) fn spawn_registry_poller(
     schema: String,
     poll: Duration,
     reloader: Arc<walshadow::control::Reloader>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let pass = async {
-                let root = walshadow::emitter_config::load_effective(&config, cli_base.clone())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                walshadow::tenant::ctl::mirror_registry(&config, &root, &schema).await
-            };
-            match pass.await {
+    metrics: walshadow::metrics::MetricsRegistry,
+    io: &tokio_util::task::TaskTracker,
+) -> tokio_util::sync::DropGuard {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let guard = stop.clone().drop_guard();
+    io.spawn(async move {
+        while !stop.is_cancelled() {
+            match reloader
+                .mirror_registry(&config, &cli_base, &schema, &metrics)
+                .await
+            {
                 Ok(true) => {
                     if let Err(e) = reloader.reload().await {
                         tracing::warn!(target: "walshadow::tenant", error = %format!("{e:#}"), "reload after registry change failed");
@@ -1724,9 +1768,10 @@ pub(crate) fn spawn_registry_poller(
                     "tenant registry poll failed; keeping the last mirror",
                 ),
             }
-            tokio::time::sleep(poll).await;
+            let _ = tokio::time::timeout(poll, stop.cancelled()).await;
         }
-    })
+    });
+    guard
 }
 
 /// Snowflake storage setup is metadata round trips; do it for every start
@@ -1814,4 +1859,68 @@ fn spawn_snowflake_maintenance(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn registry_boot_does_not_replace_bad_operator_input_without_a_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("walshadow.toml");
+        let args = crate::args::args_from(&["--config", config.to_str().unwrap()]);
+        for registry in ["config", "sql"] {
+            let mut merged = toml::toml! {
+                [tenants]
+                registry = (registry)
+                [tenant.acme]
+            };
+            let original = merged.clone();
+            let error = boot_tenants(&args, &mut merged, &Default::default(), &Default::default())
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("requires dbname"),
+                "{error:#}"
+            );
+            assert_eq!(merged, original);
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_shutdown_drains_the_current_pass_and_skips_the_poll_interval() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let io = tokio_util::task::TaskTracker::new();
+        let poller = spawn_registry_poller(
+            dir.path().join("walshadow.toml"),
+            format!("[source]\nhost = '127.0.0.1'\nport = {port}\nsslmode = 'disable'\n")
+                .parse()
+                .unwrap(),
+            "walshadow".into(),
+            Duration::from_secs(60),
+            Arc::default(),
+            walshadow::metrics::MetricsRegistry::new(),
+            &io,
+        );
+        let (source, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(poller);
+        io.close();
+        tokio::time::pause();
+        assert!(
+            timeout(Duration::from_millis(100), io.wait())
+                .await
+                .is_err()
+        );
+        tokio::time::resume();
+        drop(source);
+        timeout(Duration::from_secs(2), io.wait()).await.unwrap();
+    }
 }

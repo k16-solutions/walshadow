@@ -20,7 +20,7 @@ the top level: `[destination]`, `[snowflake]` or `[ch]`, `[stream]`,
 `[table.*]`, `[namespace.*]`, `[runtime_config]`, `[system_columns]`,
 `[toast]`. Cluster-wide sections stay at the top: `[source]` (endpoint,
 credentials, slot and the **admin database** in `dbname`), `[memory]`,
-`[bootstrap]`, `[backup]`.
+`[bootstrap]`, `[backup]`, `[snowflake_policy]`.
 
 ```toml
 [source]
@@ -95,6 +95,10 @@ lock is ever shared. The daemon and `ctl` refuse a config where two tenants:
   database`, a namespace or table `target_database`, a named instance or a
   tee. Two tenants left at the default database collide, so give each its own
 
+Snowflake accounts compare by HTTPS origin. Host case, a trailing `/` and
+an explicit `:443` neither create a distinct destination nor trigger a fresh
+initial load. See [Snowflake state ownership](snowflake.md) before upgrading.
+
 A route a tenant's runtime config rows (`config_table`, `config_namespace`)
 resolve outside its reserved ClickHouse databases is refused before publishing
 an existing mapping. The prior snapshot remains in effect and the rejection is
@@ -110,6 +114,28 @@ destination.
 The replication role needs `CONNECT` on every tenant database and the
 privileges a single-database deployment needs there (runtime-config tables,
 `COPY` initial loads).
+
+### Standby COPY
+
+Set `[source] replica_host` or `replica_user` to route bulk reads to a hot
+standby. Grant the standby login `REPLICATION`, `CONNECT` on each tenant
+database, `USAGE` on selected schemas and `SELECT` on selected tables.
+For tables with row security, use a login exempt from their policies.
+COPY sets `row_security = off` to prevent silently omitting rows.
+Allow both physical replication and SQL connections in `pg_hba.conf`.
+COPY uses the default access to `pg_stat_replication` and
+`pg_stat_wal_receiver`. It needs no `pg_read_all_stats` membership or
+`EXECUTE` on `pg_control_system()` or `pg_control_checkpoint()`.
+
+When COPY seeds the TOAST mirror (default `clickhouse` mode), grant
+`USAGE` on schema `pg_toast` and `SELECT` on each selected table's TOAST
+heap. Find the heap with `SELECT reltoastrelid::regclass FROM pg_class
+WHERE oid = 'app.orders'::regclass AND reltoastrelid <> 0`.
+
+Reserve one WAL sender on the standby per concurrent COPY, in addition to
+other replication clients. Route both connections to the same standby.
+COPY checks the replication connection's identity and WAL history against
+the source and refuses to read from the primary if verification fails.
 
 ## Manage tenants
 
@@ -129,6 +155,15 @@ A spec holds the tenant's sections without the `tenant.<id>.` prefix
 (`[snowflake]`, `[stream]`, `[table.public.orders]`, …); `--spec -` reads
 stdin. Every change is validated against the whole merged config before it
 lands, then reloaded; SIGHUP after editing fragments by hand does the same.
+Run `walshadow-stream validate --config <path>` in CI or pre-install hooks to
+run the config-parsing and destination checks boot and reload run against root
+config, `.d` fragments and tenant declarations offline; with `registry = "sql"`,
+it validates the mirrored `70-registry.toml` if present without connecting to
+PostgreSQL. It fails when neither the path nor its `.d` fragments exist, so a
+mistyped path does not pass. With `credential_dir`, validation checks existing
+path components and symlinks without reading credentials. Credential contents,
+state files, the TOAST dir, the bridge database seat limit and bootstrap
+resolution are checked at startup or when used.
 
 | Change | Effect |
 |---|---|
@@ -152,11 +187,68 @@ registry_schema = "walshadow"   # table walshadow.tenant, created on first use
 registry_poll_secs = 10
 ```
 
-`ctl tenant` then writes rows; rows written directly take effect within one
-poll. Columns: `id`, `dbname`, `spec` (the tenant table as TOML, without
-`dbname`), `state` (`active` or `detached`). The daemon mirrors the rows into
-`<config>.d/70-registry.toml`; edit the table, not the mirror. Keep
-credentials as file references in the spec, as in config.
+`ctl tenant` writes rows with `id`, `dbname`, `spec` (the tenant table as
+TOML, without `dbname` or `state`) and `state` (`active` or `detached`). Edit
+the table directly or use `ctl tenant`. The daemon owns the generated
+`<config>.d/70-registry.toml` mirror. Keep credentials as file references
+and set the operator's [Snowflake policy](snowflake.md).
+
+Treat registry writers as trusted operators. The daemon creates the table
+and revokes table privileges from `PUBLIC` on creation and whenever a later
+sync observes a public grant. Audit existing grants and role
+memberships separately. If another role provisions tenants, grant only that
+role `USAGE` on the schema and the required `SELECT`, `INSERT`, `UPDATE` and
+`DELETE` privileges on the table.
+
+A poll commits its SQL snapshot before checking files or publishing the
+mirror. A control command keeps validation inside its five-second transaction
+budget so invalid changes roll back. Statements have a two-second timeout.
+
+Each poll checks the rows against the current policy, tenant limits, other
+destinations and operator fragments before replacing the mirror. An invalid
+new row stays out. An invalid edit keeps the previous declaration in effect
+only while it still passes validation. Valid changes to other tenants still
+apply. Deleting a row removes its mirrored declaration. If the current policy
+invalidates the mirror while the daemon is down, startup polls SQL and checks
+the rebuilt mirror before attaching tenants.
+
+Check `ctl tenant list` for `REGISTRY_ERROR`. A new rejected row shows
+`rejected` as its phase. A tenant still running its previous declaration
+keeps its live phase. The daemon logs the tenant id and a reason without the
+spec. Correct or remove the row to clear the error on the next successful poll.
+The `ctl` commands validate changes in the SQL transaction. If publishing the
+mirror or reloading fails after commit, the error says the change was saved
+in SQL. Check the row before retrying.
+
+### Audit changes
+
+Route the daemon's INFO target `walshadow::audit` to separate retention.
+Keep `walshadow::audit=info` in `RUST_LOG` when filtering other logs.
+Each mutating socket request records its wire command, Unix time in
+milliseconds, tenant IDs where applicable and peer UID, GID and PID when
+available. Check `outcome` for `ok`, `rejected` or `saved_error` (saved but a
+later step failed). The diff reports `create`, `remove`, or sections added
+(`+`), changed (`~`) or removed (`-`). Reloads and unchanged or rejected
+requests report `none`. Values and error text stay out of the event.
+
+The control socket has mode `0600`. A peer normally runs as the daemon user
+or root. Its UID alone cannot identify an operator. Correlate the time and
+PID with the access logs for the session that ran `ctl`.
+
+A successful SQL mirror write records one `registry-sync` per changed tenant
+outside the command's own change. Unchanged declarations and rejected edits
+that keep the last declaration produce no sync event. Pending attribution
+lives in memory. If shutdown interrupts `tenant-put` after SQL commits but
+before the mirror changes, the next daemon can report the change as
+`registry-sync`.
+
+To identify direct SQL writers, give each writer a distinct PostgreSQL login.
+On a server with pgAudit, enable `pgaudit.log = 'write'` and
+`pgaudit.log_relation = on` for registry writers. Include the login, database
+and session ID (`%u %d %c`) in `log_line_prefix`. Keep
+`pgaudit.log_statement` and `pgaudit.log_parameter` off to avoid logging
+tenant specifications. Match the registry relation and time to the database
+audit trail. A shared login still requires the caller's own audit log.
 
 ## How attaching works
 
@@ -210,6 +302,9 @@ receipt.
 
 ## Monitor
 
+Alert when `walshadow_tenant_registry_rejected_rows` is nonzero. This gauge
+counts rejected SQL rows at the last successful poll across all tenants.
+
 Every tenant reports under a `tenant` label:
 
 | Metric | Meaning |
@@ -218,10 +313,29 @@ Every tenant reports under a `tenant` label:
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |
+| `walshadow_tenant_ack_commit_timestamp_seconds` | Highest acknowledged source commit time (Unix seconds, high-water mark); absent until a commit is acknowledged |
+| `walshadow_tenant_replication_latency_seconds` | Commit-to-acknowledgment latency histogram per confirmed commit (1 ms doubling to 131 s) |
 | `walshadow_tenant_queue_depth` | Records waiting for the tenant's decoder |
 | `walshadow_tenant_xacts_active` | Transactions the tenant buffers |
 | `walshadow_tenant_rows_emitted_total` | Rows delivered |
 | `walshadow_tenant_backfill_copy_rows` | Rows its COPY initial loads shipped |
+
+`walshadow_tenant_ack_commit_timestamp_seconds` holds the highest acknowledged
+source commit time (high-water mark) for that tenant and advances only when a
+commit for it is acknowledged; restarting the daemon clears it until the next
+commit is acknowledged. While a tenant's database is idle, the gauge holds that
+high-water mark even as `walshadow_tenant_ack_lsn` moves over idle WAL, so
+`time() - walshadow_tenant_ack_commit_timestamp_seconds` grows with database
+idleness unless periodic heartbeat writes keep it moving. Initial loads, table
+backfills and aborts do not move the gauge or record samples in
+`walshadow_tenant_replication_latency_seconds`. While a tenant is priming,
+commits in its database can advance the gauge before its initial loads reach the
+destination; watch the tenant's phase and initial-load progress alongside it.
+With Snowflake `ack_after = "outbox"`, acknowledgment happens on local outbox
+fsync, so both series measure commit to outbox durability rather than commit to
+Snowflake apply; they can keep advancing during a Snowflake outage while the
+outbox accepts batches, and acknowledgments stall once the outbox reaches
+`state.max_bytes`.
 
 Alert on `walshadow_tenant_lag_bytes` approaching `max_lag_bytes`, and on
 `phase="detached"` for a tenant you expect active.
