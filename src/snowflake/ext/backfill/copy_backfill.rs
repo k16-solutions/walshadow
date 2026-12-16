@@ -400,8 +400,8 @@ async fn drain_snowflake_copy(
             .map(|tuple| backfill_change(tuple, &[], &desc, 0))
             .collect::<Result<Vec<_>, String>>()
             .map_err(anyhow::Error::msg)?;
-        let mut pending = changes.as_slice();
-        while !pending.is_empty() {
+        let mut pending = changes.iter();
+        while !pending.as_slice().is_empty() {
             if let Some(full) = deliveries.wait(batch.reserve()).await? {
                 send(&mut deliveries, full);
                 continue;
@@ -412,11 +412,12 @@ async fn drain_snowflake_copy(
                     batch.byte_limit - batch.bytes,
                 )
             });
-            let (rows, ends) = deliveries
+            let mut cursor = pending.clone();
+            let (rows, _) = deliveries
                 .wait(render_chunk(
                     &schema,
                     &desc,
-                    pending,
+                    &mut cursor,
                     lineage,
                     oracle.as_deref(),
                     remaining,
@@ -434,7 +435,9 @@ async fn drain_snowflake_copy(
                     deliveries.wait(std::future::ready(())).await?;
                 }
             }
-            pending = &pending[taken.min(ends.len())..];
+            for _ in 0..taken {
+                pending.next();
+            }
         }
         batch.shrink_to_resident();
     }
