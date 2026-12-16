@@ -41,6 +41,19 @@ Use a new Helm release with [trial values](ci/trial-values.yaml). This
 requires an image with `walshadow-preflight`, `walshadow-stream validate`,
 `--temporary-slot` and the mounted source login. Set a unique physical slot
 name, an unused alphanumeric `trial.runId`, a deadline and a transfer cap.
+Set `trial.estimatedBackupMiB` to a recent whole-cluster physical backup
+size, rounded up in MiB. Include every database and tablespace even for a
+one-table test. Use the transfer size before compression. Get the estimate
+from existing backup records or from the source owner.
+
+Helm rejects a backup that would consume the entire Job window even at
+the configured cap. At 8192 KiB/s a 4096 MiB backup takes at least 512
+seconds of the example's 900 seconds. Allow additional time for scheduling,
+preflight, checkpoint, replay, COPY and verification. A successful render
+cannot guarantee completion or safe source load. If the budget is too
+small, use a smaller isolated source. Review any change to the transfer
+cap or deadline with the source owner.
+
 Use a standby address or PlanetScale's `source.replicaUser: "|replica"`.
 The init container verifies the merged config and runs read-only metadata
 preflight against a standby before opening the temporary slot.
@@ -59,8 +72,8 @@ independently of tenant selection. Include only selected tenants. Helm checks
 the bindings against the source database name, uppercased with hyphens changed
 to underscores. It cannot verify remote ownership or grants.
 
-For ID `c2-test-2`, `dbname: client-2`, run `a1` and stage prefix
-`experiment/c2-test`, the release uses the following names.
+For ID `demo-2`, `dbname: client-2`, run `a1` and stage prefix
+`experiment/demo`, the release uses the following names.
 
 | Object | Name |
 | --- | --- |
@@ -69,7 +82,7 @@ For ID `c2-test-2`, `dbname: client-2`, run `a1` and stage prefix
 | Internal schema | `WALSHADOW_RUN_A1_INTERNAL` |
 | Public views | `WALSHADOW_RUN_A1_PUBLIC` |
 | Existing stage | `WALSHADOW_CLIENT_2_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE` |
-| Existing stage URL | `s3://walshadow-test-stage/experiment/c2-test/client-2/` |
+| Existing stage URL | `s3://walshadow-example-stage/experiment/demo/client-2/` |
 | Objects relative to the stage | `trial_a1/` |
 
 Only listed `public` tables replicate. The Job requires a fresh volume, uses

@@ -233,8 +233,8 @@ class Chart(unittest.TestCase):
         root = tomllib.loads(config(docs)["walshadow.toml"])
         self.assertEqual(root["source"]["replica_user"], "|replica")
         self.assertEqual(root["bootstrap"]["copy_concurrency"], 1)
-        for ident, source, dest in (("c2_test_1", "client1", "WALSHADOW_CLIENT1"),
-                                    ("c2-test-2", "client-2", "WALSHADOW_CLIENT_2")):
+        for ident, source, dest in (("demo_1", "client1", "WALSHADOW_CLIENT1"),
+                                    ("demo-2", "client-2", "WALSHADOW_CLIENT_2")):
             tenant = tomllib.loads(config(docs)[f"60-tenant-{ident}.toml"])["tenant"][ident]
             self.assertEqual(tenant["dbname"], source)
             self.assertIs(tenant["stream"]["replicate_all"], False)
@@ -244,49 +244,63 @@ class Chart(unittest.TestCase):
             self.assertEqual(sf["database"], dest + "_DB")
             self.assertEqual(sf["role"], dest + "_ACCESS")
             self.assertEqual(sf["stage"]["name"], dest + "_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE")
-            self.assertEqual(sf["stage"]["prefix"], "experiment/c2-test/" + source)
+            self.assertEqual(sf["stage"]["prefix"], "experiment/demo/" + source)
             self.assertEqual(sf["stage"]["run_prefix"], "trial_a1")
             self.assertIs(sf["primary_role_only"], True)
             self.assertEqual(sf["internal_schema"], "WALSHADOW_RUN_A1_INTERNAL")
             self.assertEqual(sf["schema_mapping"], {"public": "WALSHADOW_RUN_A1_PUBLIC"})
             self.assertEqual(sf["auth"]["private_key_file"], f"/run/secrets/walshadow/{ident}.p8")
 
+    def test_trial_backup_budget(self):
+        for estimate in (None, 0, -1, 1.5, 2**64):
+            with self.subTest(estimate=estimate):
+                render("trial", {"trial": {"estimatedBackupMiB": estimate}}, reject=True)
+        for rate, seconds in ((32, 64), (8192, 900), (1048576, 86400)):
+            limit = rate * seconds // 1024
+            for size in (limit - 1, limit, limit + 1):
+                with self.subTest(rate=rate, seconds=seconds, size=size):
+                    trial = {"bootstrapMaxRateKiB": rate, "deadlineSeconds": seconds,
+                             "estimatedBackupMiB": size}
+                    render("trial", {"trial": trial}, reject=size >= limit)
+        render("trial", {"trial": {"bootstrapMaxRateKiB": 32, "deadlineSeconds": 33,
+                                  "estimatedBackupMiB": 1}})
+
     def test_trial_prefix(self):
         trial = {"stage": {"prefix": "test_02/region-a"}}
         render("trial", {"trial": trial}, reject=True)
         trial["verifiedDestinations"] = {
-            ident: {"stageUrl": f"s3://walshadow-test-stage/test_02/region-a/{database}/"}
-            for ident, database in (("c2_test_1", "client1"), ("c2-test-2", "client-2"))
+            ident: {"stageUrl": f"s3://walshadow-example-stage/test_02/region-a/{database}/"}
+            for ident, database in (("demo_1", "client1"), ("demo-2", "client-2"))
         }
         docs = render("trial", {"trial": trial})
-        tenant = tomllib.loads(config(docs)["60-tenant-c2_test_1.toml"])["tenant"]["c2_test_1"]
+        tenant = tomllib.loads(config(docs)["60-tenant-demo_1.toml"])["tenant"]["demo_1"]
         self.assertEqual(tenant["snowflake"]["stage"]["prefix"], "test_02/region-a/client1")
 
     def test_trial_binding(self):
         for key, value in [
-            ("dbname", "Client1"), ("database", "WALSHADOW_C2_TEST_1_DB"),
+            ("dbname", "Client1"), ("database", "WALSHADOW_DEMO_1_DB"),
             ("database", "WALSHADOW_PROD_DB"), ("role", "WALSHADOW_CLIENT_2_ACCESS"),
             ("stageName", "WALSHADOW_CLIENT_2_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE"),
-            ("stageUrl", "s3://walshadow-test-stage/experiment/c2-test/client-2/"),
+            ("stageUrl", "s3://walshadow-example-stage/experiment/demo/client-2/"),
         ]:
             with self.subTest(key=key, value=value):
-                render("trial", {"trial": {"verifiedDestinations": {"c2_test_1": {key: value}}}},
+                render("trial", {"trial": {"verifiedDestinations": {"demo_1": {key: value}}}},
                        reject=True)
         for source in ("prod", "Production", "data-prod", "client-2", "CLIENT_2"):
             name = "WALSHADOW_" + source.replace("-", "_").upper()
             binding = {
                 "dbname": source, "database": name + "_DB", "role": name + "_ACCESS",
                 "stageName": name + "_DB.WALSHADOW_INTERNAL.WALSHADOW_STAGE",
-                "stageUrl": f"s3://walshadow-test-stage/experiment/c2-test/{source}/",
+                "stageUrl": f"s3://walshadow-example-stage/experiment/demo/{source}/",
             }
             with self.subTest(source=source):
                 render("trial", {"trial": {
-                    "tenants": {"c2_test_1": {"dbname": source}},
-                    "verifiedDestinations": {"c2_test_1": binding},
+                    "tenants": {"demo_1": {"dbname": source}},
+                    "verifiedDestinations": {"demo_1": binding},
                 }}, reject=True)
         for override in [
-            {"verifiedDestinations": None}, {"verifiedDestinations": {"c2_test_1": None}},
-            {"tenants": {"c2_test_1": {"dbname": "client3"}}},
+            {"verifiedDestinations": None}, {"verifiedDestinations": {"demo_1": None}},
+            {"tenants": {"demo_1": {"dbname": "client3"}}},
             {"stage": {"bucket": "another-bucket"}}, {"stage": {"prefix": "experiment/prod"}},
         ]:
             with self.subTest(override=override):
@@ -409,15 +423,15 @@ class Chart(unittest.TestCase):
             {"trial": {"bootstrapMaxRateKiB": 0}}, {"trial": {"accountUrl": "https://example.com"}},
             {"trial": {"stateMaxBytes": 0}}, {"trial": {"stage": {"prefix": "a/../b"}}},
             {"trial": {"runId": "a.b"}},
-            {"trial": {"tenants": {"c2_test_1": {"database": "PROD"}}}},
-            {"trial": {"tenants": {"c2_test_1": {"tables": [{"schema": "other", "name": "t"}]}}}},
-            {"trial": {"tenants": {"c2_test_1": {"tables": []}}}},
+            {"trial": {"tenants": {"demo_1": {"database": "PROD"}}}},
+            {"trial": {"tenants": {"demo_1": {"tables": [{"schema": "other", "name": "t"}]}}}},
+            {"trial": {"tenants": {"demo_1": {"tables": []}}}},
             {"liveConfig": "[source]"}, {"env": [{"name": "WALSHADOW_PG_URL"}]},
             {"secrets": {"sourceSecretName": ""}}, {"networkPolicy": {"sourceCIDRs": []}},
             {"networkPolicy": {"httpsCIDRs": ["0.0.0.0/0"]}},
             {"persistence": {"retentionPolicy": {"whenDeleted": "Delete"}}},
             {"tenantRegistry": {"capacity": 3}, "trial": {"tenants": {
-                "c2_test_2": {"dbname": "client3", "tables": [{"schema": "public", "name": "t"}]},
+                "demo_2": {"dbname": "client3", "tables": [{"schema": "public", "name": "t"}]},
             }}},
         ]:
             with self.subTest(override=override):
@@ -440,8 +454,8 @@ class Chart(unittest.TestCase):
                             path.write_text(body)
                 if name == "trial":
                     (fragments / "65-users.toml").write_text(
-                        'tenant.c2-test-2.snowflake.user = "SERVICE_2"\n'
-                        'tenant.c2_test_1.snowflake.user = "SERVICE_1"\n'
+                        'tenant.demo-2.snowflake.user = "SERVICE_2"\n'
+                        'tenant.demo_1.snowflake.user = "SERVICE_1"\n'
                     )
                 subprocess.run([os.environ["WALSHADOW_STREAM"], "validate", "--config", root], check=True)
 
