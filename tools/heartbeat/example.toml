@@ -1,0 +1,18 @@
+connection_name = "walshadow_heartbeat"
+role = "WALSHADOW_HEARTBEAT_READER"
+warehouse = "WALSHADOW_MONITOR_XS"
+
+interval_seconds = 15
+
+[source]
+environment = "staging"
+host = "staging.example.invalid"
+port = 5432
+sslrootcert = "/run/heartbeat/ca.pem"
+passfile = "/run/heartbeat/pgpass"
+
+[views.acme]
+dbname = "acme"
+database = "WALSHADOW_TEST_ACME"
+schema = "public"
+view = "walshadow_heartbeat"

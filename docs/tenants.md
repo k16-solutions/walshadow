@@ -318,6 +318,7 @@ Every declared tenant (`priming`, `active`, `pending`, `detached` or `unreadable
 | `walshadow_tenant_detach_reason{tenant,reason}` | One series with value `1` for the current reason of each detached tenant (`stall`, `lag`, `error`, `open`, `attach`, `operator`) |
 | `walshadow_tenant_evictions_total{tenant,reason}` | Cumulative evictions by cause (`stall`, `lag`, `error`, `open`, `attach`) |
 | `walshadow_tenant_lag_bytes` | Pump position minus the tenant's resume floor |
+| `walshadow_tenant_max_lag_bytes` | Configured lag limit, including tenant overrides. Absent when unset |
 | `walshadow_tenant_resume_safe_lsn` | What the slot holds back to for this tenant |
 | `walshadow_tenant_ack_lsn` | Contiguous destination acknowledgment |
 | `walshadow_tenant_ack_commit_timestamp_seconds` | Highest acknowledged source commit time (Unix seconds, high-water mark); absent until a commit is acknowledged |
@@ -412,6 +413,81 @@ incomplete, and 3 means the reads have not settled. Check replication lag
 and retry an unsettled run. Use `--oracle` only with a quiet source, the
 matching `--metrics-url` and a `--target-lsn` covered by tenant acknowledgment
 and standby replay. Missing delivery metrics fail the check.
+
+### Monitor with Prometheus and Grafana
+
+Use [the scrape example](../monitoring/prometheus.yml) for one source.
+Replace the target addresses and labels. Give every job the same `cluster`,
+the source cluster ID. Repeat the target groups for other sources. For
+Kubernetes discovery, set `job`, `cluster` and `walshadow_release` with
+endpoint relabelings and keep `namespace` and `pod` on the daemon and
+reloader. Scrape each endpoint once. Remove the reloader target if disabled.
+Set the same `kubernetes_cluster` label on the daemon, reloader,
+kube-state-metrics and kubelet volume scrapes for each Kubernetes cluster.
+Use distinct values across clusters, even when namespace and release names match.
+Keep `cluster` for the PostgreSQL source on Walshadow jobs.
+
+Kubernetes needs a chart with the PodMonitor relabelings and reload sidecar
+from [#45](https://github.com/k16-solutions/walshadow/pull/45), or an equivalent
+PodMonitor. Check the target labels in Prometheus before enabling alerts.
+If the sidecar is absent, omit its scrape and the `ConfigReload*` rules.
+
+1. Run postgres_exporter 0.18.1 against the primary with
+   the [read-only login settings](../monitoring/postgres-exporter.yaml) and set
+   `walshadow.monitor_slot` to the expected physical slot. Disable unused
+   collectors to avoid scanning every tenant database on each scrape.
+   Use the same Bash flags as [the scrape test](../monitoring/test-postgres.sh).
+
+   ```bash
+   postgres_exporter --extend.query-path=monitoring/postgres-exporter.yaml \
+     --disable-default-metrics --disable-settings-metrics \
+     --no-collector.{database,locks,replication,replication_slot,roles,stat_bgwriter,stat_database,stat_progress_vacuum,stat_user_tables,statio_user_tables,wal}
+   ```
+2. Install `monitoring/requirements.txt` in a Python 3.12 virtual environment.
+   Set up separate read-only Snowflake connector profiles as described in
+   [heartbeat.toml](../monitoring/heartbeat.toml) and
+   [account.toml](../monitoring/account.toml). Match tenant IDs and quoted view
+   names to the replication configuration. Run the example commands on the
+   Prometheus host. Both exporters bind to loopback and reuse their sessions.
+
+   Give each profile USAGE on a separate X-Small monitoring warehouse, shown
+   as `WALSHADOW_MONITOR_XS`. This keeps probes out of the replication queue.
+   Set `account.monitored_warehouse` to the replication warehouse whose credits
+   and query tags you track. Older configs default to the connection warehouse.
+   Scope the account reader to the `SNOWFLAKE.USAGE_VIEWER` and
+   `SNOWFLAKE.GOVERNANCE_VIEWER` database roles. These grant access to metering
+   and query history, including account-wide SQL text. Restrict the profile and
+   keep it separate from the heartbeat reader.
+3. For an authorized staging source, apply [role.sql](../tools/heartbeat/role.sql)
+   once and provision its restricted login separately. Run
+   `psql -v replication_role=NAME -f tools/heartbeat/install.sql` in each approved
+   tenant database. Use [the writer config](../tools/heartbeat/example.toml)
+   for both the writer and heartbeat exporter. Review and apply the replication
+   rules from `python3 -m tools.heartbeat.writer CONFIG tables`. Once the view
+   exists, run `python3 -m tools.heartbeat.writer CONFIG --authorization /run/heartbeat/authorization.toml run`
+   with a [separately provisioned authorization file](../tools/heartbeat/authorization.example.toml).
+   The writer holds one verified PostgreSQL connection per database. Budget
+   one backend per tenant and confirm the connection limit before rollout.
+   A timestamp over one second ahead of the exporter fails the probe.
+   Check both clocks before investigating delivery.
+
+   The default `interval_seconds = 15` updates even idle databases. Each tenant
+   can trigger a load and MERGE every 15 seconds at the default merge interval.
+   This keeps replication compute awake. Probes every 15 seconds can keep the
+   monitoring warehouse awake too. For large staging fleets, increase
+   `interval_seconds` and account for the coarser resolution in the 60-second
+   freshness threshold and burn-rate tests. Keep writer updates at least
+   15 seconds apart.
+4. Put [rules.yaml](../monitoring/rules.yaml) next to the Prometheus config.
+   Run `promtool check config monitoring/prometheus.yml` against the edited
+   example, reload Prometheus and verify `up{cluster="staging-pg-a"}` with
+   your cluster ID. Check every configured tenant reports
+   `heartbeat_probe_success == 1` and a nonnegative age.
+   `TenantLagNearEviction` uses each tenant's effective `max_lag_bytes`.
+   A tenant without a positive limit has no lag percentage alert.
+5. In Grafana, import all five [dashboard JSON files](../monitoring/dashboards)
+   with their original UIDs. Open the fleet dashboard, select the Prometheus
+   data source and source cluster, then follow its links to the other views.
 
 ## Shadow
 

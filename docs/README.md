@@ -11,6 +11,7 @@ Use remaining guides as needed:
 
 - [Snowflake destination](snowflake.md), configuration, recovery, and qualification
 - [Tenants](tenants.md), many client databases through one daemon and slot
+- [Tenant monitoring](tenants.md#monitor-with-prometheus-and-grafana), heartbeat probes, alerts and dashboards
 - [Compare a standby with Snowflake](tenants.md#compare-a-standby-with-snowflake), reader roles, limits and exit codes
 - [Configuration](configuration.md), connection settings and live control
 - [Table selection](table-selection.md), replication scope and initial load

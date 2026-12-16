@@ -628,6 +628,7 @@ fn build_tenant_metrics(t: &AttachedTenantMetrics<'_>) -> TenantMetrics {
         ack_commit_ts: t.ack.ack_commit_ts,
         resume_safe_lsn: t.resume_safe_lsn,
         lag_bytes: t.lag_bytes,
+        max_lag_bytes: None,
         queue_depth: t.queue_depth,
         xacts_active: t.xact_stats.xacts_active,
         backfill_copy_rows: em(|s| &s.backfill_copy_rows),

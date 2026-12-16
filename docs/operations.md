@@ -41,6 +41,8 @@ toward `source_received`. Short differences are expected while batches flush
 
 ## Monitor with Prometheus and Grafana
 
+For tenant dashboards and alerts, see [Monitor with Prometheus and Grafana](tenants.md#monitor-with-prometheus-and-grafana).
+
 WAL positions are one family, `walshadow_position_lsn{at}`, all from
 walshadow's own view and all written in one status tick:
 

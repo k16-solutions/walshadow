@@ -1,0 +1,12 @@
+# python3 monitoring/exporter.py monitoring/heartbeat.toml --port 9490
+# Scrape as walshadow-heartbeat. The named connector profile uses a dedicated
+# role with USAGE on warehouse, database and schema, SELECT on the views only.
+connection_name = "walshadow_heartbeat"
+role = "WALSHADOW_HEARTBEAT_READER"
+warehouse = "WALSHADOW_MONITOR_XS"
+
+# Use the exact case of each quoted view and its replicated timestamptz "ts".
+[views.acme]
+database = "ACME"
+schema = "public"
+view = "walshadow_heartbeat"

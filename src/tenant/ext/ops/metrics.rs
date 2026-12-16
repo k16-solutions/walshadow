@@ -14,6 +14,7 @@ pub struct TenantMetrics {
     pub ack_lsn: u64,
     pub resume_safe_lsn: u64,
     pub lag_bytes: u64,
+    pub max_lag_bytes: Option<u64>,
     pub queue_depth: u64,
     pub xacts_active: u64,
     pub backfill_copy_rows: u64,
@@ -185,6 +186,15 @@ pub(super) fn encode_tenants(
     }
     gauge_series(
         enc,
+        "walshadow_tenant_max_lag_bytes",
+        "Effective tenant WAL lag limit in bytes. Absent when no limit is configured.",
+        "tenant",
+        tenants
+            .iter()
+            .filter_map(|t| t.max_lag_bytes.map(|limit| (t.id.as_str(), limit))),
+    )?;
+    gauge_series(
+        enc,
         "walshadow_tenant_ack_commit_timestamp_seconds",
         "Highest source commit time in Unix seconds acknowledged by the tenant (high-water mark). Holds its value while the tenant is idle; absent until a commit is acknowledged, and restarting the daemon clears it until the next commit is acknowledged.",
         "tenant",
@@ -304,6 +314,7 @@ mod tests {
                     phase: "active",
                     attached: true,
                     lag_bytes: 7,
+                    max_lag_bytes: Some(10),
                     rows_emitted: 3,
                     decoder_commit_lsn: 0x3200,
                     xact_bytes_in_memory: 1024,
@@ -339,6 +350,7 @@ mod tests {
             "walshadow_tenant_info{tenant=\"acme\",dbname=\"acme_db\",phase=\"active\",destination=\"clickhouse\"} 1",
             "walshadow_tenant_info{tenant=\"globex\",dbname=\"globex_db\",phase=\"detached\",destination=\"snowflake\"} 1",
             "walshadow_tenant_lag_bytes{tenant=\"acme\"} 7",
+            "walshadow_tenant_max_lag_bytes{tenant=\"acme\"} 10",
             "walshadow_tenant_lag_bytes{tenant=\"globex\"} 0",
             "walshadow_tenant_rows_emitted_total{tenant=\"acme\"} 3",
             "walshadow_tenant_rows_emitted_total{tenant=\"globex\"} 0",
@@ -399,6 +411,7 @@ mod tests {
         assert!(out.contains(
             "walshadow_tenant_replication_latency_seconds_bucket{le=\"+Inf\",tenant=\"globex\"} 0"
         ));
+        assert!(!out.contains("walshadow_tenant_max_lag_bytes{tenant=\"globex\"}"));
         assert!(out.contains("walshadow_tenant_detach_reason{tenant=\"globex\",reason=\"lag\"} 1"));
         assert_eq!(
             out.lines()

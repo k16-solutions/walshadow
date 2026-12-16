@@ -1,0 +1,1076 @@
+{
+  "uid": "walshadow-tenant",
+  "title": "Walshadow · Tenant",
+  "tags": [
+    "walshadow",
+    "replication"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "timezone": "browser",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "links": [
+    {
+      "type": "link",
+      "title": "Fleet overview",
+      "url": "/d/walshadow-fleet",
+      "includeVars": true,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Snowflake delivery",
+      "url": "/d/walshadow-snowflake",
+      "includeVars": true,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Source slots",
+      "url": "/d/walshadow-source",
+      "includeVars": true,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Initial loads",
+      "url": "/d/walshadow-loads",
+      "includeVars": true,
+      "keepTime": true,
+      "targetBlank": false
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1
+      },
+      {
+        "name": "cluster",
+        "label": "Source cluster",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "definition": "label_values({job=~\"walshadow|walshadow-postgres|walshadow-heartbeat\"}, cluster)",
+        "query": {
+          "query": "label_values({job=~\"walshadow|walshadow-postgres|walshadow-heartbeat\"}, cluster)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "multi": false,
+        "includeAll": false
+      },
+      {
+        "name": "tenant",
+        "label": "Tenant",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "${datasource}"},
+        "definition": "label_values(walshadow_tenant_info{cluster=~\"$cluster\"}, tenant)",
+        "query": {
+          "query": "label_values(walshadow_tenant_info{cluster=~\"$cluster\"}, tenant)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "multi": false,
+        "includeAll": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Tenant · $tenant",
+      "type": "row",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 2,
+      "title": "Heartbeat age",
+      "type": "stat",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "value": 60,
+                "color": "orange"
+              },
+              {
+                "value": 900,
+                "color": "red"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "heartbeat_freshness_seconds{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}}",
+          "range": false,
+          "instant": true,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Acknowledged commit age",
+      "description": "Idle databases retain their last commit timestamp. Outbox acknowledgements measure local durability. Use the heartbeat to confirm delivery through the Snowflake view.",
+      "type": "stat",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 6,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "time() - walshadow_tenant_ack_commit_timestamp_seconds{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}}",
+          "range": false,
+          "instant": true,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Lag budget used",
+      "description": "Percentage uses the monitoring rule’s 20 GiB example. Set its denominator to the actual max_lag_bytes for the selected tenant before treating it as an eviction limit.",
+      "type": "stat",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "value": 0.7,
+                "color": "orange"
+              },
+              {
+                "value": 0.9,
+                "color": "red"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "auto",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow:tenant_lag:ratio{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{tenant}}",
+          "range": false,
+          "instant": true,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Latest phase",
+      "description": "The live phase and database appear in the series name.",
+      "type": "stat",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 18,
+        "y": 1,
+        "w": 6,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "background",
+        "graphMode": "area",
+        "textMode": "name",
+        "orientation": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_tenant_info{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{phase}} · {{dbname}}",
+          "range": false,
+          "instant": true,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "View freshness and commit age",
+      "description": "Idle databases retain their last commit timestamp. Outbox acknowledgements measure local durability. Use the heartbeat to confirm delivery through the Snowflake view.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "value": 60,
+                "color": "orange"
+              },
+              {
+                "value": 900,
+                "color": "red"
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "heartbeat_freshness_seconds{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "Snowflake view",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "time() - walshadow_tenant_ack_commit_timestamp_seconds{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "Acknowledged commit",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Acknowledgement latency",
+      "description": "Idle databases retain their last commit timestamp. Outbox acknowledgements measure local durability. Use the heartbeat to confirm delivery through the Snowflake view.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (tenant, le) (rate(walshadow_tenant_replication_latency_seconds_bucket{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])))",
+          "legendFormat": "p95 per commit",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Tenant phase history",
+      "type": "state-timeline",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 12,
+        "h": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showValue": "never",
+        "alignValue": "left",
+        "mergeValues": true,
+        "tooltip": {
+          "mode": "single"
+        },
+        "legend": {
+          "showLegend": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_tenant_info{cluster=~\"$cluster\",tenant=~\"$tenant\"} == 1",
+          "legendFormat": "{{phase}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Detach and eviction reasons",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 13,
+        "w": 12,
+        "h": 6
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_tenant_detach_reason{cluster=~\"$cluster\",tenant=~\"$tenant\"} == 1",
+          "legendFormat": "Detached · {{reason}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "increase(walshadow_tenant_evictions_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[15m])",
+          "legendFormat": "Evictions in 15m · {{reason}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Throughput and memory",
+      "type": "row",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 11,
+      "title": "WAL lag and resume floor",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_tenant_lag_bytes{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "Pump to resume floor",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "clamp_min(walshadow_tenant_ack_lsn{cluster=~\"$cluster\",tenant=~\"$tenant\"} - walshadow_tenant_resume_safe_lsn{cluster=~\"$cluster\",tenant=~\"$tenant\"}, 0)",
+          "legendFormat": "Ack to resume floor",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Resident and spilled bytes",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_tenant_resident_payload_bytes{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "Budget permits",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "walshadow_tenant_spill_bytes_active{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "Active spill",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "C",
+          "expr": "walshadow_tenant_buffer_bytes{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{buffer}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Delivered rows and decoder backlog",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(walshadow_tenant_rows_emitted_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])",
+          "legendFormat": "Rows/s",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "walshadow_tenant_queue_depth{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "Queued records",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Oracle errors and memory waits",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 28,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(walshadow_tenant_oracle_errors_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])",
+          "legendFormat": "Oracle errors/s",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "rate(walshadow_tenant_memory_budget_waits_total{cluster=~\"$cluster\",tenant=~\"$tenant\"}[$__rate_interval])",
+          "legendFormat": "Budget waits/s",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Snowflake · delayed account history",
+      "type": "row",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 16,
+      "title": "MERGE p95",
+      "description": "Optional account exporter. Wait for query tags and the Snowflake history delay. Values cover the hour ending 45 minutes before each poll.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 0,
+        "y": 37,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_snowflake_query_p95_seconds{cluster=~\"$cluster\",tenant=~\"$tenant\",kind=\"merge\"}",
+          "legendFormat": "{{warehouse}}",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Statement outcomes",
+      "description": "Optional account exporter. Wait for query tags and the Snowflake history delay. Values cover the hour ending 45 minutes before each poll.",
+      "type": "timeseries",
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "gridPos": {
+        "x": 12,
+        "y": 37,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 8,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        },
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "walshadow_snowflake_queries_1h{cluster=~\"$cluster\",tenant=~\"$tenant\",kind=~\"merge|copy\"}",
+          "legendFormat": "{{kind}} statements",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        },
+        {
+          "refId": "B",
+          "expr": "walshadow_snowflake_query_failures_1h{cluster=~\"$cluster\",tenant=~\"$tenant\"}",
+          "legendFormat": "{{kind}} failures",
+          "range": true,
+          "instant": false,
+          "datasource": {"type": "prometheus", "uid": "${datasource}"}
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+# python3 monitoring/exporter.py monitoring/account.toml --port 9491
+# Scrape as walshadow-account. Use a separate named read-only connector profile
+# with SNOWFLAKE.USAGE_VIEWER and SNOWFLAKE.GOVERNANCE_VIEWER. QUERY_HISTORY
+# includes account-wide query text. Restrict access to this profile.
+connection_name = "walshadow_usage"
+role = "WALSHADOW_USAGE_READER"
+warehouse = "WALSHADOW_MONITOR_XS"
+
+[account]
+monitored_warehouse = "WALSHADOW_WH"
+tenants = ["acme"]
+warehouse_budget_credits = 24

@@ -2270,15 +2270,13 @@ pub(crate) async fn publish_metrics(
     supervisor
         .metrics
         .apply(&mut snap, &entries, bootstrap_oracle, &db_name);
-    for view in &mut snap.tenants {
-        let Some(l) = lifecycle.iter_mut().find(|l| l.id == view.id) else {
-            continue;
-        };
-        view.detach_reason = l.detach_reason;
-        view.detach_detail = l.detach_detail.take();
-        view.detached_at = l.detached_at;
-        view.next_retry_at = l.next_retry_at;
-        view.evictions = l.evictions;
+    for ((view, state), decl) in snap.tenants.iter_mut().zip(lifecycle).zip(&config.decls) {
+        view.max_lag_bytes = decl.max_lag_bytes.or(config.max_lag_bytes);
+        view.detach_reason = state.detach_reason;
+        view.detach_detail = state.detach_detail;
+        view.detached_at = state.detached_at;
+        view.next_retry_at = state.next_retry_at;
+        view.evictions = state.evictions;
     }
     metrics.set(snap).await;
 }

@@ -1326,7 +1326,7 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
 
         fs::write(
             &h.config_path,
-            "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 8\n",
+            "[tenants]\nstall_timeout_secs = 120\nbridge_workers = 1\ncapacity = 8\nmax_lag_bytes = 21474836480\n",
         )?;
         let b_lag_frag = tenant_fragment("b", "app_b", h.ch_tcp, "active").replacen(
             "state = \"active\"\n",
@@ -1338,6 +1338,10 @@ async fn evicted_tenant_quarantines_exposes_reason_and_retries_with_backoff() {
         a.batch_execute("INSERT INTO app.orders VALUES (53, 'app_a-after-lag-config')")
             .await?;
         h.wait_rows("a", "app_a", 53, t).await?;
+        h.wait_metrics(Duration::from_secs(15), |m| {
+            m.contains("walshadow_tenant_max_lag_bytes{tenant=\"a\"} 21474836480")
+                && m.lines().any(|line| line == "walshadow_tenant_max_lag_bytes{tenant=\"b\"} 1")
+        }).await?;
 
         let b = connect(&h.source, "app_b").await?;
         b.batch_execute("BEGIN; INSERT INTO app.orders VALUES (999, 'app_b-lag-pin');")

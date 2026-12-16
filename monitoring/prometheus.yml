@@ -1,0 +1,32 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files: [rules.yaml]
+
+scrape_configs:
+  - job_name: walshadow
+    static_configs:
+      - targets: ["cdc-0.cdc:9484"]
+        labels: &daemon
+          cluster: staging-pg-a
+          kubernetes_cluster: staging-eks
+          namespace: cdc
+          pod: cdc-0
+          walshadow_release: cdc
+  - job_name: walshadow-reloader
+    static_configs:
+      - targets: ["cdc-0.cdc:9485"]
+        labels: *daemon
+  - job_name: walshadow-postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+        labels: &source {cluster: staging-pg-a}
+  - job_name: walshadow-heartbeat
+    static_configs:
+      - targets: ["127.0.0.1:9490"]
+        labels: *source
+  - job_name: walshadow-account
+    static_configs:
+      - targets: ["127.0.0.1:9491"]
+        labels: *source
