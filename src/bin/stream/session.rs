@@ -41,7 +41,7 @@ use walshadow::transition::{
 };
 use walshadow::wal_stream::WalStream;
 
-use crate::args::{Args, TENANT_BRIDGES, build_emitter_config, cli_base, positive_usize};
+use crate::args::{Args, TENANT_BRIDGES, cli_base, positive_usize};
 use crate::bootstrap::{
     BootstrapHandoff, BootstrapMetrics, BootstrapObservers, ShadowStart, resolve_bootstrap,
     resolve_shadow_start, run_bootstrap,
@@ -292,6 +292,8 @@ async fn session_body(
         shadow,
     }: &Joined,
 ) -> Result<()> {
+    let shutdown = &shutdown.child_token();
+    let stop_retries = shutdown.clone().drop_guard();
     // Clone the Arc-backed registry so the body's `&metrics` uses are unchanged.
     let metrics = metrics.clone();
     let mut tasks = SessionTasks::default();
@@ -357,7 +359,10 @@ async fn session_body(
     // Single-tenant layout: its config drives bootstrap too. With tenants
     // each opens its own below, and bootstrap builds shadow only
     let ch_config = match &tenants_cfg {
-        None => build_emitter_config(args, &merged, sysid, &source_conn.dbname, None).await?,
+        None => {
+            tenant::stream_emitter(args, &merged, sysid, &source_conn.dbname, None, shutdown)
+                .await?
+        }
         Some(_) => None,
     };
     if let Some(cfg) = ch_config.as_ref()
@@ -935,6 +940,7 @@ async fn session_body(
         backfills: backfills.clone(),
         metrics: metrics.clone(),
         limits,
+        shutdown: shutdown.clone(),
     };
     drop(history_rx);
     let mut router = walshadow::tenant::router::TenantRouter::new(
@@ -962,7 +968,7 @@ async fn session_body(
                 let emitter = if i == primary_index {
                     ch_config.clone()
                 } else if ch_config.is_some() {
-                    build_emitter_config(args, &merged, sysid, name, None).await?
+                    tenant::stream_emitter(args, &merged, sysid, name, None, shutdown).await?
                 } else {
                     None
                 };
@@ -1018,6 +1024,7 @@ async fn session_body(
                 metrics: metrics.clone(),
                 toastdb: toastdb.clone().map(|db| (db, resume_source.clone())),
                 limits: shared.limits.clone(),
+                retry_spill: None,
             };
             let Some(opened) = shutdown
                 .run_until_cancelled(tenant::open_tenant(boot, Some(&mut tasks)))
@@ -1093,7 +1100,12 @@ async fn session_body(
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return Ok(()),
-                result = ctx.boot_tenants(tcfg, &merged, raw_start, aligned) => result?,
+                result = ctx.boot_tenants(tcfg, &merged, raw_start, aligned) => {
+                    if shutdown.is_cancelled() {
+                        return Ok(());
+                    }
+                    result?;
+                }
             }
         }
     }
@@ -1508,6 +1520,9 @@ async fn session_body(
                     ),
                 }
             }
+            if shutdown.is_cancelled() {
+                break "signal";
+            }
             let tcfg = tenants_cfg.as_ref().expect("tenants mode");
             let Some(()) = tenant::evict_tenants(tcfg, &mut ctx, &mut lifecycle).await? else {
                 break 'pump "signal";
@@ -1624,15 +1639,8 @@ async fn session_body(
             },
             horizon_saved,
         );
-        if last_cursor_write.is_none_or(|t| t.elapsed() >= cursor_write_interval) {
-            for t in &tenants {
-                t.mirror_resolver.flush_mirror().await.with_context(|| {
-                    format!(
-                        "tenant {}: flush TOAST mirror before publishing the floor",
-                        t.id
-                    )
-                })?;
-            }
+        if tenant::checkpoint_ready(&tenants, &mut last_cursor_write, cursor_write_interval).await?
+        {
             // Restart from this floor holds same xmin, source hears it below
             // once manifest is durable
             let pin = stream.filter_mut().horizon_pin_mut();
@@ -1643,7 +1651,6 @@ async fn session_body(
                 .context("write resume manifest")?;
             #[cfg(feature = "test-support")]
             crash_test::hit(crash_test::Point::AfterManifest, cur.floor.get());
-            last_cursor_write = Some(Instant::now());
             resume_floor.publish(persisted);
             // Descriptor logs prune against the same floor, off this task: a
             // compaction rewrites the whole ckpt inline and would stall WAL
@@ -2104,6 +2111,9 @@ async fn session_body(
         // Surface a pipeline-stage failure as a clean daemon exit with the
         // root cause rather than a silently pinned watermark. With tenants a
         // failure evicts only its tenant
+        if shutdown.is_cancelled() {
+            break "signal";
+        }
         for t in &tenants {
             if let Some(msg) = t.fatal() {
                 if tenants_cfg.is_none() {
@@ -2348,6 +2358,7 @@ async fn session_body(
             inflight_stall_logged = false;
         }
     };
+    drop(stop_retries);
     drop(path);
     if args.temporary_slot {
         drop(feed);

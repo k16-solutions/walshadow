@@ -11,6 +11,7 @@ mod credential;
 pub mod generation;
 pub mod http;
 pub mod prewarm;
+pub mod retry;
 pub mod runtime;
 pub mod slot;
 pub mod sql;
@@ -20,6 +21,8 @@ pub mod types;
 
 #[cfg(test)]
 mod sql_tests;
+#[cfg(test)]
+mod tenant_outage_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

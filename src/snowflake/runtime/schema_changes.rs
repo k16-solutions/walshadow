@@ -309,11 +309,9 @@ impl SnowflakeRuntime {
                 .http
                 .execute_sql(&sql, request_id(&record.operation_id, "drop-view"), tag)
                 .await
+                && self.view_comment(&record.schema, &plan).await?.is_some()
             {
-                ensure!(
-                    self.view_comment(&record.schema, &plan).await?.is_none(),
-                    "DROP view failed or was ambiguous: {error}"
-                );
+                return Err(error.context("DROP view failed or was ambiguous"));
             }
         }
         ensure!(
@@ -630,12 +628,10 @@ impl SnowflakeRuntime {
                             ddl_tag,
                         )
                         .await
+                        && self.view_comment(&record.new, plan).await?.as_deref()
+                            != Some(old_marker.as_str())
                     {
-                        ensure!(
-                            self.view_comment(&record.new, plan).await?.as_deref()
-                                == Some(old_marker.as_str()),
-                            "view rename failed or was ambiguous: {error}"
-                        );
+                        return Err(error.context("view rename failed or was ambiguous"));
                     }
                 }
                 (None, Some(marker)) if marker == old_marker => {}
@@ -655,12 +651,10 @@ impl SnowflakeRuntime {
                 ddl_tag,
             )
             .await
+            && self.view_comment(&record.new, plan).await?.as_deref()
+                != Some(plan.view_marker.as_str())
         {
-            ensure!(
-                self.view_comment(&record.new, plan).await?.as_deref()
-                    == Some(plan.view_marker.as_str()),
-                "schema view replacement failed or was ambiguous: {error}"
-            );
+            return Err(error.context("schema view replacement failed or was ambiguous"));
         }
         ensure!(
             self.view_comment(&record.new, plan).await?.as_deref()
@@ -1074,9 +1068,10 @@ mod tests {
             merge_in_flight: Semaphore::new(1),
             merge_notifies: Mutex::new(HashMap::new()),
             appliers: std::sync::OnceLock::new(),
+            output: std::sync::OnceLock::new(),
             outstanding: std::sync::atomic::AtomicU64::new(0),
             applied: Notify::new(),
-            apply_failed: std::sync::OnceLock::new(),
+            retries: Arc::default(),
             landed: Default::default(),
             last_cleanup: Default::default(),
         };
@@ -1111,12 +1106,6 @@ mod tests {
     #[tokio::test]
     async fn drop_deletes_only_an_exactly_owned_view_and_journals_completion() {
         let dir = tempfile::tempdir().unwrap();
-        let config: SnowflakeConfig = serde_json::from_value(json!({
-            "account_url":"https://test.snowflakecomputing.com", "user":"USER", "role":"ROLE", "warehouse":"WH", "database":"DB",
-            "auth":{"method":"oauth","token_file":"unused"},
-            "state":{"directory":dir.path(),"max_bytes":1_000_000},
-            "stage":{"bucket":"test","region":"us-east-1","prefix":"test/","name":"DB.INTERNAL.STAGE"}
-        })).unwrap();
         let schema = schema(vec![(1, "id")]);
         let marker = format!("walshadow:source:1:table:{}", table_key(&schema));
         let reply = |rows: serde_json::Value| -> &'static str {
@@ -1124,54 +1113,33 @@ mod tests {
                 "resultSetMetaData":{"rowType":[{"name":"NAME"},{"name":"COMMENT"}],"partitionInfo":[{}]},
                 "data":rows}).to_string().into_boxed_str())
         };
-        let (url, requests) = crate::snowflake::http::tests::server(vec![
-            (200, reply(json!([["T", marker]]))),
-            (200, reply(json!([]))),
-            (200, reply(json!([]))),
-        ])
+        let owned = reply(json!([["T", marker]]));
+        let (runtime, requests) = SnowflakeRuntime::for_test(
+            dir.path(),
+            vec![
+                (200, owned),
+                (503, "throttled"),
+                (200, owned),
+                (200, owned),
+                (200, reply(json!([]))),
+                (200, reply(json!([]))),
+            ],
+        )
         .await;
-        let state = Arc::new(
-            StateStore::open(
-                dir.path(),
-                StateIdentity {
-                    source_system_id: 1,
-                    destination_fingerprint: "test".into(),
-                },
-                1_000_000,
-            )
-            .unwrap(),
-        );
-        state
+        runtime
+            .state
             .put_metadata(
                 &format!("table-schema/{}", table_key(&schema)),
                 &serde_json::to_vec(&schema).unwrap(),
             )
             .unwrap();
-        let runtime = SnowflakeRuntime {
-            http: crate::snowflake::http::tests::client(url).await,
-            config,
-            state,
-            source_identity: "1".into(),
-            tenant: "acme".into(),
-            stage: OnceCell::new(),
-            tables: Mutex::new(HashMap::new()),
-            channels: Mutex::new(HashMap::new()),
-            ready: Mutex::new(HashMap::new()),
-            shared_ddl: Mutex::new(std::collections::HashSet::new()),
-            in_flight: Semaphore::new(1),
-            merge_in_flight: Semaphore::new(1),
-            merge_notifies: Mutex::new(HashMap::new()),
-            appliers: std::sync::OnceLock::new(),
-            outstanding: std::sync::atomic::AtomicU64::new(0),
-            applied: Notify::new(),
-            apply_failed: std::sync::OnceLock::new(),
-            landed: Default::default(),
-            last_cleanup: Default::default(),
+        let drop = SchemaEvent::Dropped {
+            oid: 7,
+            rel_name: RelName::new("PUBLIC", "T"),
+            partition: None,
         };
-        runtime
-            .drop_relation_at(7, &RelName::new("PUBLIC", "T"), 100)
-            .await
-            .unwrap();
+        runtime.apply_schema_at(&drop, 100).await.unwrap();
+        assert_eq!(runtime.retry_status().borrow().retries, 1);
         assert!(
             runtime
                 .state
@@ -1200,19 +1168,17 @@ mod tests {
                 .is_none()
         );
         let requests = requests.await.unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 6);
         assert!(requests[1].contains("DROP VIEW IF EXISTS"));
-        assert_eq!(
-            crate::snowflake::http::tests::request_query_tag(&requests[0]),
-            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "verify"})
-        );
-        assert_eq!(
-            crate::snowflake::http::tests::request_query_tag(&requests[1]),
-            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "ddl"})
-        );
-        assert_eq!(
-            crate::snowflake::http::tests::request_query_tag(&requests[2]),
-            json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": "verify"})
-        );
+        assert_eq!(requests[1], requests[4]);
+        for (request, kind) in requests
+            .iter()
+            .zip(["verify", "ddl", "verify", "verify", "ddl", "verify"])
+        {
+            assert_eq!(
+                crate::snowflake::http::tests::request_query_tag(request),
+                json!({"tenant": "acme", "schema": "PUBLIC", "table": "T", "kind": kind})
+            );
+        }
     }
 }

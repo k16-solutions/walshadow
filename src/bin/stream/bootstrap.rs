@@ -566,6 +566,7 @@ pub(crate) async fn run_bootstrap(
                 metrics
                     .set(MetricsSnapshot {
                         by_database: vec![boot_db.series()],
+                        snowflake_retries: metrics.snapshot().await.snowflake_retries,
                         source_mode: SourceMode::InitialLoad.one_hot(),
                         ..stage_gauges(&StageCounters {
                             emitter: Some(&stats),

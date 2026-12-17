@@ -1148,7 +1148,7 @@ fn encode_toast_delete_into(out: &mut Vec<u8>, d: &ToastDelete) {
     push_u64(out, d.source_lsn);
 }
 
-fn encode_raw_into(out: &mut Vec<u8>, r: &RawRecord) {
+pub(crate) fn encode_raw_into(out: &mut Vec<u8>, r: &RawRecord) {
     out.reserve(32 + r.approx_bytes());
     push_u32(out, r.xid);
     push_u8(out, r.rm);
@@ -1293,7 +1293,7 @@ fn decode_input(c: &mut Cursor) -> Result<HeapInput> {
     })
 }
 
-fn decode_raw(c: &mut Cursor) -> Result<RawRecord> {
+pub(crate) fn decode_raw(c: &mut Cursor) -> Result<RawRecord> {
     let xid = c.u32()?;
     let rm = c.u8()?;
     let info = c.u8()?;

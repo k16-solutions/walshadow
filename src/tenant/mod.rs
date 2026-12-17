@@ -406,6 +406,12 @@ impl TenantsConfig {
     pub fn get(&self, id: &str) -> Option<&TenantDecl> {
         self.decls.iter().find(|d| d.id == id)
     }
+
+    pub fn lag_limit(&self, id: &str) -> Option<u64> {
+        self.get(id)
+            .and_then(|d| d.max_lag_bytes)
+            .or(self.max_lag_bytes)
+    }
 }
 
 impl TenantDecl {

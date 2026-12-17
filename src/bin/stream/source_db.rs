@@ -62,6 +62,7 @@ pub(crate) struct BuiltSourceDb {
     pub(crate) resolver: Arc<ConfigResolver>,
     pub(crate) applicator: walshadow::ch_ddl::DdlApplicator,
     pub(crate) backfiller: Arc<walshadow::copy_backfill::CopyBackfiller>,
+    pub(crate) startup: Option<futures::future::BoxFuture<'static, anyhow::Result<()>>>,
 }
 
 /// Wire one database's routing map, config resolver, DDL applicator and
@@ -233,6 +234,9 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         .with_backup_loads(input.primary),
     );
     let backfiller_effects: Arc<dyn walshadow::opt_in::Backfiller> = backfiller.clone();
+    if input.tenant.is_some() {
+        applicator.defer_snowflake_boot();
+    }
     // Re-materialise per-table opt-in scope from the seeded config_table
     // rows. Live edits arrive off WAL via the reorder coordinator, but a
     // restart replays WAL from past these rows' commit LSN, so the seed
@@ -308,7 +312,11 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
     }
     // Every mapping is in place: start the loads without each waiting on
     // the next opt-in's mapping publication
-    deferred.start(&backfiller_effects).await;
+    if applicator.snowflake_boot.is_none() {
+        std::mem::take(&mut deferred)
+            .start(&backfiller_effects)
+            .await;
+    }
     let sql_scoped_tables: HashSet<RelName> = seeded_table_rows
         .iter()
         .filter(|(_, row)| row.replicate.is_some() && !row.is_pattern())
@@ -346,6 +354,15 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         let what = format!("ensure CH dest for pinned mapping {}", desc.rel_name);
         applicator.add(&desc).await.context(what)?;
     }
+    let startup = applicator.snowflake_boot.take().map(|tables| {
+        use futures::FutureExt;
+        async move {
+            tables.prepare().await?;
+            deferred.start(&backfiller_effects).await;
+            Ok(())
+        }
+        .boxed()
+    });
     Ok(BuiltSourceDb {
         db: Arc::new(SourceDb::new(
             conn,
@@ -357,6 +374,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
         resolver,
         applicator,
         backfiller,
+        startup,
     })
 }
 

@@ -61,6 +61,16 @@ fn batch_reopens_and_phase_transitions_are_checked() {
     assert!(state.mark_verified("b-1").is_err());
 }
 
+fn candidates(state: &StateStore, channel: &str, min: u64, budget: usize) -> (Vec<String>, bool) {
+    let mut ids = Vec::new();
+    let full = state
+        .visit_verified::<serde::de::IgnoredAny>(channel, min, budget, |batch, _, _| {
+            ids.push(batch.id)
+        })
+        .unwrap();
+    (ids, full)
+}
+
 #[test]
 fn verified_candidates_are_channel_ordered_and_payload_bounded() {
     let dir = tempdir().unwrap();
@@ -77,7 +87,7 @@ fn verified_candidates_are_channel_ordered_and_payload_bounded() {
                 channel: channel.into(),
                 sequence,
                 expected_rows: 1,
-                payload: vec![1; size],
+                payload: vec![b'1'; size],
             })
             .unwrap();
         if id != "c" {
@@ -85,45 +95,49 @@ fn verified_candidates_are_channel_ordered_and_payload_bounded() {
         }
     }
     assert_eq!(state.pending_ids().unwrap(), vec!["other", "a", "b", "c"]);
-    let (bounded, full) = state
-        .verified_candidates_with_fullness("wal", 1, 8)
-        .unwrap();
-    assert_eq!(
-        bounded.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
-        vec!["a"]
-    );
+    let (bounded, full) = candidates(&state, "wal", 1, 8);
+    assert_eq!(bounded, ["a"]);
     assert!(full, "a following verified batch fills the merge budget");
-    let (bounded, full) = state
-        .verified_candidates_with_fullness("wal", 1, 10)
-        .unwrap();
-    assert_eq!(bounded.len(), 2);
+    let (bounded, full) = candidates(&state, "wal", 1, 10);
+    assert_eq!(bounded, ["a", "b"]);
     assert!(!full, "unverified successors do not fill the merge budget");
-    assert_eq!(
-        state
-            .verified_candidates("wal", 1, 8)
-            .unwrap()
-            .iter()
-            .map(|b| b.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["a"]
-    );
-    assert_eq!(
-        state
-            .verified_candidates("wal", 1, 9)
-            .unwrap()
-            .iter()
-            .map(|b| b.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["a", "b"]
-    );
-    assert_eq!(
-        state.verified_candidates("other", 1, 1).unwrap()[0].id,
-        "other"
-    );
-    assert_eq!(state.verified_candidates("wal", 2, 9).unwrap()[0].id, "b");
+    assert_eq!(candidates(&state, "wal", 1, 9).0, ["a", "b"]);
+    assert_eq!(candidates(&state, "other", 1, 1).0, ["other"]);
+    assert_eq!(candidates(&state, "wal", 2, 9).0, ["b"]);
     state.mark_applied("a").unwrap();
     assert_eq!(state.pending_ids().unwrap(), vec!["other", "b", "c"]);
-    assert_eq!(state.verified_candidates("wal", 1, 9).unwrap()[0].id, "b");
+    assert_eq!(candidates(&state, "wal", 1, 9).0, ["b"]);
+}
+
+#[test]
+fn candidate_scan_checks_skipped_rows_only_within_the_merge_budget() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 4096).unwrap();
+    let payload = br#"{"rows":["x"]}"#;
+    for (sequence, id) in [(1, "a"), (2, "b")] {
+        state
+            .enqueue(&DurableBatch {
+                id: id.into(),
+                sequence,
+                payload: payload.to_vec(),
+                ..batch()
+            })
+            .unwrap();
+        state.mark_verified(id).unwrap();
+    }
+    fs::write(state.payload_path("b"), br#"{"rows":["y"]}"#).unwrap();
+    let limit = 2 * payload.len();
+    assert_eq!(candidates(&state, "wal", 1, limit - 1).0, ["a"]);
+    let mut ids = Vec::new();
+    let error = state
+        .visit_verified::<serde::de::IgnoredAny>("wal", 1, limit, |batch, _, _| ids.push(batch.id))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("batch payload checksum mismatch: b")
+    );
+    assert_eq!(ids, ["a"]);
 }
 
 #[tokio::test]
@@ -142,10 +156,12 @@ async fn toast_and_outbound_payloads_share_the_budget() {
         lsn: 100,
     };
     toast.put(std::slice::from_ref(&row)).await.unwrap();
-    // An empty outbox always admits one batch, else nothing could ever
-    // release space; a second one waits for the first to apply
     let mut outbound = batch();
     outbound.payload = vec![0; 512];
+    assert!(state.enqueue(&outbound).unwrap_err().is::<BatchTooLarge>());
+    assert!(state.pending_ids().unwrap().is_empty());
+    let remaining = 512 - read_u64(&state.db, b"toast/occupied").unwrap();
+    outbound.payload.truncate(remaining as usize);
     state.enqueue(&outbound).unwrap();
     let mut second = batch();
     second.id = "b-2".into();
@@ -161,6 +177,73 @@ async fn toast_and_outbound_payloads_share_the_budget() {
     toast.put(&[row]).await.unwrap();
 }
 
+#[tokio::test]
+async fn toast_waits_only_for_live_outbox_space_and_never_breaks_restart() {
+    use crate::toast::{Body, ToastResolver};
+    use futures::FutureExt;
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 512).unwrap();
+    let mut outbound = batch();
+    outbound.payload = vec![0; 512];
+    state.enqueue(&outbound).unwrap();
+    let refs = [ToastRow {
+        db_oid: 0,
+        toast_relid: 3,
+        blkno: 1,
+        offnum: 1,
+        chunk_id: 7,
+        chunk_seq: 0,
+        chunk_data: Body::Mem(Bytes::from_static(b"data")),
+        lsn: 100,
+    }];
+    let rows = [refs[0].materialize(None).unwrap()];
+    assert!(state.toast_store().put(&rows).await.is_err());
+    {
+        let applying = state.foreground_apply();
+        let toast = state.toast_store();
+        let mut blocked = toast.put(&rows);
+        assert!(futures::poll!(&mut blocked).is_pending());
+        drop(applying);
+        assert!(blocked.await.is_err());
+    }
+    let stop = tokio_util::sync::CancellationToken::new();
+    state.admission_stop.set(stop.clone()).unwrap();
+    {
+        let toast = state.toast_store();
+        let mut blocked = toast.put(&rows);
+        assert!(futures::poll!(&mut blocked).is_pending());
+        assert_eq!(read_u64(&state.db, b"toast/occupied").unwrap(), 0);
+        stop.cancel();
+        assert!(
+            blocked
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("admission stopped")
+        );
+    }
+    drop(state);
+    let state = StateStore::open(dir.path(), identity(), 512).unwrap();
+    assert_eq!(state.pending().unwrap(), [outbound]);
+    state
+        .admission_stop
+        .set(tokio_util::sync::CancellationToken::new())
+        .unwrap();
+    let toast = Arc::new(state.toast_store());
+    let mirror = ToastResolver::with_store(toast.clone(), Default::default());
+    mirror.put_row_refs(None, &refs).await.unwrap();
+    assert!(mirror.flush_mirror().now_or_never().is_none());
+    assert_eq!(read_u64(&state.db, b"toast/occupied").unwrap(), 0);
+    let mut blocked = Box::pin(mirror.flush_mirror());
+    assert!(futures::poll!(&mut blocked).is_pending());
+    state.mark_verified("b-1").unwrap();
+    state.mark_applied("b-1").unwrap();
+    blocked.await.unwrap();
+    assert!(
+        matches!(toast.fetch(0, 3, 7, 100, 4).await.unwrap(), FetchedValue::Assembled(v) if v == b"data")
+    );
+}
+
 #[test]
 fn ownership_lock_checksum_and_sequence_fail_closed() {
     let dir = tempdir().unwrap();
@@ -174,6 +257,16 @@ fn ownership_lock_checksum_and_sequence_fail_closed() {
     let mut wrong = identity();
     wrong.source_system_id = 43;
     assert!(StateStore::open(dir.path(), wrong, 1024).is_err());
+    let mut corrupt = batch().payload;
+    corrupt[0] ^= 1;
+    fs::write(dir.path().join("payloads/b-1.bin"), corrupt).unwrap();
+    assert!(
+        StateStore::open(dir.path(), identity(), 1024)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("checksum mismatch")
+    );
     fs::write(dir.path().join("payloads/b-1.bin"), b"corrupt payload!!!").unwrap();
     assert!(StateStore::open(dir.path(), identity(), 1024).is_err());
 }
@@ -376,8 +469,20 @@ fn pending_spool_reopens_and_requires_receipt_before_retirement() {
         record_lsn: 500,
         payload: b"data".to_vec(),
     };
+    let mut oversized = row.clone();
+    oversized.payload.push(0);
+    assert!(
+        state
+            .enqueue_pending(&oversized)
+            .unwrap_err()
+            .is::<BatchTooLarge>()
+    );
     state.enqueue_pending(&row).unwrap();
     state.enqueue_pending(&row).unwrap();
+    let mut promotion = batch();
+    promotion.payload.truncate(1);
+    assert!(state.enqueue(&promotion).unwrap_err().is::<BatchTooLarge>());
+    assert!(state.pending_ids().unwrap().is_empty());
     assert!(state.retire_pending(&row).is_err());
     assert!(state.mark_pending_promoted(&row, b"").is_err());
     assert_eq!(
@@ -662,36 +767,19 @@ fn candidate_scan_starts_at_the_oldest_outstanding_sequence() {
                 channel: "wal".into(),
                 sequence: seq,
                 expected_rows: 1,
-                payload: id.as_bytes().to_vec(),
+                payload: vec![b'1'],
             })
             .unwrap();
         state.mark_verified(id).unwrap();
     }
     state.mark_applied("a").unwrap();
-    let ids: Vec<_> = state
-        .verified_candidates("wal", 0, 1 << 20)
-        .unwrap()
-        .into_iter()
-        .map(|b| b.id)
-        .collect();
-    assert_eq!(ids, ["b", "c"]);
+    assert_eq!(candidates(&state, "wal", 0, 1 << 20).0, ["b", "c"]);
     state.mark_applied("b").unwrap();
     state.mark_applied("c").unwrap();
-    assert!(
-        state
-            .verified_candidates("wal", 0, 1 << 20)
-            .unwrap()
-            .is_empty()
-    );
-    // Rebuilt from manifests on reopen
+    assert!(candidates(&state, "wal", 0, 1 << 20).0.is_empty());
     drop(state);
     let state = StateStore::open(dir.path(), identity(), 4096).unwrap();
-    assert!(
-        state
-            .verified_candidates("wal", 0, 1 << 20)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(candidates(&state, "wal", 0, 1 << 20).0.is_empty());
 }
 
 #[test]
@@ -801,18 +889,16 @@ fn merge_budget_is_judged_from_manifests_of_verified_batches() {
                 channel: channel.into(),
                 sequence,
                 expected_rows: 1,
-                payload: vec![1; size],
+                payload: vec![b'1'; size],
             })
             .unwrap();
         if id != "c" {
             state.mark_verified(id).unwrap();
         }
     }
-    // Agrees with the payload-loading scan on every budget
     for budget in 1..=20 {
-        let (_, full) = state
-            .verified_candidates_with_fullness("wal", 1, budget)
-            .unwrap();
+        let (_, full) = candidates(&state, "wal", 1, budget);
+        assert_eq!(full, budget <= 9);
         assert_eq!(
             state.verified_reaches("wal", 1, budget).unwrap(),
             full,

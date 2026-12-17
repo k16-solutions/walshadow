@@ -21,7 +21,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -153,6 +153,8 @@ pub struct QueueingRecordSink {
     /// Per-txn span map; `Some` only with OTLP on. `flush_buf` stamps each
     /// shipped record's ship instant (`note_shipped`).
     span_registry: Option<TxnSpanRegistry>,
+    overflow: tenant::Overflow,
+    ready: Option<Arc<AtomicBool>>,
 }
 
 impl QueueingRecordSink {
@@ -183,7 +185,28 @@ impl QueueingRecordSink {
     /// time-based observer work (CH emitter's hold-INSERT-open deadline)
     /// fires without fresh records.
     pub fn spawn_with_idle<S>(
-        mut inner: S,
+        inner: S,
+        batch_size: usize,
+        max_records: usize,
+        idle_interval: Duration,
+        span_registry: Option<TxnSpanRegistry>,
+    ) -> Self
+    where
+        S: RecordSink + Send + 'static,
+    {
+        Self::spawn_after(
+            std::future::ready(Ok(inner)),
+            None,
+            batch_size,
+            max_records,
+            idle_interval,
+            span_registry,
+        )
+    }
+
+    pub fn spawn_after<S>(
+        initialize: impl Future<Output = Result<S, SinkError>> + Send + 'static,
+        ready: Option<Arc<AtomicBool>>,
         batch_size: usize,
         max_records: usize,
         idle_interval: Duration,
@@ -204,6 +227,9 @@ impl QueueingRecordSink {
         let clock = Arc::new(WorkerClock::default());
         let clock_w = clock.clone();
         let reg_w = span_registry.clone();
+        let ready_w = ready.clone();
+        let overflow = tenant::Overflow::default();
+        let overflow_w = overflow.clone();
         let idle_interval = idle_interval.max(Duration::from_millis(1));
         // Unconstrained: the worker's per-record mutex awaits exhaust the coop
         // budget, and each forced yield requeues the serial stage behind every
@@ -217,14 +243,31 @@ impl QueueingRecordSink {
                     *err_w.lock().expect("queueing sink err slot poisoned") = Some(e);
                     in_flight_w.fetch_sub(n, Ordering::Relaxed);
                     rx.close();
+                    overflow_w.discard(&in_flight_w);
                     while let Some(rest) = rx.recv().await {
                         in_flight_w.fetch_sub(rest.len + rest.skipped, Ordering::Relaxed);
                     }
                 };
+            let mut inner = match initialize.await {
+                Ok(inner) => inner,
+                Err(error) => {
+                    park_err_and_drain(error, 0, &mut rx).await;
+                    return;
+                }
+            };
+            if let Some(ready) = ready_w {
+                ready.store(true, Ordering::Release);
+            }
             let mut last_yield = Instant::now();
             'outer: loop {
                 let waiting = Instant::now();
-                let received = tokio::time::timeout(idle_interval, rx.recv()).await;
+                let received = match overflow_w.receive(&mut rx, idle_interval).await {
+                    Ok(received) => received,
+                    Err(e) => {
+                        park_err_and_drain(e, 0, &mut rx).await;
+                        break;
+                    }
+                };
                 WorkerClock::add(&clock_w.idle_nanos, waiting);
                 match received {
                     Ok(Some(Batch {
@@ -290,6 +333,7 @@ impl QueueingRecordSink {
                         }
                         clock_w.add_busy(busy, blocked_before);
                         processed_w.fetch_add(n + skipped, Ordering::Relaxed);
+                        overflow_w.progress();
                         in_flight_w.fetch_sub(n + skipped, Ordering::Relaxed);
                         if last_yield.elapsed() >= YIELD_INTERVAL {
                             tokio::task::yield_now().await;
@@ -336,6 +380,8 @@ impl QueueingRecordSink {
             clock,
             worker: Some(worker),
             span_registry,
+            overflow,
+            ready,
         }
     }
 
@@ -408,6 +454,14 @@ impl QueueingRecordSink {
             .tx
             .as_ref()
             .expect("close drops the sender only after its final flush");
+        let started = Instant::now();
+        if let Some(spill) = self.overflow.destination(tx, self.ready.as_deref()).await {
+            let result = spill.write(self, batch, skipped, skipped_lsn).await;
+            self.send_wait_nanos = self
+                .send_wait_nanos
+                .saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            return result;
+        }
         let records = match &self.prescan {
             Some(prescan) if !batch.is_empty() => {
                 let prescan = prescan.clone();
@@ -420,7 +474,6 @@ impl QueueingRecordSink {
         };
         // Blocking the pump here is deadlock-safe: shadow is fed by an independent
         // walsender task (+keepalive), so a parked pump can't starve shadow replay.
-        let started = Instant::now();
         let sent = tx
             .send(Batch {
                 shipped: started,

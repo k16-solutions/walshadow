@@ -6,7 +6,38 @@ use super::*;
 
 use crate::snowflake::runtime::SnowflakeRuntime;
 
+pub struct BootTables {
+    runtime: Arc<SnowflakeRuntime>,
+    tables: HashMap<Oid, (RelDescriptor, bool)>,
+}
+
+impl BootTables {
+    pub async fn prepare(self) -> anyhow::Result<()> {
+        use futures::TryStreamExt;
+        let runtime = &self.runtime;
+        runtime.start_tenant().await?;
+        futures::stream::iter(self.tables.into_values().map(Ok))
+            .try_for_each_concurrent(
+                runtime.config.metadata_concurrency,
+                |(desc, hidden)| async move {
+                    if hidden {
+                        runtime.defer_publication(&desc)?;
+                    }
+                    runtime.ensure_table(&desc).await
+                },
+            )
+            .await
+    }
+}
+
 impl DdlApplicator {
+    pub fn defer_snowflake_boot(&mut self) {
+        self.snowflake_boot = self.snowflake.clone().map(|runtime| BootTables {
+            runtime,
+            tables: HashMap::default(),
+        });
+    }
+
     /// Resolve and validate a Snowflake opt-in route before any remote DDL.
     /// ClickHouse callers keep the resolver's existing mapping derivation.
     pub fn snowflake_opt_in_mapping(
@@ -46,8 +77,13 @@ impl DdlApplicator {
         Ok(Some(mapping))
     }
 
-    pub fn defer_snowflake_publication(&self, desc: &RelDescriptor) -> Result<(), EmitterError> {
-        if let Some(runtime) = &self.snowflake {
+    pub fn defer_snowflake_publication(
+        &mut self,
+        desc: &RelDescriptor,
+    ) -> Result<(), EmitterError> {
+        if let Some(boot) = &mut self.snowflake_boot {
+            boot.tables.insert(desc.oid, (desc.clone(), true));
+        } else if let Some(runtime) = &self.snowflake {
             runtime
                 .defer_publication(desc)
                 .map_err(|e| EmitterError::Config(e.to_string()))?;
@@ -209,6 +245,25 @@ impl DdlApplicator {
         })
     }
 
+    async fn create_snowflake_table(
+        &mut self,
+        desc: &RelDescriptor,
+        snowflake: &SnowflakeRuntime,
+    ) -> Result<(), EmitterError> {
+        if let Some(boot) = &mut self.snowflake_boot {
+            boot.tables
+                .entry(desc.oid)
+                .or_insert_with(|| (desc.clone(), false));
+        } else {
+            snowflake
+                .ensure_table(desc)
+                .await
+                .map_err(|e| EmitterError::Config(e.to_string()))?;
+        }
+        self.stats.creates_applied += 1;
+        Ok(())
+    }
+
     /// Mapped relation: validate the route and create the Snowflake table
     pub(super) async fn snowflake_ensure_mapped(
         &mut self,
@@ -217,12 +272,7 @@ impl DdlApplicator {
         snowflake: &SnowflakeRuntime,
     ) -> Result<(), EmitterError> {
         validate_snowflake_route(desc, m, snowflake)?;
-        snowflake
-            .ensure_table(desc)
-            .await
-            .map_err(|e| EmitterError::Config(e.to_string()))?;
-        self.stats.creates_applied += 1;
-        Ok(())
+        self.create_snowflake_table(desc, snowflake).await
     }
 
     /// Unmapped relation: auto-create under the Snowflake target naming
@@ -248,11 +298,7 @@ impl DdlApplicator {
                 desc.rel_name
             )));
         }
-        snowflake
-            .ensure_table(desc)
-            .await
-            .map_err(|e| EmitterError::Config(e.to_string()))?;
-        self.stats.creates_applied += 1;
+        self.create_snowflake_table(desc, snowflake).await?;
         let mapping = TableMapping {
             target: expected,
             columns,
@@ -272,12 +318,7 @@ impl DdlApplicator {
         if let Some(mapping) = self.mapping_for(&desc.rel_name) {
             validate_snowflake_route(desc, &mapping, snowflake)?;
         }
-        snowflake
-            .ensure_table(desc)
-            .await
-            .map_err(|e| EmitterError::Config(e.to_string()))?;
-        self.stats.creates_applied += 1;
-        Ok(())
+        self.create_snowflake_table(desc, snowflake).await
     }
 }
 
@@ -417,6 +458,57 @@ mod tests {
     use super::*;
     use crate::schema::{INT4OID, TEXTOID};
     use crate::snowflake::test_support::{attr, desc};
+
+    #[tokio::test]
+    async fn boot_defers_remote_ddl_and_keeps_an_initial_load_hidden() {
+        use crate::snowflake::runtime::tests::{SETUP, STAGE_DESC};
+        use crate::snowflake::slot::RuntimeSlot;
+        let dir = tempfile::tempdir().unwrap();
+        let mut responses = vec![(200, SETUP), (200, STAGE_DESC)];
+        responses.extend([(200, SETUP); 7]);
+        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), responses).await;
+        let runtime = Arc::new(runtime);
+        let cfg = EmitterConfig {
+            snowflake: RuntimeSlot::of(runtime.clone()),
+            ..Default::default()
+        };
+        let resolved = ResolvedConfig {
+            replicate_all: true,
+            ..Default::default()
+        };
+        let ddl = DdlConfig::from_resolved(&resolved, DdlBoot::from_emitter(&cfg));
+        let mut app = DdlApplicator::new(
+            DestEmitter::new(Arc::new(cfg), None),
+            ddl,
+            crate::mapping::mapping_handle(Default::default()),
+            watch::channel(Arc::new(resolved)).1,
+        )
+        .await
+        .unwrap();
+        let mut id = attr(1, "id", INT4OID);
+        id.not_null = true;
+        let table = desc("records", vec![id], Some(vec![1]));
+        let key = format!("publication-pending/{}", table.oid);
+        app.defer_snowflake_boot();
+        app.defer_snowflake_publication(&table).unwrap();
+        app.add(&table).await.unwrap();
+        assert!(app.mapping_for(&table.rel_name).is_some());
+        app.add(&table).await.unwrap();
+        app.ensure_ch_table(&table).await.unwrap();
+        assert!(runtime.state.get_metadata(&key).unwrap().is_none());
+        assert!(!requests.is_finished());
+        app.snowflake_boot.take().unwrap().prepare().await.unwrap();
+        app.ensure_ch_table(&table).await.unwrap();
+        assert_eq!(runtime.state.get_metadata(&key).unwrap().unwrap(), b"1");
+        let requests = requests.await.unwrap();
+        assert!(requests[0].contains("CREATE SCHEMA IF NOT EXISTS"));
+        assert!(requests[1].contains("DESC STAGE"));
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.contains("REPLACE VIEW"))
+        );
+    }
 
     #[test]
     fn snowflake_mapping_rejects_missing_and_duplicate_columns() {

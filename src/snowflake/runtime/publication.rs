@@ -46,12 +46,14 @@ impl SnowflakeRuntime {
         let record = self.prepare_generation_journal(&schema, snapshot_lsn, operation_id)?;
         let plan = self.generation_sql_plan(&schema, record.generation_id)?;
         let tag = self.plan_tag(&plan.base, StatementKind::Ddl);
-        self.http
-            .execute_sql(
-                &plan.create_storage_sql,
-                request_id(operation_id, "prepare-storage"),
-                tag,
-            )
+        self.retries
+            .run(Policy::Transport, |_| {
+                self.http.execute_sql(
+                    &plan.create_storage_sql,
+                    request_id(operation_id, "prepare-storage"),
+                    tag,
+                )
+            })
             .await?;
         Ok(record)
     }
@@ -243,7 +245,11 @@ impl SnowflakeRuntime {
                         "logical snapshot LSN changed"
                     );
                     match prior.phase {
-                        GenerationPhase::Prepared => self.abort_snapshot(desc, prior_id).await?,
+                        GenerationPhase::Prepared => {
+                            self.retries
+                                .run(Policy::Transport, |_| self.abort_snapshot(desc, prior_id))
+                                .await?;
+                        }
                         GenerationPhase::Loaded
                         | GenerationPhase::Published
                         | GenerationPhase::Replayed => {
@@ -415,6 +421,14 @@ impl SnowflakeRuntime {
         // Live rows written into the hidden generation must land first
         self.quiesce().await?;
         self.ensure_table(desc).await?;
+        self.retries
+            .run(Policy::Transport, |_| {
+                self.publish_generation(desc, operation_id)
+            })
+            .await
+    }
+
+    async fn publish_generation(&self, desc: &RelDescriptor, operation_id: &str) -> Result<()> {
         let schema = self.schema(desc)?;
         let lock = self.table_lock(&schema).await;
         let _guard = lock.lock().await;
@@ -716,12 +730,9 @@ impl SnowflakeRuntime {
                 tag,
             )
             .await
+            && self.view_comment(schema, plan).await?.as_deref() != Some(plan.view_marker.as_str())
         {
-            let observed = self.view_comment(schema, plan).await?;
-            ensure!(
-                observed.as_deref() == Some(plan.view_marker.as_str()),
-                "Snowflake view publication failed or outcome is ambiguous: {error}"
-            );
+            return Err(error.context("Snowflake view publication failed or outcome is ambiguous"));
         }
         ensure!(
             self.view_comment(schema, plan).await?.as_deref() == Some(plan.view_marker.as_str()),
@@ -759,9 +770,10 @@ impl SnowflakeRuntime {
                 );
             }
         }
-        self.state.mark_generation_published(operation_id)?;
-        self.state.mark_generation_replayed(operation_id)?;
-        Ok(())
+        if record.phase == GenerationPhase::Loaded {
+            self.state.mark_generation_published(operation_id)?;
+        }
+        self.state.mark_generation_replayed(operation_id)
     }
 
     pub(super) async fn view_comment(
@@ -910,9 +922,10 @@ mod tests {
             merge_in_flight: Semaphore::new(1),
             merge_notifies: Mutex::new(HashMap::new()),
             appliers: std::sync::OnceLock::new(),
+            output: std::sync::OnceLock::new(),
             outstanding: std::sync::atomic::AtomicU64::new(0),
             applied: Notify::new(),
-            apply_failed: std::sync::OnceLock::new(),
+            retries: Arc::default(),
             landed: Default::default(),
             last_cleanup: Default::default(),
         };
@@ -1011,5 +1024,140 @@ mod tests {
                 .prepare_generation_journal(&schema, 20, "attempt_2")
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_copy_retries_abandonment_before_allocating_a_new_generation() -> Result<()>
+    {
+        use crate::snowflake::runtime::tests::SETUP;
+        use crate::snowflake::test_support::{attr, desc};
+
+        let dir = tempfile::tempdir()?;
+        let (runtime, requests) = SnowflakeRuntime::for_test(
+            dir.path(),
+            vec![
+                (200, SETUP),
+                (503, "unavailable"),
+                (200, SETUP),
+                (200, SETUP),
+                (403, "forbidden"),
+            ],
+        )
+        .await;
+        let mut id = attr(1, "id", 23);
+        id.not_null = true;
+        let table = desc("orders", vec![id], Some(vec![1]));
+        let schema = runtime.schema(&table)?;
+        runtime.defer_publication(&table)?;
+        runtime
+            .ready
+            .lock()
+            .await
+            .insert(table_key(&schema), serde_json::to_vec(&schema)?);
+        let first = runtime.begin_snapshot_attempt(&table, 42, "load").await?;
+        let wait = Duration::from_secs(5);
+        let next = tokio::time::timeout(wait, runtime.begin_snapshot_attempt(&table, 42, "load"))
+            .await??;
+        assert_eq!(runtime.retry_status().borrow().retries, 1);
+        assert_eq!(runtime.retry_status().borrow().transient, 0);
+        assert_eq!(
+            runtime
+                .state
+                .generation(&first.operation_id)?
+                .unwrap()
+                .phase,
+            GenerationPhase::Aborted
+        );
+        assert_eq!(next.phase, GenerationPhase::Prepared);
+        assert_ne!(first.generation_id, next.generation_id);
+        let error = tokio::time::timeout(wait, runtime.begin_snapshot_attempt(&table, 42, "load"))
+            .await?
+            .unwrap_err();
+        assert!(error.to_string().contains("403"));
+        assert_eq!(runtime.retry_status().borrow().retries, 1);
+        assert_eq!(
+            runtime.state.generation(&next.operation_id)?.unwrap().phase,
+            GenerationPhase::Prepared
+        );
+        assert_eq!(runtime.active_generation(&schema)?, 0);
+        let requests = tokio::time::timeout(wait, requests).await??;
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r.contains("SHOW VIEWS"))
+                .collect::<Vec<_>>(),
+            [false, true, true, false, true]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_after_view_publication_verifies_the_same_generation() -> Result<()> {
+        use crate::snowflake::runtime::tests::SETUP;
+        use crate::snowflake::test_support::{attr, desc};
+
+        let dir = tempfile::tempdir()?;
+        let (runtime, _requests) = SnowflakeRuntime::for_test(dir.path(), vec![(200, SETUP)]).await;
+        let mut id = attr(1, "id", 23);
+        id.not_null = true;
+        let table = desc("orders", vec![id], Some(vec![1]));
+        let schema = runtime.schema(&table)?;
+        runtime.defer_publication(&table)?;
+        runtime
+            .ready
+            .lock()
+            .await
+            .insert(table_key(&schema), serde_json::to_vec(&schema)?);
+        let first = runtime.begin_snapshot_attempt(&table, 42, "load").await?;
+        runtime
+            .mark_snapshot_loaded(&table, &first.operation_id, &[], true)
+            .await?;
+        let plan = runtime.generation_sql_plan(&schema, first.generation_id)?;
+        let storage = plan
+            .storage_table
+            .rsplit_once('.')
+            .unwrap()
+            .1
+            .trim_matches('"');
+        let mut reply: serde_json::Value = serde_json::from_str(SETUP)?;
+        let empty = json!([]);
+        let stored = json!([[storage]]);
+        let published = json!([[schema.table, plan.view_marker]]);
+        let replies = [
+            &stored, &empty, &empty, &empty, &published, &stored, &published, &stored, &empty,
+        ]
+        .into_iter()
+        .map(|rows| {
+            reply["data"] = rows.clone();
+            (200, serde_json::to_vec(&reply).unwrap())
+        })
+        .collect();
+        let (url, requests) = crate::snowflake::http::tests::server_bytes(replies).await;
+        runtime.http.edit_config(|c| c.account_url = url);
+        runtime
+            .publish_snapshot(&table, &first.operation_id)
+            .await?;
+        let replayed = runtime.begin_snapshot_attempt(&table, 42, "load").await?;
+        assert_eq!(replayed.operation_id, first.operation_id);
+        assert_eq!(replayed.phase, GenerationPhase::Replayed);
+        assert_eq!(runtime.active_generation(&schema)?, first.generation_id);
+        let error = runtime
+            .begin_snapshot_attempt(&table, 42, "load")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("active pointer advanced"));
+        let requests = tokio::time::timeout(Duration::from_secs(5), requests).await??;
+        assert_eq!(
+            requests.iter().filter(|r| r.contains("MERGE INTO")).count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.contains("CREATE OR REPLACE VIEW"))
+                .count(),
+            1
+        );
+        Ok(())
     }
 }

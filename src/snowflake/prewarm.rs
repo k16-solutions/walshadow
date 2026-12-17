@@ -26,6 +26,9 @@ pub async fn prewarm_opt_ins<'a>(
     let Some(runtime) = emitter_cfg.snowflake.get() else {
         return;
     };
+    if applicator.snowflake_boot.is_some() {
+        return;
+    }
     let started = std::time::Instant::now();
     let mut seen = HashSet::default();
     let mut descs = Vec::new();
@@ -57,7 +60,7 @@ pub async fn prewarm_opt_ins<'a>(
     let failed = futures::stream::iter(descs)
         .map(|desc| {
             let runtime = runtime.clone();
-            async move { runtime.ensure_table(&desc).await.is_err() }
+            async move { runtime.prewarm_table(&desc).await.is_err() }
         })
         .buffer_unordered(runtime.config.metadata_concurrency)
         .filter(|failed| std::future::ready(*failed))

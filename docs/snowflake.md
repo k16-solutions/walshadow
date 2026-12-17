@@ -98,13 +98,23 @@ everything asynchronously where a proxy between the daemon and Snowflake
 drops a request held for tens of seconds.
 
 Statements poll until `statement_timeout_secs` (default 6 hours), refreshing
-credentials as they go. Transient transport failures (throttling, 5xx,
-timeouts, dropped connections, S3 upload failures, an expired streaming
-token) retry the batch with backoff; the batch stays durable and every retry
-checks its apply receipt first. A full outbox
-(`state.max_bytes`) holds deliveries until applied batches release space
-instead of stopping. Restarts replace a public view only when its definition
-changed, so change tracking and downstream streams survive them. Applied
+credentials as they go. During delivery, throttling, temporary server errors,
+connection failures and timeouts on Snowflake or S3 retry indefinitely.
+The first delay is 0.5–1 second. The range doubles up to 16–32 seconds,
+with a random delay in each range. The batch stays durable and retries check
+its apply receipt before sending rows again.
+
+With the default `ack_after = "apply"`, the primary retains WAL until
+Snowflake confirms the apply receipt. Monitor slot retention and free disk
+space during outages. Authentication errors, rejected rows and inconsistent
+receipts fail delivery immediately. With `ack_after = "outbox"`, a live batch
+is acknowledged after local fsync. A failed background apply keeps the batch
+and retries even when an operator needs to fix the cause. New deliveries
+wait when `state.max_bytes` fills. A batch too large to fit even after all
+outbound batches drain fails before acknowledgment.
+
+Restarts replace a public view only when its definition changed, so change
+tracking and downstream streams survive them. Applied
 manifests and TOAST history below the durable resume floor are reclaimed
 once a minute. Live batches seal at 50,000 rows, 8 MiB, or 250 ms by
 default; verified live batches then coalesce up to 64 MiB or 15 seconds before
@@ -113,7 +123,8 @@ applies bypass that wait; snapshot batches are verified outside the table lock
 and every verified batch of the same generation joins one MERGE and one receipt
 transaction, so a large table's initial load does not apply one file at a time.
 Every grouped receipt is read back before any batch in it is marked applied.
-Shutdown/DDL drains wait for outstanding receipts.
+Schema changes, drops and truncates wait for outstanding receipts. Shutdown
+interrupts retries and leaves unfinished batches for recovery on restart.
 
 Table setup, snapshot-generation preparation, publication and the restart
 prewarm are metadata round trips rather than warehouse work. They run up to
@@ -279,13 +290,18 @@ delivery time exports as `walshadow_snowflake_delivery_seconds_total` once a
 Snowflake destination is known and counts toward
 `walshadow_worker_seconds_total{worker="inserter",state="busy"}`;
 `walshadow_inserter_ch_seconds_total` no longer counts Snowflake delivery and
-reads `0` on Snowflake deployments. A streaming offset alone
-does not prove a complete batch; the daemon checks the landing batch and an
-apply receipt before acknowledging source progress. Stop and investigate any
-rejected row or unsupported schema transition. Keep the S3 prefix and local
-state together across restarts. A new daemon must use the same source identity,
-configuration fingerprint, and state directory; do not delete a staged object
-while its batch may still be retried.
+reads `0` on Snowflake deployments.
+
+Watch `walshadow_snowflake_retries_total` and
+`walshadow_snowflake_backoff_seconds` by tenant. The latter reports the
+longest current retry delay, or zero when no worker is sleeping.
+`walshadow_snowflake_apply_failed` is 1 while a background batch has an
+unresolved non-transient failure. Check `[snowflake.<tenant>]` in `ctl status`
+and the daemon log. Fix the cause and run `ctl reload` to retry immediately,
+or wait for the next automatic attempt. A verified receipt clears the failure.
+Keep the S3 prefix and local state together across restarts. A new daemon
+must use the same source identity, configuration fingerprint, and state
+directory. Keep staged objects while their batches may still be retried.
 
 In the single-database Snowflake layout, `walshadow_replication_latency_seconds`
 and `walshadow_commit_timestamp_seconds{at="ack"}` measure commit-to-acknowledgment

@@ -35,6 +35,18 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
 pub(crate) async fn server(
     responses: Vec<(u16, &'static str)>,
 ) -> (Url, tokio_util::task::AbortOnDropHandle<Vec<String>>) {
+    server_bytes(
+        responses
+            .into_iter()
+            .map(|(status, body)| (status, body.as_bytes().to_vec()))
+            .collect(),
+    )
+    .await
+}
+
+pub(crate) async fn server_bytes(
+    responses: Vec<(u16, Vec<u8>)>,
+) -> (Url, tokio_util::task::AbortOnDropHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let task = crate::task_scope::spawn(async move {
@@ -50,10 +62,11 @@ pub(crate) async fn server(
                 _ => "Error",
             };
             let reply = format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
         }
         requests
     });
@@ -858,9 +871,95 @@ async fn failure_keeps_code_state_and_query_id_but_not_the_message() {
     );
     assert!(!error.contains("secret"), "{error}");
     assert_eq!(
-        safe_error(&json!({"sqlState":"22018 'x'","statementHandle":""})),
+        safe_error(&json!({"code":"value 'x'","sqlState":"22018 'x'","statementHandle":""})),
         "unknown"
     );
+}
+
+#[tokio::test]
+async fn a_cached_scoped_token_refreshes_once_on_unauthorized() {
+    let (url, task) = server(vec![
+        (200, "127.0.0.1"),
+        (200, "token-one"),
+        (200, "{}"),
+        (401, "expired"),
+        (200, "127.0.0.1"),
+        (200, "token-two"),
+        (200, "{}"),
+    ])
+    .await;
+    let client = client(url).await;
+    for _ in 0..2 {
+        client.ingest(Method::GET, "/status", None).await.unwrap();
+    }
+    let requests = task.await.unwrap();
+    assert!(requests[3].contains("token-one"));
+    assert!(requests[6].contains("token-two"));
+}
+
+#[tokio::test]
+async fn a_short_read_is_transient_but_a_complete_invalid_response_is_not() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let client = client(url.clone()).await;
+    let task = crate::task_scope::spawn(async move {
+        for length in [2, 1] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    for interrupted in [true, false] {
+        let error = client
+            .send(
+                Method::GET,
+                url.join("?token=private").unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(transient(&error), interrupted);
+        assert!(!auth_error(&error));
+        assert_eq!(
+            matches!(
+                error.downcast_ref::<Failure>(),
+                Some(Failure::InterruptedBody(_))
+            ),
+            interrupted
+        );
+        assert!(!format!("{error:#}").contains("private"));
+    }
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn transport_failures_reach_delivery_backoff_on_the_first_attempt() {
+    use crate::snowflake::retry::{Policy, Retries};
+    let (url, task) = server(vec![(503, "offline"), (200, DONE)]).await;
+    let client = client(url).await;
+    let retries = Retries::default();
+    let id = Uuid::new_v4();
+    retries
+        .run(Policy::Transport, |_| {
+            client.execute_sql("SELECT 1", id, TEST_TAG)
+        })
+        .await
+        .unwrap();
+    let requests = task.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(request_query_tag(&requests[0]), json!(TEST_TAG));
+    assert_eq!(retries.subscribe().borrow().retries, 1);
 }
 
 #[tokio::test]
@@ -1956,9 +2055,10 @@ async fn sql_submit_401_and_jwt_code_retry_preserving_durable_request_id() {
         .execute_sql_once("SELECT 3", TEST_TAG)
         .await
         .unwrap_err();
-    let status_err = err.downcast_ref::<HttpStatusError>().unwrap();
-    assert_eq!(status_err.status, StatusCode::BAD_REQUEST);
-    assert_eq!(status_err.code.as_deref(), Some("3901440"));
+    assert!(matches!(
+        err.downcast_ref::<Failure>(),
+        Some(Failure::Http { status: StatusCode::BAD_REQUEST, code: Some(code), .. }) if code == "3901440"
+    ));
 
     let requests = task.await.unwrap();
     assert_eq!(requests.len(), 5);

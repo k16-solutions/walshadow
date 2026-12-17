@@ -355,6 +355,7 @@ pub struct DdlApplicator {
     /// Partitions share this record and need no separate delete markers
     truncated: Option<(u64, TableTarget)>,
     pub stats: DdlStats,
+    pub snowflake_boot: Option<snowflake::BootTables>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -390,6 +391,7 @@ impl DdlApplicator {
             reserved: None,
             truncated: None,
             stats: DdlStats::default(),
+            snowflake_boot: None,
         })
     }
 
@@ -3555,6 +3557,7 @@ mod tests {
             reserved: None,
             truncated: None,
             stats: DdlStats::default(),
+            snowflake_boot: None,
         }
     }
 

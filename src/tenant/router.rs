@@ -153,6 +153,16 @@ pub struct Eviction {
 }
 
 impl Eviction {
+    pub fn lag(head: u64, resume_safe: u64, limit: u64) -> Option<Self> {
+        let lag = head.saturating_sub(resume_safe);
+        (lag > limit).then(|| {
+            Self::new(
+                DetachReason::Lag,
+                format!("fell {lag} bytes behind the pump, over its {limit} limit"),
+            )
+        })
+    }
+
     pub fn new(reason: DetachReason, detail: impl Into<String>) -> Self {
         Self {
             reason,

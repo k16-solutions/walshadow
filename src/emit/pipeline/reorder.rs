@@ -1316,6 +1316,10 @@ impl ReorderSink {
 pub struct BootingReorder(ReorderSink);
 
 impl BootingReorder {
+    pub fn planning_resolver(&self) -> ToastResolver {
+        self.0.planning_resolver()
+    }
+
     /// Retire due mirrors, recover pending row outcomes, then apply the
     /// Added pass over relations `present` at `resume_lsn`
     pub async fn boot(

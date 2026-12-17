@@ -51,8 +51,31 @@ pub async fn seed_destination(
     metrics
         .update(|snap| {
             snap.emitter_by_destination.entry(dest).or_default();
+            if let Some(runtime) = cfg.snowflake.get() {
+                snap.snowflake_retries
+                    .insert(crate::tenant::LEGACY_TENANT.into(), runtime.retry_status());
+            }
         })
         .await;
+}
+
+impl MetricsSnapshot {
+    pub(crate) fn add_snowflake_status(&self, out: &mut toml::Table) {
+        if self.snowflake_retries.is_empty() {
+            return;
+        }
+        let mut destinations = toml::Table::new();
+        for (tenant, rx) in &self.snowflake_retries {
+            let s = rx.borrow();
+            let mut row = toml::Table::new();
+            row.insert("apply_failed".into(), (s.failed != 0).into());
+            row.insert("retrying".into(), (s.transient != 0).into());
+            row.insert("retries".into(), (s.retries as i64).into());
+            row.insert("backoff_ms".into(), (s.backoff_ms() as i64).into());
+            destinations.insert(tenant.clone(), row.into());
+        }
+        out.insert("snowflake".into(), destinations.into());
+    }
 }
 
 impl crate::emit::stats::EmitterStats {
@@ -138,6 +161,42 @@ pub(super) fn encode_emitter(
             "walshadow_snowflake_delivery_seconds",
             "Cumulative time inside Snowflake batch delivery.",
             snap.snowflake_delivery_seconds_total,
+        )?;
+    }
+    if !snap.snowflake_retries.is_empty() {
+        let retries: Vec<_> = snap
+            .snowflake_retries
+            .iter()
+            .map(|(id, rx)| {
+                let s = rx.borrow();
+                (
+                    id.as_str(),
+                    s.retries,
+                    s.backoff_ms() as f64 / 1000.0,
+                    u64::from(s.failed != 0),
+                )
+            })
+            .collect();
+        counter_series(
+            enc,
+            "walshadow_snowflake_retries",
+            "Retries of failed Snowflake deliveries and S3 uploads.",
+            "tenant",
+            retries.iter().map(|&(id, n, _, _)| (id, n)),
+        )?;
+        gauge_series(
+            enc,
+            "walshadow_snowflake_backoff_seconds",
+            "Largest current Snowflake or S3 retry delay.",
+            "tenant",
+            retries.iter().map(|&(id, _, delay, _)| (id, delay)),
+        )?;
+        gauge_series(
+            enc,
+            "walshadow_snowflake_apply_failed",
+            "An outbox batch has an unresolved non-transient apply failure.",
+            "tenant",
+            retries.iter().map(|&(id, _, _, failed)| (id, failed)),
         )?;
     }
     Ok(())

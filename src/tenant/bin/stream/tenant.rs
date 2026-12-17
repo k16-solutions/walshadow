@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -19,6 +19,7 @@ use backon::{BackoffBuilder, ExponentialBuilder};
 use foldhash::{HashMap, HashMapExt};
 use tokio::sync::{Mutex, watch};
 use tokio_postgres::types::Oid;
+use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::backup::format_pg_lsn;
 use walrus::pg::replication::conn::PgConfig;
 use walshadow::boundary_hold::{
@@ -128,6 +129,9 @@ pub(crate) struct TenantBoot<'a> {
     /// single-database layout only
     pub toastdb: Option<(ToastDb, SourceIdentity)>,
     pub limits: LoadLimits,
+    /// Lag limit that bounds spilling a full queue during destination
+    /// retries. `None` blocks the queue instead
+    pub retry_spill: Option<u64>,
 }
 
 /// Session parts every tenant shares, cloned into each [`TenantBoot`]
@@ -151,6 +155,26 @@ pub(crate) struct SessionShared {
     pub backfills: TaskScope,
     pub metrics: walshadow::metrics::MetricsRegistry,
     pub limits: LoadLimits,
+    pub shutdown: tokio_util::sync::CancellationToken,
+}
+
+pub(crate) async fn stream_emitter(
+    args: &Args,
+    merged: &toml::Table,
+    sysid: u64,
+    dbname: &str,
+    tenant: Option<(&str, (usize, usize))>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<Option<EmitterConfig>> {
+    let config = crate::runtime_cfg::or_signal(
+        shutdown,
+        build_emitter_config(args, merged, sysid, dbname, tenant),
+    )
+    .await?;
+    if let Some(runtime) = config.as_ref().and_then(|cfg| cfg.snowflake.get()) {
+        runtime.stop_retries_on_shutdown(shutdown.clone());
+    }
+    Ok(config)
 }
 
 impl SessionShared {
@@ -210,6 +234,7 @@ impl SessionShared {
             metrics: self.metrics.clone(),
             toastdb: None,
             limits: self.limits.clone(),
+            retry_spill: None,
         }
     }
 
@@ -222,7 +247,7 @@ impl SessionShared {
         decl: &walshadow::tenant::TenantDecl,
     ) -> Result<BootDb> {
         let effective = decl.effective_table(merged);
-        let mut cfg = build_emitter_config(
+        let mut cfg = stream_emitter(
             args,
             &effective,
             self.sysid_num,
@@ -231,6 +256,7 @@ impl SessionShared {
                 decl.id.as_str(),
                 (tenants.decoder_pool_size, tenants.inserter_pool_size),
             )),
+            &self.shutdown,
         )
         .await
         .with_context(|| format!("tenant {}: config", decl.id))?;
@@ -336,7 +362,11 @@ pub(crate) struct Tenant {
     gc_floor: Option<Monotone<Floor>>,
     gc_tasks: Vec<tokio::task::JoinHandle<()>>,
     pub gc_fatal: Fatal,
-    snowflake_maintenance: Option<tokio_util::task::AbortOnDropHandle<()>>,
+    _snowflake_maintenance: Option<AbortOnDropHandle<()>>,
+    ready: Option<Arc<AtomicBool>>,
+    /// Lag limit the tenant armed retry spill with, kept so a reload that
+    /// drops `max_lag_bytes` still bounds the spill
+    spill_lag_limit: Option<u64>,
 }
 
 pub(crate) async fn stop_while_parked(
@@ -424,9 +454,6 @@ impl Tenant {
         for task in self.gc_tasks.drain(..) {
             task.await.ok();
         }
-        if let Some(task) = self.snowflake_maintenance.take() {
-            task.abort();
-        }
         if let Some(msg) = self.gc_fatal.message() {
             anyhow::bail!("tenant {}: {msg}", self.id);
         }
@@ -436,10 +463,10 @@ impl Tenant {
     /// Stop without draining: an evicted tenant's destination is what
     /// stalled, so waiting for it would stall the session too
     pub fn abandon(mut self) {
-        drop(self.gc_floor.take());
-        if let Some(task) = self.snowflake_maintenance.take() {
-            task.abort();
+        if let Some(runtime) = &self.snowflake {
+            runtime.stop_retries();
         }
+        drop(self.gc_floor.take());
         for task in self.gc_tasks.drain(..) {
             task.abort();
         }
@@ -493,6 +520,7 @@ pub(crate) async fn open_tenant(
         metrics,
         toastdb,
         limits,
+        retry_spill,
     } = boot;
     let mut tasks = tasks;
     tokio::fs::create_dir_all(&dir)
@@ -601,7 +629,7 @@ pub(crate) async fn open_tenant(
     // pending transactions after clearing scratch at startup. Each tenant
     // clears only its own scratch, laid out like its durable dir
     let scratch = walshadow::tenant::tenant_dir(&args.scratch_dir(), &id);
-    let xact_buf_cfg = limits.xact_config(scratch, db_conns[primary].emitter.as_ref());
+    let xact_buf_cfg = limits.xact_config(scratch.clone(), db_conns[primary].emitter.as_ref());
     // Txn-span registry, shared by pump + decoder + buffer; `Some` only with OTLP on
     let span_registry = span_tracing.then(walshadow::trace::TxnSpanRegistry::new);
     let mut xact_buffer = XactBuffer::new(xact_buf_cfg)
@@ -712,6 +740,7 @@ pub(crate) async fn open_tenant(
         .emitter
         .as_ref()
         .and_then(|c| c.snowflake.get());
+    let mut startup = None;
     if let Some(cfg) = db_conns[primary].emitter.as_ref() {
         emitter_stats.set_destination_from_config(cfg);
     }
@@ -808,6 +837,7 @@ pub(crate) async fn open_tenant(
             .await
             .with_context(|| format!("tenant {id}: wire source database {}", conn.name))?;
             if i == primary {
+                startup = built.startup;
                 // Seeded + CLI values the initial batcher/inserter run with;
                 // they track the watch channel live thereafter
                 let rc = built.db.config_rx.as_ref().expect("resolver wired");
@@ -921,30 +951,55 @@ pub(crate) async fn open_tenant(
         .await
         .context("spawn decode+insert pipeline")?;
     let ack_probe = pipeline_handle.ack_probe.clone();
-    let reorder_sink = booting_reorder
-        .boot(
-            &args.bootstrap_shadow_data_dir,
-            desc_logs
-                .iter()
-                .flat_map(|log| log.active_present_at(raw_start.get()))
-                .collect(),
-            raw_start.get(),
-        )
-        .await?;
-    // Prescan off this tenant's own decoder: its descriptor logs answer for
-    // the relations the router hands it
-    let mirror_resolver = reorder_sink.planning_resolver();
-    let prescan = Arc::new(decoder.prescan(reorder_sink.planning_resolver()));
-    let decoder_xact = QueueingRecordSink::spawn(
-        DecoderXactPair {
+    let present = desc_logs
+        .iter()
+        .flat_map(|log| log.active_present_at(raw_start.get()))
+        .collect();
+    let shadow_dir = args.bootstrap_shadow_data_dir.clone();
+    let mirror_resolver = booting_reorder.planning_resolver();
+    let prescan = Arc::new(decoder.prescan(mirror_resolver.clone()));
+    let ready = startup.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
+    let initialize = async move {
+        if let Some(startup) = startup {
+            startup
+                .await
+                .map_err(walshadow::record::SinkError::ctx("Snowflake recovery"))?;
+        }
+        let reorder_sink = booting_reorder
+            .boot(&shadow_dir, present, raw_start.get())
+            .await?;
+        Ok::<_, walshadow::record::SinkError>(DecoderXactPair {
             decoder,
             xact_drain: reorder_sink,
-        },
-        decoder_batch_size,
-        decoder_queue_capacity,
-        span_registry.clone(),
-    )
+        })
+    };
+    let mut decoder_xact = if ready.is_some() {
+        QueueingRecordSink::spawn_after(
+            Box::pin(initialize),
+            ready.clone(),
+            decoder_batch_size,
+            decoder_queue_capacity,
+            walshadow::queueing_record_sink::DEFAULT_QUEUEING_IDLE_INTERVAL,
+            span_registry.clone(),
+        )
+    } else {
+        QueueingRecordSink::spawn(
+            initialize.await?,
+            decoder_batch_size,
+            decoder_queue_capacity,
+            span_registry.clone(),
+        )
+    }
     .with_prescan(prescan);
+    let spill_lag_limit = retry_spill.filter(|_| ready.is_some() && snowflake.is_some());
+    let pump_spans = if spill_lag_limit.is_some()
+        && let Some(runtime) = &snowflake
+    {
+        decoder_xact.enable_retry_spill(scratch, runtime.retry_status());
+        None
+    } else {
+        span_registry
+    };
     decoder_xact
         .worker_clock()
         .watch_blocked(emitter_stats.queue_blocked_out_nanos.clone());
@@ -1042,12 +1097,14 @@ pub(crate) async fn open_tenant(
             config_resolver: config_resolvers.first().cloned(),
             config_resolvers,
             snowflake,
-            span_registry,
+            span_registry: pump_spans,
             mirror_resolver,
             gc_floor: Some(gc_floor),
             gc_tasks,
             gc_fatal,
-            snowflake_maintenance,
+            _snowflake_maintenance: snowflake_maintenance,
+            ready,
+            spill_lag_limit,
         },
         sink,
     ))
@@ -1162,7 +1219,7 @@ impl Supervisor {
         emitter: BootDb,
         decl: &TenantDecl,
         p0: u64,
-        reloader: &walshadow::control::Reloader,
+        lag_limit: Option<u64>,
     ) -> Result<(Tenant, BoundaryHoldSink)> {
         use walshadow::tenant::{Phase, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
@@ -1178,6 +1235,7 @@ impl Supervisor {
             Pos::new(p0),
         );
         boot.priming = true;
+        boot.retry_spill = lag_limit;
         let mut cfg = boot.source_conn.to_pg_config();
         cfg.database = decl.dbname.clone();
         let (t, sink) = open_tenant(boot, None).await?;
@@ -1186,9 +1244,6 @@ impl Supervisor {
         state.attached_lsn = p0;
         state.eviction_count = self.tracker.pending_eviction_count(&decl.id);
         state.store(&dir).await?;
-        if let Some(r) = &t.config_resolver {
-            reloader.set_tenant_resolver(&t.id, Some(r.clone())).await;
-        }
         self.priming.insert(
             decl.id.clone(),
             Priming {
@@ -1440,6 +1495,41 @@ pub(crate) async fn aggregate(tenants: &[Tenant], durable: Pos<FilterDurable>) -
     out
 }
 
+pub(crate) async fn checkpoint_ready(
+    tenants: &[Tenant],
+    last: &mut Option<Instant>,
+    interval: Duration,
+) -> Result<bool> {
+    use futures::FutureExt;
+    if last.is_some_and(|at| at.elapsed() < interval) {
+        return Ok(false);
+    }
+    for snowflake in [true, false] {
+        for t in tenants
+            .iter()
+            .filter(|t| t.snowflake.is_some() == snowflake)
+        {
+            let flush = t.mirror_resolver.flush_mirror();
+            let result = if snowflake {
+                let Some(result) = tokio::task::unconstrained(flush).now_or_never() else {
+                    return Ok(false);
+                };
+                result
+            } else {
+                flush.await
+            };
+            result.with_context(|| {
+                format!(
+                    "tenant {}: flush TOAST mirror before publishing the floor",
+                    t.id
+                )
+            })?;
+        }
+    }
+    *last = Some(Instant::now());
+    Ok(true)
+}
+
 /// First tenant whose ack is held by buffered transactions or unfinished
 /// pipeline work, with its ack snapshot
 pub(crate) async fn pinning(tenants: &[Tenant]) -> Option<(&Tenant, AckSnapshot)> {
@@ -1594,6 +1684,7 @@ impl SessionRefs<'_> {
                             .ready_since
                             .get_or_insert_with(tokio::time::Instant::now);
                     }
+                    Err(e) if self.shared.shutdown.is_cancelled() => return Err(e),
                     Err(e) => {
                         if retries.requeue(decl, state, &e) {
                             tracing::warn!(target: "walshadow::tenant", tenant = %decl.id,
@@ -1649,6 +1740,7 @@ impl SessionRefs<'_> {
         boot.expect_log = true;
         boot.min_commit_lsn = state.start_lsn;
         boot.activation_opt_ins = start_opt_ins(&state.start_tables);
+        boot.retry_spill = tenants.lag_limit(&decl.id);
         let (t, sink) = open_tenant(boot, None).await?;
         if t.db_oid != state.db_oid {
             let (id, now, was) = (t.id.clone(), t.db_oid, state.db_oid);
@@ -1764,8 +1856,20 @@ impl SessionRefs<'_> {
             publish_tenant_bridges(self.shadow_owner, names).await?;
             let (t, sink) = self
                 .supervisor
-                .attach(self.shared, self.args, emitter, decl, p0, self.reloader)
+                .attach(
+                    self.shared,
+                    self.args,
+                    emitter,
+                    decl,
+                    p0,
+                    tcfg.lag_limit(&decl.id),
+                )
                 .await?;
+            if let Some(r) = &t.config_resolver {
+                self.reloader
+                    .set_tenant_resolver(&t.id, Some(r.clone()))
+                    .await;
+            }
             anyhow::Ok(Some((t, sink, p0)))
         });
         let result = tokio::select! {
@@ -1777,6 +1881,7 @@ impl SessionRefs<'_> {
             return Ok(None);
         };
         match result {
+            Err(_) if shutdown.is_cancelled() => return Ok(None),
             Ok(None) => self.supervisor.retry_attach(&id, Duration::from_secs(1)),
             Ok(Some((t, sink, p0))) => self.route(t, sink, p0),
             Err(e) => {
@@ -1924,23 +2029,11 @@ pub(crate) async fn evict_tenants(
     let mut evict = ctx.router.evictions();
     let head = ctx.router.last_record_end();
     for t in ctx.tenants.iter() {
-        let limit = tcfg
-            .get(&t.id)
-            .and_then(|d| d.max_lag_bytes)
-            .or(tcfg.max_lag_bytes);
-        if let Some(limit) = limit
+        if let Some(limit) = tcfg.lag_limit(&t.id).or(t.spill_lag_limit)
             && !evict.iter().any(|(id, _)| id == &t.id)
+            && let Some(reason) = Eviction::lag(head, t.resume_safe().await.get(), limit)
         {
-            let lag = head.saturating_sub(t.resume_safe().await.get());
-            if lag > limit {
-                evict.push((
-                    t.id.clone(),
-                    Eviction::new(
-                        DetachReason::Lag,
-                        format!("fell {lag} bytes behind the pump, over its {limit} limit"),
-                    ),
-                ));
-            }
+            evict.push((t.id.clone(), reason));
         }
     }
     if evict.is_empty() {
@@ -2042,6 +2135,7 @@ async fn detach(
     let deadline = tokio::time::Instant::now() + tcfg.stall_timeout;
     let mut drained = false;
     if graceful {
+        let snowflake = t.snowflake.clone();
         let drain = async {
             if let (Some(sink), Some(counters)) = (sink, queue_counters.as_ref()) {
                 t.backfills
@@ -2064,6 +2158,9 @@ async fn detach(
                 tenant = %id,
                 "tenant drain exceeded the stall limit while detaching; abandoned",
             ),
+        }
+        if let Some(runtime) = snowflake {
+            runtime.stop_retries();
         }
     } else {
         drop(sink);
@@ -2277,6 +2374,10 @@ pub(crate) async fn publish_metrics(
         return;
     };
     let mut snap = staged.snapshot().await;
+    snap.snowflake_retries = tenants
+        .iter()
+        .filter_map(|t| Some((t.id.clone(), t.snowflake.as_ref()?.retry_status())))
+        .collect();
     let head = router.last_record_end();
     let by_id: HashMap<_, _> = tenants.iter().map(|t| (t.id.as_str(), t)).collect();
     let queues: HashMap<_, _> = router
@@ -2425,22 +2526,15 @@ pub(crate) fn spawn_registry_poller(
 /// Snowflake storage setup is metadata round trips; do it for every start
 /// table concurrently rather than one per opt-in inside the coordinator. A
 /// table loading its rows keeps its view unpublished until the load lands
-async fn prepare_start_table(
-    runtime: &walshadow::snowflake::runtime::SnowflakeRuntime,
-    desc: &walshadow::schema::RelDescriptor,
-    initial_load: &str,
-) -> Result<()> {
-    if initial_load != "none" {
-        runtime.defer_publication(desc)?;
-    }
-    runtime.ensure_table(desc).await
-}
-
 async fn prewarm_start_tables(t: &Tenant, tables: &[walshadow::tenant::StartTable]) {
     use futures::StreamExt;
     let Some(runtime) = t.snowflake.clone() else {
         return;
     };
+    let ready = t
+        .ready
+        .as_ref()
+        .is_none_or(|flag| flag.load(Ordering::Acquire));
     let started = Instant::now();
     let mut descs = Vec::with_capacity(tables.len());
     for table in tables {
@@ -2454,7 +2548,8 @@ async fn prewarm_start_tables(t: &Tenant, tables: &[walshadow::tenant::StartTabl
         .map(|(desc, mode)| {
             let runtime = runtime.clone();
             async move {
-                prepare_start_table(&runtime, &desc, &mode)
+                runtime
+                    .prepare_start_table(&desc, &mode, ready)
                     .await
                     .inspect_err(|e| {
                         tracing::warn!(
@@ -2488,7 +2583,7 @@ const SNOWFLAKE_MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration:
 fn spawn_snowflake_maintenance(
     runtime: Arc<walshadow::snowflake::runtime::SnowflakeRuntime>,
     floor: Gate<Floor>,
-) -> tokio_util::task::AbortOnDropHandle<()> {
+) -> AbortOnDropHandle<()> {
     task_scope::spawn(async move {
         let mut cut = floor.current();
         loop {
