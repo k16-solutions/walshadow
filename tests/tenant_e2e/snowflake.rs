@@ -504,7 +504,17 @@ replicate = true
         h.stop()?;
         ensure!(open()?.pending_ids()?.is_empty());
         mock.accept_live.store(false, Ordering::Release);
+        h.args
+            .extend(["--decoder-queue-capacity".into(), "512".into()]);
         mock.restart(&mut h, 0)?;
+        c.batch_execute("INSERT INTO app.orders VALUES (53, 'app_c-offline')")
+            .await?;
+        mock.receipt(false).await?;
+        h.wait_metrics(WAIT, |body| {
+            fx::parse_metric(body, "walshadow_snowflake_retries_total{tenant=\"c\"}")
+                .is_some_and(|retries| retries > 0)
+        })
+        .await?;
         for i in 0..320 {
             let start = 1000 + i * 128;
             c.batch_execute(&format!(
@@ -513,7 +523,6 @@ replicate = true
             ))
             .await?;
         }
-        mock.receipt(false).await?;
         let head = walshadow::pg::parse_pg_lsn(&h.source.psql_one("SELECT pg_current_wal_lsn()")?)?;
         h.wait_metrics(WAIT, |body| {
             fx::parse_metric(body, "walshadow_position_lsn{at=\"received\"}")
@@ -535,17 +544,7 @@ replicate = true
             "walshadow_tenant_resident_payload_bytes{tenant=\"c\"}",
         )
         .context("offline tenant payload gauge")?;
-        let payload = fx::parse_metric(&body, "walshadow_tenants_payload_limit_bytes")
-            .context("shared payload limit")?;
-        ensure!(
-            payload == 64 << 20,
-            "unexpected payload pool of {payload} bytes"
-        );
-        let admission = payload / 2;
-        ensure!(
-            held <= admission / 2,
-            "offline tenant held {held} decoded bytes of {admission} admission bytes"
-        );
+        ensure!(held <= 4 << 20, "offline tenant held {held} decoded bytes");
         h.stop()?;
         ensure!(!open()?.pending_ids()?.is_empty());
         let single = h.tmp.path().join("single.toml");

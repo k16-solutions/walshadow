@@ -993,7 +993,7 @@ pub(crate) async fn open_tenant(
     let pump_spans = if spill_lag_limit.is_some()
         && let Some(runtime) = &snowflake
     {
-        decoder_xact.enable_retry_spill(scratch, runtime.retry_status());
+        decoder_xact.enable_retry_spill(scratch, runtime.retry_status(), runtime.config.ack_after);
         None
     } else {
         span_registry
