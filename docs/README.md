@@ -20,7 +20,7 @@ Use remaining guides as needed:
   query patterns
 - [Schema changes](schema-changes.md), supported DDL behavior
 - [Operations](operations.md), monitoring, restarts, and WAL retention
-- [Runbooks](runbooks.md), tenant lifecycle, credential rotation, switchovers, and maintenance
+- [Runbooks](runbooks.md), alert response, tenant lifecycle, credential rotation, switchovers, and maintenance
 - [Helm chart](../charts/walshadow/README.md), running walshadow on Kubernetes
 - [Planned source switchover](failover.md), controlled PostgreSQL primary moves
 - [Limitations](limitations.md), unsupported behavior and safeguards
