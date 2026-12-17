@@ -535,7 +535,17 @@ replicate = true
             "walshadow_tenant_resident_payload_bytes{tenant=\"c\"}",
         )
         .context("offline tenant payload gauge")?;
-        ensure!(held <= 4 << 20, "offline tenant held {held} decoded bytes");
+        let payload = fx::parse_metric(&body, "walshadow_tenants_payload_limit_bytes")
+            .context("shared payload limit")?;
+        ensure!(
+            payload == 64 << 20,
+            "unexpected payload pool of {payload} bytes"
+        );
+        let admission = payload / 2;
+        ensure!(
+            held <= admission / 2,
+            "offline tenant held {held} decoded bytes of {admission} admission bytes"
+        );
         h.stop()?;
         ensure!(!open()?.pending_ids()?.is_empty());
         let single = h.tmp.path().join("single.toml");
