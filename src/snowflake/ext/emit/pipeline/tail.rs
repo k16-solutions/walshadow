@@ -1106,8 +1106,8 @@ mod tests {
         use tokio::time::timeout;
         use tokio_util::sync::CancellationToken;
 
-        let pool = MemoryBudget::cluster(4096).with_batch_max(1024);
-        let payload = MemoryBudget::cluster(4096);
+        let pool = MemoryBudget::cluster(4096, 2).with_batch_max(1024);
+        let payload = MemoryBudget::cluster(4096, 2);
         let shutdown = CancellationToken::new();
         let start = async |runtime: &Arc<SnowflakeRuntime>, stats: &Arc<EmitterStats>| {
             let decoded = payload.try_admit(payload.admission_max()).unwrap();

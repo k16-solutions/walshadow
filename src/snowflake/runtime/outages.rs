@@ -222,7 +222,7 @@ async fn recovery_reserves_memory_before_reading_the_outbox() {
     let mut batch = live(1);
     batch.payload = b"bad payload".to_vec();
     runtime.state.enqueue(&batch).unwrap();
-    let pool = crate::budget::MemoryBudget::cluster(8192);
+    let pool = crate::budget::MemoryBudget::cluster(8192, 2);
     let stats = metered_tail(&runtime, &pool).await;
     let admission = pool.admit(pool.admission_max()).await;
     let reserve = pool.acquire(pool.leaf_max()).await;
@@ -247,7 +247,7 @@ async fn cancelled_replay_returns_memory_and_rechecks_the_receipt_after_waiting(
     let (runtime, _) = runtime(dir.path(), vec![], false).await;
     let batch = live(1);
     runtime.state.enqueue(&batch).unwrap();
-    let pool = MemoryBudget::cluster(8192);
+    let pool = MemoryBudget::cluster(8192, 2);
     let stats = metered_tail(&runtime, &pool).await;
     let gate = runtime.in_flight.acquire().await.unwrap();
     let mut replay = Box::pin(runtime.recover());
@@ -300,7 +300,7 @@ async fn verified_merge_retains_only_receipt_metadata_when_replay_owns_the_reser
     }
     let id = &receipts[0].0;
     let charge = 2 * runtime.state.pending_payload_len(id).unwrap().unwrap();
-    let pool = MemoryBudget::cluster(2 * charge.next_multiple_of(256));
+    let pool = MemoryBudget::cluster(2 * charge.next_multiple_of(256), 2);
     assert!(bytes > pool.total());
     let stats = metered_tail(&runtime, &pool).await;
     let admission = pool.admit(pool.admission_max()).await;
@@ -358,7 +358,7 @@ async fn a_full_applier_pool_shares_one_reload_reserve_while_live_output_is_full
         .insert(table_key(&schema()), serde_json::to_vec(&schema()).unwrap());
     let runtime = Arc::new(runtime);
     let peak = 2 * batches.iter().map(|b| b.payload.len()).max().unwrap();
-    let pool = MemoryBudget::cluster(2 * peak.next_multiple_of(256));
+    let pool = MemoryBudget::cluster(2 * peak.next_multiple_of(256), 2);
     let stats = metered_tail(&runtime, &pool).await;
     let live = pool.admit(pool.admission_max()).await;
     let gate = runtime.in_flight.acquire().await.unwrap();
@@ -399,7 +399,7 @@ async fn appliers_can_free_disk_with_full_admission_and_pay_for_each_reload() {
         true,
     )
     .await;
-    let pool = crate::budget::MemoryBudget::cluster(8192);
+    let pool = crate::budget::MemoryBudget::cluster(8192, 2);
     let stats = metered_tail(&runtime, &pool).await;
     let batch = live(1);
     runtime.state.enqueue(&batch).unwrap();
@@ -573,7 +573,7 @@ async fn live_apply_releases_its_output_charge_before_the_merge_wait() {
         .await
         .insert(table_key(&schema()), serde_json::to_vec(&schema()).unwrap());
     let runtime = Arc::new(runtime);
-    let pool = MemoryBudget::cluster(8192);
+    let pool = MemoryBudget::cluster(8192, 2);
     let output = runtime.output_budget(
         &crate::budget::TenantOutput::new(pool.clone()),
         Arc::default(),
