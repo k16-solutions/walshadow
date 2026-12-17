@@ -277,7 +277,7 @@ a deployment responsibility
 | PostgreSQL version below 16 | upgrade source or use compatible walshadow release |
 | `wal_level` is not `logical` | change setting and restart PostgreSQL |
 | no usable row key | add primary key, choose replica identity index, or use `FULL` |
-| slot missing | verify primary and [prove WAL coverage](runbooks.md#lost-slot-recovery) before resuming |
+| slot missing | on first install, create the named physical slot or omit the slot setting. If the slot existed, follow [lost slot recovery](runbooks.md#lost-slot-recovery) |
 | shadow major mismatch | rebuild image with matching `PG_MAJOR` |
 | source system ID mismatch | restore correct state/source pairing or perform explicit rebuild |
 | source WAL missing | restore archive coverage or rebuild from fresh baseline |

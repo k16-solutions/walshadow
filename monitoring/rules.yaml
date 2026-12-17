@@ -271,9 +271,7 @@ groups:
           summary: More than ten transport retries in five minutes. Inspect the failure reason and warehouse availability.
           runbook_url: https://github.com/k16-solutions/walshadow/blob/main/docs/runbooks.md#snowflakeretrieshigh
       - alert: SnowflakeOutboxFilling
-        expr: |
-          walshadow:snowflake_outbox_used:ratio >= 0.80
-          and walshadow:snowflake_outbox_used:ratio < 0.95
+        expr: walshadow:snowflake_outbox_used:ratio >= 0.80
         labels: *tenant_ticket
         annotations:
           summary: Snowflake outbox usage reached 80%. Check apply rate, retained WAL and the state budget.

@@ -525,8 +525,9 @@ unfreezing changes.
 
 ## SnowflakeOutboxFilling
 
-- **What fired** Usage from 80% to below 95% opens a ticket. Usage at
-  or above 95% for ten minutes triggers a page. Zero capacity counts as full.
+- **What fired** Usage at or above 80% opens a ticket. The ticket stays
+  open at 95% and above. After ten minutes at or above 95%, a page also
+  fires. Zero capacity counts as full.
 - **Impact** A full queue can block new durable work and increase retained WAL.
 - [**First checks**](#first-checks) Check capacity, oldest unapplied batch, disk
   space and time to full.

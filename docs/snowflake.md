@@ -297,9 +297,10 @@ results and `walshadow_snowflake_batches{phase}` for the current queue.
   Check the failing batch, schema, credential mount and warehouse grants.
   Preserve the outbox and confirm receipt readback after recovery.
 - Outbox usage opens a ticket at 80% and pages after 10 minutes at 95%.
-  The outbox waits for space instead of failing, so a load that fills it
-  and drains does not page. A zero remaining capacity also pages. Check pending rows, TOAST and retained WAL before
-  increasing the budget. If verified batches are waiting, compare MERGE
+  The ticket stays open while the page waits. The outbox waits for space
+  instead of failing, so a load that fills it and drains does not page. Zero
+  remaining capacity also pages after 10 minutes. Check pending rows, TOAST
+  and retained WAL before increasing the budget. If verified batches are waiting, compare MERGE
   duration and concurrency against landing throughput.
 - Check transport failures after more than ten retries in five minutes.
   For a blocked schema change, check the DDL and outstanding generations.
