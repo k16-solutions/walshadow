@@ -372,7 +372,7 @@ async fn tenant_copy_checks_the_actual_standby_after_reload() -> Result<()> {
 fn route_connections(
     endpoint: &Shadow,
     nodes: &[&Shadow],
-) -> Result<tokio::task::JoinHandle<Result<()>>> {
+) -> Result<tokio_util::task::AbortOnDropHandle<Result<()>>> {
     let socket = |node: &Shadow| {
         node.config()
             .socket_dir
@@ -380,11 +380,13 @@ fn route_connections(
     };
     let listener = UnixListener::bind(socket(endpoint))?;
     let destinations = nodes.iter().copied().map(socket).collect::<Vec<_>>();
-    Ok(tokio::spawn(async move {
+    Ok(walshadow::task_scope::spawn(async move {
         for destination in destinations {
             let (mut front, _) = listener.accept().await?;
             let mut back = UnixStream::connect(destination).await?;
-            tokio::spawn(async move { tokio::io::copy_bidirectional(&mut front, &mut back).await });
+            walshadow::task_scope::detach(async move {
+                let _ = tokio::io::copy_bidirectional(&mut front, &mut back).await;
+            });
         }
         Ok(())
     }))

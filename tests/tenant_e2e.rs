@@ -37,6 +37,7 @@ enum Registry {
 struct Harness {
     tmp: tempfile::TempDir,
     source: Shadow,
+    shadow: Shadow,
     ch: fx::ChServer,
     child: Option<Child>,
     bin: String,
@@ -86,14 +87,16 @@ impl Harness {
             .await?;
             if matches!(registry, Registry::Limited) && db == "app_a" {
                 c.batch_execute(
-                    "CREATE TABLE app.blocked (id bigint PRIMARY KEY);
+                    "ALTER DATABASE app_a SET client_connection_check_interval = '100ms';
+                     CREATE TABLE app.blocked (id bigint PRIMARY KEY);
                      INSERT INTO app.blocked VALUES (1);",
                 )
                 .await?;
             }
             if matches!(registry, Registry::Limited) && db == "app_b" {
                 c.batch_execute(
-                    "CREATE TABLE app.large (id bigint PRIMARY KEY, rev integer, body text);
+                    "ALTER DATABASE app_b SET client_connection_check_interval = '100ms';
+                     CREATE TABLE app.large (id bigint PRIMARY KEY, rev integer, body text);
                      ALTER TABLE app.large ALTER COLUMN body SET STORAGE EXTERNAL;
                      INSERT INTO app.large VALUES (1, 1, repeat('x', 16000));",
                 )
@@ -204,9 +207,13 @@ impl Harness {
         .map(|s| s.to_string())
         .collect();
         let child = spawn_daemon(&bin, &args, &stderr_path)?;
+        let mut shadow = ShadowConfig::new(shadow_data, shadow_filter_dir);
+        shadow.socket_dir = shadow_sock;
+        shadow.port = ports.shadow;
         let h = Self {
             tmp,
             source,
+            shadow: Shadow::new(shadow),
             ch,
             child: Some(child),
             bin,
@@ -337,6 +344,34 @@ impl Harness {
         Ok(toml::from_str(&text)?)
     }
 
+    fn backfill(&self, id: &str, name: &str) -> Result<toml::Value> {
+        let path = self
+            .spill_dir
+            .join("tenants")
+            .join(id)
+            .join("backfills.toml");
+        let ledger: toml::Table = toml::from_str(&fs::read_to_string(path)?)?;
+        ledger
+            .get("backfill")
+            .and_then(toml::Value::as_array)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry["relname"].as_str() == Some(name))
+            })
+            .cloned()
+            .with_context(|| format!("tenant {id} missing {name} backfill"))
+    }
+
+    fn opt_in_large(&self) -> Result<()> {
+        fs::write(
+            self.frag_dir.join("71-large.toml"),
+            "[tenant.b.table.app.large]\nreplicate = true\ninitial_load = 'copy'\n",
+        )?;
+        self.ctl(&["reload"], "")?;
+        Ok(())
+    }
+
     async fn advance_after_priming(&self, id: &str, timeout: Duration) -> Result<()> {
         self.wait_phase(id, "active", timeout).await?;
         self.source
@@ -439,6 +474,15 @@ impl Drop for Harness {
             let _ = child.kill();
             let _ = child.wait();
         }
+        if self
+            .shadow
+            .config()
+            .data_dir
+            .join("postmaster.pid")
+            .is_file()
+        {
+            let _ = self.shadow.stop();
+        }
         let _ = self.source.stop();
         let _ = &self.tmp;
     }
@@ -480,9 +524,7 @@ async fn connect(source: &Shadow, db: &str) -> Result<tokio_postgres::Client> {
     let conninfo =
         walshadow::pg::socket_conninfo(cfg.socket_dir.to_str().unwrap(), cfg.port, "postgres", db);
     let (client, conn) = tokio_postgres::connect(&conninfo, tokio_postgres::NoTls).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
+    walshadow::task_scope::detach(conn);
     Ok(client)
 }
 
@@ -503,6 +545,275 @@ fn spawn_daemon(bin: &str, args: &[String], stderr_path: &Path) -> Result<Child>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn toast_seed_and_live_wal_progress_while_the_only_row_copy_slot_is_busy() {
+    exercise_shared_copy_slot(CopyRelease::Unlock).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eviction_releases_copy_slot_before_source_unlocks() {
+    exercise_shared_copy_slot(CopyRelease::Evict).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_detach_releases_copy_slot_before_source_unlocks() {
+    exercise_shared_copy_slot(CopyRelease::Detach).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_releases_copy_before_draining_queued_seeds_and_resumes_both_loads() {
+    exercise_shared_copy_slot(CopyRelease::Restart).await;
+}
+
+async fn locked_seed(db: &tokio_postgres::Client, timeout: Duration) -> Result<i32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(row) = db.query_opt(
+            "SELECT pid FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+             WHERE l.database = a.datid AND a.datname = current_database()
+               AND l.relation = (SELECT reltoastrelid FROM pg_class WHERE oid = 'app.large'::regclass)
+               AND NOT l.granted AND a.query LIKE 'COPY (SELECT ctid, chunk_id,%'",
+            &[],
+        ).await? {
+            return Ok(row.get(0));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "TOAST COPY never waited on the heap"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn stop_at_seed(
+    child: &mut Option<Child>,
+    db: &tokio_postgres::Client,
+    pid: i32,
+) -> Result<()> {
+    let mut daemon = child.take().context("daemon gone")?;
+    ensure!(
+        Command::new("kill")
+            .args(["-TERM", &daemon.id().to_string()])
+            .status()?
+            .success()
+    );
+    let status = fx::wait_with_timeout(&mut daemon, Duration::from_secs(10))
+        .context("shutdown waited for the TOAST heap lock")?;
+    ensure!(status.success(), "shutdown exited with {status}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db
+        .query_opt("SELECT FROM pg_stat_activity WHERE pid = $1", &[&pid])
+        .await?
+        .is_some()
+    {
+        ensure!(
+            Instant::now() < deadline,
+            "TOAST COPY connection remains open"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_interrupts_single_database_boot_at_locked_toast_seed() {
+    if !fx::tools::requirements_available() {
+        return;
+    }
+    let ports = fx::Ports::alloc();
+    let tmp = tempfile::tempdir().unwrap();
+    let source = fx::start_source(&tmp);
+    let _stop = fx::StopOnDrop { sh: &source };
+    source
+        .apply_schema_dump(
+            "ALTER DATABASE postgres SET client_connection_check_interval = '100ms';
+             CREATE SCHEMA app;
+             CREATE TABLE app.large (id int PRIMARY KEY, body text);
+             INSERT INTO app.large VALUES (1, 'seed');
+             CHECKPOINT;",
+        )
+        .unwrap();
+    let _ch =
+        fx::ChServer::spawn(tempfile::tempdir().unwrap(), ports.ch_tcp, ports.ch_http).unwrap();
+    let config = tmp.path().join("walshadow.toml");
+    let base = format!(
+        "[ch]\nhost = '127.0.0.1'\nport = {}\ndatabase = 'default'\n\
+         [stream]\nreplicate_all = false\n",
+        ports.ch_tcp
+    );
+    fs::write(&config, &base).unwrap();
+    let db = connect(&source, "postgres").await.unwrap();
+    let lock = connect(&source, "postgres").await.unwrap();
+    let daemon = fx::DaemonRun::prepare(tmp.path(), ports.metrics).unwrap();
+    let start = || {
+        daemon.spawn(
+            &source,
+            &config,
+            ports.walsender,
+            &["--bootstrap-wind-down-secs", "0"],
+        )
+    };
+    let mut guard = fx::ChildGuard::new(start().unwrap());
+    let result = async {
+        daemon.wait_for_log("walsender connected", Duration::from_secs(15))?;
+        fx::tools::stop_gracefully(guard.child.as_mut().context("daemon gone")?);
+        fs::write(
+            &config,
+            format!("{base}[table.app.large]\nreplicate = true\ninitial_load = 'copy'\n"),
+        )?;
+        lock.batch_execute("BEGIN; TRUNCATE app.large").await?;
+        guard.child = Some(start()?);
+        let pid = locked_seed(&db, Duration::from_secs(15)).await?;
+        stop_at_seed(&mut guard.child, &db, pid).await?;
+        lock.batch_execute("ROLLBACK").await?;
+        Ok(())
+    }
+    .await;
+    fx::finish_daemon(guard, &daemon, result);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_interrupts_locked_toast_seed_with_a_full_decoder_queue() {
+    exercise_full_queue(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_interrupts_locked_toast_seed_during_queue_flush() {
+    exercise_full_queue(4096).await;
+}
+
+async fn exercise_full_queue(batch: usize) {
+    exercise_limited(false, async |h, t| {
+        h.stop()?;
+        h.args.extend([
+            "--decoder-batch-size".into(),
+            batch.to_string(),
+            "--decoder-queue-capacity".into(),
+            batch.max(128).to_string(),
+        ]);
+        h.start()?;
+        let b = connect(&h.source, "app_b").await?;
+        let lock = connect(&h.source, "app_b").await?;
+        lock.batch_execute("BEGIN; TRUNCATE app.large").await?;
+        b.batch_execute("INSERT INTO app.orders VALUES (51, 'app_b-before-seed')")
+            .await?;
+        h.wait_rows("b", "app_b", 51, t).await?;
+        h.opt_in_large()?;
+        b.batch_execute("INSERT INTO app.orders VALUES (52, 'app_b-at-seed')")
+            .await?;
+        let pid = locked_seed(&b, t).await?;
+        let flush_lsn = async || -> Result<u64> {
+            let lsn: tokio_postgres::types::PgLsn = b
+                .query_one("SELECT pg_current_wal_flush_lsn()", &[])
+                .await?
+                .get(0);
+            Ok(lsn.into())
+        };
+        let stage = if batch == 1 {
+            "stopping during TOAST seed\n"
+        } else {
+            b.batch_execute("UPDATE app.orders SET note = note WHERE id = 1")
+                .await?;
+            h.shadow.wait_for_replay(flush_lsn().await?, t)?;
+            "stopping during TOAST seed at queue flush"
+        };
+        let before = flush_lsn().await?;
+        b.batch_execute(
+            "INSERT INTO app.orders SELECT g, 'app_b-overflow'
+             FROM generate_series(53, 1052) g",
+        )
+        .await?;
+        h.shadow.wait_for_replay(before + 1, t)?;
+        stop_at_seed(&mut h.child, &b, pid).await?;
+        ensure!(h.stderr().contains(stage), "did not stop at {stage}");
+        let pending = h.backfill("b", "large")?;
+        ensure!(pending["done"].as_bool() == Some(false), "{pending}");
+        ensure!(
+            pending["toast_seeded"].as_bool() == Some(false),
+            "{pending}"
+        );
+        lock.batch_execute("ROLLBACK").await?;
+        h.start()?;
+        h.wait_rows("b", "app_b", 1052, t).await
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_interrupts_locked_toast_seed_without_passing_its_barrier() {
+    exercise_limited(true, async |h, t| {
+        let b = connect(&h.source, "app_b").await?;
+        let lock = connect(&h.source, "app_b").await?;
+        lock.batch_execute("BEGIN; TRUNCATE app.large").await?;
+        h.opt_in_large()?;
+        b.batch_execute("INSERT INTO app.orders VALUES (51, 'app_b-at-seed')")
+            .await?;
+        let pid = locked_seed(&b, t).await?;
+        b.batch_execute("INSERT INTO app.orders VALUES (52, 'app_b-behind-seed')")
+            .await?;
+        let a = connect(&h.source, "app_a").await?;
+        a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-during-seed')")
+            .await?;
+        h.wait_rows("a", "app_a", 51, t).await?;
+        stop_at_seed(&mut h.child, &b, pid).await?;
+        let pending = h.backfill("b", "large")?;
+        ensure!(pending["done"].as_bool() == Some(false), "{pending}");
+        ensure!(
+            pending["toast_seeded"].as_bool() == Some(false),
+            "{pending}"
+        );
+        let boundary: walshadow::pos::Pos<walshadow::pos::Snapshot> =
+            pending["s_lsn"].clone().try_into()?;
+        let path = h.spill_dir.join("manifest.toml");
+        let saved = fs::read_to_string(&path)?;
+        let manifest: walshadow::manifest::Manifest = toml::from_str(&saved)?;
+        ensure!(
+            manifest.lsn.emitter_ack.get() <= boundary.get(),
+            "ack passed {boundary}"
+        );
+        ensure!(
+            h.ch.query("SELECT count() FROM tenant_b.app_orders FINAL WHERE id = 52")?
+                .trim()
+                == "0"
+        );
+        h.start()?;
+        stop_at_seed(&mut h.child, &b, locked_seed(&b, t).await?).await?;
+        ensure!(
+            !h.shadow.is_running()?,
+            "shadow survived interrupted resume"
+        );
+        ensure!(
+            fs::read_to_string(path)? == saved,
+            "resume rewrote the manifest"
+        );
+        ensure!(
+            h.backfill("b", "large")? == pending,
+            "restart passed the blocked seed"
+        );
+        lock.batch_execute("ROLLBACK").await?;
+        h.start()?;
+        h.wait_rows("b", "app_b", 52, t).await?;
+        let query = "SELECT rev, length(body) FROM tenant_b.app_large FINAL WHERE id = 1";
+        h.wait_query(query, "1\t16000", t).await?;
+        let resumed = h.backfill("b", "large")?;
+        ensure!(resumed["s_lsn"] == pending["s_lsn"], "{resumed}");
+        ensure!(resumed["toast_seeded"].as_bool() == Some(true), "{resumed}");
+        b.batch_execute("UPDATE app.large SET rev = 2 WHERE id = 1")
+            .await?;
+        h.wait_query(query, "2\t16000", t).await
+    })
+    .await;
+}
+
+enum CopyRelease {
+    Unlock,
+    Evict,
+    Detach,
+    Restart,
+}
+
+async fn exercise_limited(
+    background_writes: bool,
+    run: impl AsyncFnOnce(&mut Harness, Duration) -> Result<()>,
+) {
     if !fx::tools::requirements_available() {
         return;
     }
@@ -511,19 +822,42 @@ async fn toast_seed_and_live_wal_progress_while_the_only_row_copy_slot_is_busy()
         .await
         .expect("harness");
     let t = Duration::from_secs(30);
+    let writer = connect(&h.source, "app_c").await;
     let source_writes = async {
-        let c = connect(&h.source, "app_c").await?;
+        let c = writer?;
         loop {
             c.batch_execute("UPDATE app.orders SET note = note WHERE id = 1")
                 .await?;
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let exercise = async {
-        for (id, db) in [("a", "app_a"), ("b", "app_b")] {
-            h.wait_phase(id, "active", t).await?;
-            h.wait_rows(id, db, 50, t).await?;
+    tokio::pin!(source_writes);
+    let result: Result<()> = async {
+        let activate = async {
+            for (id, db) in [("a", "app_a"), ("b", "app_b")] {
+                h.wait_phase(id, "active", t).await?;
+                h.wait_rows(id, db, 50, t).await?;
+            }
+            anyhow::Ok(())
+        };
+        tokio::select! {
+            result = &mut source_writes => return result,
+            result = activate => result?,
         }
+        tokio::select! {
+            result = source_writes, if background_writes => result,
+            result = run(&mut h, t) => result,
+        }
+    }
+    .await;
+    let _ = h.stop();
+    if let Err(e) = result {
+        panic!("{e:#}\n{}", h.stderr());
+    }
+}
+
+async fn exercise_shared_copy_slot(release: CopyRelease) {
+    exercise_limited(true, async |h, t| {
         let a = connect(&h.source, "app_a").await?;
         let b = connect(&h.source, "app_b").await?;
         let lock = connect(&h.source, "app_a").await?;
@@ -535,21 +869,20 @@ async fn toast_seed_and_live_wal_progress_while_the_only_row_copy_slot_is_busy()
         )?;
         h.ctl(&["reload"], "")?;
         let deadline = Instant::now() + t;
-        loop {
-            let blocked: bool = a.query_one(
-                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
-                   AND wait_event_type = 'Lock' AND query LIKE 'SELECT EXISTS (SELECT 1 FROM ONLY %blocked%')",
+        let blocked_pid: i32 = loop {
+            if let Some(row) = a.query_opt(
+                "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                   AND wait_event_type = 'Lock' AND query LIKE 'SELECT EXISTS (SELECT 1 FROM ONLY %blocked%'",
                 &[],
-            ).await?.get(0);
-            if blocked {
-                break;
+            ).await? {
+                break row.get(0);
             }
             ensure!(
                 Instant::now() < deadline,
                 "COPY never waited on app.blocked"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        };
         let before = h
             .wait_metrics(t, |m| {
                 fx::parse_metric(m, "walshadow_tenants_copy_active") == Some(1)
@@ -558,48 +891,99 @@ async fn toast_seed_and_live_wal_progress_while_the_only_row_copy_slot_is_busy()
         ensure!(fx::parse_metric(&before, "walshadow_tenants_copy_limit") == Some(1));
         let waits = fx::parse_metric(&before, "walshadow_tenants_copy_waits_total")
             .context("wait counter")?;
-        fs::write(
-            h.frag_dir.join("71-large.toml"),
-            "[tenant.b.table.app.large]\nreplicate = true\ninitial_load = 'copy'\n",
-        )?;
-        h.ctl(&["reload"], "")?;
+        h.opt_in_large()?;
         let pending = h
             .wait_metrics(t, |m| {
                 fx::parse_metric(m, "walshadow_tenants_copy_waits_total").is_some_and(|n| n > waits)
             })
             .await?;
         ensure!(fx::parse_metric(&pending, "walshadow_tenants_copy_active") == Some(1));
-        let seeded = || -> Result<bool> {
-            let ledger: toml::Table = toml::from_str(&fs::read_to_string(
-                h.spill_dir.join("tenants/b/backfills.toml"),
-            )?)?;
-            ledger
-                .get("backfill")
-                .and_then(toml::Value::as_array)
-                .and_then(|entries| {
-                    entries
-                        .iter()
-                        .find(|e| e["relname"].as_str() == Some("large"))
-                })
-                .and_then(|e| e["toast_seeded"].as_bool())
-                .context("tenant b app.large seed state")
-        };
-        ensure!(seeded()?, "TOAST seed waited for the busy row COPY slot");
+        ensure!(
+            h.backfill("b", "large")?["toast_seeded"].as_bool() == Some(true),
+            "TOAST seed waited for the busy row COPY slot"
+        );
         b.batch_execute("INSERT INTO app.orders VALUES (51, 'app_b-during-copy')")
             .await?;
         h.wait_rows("b", "app_b", 51, t).await?;
         a.batch_execute("INSERT INTO app.orders VALUES (51, 'app_a-during-copy')")
             .await?;
         h.wait_rows("a", "app_a", 51, t).await?;
-        lock.batch_execute("COMMIT").await?;
-        h.wait_query("SELECT count() FROM tenant_a.app_blocked FINAL", "1", t)
-            .await?;
+        match release {
+            CopyRelease::Unlock => {
+                lock.batch_execute("COMMIT").await?;
+                h.wait_query("SELECT count() FROM tenant_a.app_blocked FINAL", "1", t)
+                    .await?;
+            }
+            CopyRelease::Evict => {
+                fs::write(
+                    h.frag_dir.join("72-lag.toml"),
+                    "[tenant.a]\nmax_lag_bytes = 1\n",
+                )?;
+                h.ctl(&["reload"], "")?;
+                a.batch_execute("BEGIN; INSERT INTO app.orders VALUES (52, 'app_a-pin')")
+                    .await?;
+                let state = h.wait_phase("a", "detached", t).await?;
+                ensure!(state["reason_class"].as_str() == Some("lag"), "{state:?}");
+                ensure!(state["quarantined"].as_bool() == Some(true), "{state:?}");
+                a.batch_execute("ROLLBACK").await?;
+                fs::remove_file(h.frag_dir.join("72-lag.toml"))?;
+            }
+            CopyRelease::Detach => {
+                h.ctl(&["tenant", "detach", "a"], "")?;
+                let state = h.wait_phase("a", "detached", t).await?;
+                ensure!(
+                    state["reason"].as_str() == Some("detached by operator"),
+                    "{state:?}"
+                );
+            }
+            CopyRelease::Restart => {
+                h.stop()?;
+                ensure!(h.backfill("b", "large")?["toast_seeded"].as_bool() == Some(true), "shutdown did not drain the queued TOAST seed");
+                lock.batch_execute("COMMIT").await?;
+                h.start()?;
+            }
+        }
         let query = "SELECT rev, length(body) FROM tenant_b.app_large FINAL WHERE id = 1";
         h.wait_query(query, "1\t16000", t).await?;
-        ensure!(seeded()?, "row COPY finished before TOAST seed");
+        ensure!(h.backfill("b", "large")?["toast_seeded"].as_bool() == Some(true), "row COPY finished before TOAST seed");
         b.batch_execute("UPDATE app.large SET rev = 2 WHERE id = 1")
             .await?;
         h.wait_query(query, "2\t16000", t).await?;
+
+        if matches!(release, CopyRelease::Restart) {
+            h.wait_query("SELECT count() FROM tenant_a.app_blocked FINAL", "1", t)
+                .await?;
+            return Ok(());
+        }
+        if !matches!(release, CopyRelease::Unlock) {
+            h.wait_metrics(t, |m| {
+                fx::parse_metric(m, "walshadow_tenants_copy_active") == Some(0)
+            })
+            .await?;
+            let blocked = h.backfill("a", "blocked")?;
+            ensure!(blocked["done"].as_bool() == Some(false), "{blocked:?}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while a
+                .query_opt(
+                    "SELECT FROM pg_stat_activity WHERE pid = $1",
+                    &[&blocked_pid],
+                )
+                .await?
+                .is_some()
+            {
+                ensure!(
+                    Instant::now() < deadline,
+                    "detached COPY connection remains open"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            lock.batch_execute("COMMIT").await?;
+            h.ctl(&["tenant", "attach", "a"], "")?;
+            h.wait_phase("a", "active", t).await?;
+            h.wait_query("SELECT count() FROM tenant_a.app_blocked FINAL", "1", t)
+                .await?;
+            return Ok(());
+        }
 
         for client in [&a, &b] {
             client
@@ -659,15 +1043,8 @@ async fn toast_seed_and_live_wal_progress_while_the_only_row_copy_slot_is_busy()
         fs::write(&h.config_path, root)?;
         h.ctl(&["reload"], "")?;
         Ok(())
-    };
-    let result: Result<()> = tokio::select! {
-        result = source_writes => result,
-        result = exercise => result,
-    };
-    let _ = h.stop();
-    if let Err(e) = result {
-        panic!("{e:#}\n{}", h.stderr());
-    }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

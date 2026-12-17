@@ -1019,7 +1019,7 @@ mod tests {
         let counters = detached.sink.inner.counters();
         let before_send_wait = counters.send_wait_seconds();
         let before_queue_secs = counters.queue_seconds()[0];
-        let release = tokio::spawn(async move {
+        let release = crate::task_scope::spawn(async move {
             tokio::time::sleep(Duration::from_millis(5)).await;
             gate_b.add_permits(5);
         });

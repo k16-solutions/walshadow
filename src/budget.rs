@@ -598,9 +598,11 @@ impl MemoryPermit {
             self.shrink(bytes);
             return;
         }
-        self.reserve_growth(bytes);
-        self.inner.meter(bytes - self.bytes);
-        self.bytes = bytes;
+        if !self.try_grow(bytes - self.bytes) {
+            self.inner.note_overshoot();
+            self.inner.meter(bytes - self.bytes);
+            self.bytes = bytes;
+        }
     }
 }
 
@@ -666,6 +668,7 @@ pub use tenant::TenantOutput;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task_scope;
 
     fn write(dir: &std::path::Path, name: &str, body: &str) -> String {
         let p = dir.join(name);
@@ -739,7 +742,7 @@ mod tests {
         let b = MemoryBudget::with_leaf_reserve(4096, 2048);
         let held = b.admit(2048).await;
         let waiting_budget = b.clone();
-        let waiter = tokio::spawn(async move { waiting_budget.admit(2048).await });
+        let waiter = task_scope::spawn(async move { waiting_budget.admit(2048).await });
         while b.inner.admission_waiters.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -801,7 +804,7 @@ mod tests {
         let mut queued = Vec::new();
         for (n, bytes) in [2048, 1024, 1024].into_iter().enumerate() {
             let budget = b.clone();
-            queued.push(tokio::spawn(async move { budget.admit(bytes).await }));
+            queued.push(task_scope::spawn(async move { budget.admit(bytes).await }));
             while b.inner.admission_waiters.load(Ordering::SeqCst) == n {
                 tokio::task::yield_now().await;
             }
@@ -883,7 +886,7 @@ mod tests {
         let b = MemoryBudget::new(1 << 20);
         let hold = b.acquire(1 << 20).await;
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.acquire((1 << 20) + 1024).await });
+        let waiter = task_scope::spawn(async move { b2.acquire((1 << 20) + 1024).await });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished(), "full pool blocks the metered share");
         drop(hold);
@@ -900,7 +903,7 @@ mod tests {
         let b = MemoryBudget::new(64 << 10);
         let hold = b.acquire(64 << 10).await;
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.acquire(32 << 10).await.bytes() });
+        let waiter = task_scope::spawn(async move { b2.acquire(32 << 10).await.bytes() });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished(), "full pool blocks");
         drop(hold);
@@ -1019,7 +1022,7 @@ mod tests {
         let b = MemoryBudget::with_leaf_reserve(128 << 10, 64 << 10);
         let first = b.acquire(256 << 10).await;
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.acquire(256 << 10).await });
+        let waiter = task_scope::spawn(async move { b2.acquire(256 << 10).await });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished(), "second large value waits");
         assert_eq!(b.resident_bytes(), 256 << 10);
@@ -1063,7 +1066,7 @@ mod tests {
         let b = MemoryBudget::with_leaf_reserve(128 << 10, 64 << 10);
         let inflight = b.admit(64 << 10).await;
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.admit(64 << 10).await.bytes() });
+        let waiter = task_scope::spawn(async move { b2.admit(64 << 10).await.bytes() });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished(), "full admission compartment blocks");
         drop(inflight);
@@ -1081,7 +1084,7 @@ mod tests {
         let b = MemoryBudget::with_leaf_reserve(128 << 10, 64 << 10);
         let held = b.admit(64 << 10).await;
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.admit(32 << 10).await.bytes() });
+        let waiter = task_scope::spawn(async move { b2.admit(32 << 10).await.bytes() });
         while !queued(&b, Queue::Admission) {
             tokio::task::yield_now().await;
         }
@@ -1099,7 +1102,7 @@ mod tests {
         let b = MemoryBudget::with_leaf_reserve(128 << 10, 64 << 10);
         let mut held = b.admit(64 << 10).await;
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.admit(32 << 10).await.bytes() });
+        let waiter = task_scope::spawn(async move { b2.admit(32 << 10).await.bytes() });
         while !queued(&b, Queue::Admission) {
             tokio::task::yield_now().await;
         }
@@ -1122,7 +1125,7 @@ mod tests {
         let admitted = b.admit(32 << 10).await;
         let extra_leaf = b.acquire(32 << 10).await;
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.admit(32 << 10).await.bytes() });
+        let waiter = task_scope::spawn(async move { b2.admit(32 << 10).await.bytes() });
         while !queued(&b, Queue::Pool) {
             tokio::task::yield_now().await;
         }
@@ -1142,7 +1145,7 @@ mod tests {
         let b = MemoryBudget::with_leaf_reserve(128 << 10, 64 << 10);
         let first = b.acquire(256 << 10).await;
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.acquire(256 << 10).await.bytes() });
+        let waiter = task_scope::spawn(async move { b2.acquire(256 << 10).await.bytes() });
         while !queued(&b, Queue::Big) {
             tokio::task::yield_now().await;
         }
@@ -1161,7 +1164,7 @@ mod tests {
         let initial = b.inner.state.0.load(Ordering::Acquire);
         let full = (b.acquire(64 << 10).await, b.acquire(64 << 10).await);
         let b2 = b.clone();
-        let waiter = tokio::spawn(async move { b2.acquire(256 << 10).await.bytes() });
+        let waiter = task_scope::spawn(async move { b2.acquire(256 << 10).await.bytes() });
         while !queued(&b, Queue::Pool) {
             tokio::task::yield_now().await;
         }

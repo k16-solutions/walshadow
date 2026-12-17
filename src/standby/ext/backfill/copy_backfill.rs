@@ -8,6 +8,7 @@ use crate::pg::is_recovery_conflict;
 use crate::source::timeline::TimelineHistory;
 use tokio_postgres::Client;
 use tokio_postgres::types::PgLsn;
+use tokio_util::task::AbortOnDropHandle;
 use walrus::pg::replication::conn::{ReplicationConn, SystemIdentity};
 
 /// A standby this far behind `S` is not one to load from
@@ -18,6 +19,7 @@ const STANDBY_PAIR_ATTEMPTS: u64 = 20;
 
 pub(super) struct CopySession {
     pub(super) client: Client,
+    _driver: AbortOnDropHandle<Result<(), tokio_postgres::Error>>,
     standby: Option<Standby>,
 }
 
@@ -65,7 +67,7 @@ impl CopySession {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(10 * attempt)).await;
             }
-            let client = open_sql_client(pg)
+            let (client, driver) = open_sql_session(pg)
                 .await
                 .context("backfill: standby sql connect")?;
             let row = client
@@ -102,6 +104,7 @@ impl CopySession {
             }
             return Ok(Self {
                 client,
+                _driver: driver,
                 standby: Some(Standby {
                     probe: Mutex::new(probe),
                     system_id,
@@ -183,10 +186,12 @@ impl CopyBackfiller {
             let system_id = self.inner.lock().await.ledger.system_id;
             CopySession::standby(&pg, &self.pg.database, system_id, self.history_rx.clone()).await?
         } else {
+            let (client, driver) = open_sql_session(&pg)
+                .await
+                .context("backfill: source sql connect")?;
             CopySession {
-                client: open_sql_client(&pg)
-                    .await
-                    .context("backfill: source sql connect")?,
+                client,
+                _driver: driver,
                 standby: None,
             }
         };

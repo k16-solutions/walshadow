@@ -27,6 +27,7 @@ use walrus::pg::replication::conn::{PgConfig, ReplicationConn, SystemIdentity};
 use crate::backfill::backup_source::{
     BackupSink, BackupSource, EndInfo, PumpStats, PumpTarget, StartInfo, pump_tar_to_sink,
 };
+use crate::task_scope;
 
 /// Replication-protocol BASE_BACKUP issuer
 pub struct DirectSource {
@@ -74,11 +75,12 @@ impl BackupSource for DirectSource {
         }
 
         // depth=8 matches wal-rus internal sizing; producer back-pressures
-        // on slow archive drain
+        // on slow archive drain. Abort on drop, as wal-rus reads to CopyDone
+        // once its consumers are gone
         let (tx, mut rx) = mpsc::channel::<Result<BackupEvent>>(8);
-        let pump = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let pump = task_scope::spawn(async move {
             run_base_backup(conn, opts, tx).await;
-        }));
+        });
 
         let mut start: Option<StartInfo> = None;
         let mut end: Option<EndInfo> = None;
@@ -99,15 +101,13 @@ impl BackupSource for DirectSource {
                     };
                     sink.start(&s).await?;
                     if let Some(wal_leg) = &wal_leg {
-                        leg = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                            standby::stream_window(
-                                wal_leg.source.clone(),
-                                standby.clone(),
-                                s.timeline,
-                                s.start_lsn,
-                                pg_wal.clone(),
-                                stop_rx.clone(),
-                            ),
+                        leg = Some(task_scope::spawn(standby::stream_window(
+                            wal_leg.source.clone(),
+                            standby.clone(),
+                            s.timeline,
+                            s.start_lsn,
+                            pg_wal.clone(),
+                            stop_rx.clone(),
                         )));
                     }
                     start = Some(s);

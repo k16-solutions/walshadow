@@ -864,7 +864,9 @@ mod tests {
         let guard = handle.guard_matches(&planned, &selected).await.unwrap();
         let writer = {
             let handle = handle.clone();
-            tokio::spawn(async move { handle.publish(Arc::new(HashMap::default())).await })
+            crate::task_scope::spawn(
+                async move { handle.publish(Arc::new(HashMap::default())).await },
+            )
         };
         tokio::task::yield_now().await;
         assert!(!writer.is_finished());

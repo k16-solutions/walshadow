@@ -25,6 +25,7 @@ use walshadow::boundary_hold::{
     BoundaryGateConfig, BoundaryHoldSink, BoundaryHoldStats, CatalogBoundaryGate, PendingDatabases,
 };
 use walshadow::config::ConfigResolver;
+use walshadow::copy_backfill::BackfillTasks;
 use walshadow::desc_log::DescriptorLog;
 use walshadow::emit::pipeline::fatal::Fatal;
 use walshadow::emit::stats::EmitterStats;
@@ -40,6 +41,7 @@ use walshadow::record::WAL_SEG_SIZE;
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, DbLinkConfig, SourceDb, SourceDbs};
+use walshadow::task_scope::{self, TaskScope};
 use walshadow::tenant::limits::LoadLimits;
 use walshadow::tenant::reason::sanitized_detail;
 use walshadow::tenant::router::{Eviction, RoutedTenant};
@@ -53,7 +55,7 @@ use crate::args::{Args, TENANT_BRIDGES, build_emitter_config, positive_usize};
 use crate::housekeeping::spawn_desc_log_gc;
 use crate::metrics_publish::DbMetricSources;
 use crate::session::{SessionTasks, temporary_slot::TenantWork};
-use crate::shadow_proc::{ShadowLifecycle, open_shadow_sql_client};
+use crate::shadow_proc::{ShadowOwner, open_shadow_sql_client};
 use crate::sinks::DecoderXactPair;
 use crate::source_db::{
     DescLogInputs, SourceDbInputs, build_source_db, metrics_only_db, open_db_desc_log,
@@ -118,6 +120,8 @@ pub(crate) struct TenantBoot<'a> {
     pub pending: PendingDatabases,
     /// Session I/O tracker, waited out before an attach restart reopens files
     pub io: tokio_util::task::TaskTracker,
+    /// Session backfill scope; each tenant takes a child scope from it
+    pub backfills: TaskScope,
     /// Registry the boundary gate publishes stalls to while the pump is parked
     pub metrics: walshadow::metrics::MetricsRegistry,
     /// Local TOAST store the session opened and the branch it resumed from,
@@ -144,6 +148,7 @@ pub(crate) struct SessionShared {
     pub decoder_queue_capacity: usize,
     pub span_tracing: bool,
     pub io: tokio_util::task::TaskTracker,
+    pub backfills: TaskScope,
     pub metrics: walshadow::metrics::MetricsRegistry,
     pub limits: LoadLimits,
 }
@@ -201,6 +206,7 @@ impl SessionShared {
             activation_opt_ins: Default::default(),
             pending: PendingDatabases::default(),
             io: self.io.clone(),
+            backfills: self.backfills.clone(),
             metrics: self.metrics.clone(),
             toastdb: None,
             limits: self.limits.clone(),
@@ -262,10 +268,10 @@ impl SessionShared {
 /// Name every tenant database to shadow, whose launcher starts or stops their
 /// bridge pools on reload
 pub(crate) async fn publish_tenant_bridges(
-    lifecycle: &ShadowLifecycle,
+    shadow_owner: &ShadowOwner,
     dbnames: Vec<String>,
 ) -> Result<()> {
-    let shadow = lifecycle.guard.shadow.clone();
+    let shadow = shadow_owner.shadow().clone();
     tokio::task::spawn_blocking(move || shadow.set_tenant_databases(&dbnames))
         .await
         .context("tenant bridge list task")?
@@ -315,6 +321,7 @@ pub(crate) struct Tenant {
     /// `database=`-labelled metric sources, one per followed database
     pub metrics_dbs: Vec<DbMetricSources>,
     pub pipeline: Option<PipelineHandle>,
+    pub backfills: BackfillTasks,
     pub ack_probe: watch::Receiver<AckSnapshot>,
     /// Primary database's resolver: pause, source endpoint, tenant reloads
     pub config_resolver: Option<Arc<ConfigResolver>>,
@@ -329,7 +336,29 @@ pub(crate) struct Tenant {
     gc_floor: Option<Monotone<Floor>>,
     gc_tasks: Vec<tokio::task::JoinHandle<()>>,
     pub gc_fatal: Fatal,
-    snowflake_maintenance: Option<tokio::task::JoinHandle<()>>,
+    snowflake_maintenance: Option<tokio_util::task::AbortOnDropHandle<()>>,
+}
+
+pub(crate) async fn stop_while_parked(
+    tenants: &[Tenant],
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> &'static str {
+    use futures::StreamExt;
+    shutdown.cancelled().await;
+    let mut parked: futures::stream::FuturesUnordered<_> = tenants
+        .iter()
+        .map(|t| async move {
+            let mut hold = t.boundary_hold_stats.parked.subscribe();
+            tokio::select! {
+                _ = hold.wait_for(|&active| active) => "catalog boundary hold",
+                () = t.backfills.stalled_seed() => "TOAST seed",
+            }
+        })
+        .collect();
+    let Some(reason) = parked.next().await else {
+        return std::future::pending().await;
+    };
+    reason
 }
 
 impl Tenant {
@@ -375,7 +404,8 @@ impl Tenant {
         sink: Option<BoundaryHoldSink>,
     ) -> Result<Pos<walshadow::pos::ResumeSafe>> {
         if let Some(sink) = sink {
-            sink.close()
+            self.backfills
+                .drain_queue(sink.close())
                 .await
                 .with_context(|| format!("tenant {}: drain queueing decoder sink", self.id))?;
         }
@@ -459,6 +489,7 @@ pub(crate) async fn open_tenant(
         activation_opt_ins,
         pending,
         io,
+        backfills,
         metrics,
         toastdb,
         limits,
@@ -675,6 +706,7 @@ pub(crate) async fn open_tenant(
     let mut resolvers_by_db: HashMap<Oid, Arc<ConfigResolver>> = HashMap::new();
     let mut copy_backfillers: HashMap<Oid, Arc<walshadow::copy_backfill::CopyBackfiller>> =
         HashMap::new();
+    let backfills = BackfillTasks::new(&backfills);
 
     let snowflake = db_conns[primary]
         .emitter
@@ -767,9 +799,11 @@ pub(crate) async fn open_tenant(
                 system_id: sysid_num,
                 pending_rows: &pending_rows,
                 tasks: tasks.as_deref_mut(),
+                backfills: backfills.scope(),
                 tenant: (!legacy).then_some(id.as_str()),
                 activation: activation.clone(),
                 copy_slots: copy_slots.clone(),
+                backfill_tasks: &backfills,
             })
             .await
             .with_context(|| format!("tenant {id}: wire source database {}", conn.name))?;
@@ -971,7 +1005,7 @@ pub(crate) async fn open_tenant(
     // tenant's resolver
     if let Some(mut rx) = config_resolvers.first().map(|r| r.subscribe()) {
         let stats = decoder_stats_handle.clone();
-        tokio::spawn(async move {
+        task_scope::detach(async move {
             loop {
                 let on = rx.borrow_and_update().skip_attribution;
                 stats.attribute_skips.store(on, Ordering::Relaxed);
@@ -1003,6 +1037,7 @@ pub(crate) async fn open_tenant(
             boundary_hold_stats,
             metrics_dbs,
             pipeline: Some(pipeline_handle),
+            backfills,
             ack_probe,
             config_resolver: config_resolvers.first().cloned(),
             config_resolvers,
@@ -1259,7 +1294,7 @@ impl Supervisor {
 /// that started after routing began, so the tenant saw all of it
 fn spawn_start_resolution(cfg: PgConfig) -> tokio::sync::oneshot::Receiver<Result<u64>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
+    task_scope::detach(async move {
         let _ = tx.send(resolve_start_lsn(&cfg).await);
     });
     rx
@@ -1426,7 +1461,7 @@ pub(crate) struct SessionRefs<'a> {
     pub reloader: &'a walshadow::control::Reloader,
     pub args: &'a Args,
     pub shared: &'a SessionShared,
-    pub shadow_lifecycle: &'a ShadowLifecycle,
+    pub shadow_owner: &'a ShadowOwner,
 }
 
 struct ResumeRetries<'a> {
@@ -1532,7 +1567,7 @@ impl SessionRefs<'_> {
             }
         }
         publish_tenant_bridges(
-            self.shadow_lifecycle,
+            self.shadow_owner,
             resume.iter().map(|(d, _)| d.dbname.clone()).collect(),
         )
         .await?;
@@ -1659,8 +1694,7 @@ impl SessionRefs<'_> {
     }
 
     async fn refresh_bridges(&self) {
-        if let Err(e) = publish_tenant_bridges(self.shadow_lifecycle, self.bridge_databases()).await
-        {
+        if let Err(e) = publish_tenant_bridges(self.shadow_owner, self.bridge_databases()).await {
             tracing::warn!(target: "walshadow::tenant", error = %sanitized_detail(&format!("{e:#}")),
                 "publishing tenant bridges failed");
         }
@@ -1727,7 +1761,7 @@ impl SessionRefs<'_> {
             let mut names = self.bridge_databases();
             names.push(decl.dbname.clone());
             opening = true;
-            publish_tenant_bridges(self.shadow_lifecycle, names).await?;
+            publish_tenant_bridges(self.shadow_owner, names).await?;
             let (t, sink) = self
                 .supervisor
                 .attach(self.shared, self.args, emitter, decl, p0, self.reloader)
@@ -1993,6 +2027,7 @@ async fn detach(
     };
     let db_names = database_names(ctx.tenants);
     let t = ctx.tenants.remove(at);
+    t.backfills.shutdown().await;
     for db in &t.db_oids {
         ctx.stream.filter_mut().remove_target_db(*db);
     }
@@ -2009,8 +2044,8 @@ async fn detach(
     if graceful {
         let drain = async {
             if let (Some(sink), Some(counters)) = (sink, queue_counters.as_ref()) {
-                sink.inner
-                    .close_reporting(counters)
+                t.backfills
+                    .drain_queue(sink.inner.close_reporting(counters))
                     .await
                     .with_context(|| format!("tenant {}: drain queueing decoder sink", t.id))?;
             }
@@ -2453,8 +2488,8 @@ const SNOWFLAKE_MAINTENANCE_INTERVAL: std::time::Duration = std::time::Duration:
 fn spawn_snowflake_maintenance(
     runtime: Arc<walshadow::snowflake::runtime::SnowflakeRuntime>,
     floor: Gate<Floor>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> tokio_util::task::AbortOnDropHandle<()> {
+    task_scope::spawn(async move {
         let mut cut = floor.current();
         loop {
             tokio::time::sleep(SNOWFLAKE_MAINTENANCE_INTERVAL).await;
@@ -2608,6 +2643,13 @@ mod tests {
                 .phase,
             "detached"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_without_tenants_has_no_parked_worker() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        assert!(futures::poll!(std::pin::pin!(stop_while_parked(&[], &shutdown))).is_pending());
     }
 
     #[test]

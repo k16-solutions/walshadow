@@ -76,7 +76,8 @@ impl MemoryBudget {
 }
 
 impl MemoryPermit {
-    pub(super) fn reserve_growth(&mut self, bytes: u64) {
+    pub(crate) fn try_grow(&mut self, additional: u64) -> bool {
+        let bytes = self.bytes.saturating_add(additional);
         if self.inner.cluster.is_some()
             && self.admission_units > 0
             && self.admission_units == self.units
@@ -90,10 +91,12 @@ impl MemoryPermit {
             {
                 self.units += extra;
                 self.admission_units += extra;
-                return;
+                self.bytes = bytes;
+                self.inner.meter(additional);
+                return true;
             }
         }
-        self.inner.note_overshoot();
+        false
     }
 }
 
@@ -294,6 +297,23 @@ mod tests {
         drop((batch, held));
         assert_eq!(cluster.resident_bytes(), 0);
         assert!(a.try_admit(1024).is_some());
+    }
+
+    #[test]
+    fn leaf_and_mixed_permits_reject_growth_without_charging() {
+        let cluster = MemoryBudget::cluster(4096, 2);
+        let pool = budget(&cluster);
+        let mut held = pool.try_acquire(256).unwrap();
+        assert!(!held.try_grow(256));
+        assert_eq!(held.bytes(), 256);
+        held.absorb(pool.try_admit(256).unwrap());
+        assert!(!held.try_grow(256));
+        assert_eq!(held.bytes(), 512);
+        assert_eq!(cluster.resident_bytes(), 512);
+        assert_eq!(cluster.overshoots_total(), 0);
+        drop(held);
+        assert_eq!(cluster.resident_bytes(), 0);
+        assert!(pool.try_admit(pool.admission_max()).is_some());
     }
 
     #[tokio::test]
