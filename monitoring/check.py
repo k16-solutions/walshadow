@@ -12,7 +12,7 @@ from prometheus_client.openmetrics.parser import text_string_to_metric_families
 from reconcile import METRICS, Schedule
 
 ROOT = Path(__file__).resolve().parent
-DOCS = "https://github.com/k16-solutions/walshadow/blob/main/docs/"
+RUNBOOKS = "docs/runbooks.md"
 
 
 def check_alerts():
@@ -27,6 +27,9 @@ def check_alerts():
             for alert in case["exp_alerts"]:
                 fires.add((case["alertname"], alert["exp_labels"]["severity"]))
 
+    guide = (ROOT.parent / RUNBOOKS).read_text()
+    if guide.count("## First checks\n") != 1:
+        raise ValueError("Provide a shared First checks section for all runbooks")
     names = set()
     for group in groups:
         for rule in group["rules"]:
@@ -50,14 +53,23 @@ def check_alerts():
                 )
             names.add(key)
             url = rule["annotations"]["runbook_url"]
-            path, anchor = url.removeprefix(DOCS).split("#")
-            text = (ROOT.parent / "docs" / path).read_text()
-            headings = {
-                re.sub(r"[^a-z0-9 -]", "", h.lower()).replace(" ", "-")
-                for h in re.findall(r"^#+ (.+)$", text, re.MULTILINE)
-            }
-            if not url.startswith(DOCS) or anchor not in headings:
-                raise ValueError(f"{name}: use an existing runbook section, got {url}")
+            expected = f"https://github.com/k16-solutions/walshadow/blob/main/{RUNBOOKS}#{name.lower()}"
+            if url != expected:
+                raise ValueError(f"{name}: set runbook_url to {expected}")
+            heading = f"## {name}\n"
+            if guide.count(heading) != 1:
+                raise ValueError(f"{name}: require exactly one dedicated runbook")
+            section = guide.split(heading, 1)[1].split("\n#", 1)[0]
+            for step in (
+                "**What fired**",
+                "**Impact**",
+                "[**First checks**](#first-checks)",
+                "**Likely causes**",
+                "**Fix**",
+                "**Escalate**",
+            ):
+                if not re.search(rf"^- {re.escape(step)} \S", section, re.MULTILINE):
+                    raise ValueError(f"{name}: add a runbook entry for {step}")
     print(
         f"Checked {len(names)} alerts for test coverage, routing labels and runbook links",
         flush=True,
