@@ -1,3 +1,4 @@
+use super::config::AckAfter;
 use super::retry::{Failure, Policy, Retries};
 use crate::emit::pipeline::{ack, fatal::Fatal};
 use crate::pos::{EmitterAck, Monotone, Pos};
@@ -128,7 +129,7 @@ async fn recovery_fences_queued_and_spilled_records_including_trailing_acks() {
             None,
         );
         let (_status, retry) = tokio::sync::watch::channel(super::retry::RetryStats::default());
-        queue.enable_retry_spill(dir.path().to_owned(), retry);
+        queue.enable_retry_spill(dir.path().to_owned(), retry, AckAfter::Apply);
         timeout(Duration::from_secs(5), async {
             for lsn in 1..=24 {
                 let mut r = record(lsn, None);
@@ -193,7 +194,11 @@ async fn only_the_offline_tenant_spills_and_catches_up_in_order_after_long_outag
             .with_prescan(Arc::new(move |_| {
                 seen.scanned.fetch_add(1, Ordering::Relaxed);
             }));
-            queue.enable_retry_spill(dir.path().to_owned(), dest.retries.subscribe());
+            queue.enable_retry_spill(
+                dir.path().to_owned(),
+                dest.retries.subscribe(),
+                AckAfter::Apply,
+            );
             router.attach(RoutedTenant::new(
                 name.into(),
                 vec![oid],
@@ -295,7 +300,7 @@ async fn hard_outbox_failure_does_not_exempt_a_stuck_tenant_from_stall_eviction(
             s.failed = failed;
             s.transient = failed;
         });
-        queue.enable_retry_spill(dir.path().to_owned(), status);
+        queue.enable_retry_spill(dir.path().to_owned(), status, AckAfter::Outbox);
         router.attach(RoutedTenant::new(
             "broken".into(),
             vec![1],

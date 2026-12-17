@@ -72,6 +72,22 @@ fn candidates(state: &StateStore, channel: &str, min: u64, budget: usize) -> (Ve
 }
 
 #[test]
+fn pending_header_scan_reports_poisoned_state() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    let mutation = &state.mutation;
+    let failed = std::panic::catch_unwind(|| {
+        let _guard = mutation.lock().unwrap();
+        panic!("interrupted state mutation");
+    });
+    assert!(failed.is_err());
+    let error = state
+        .visit_pending_headers::<serde::de::IgnoredAny>(|_| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Snowflake state lock poisoned");
+}
+
+#[test]
 fn verified_candidates_are_channel_ordered_and_payload_bounded() {
     let dir = tempdir().unwrap();
     let state = StateStore::open(dir.path(), identity(), 4096).unwrap();
@@ -411,6 +427,75 @@ fn sequence_reservation_and_metadata_survive_reopen() {
         state.get_metadata("request-1").unwrap(),
         Some(b"next".to_vec())
     );
+}
+
+#[test]
+fn relation_journal_updates_its_index_only_on_matching_retries() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    for oid in [42, 17] {
+        assert!(
+            state
+                .register_relation_journal(
+                    "relations",
+                    oid,
+                    &format!("journal/{oid}"),
+                    None,
+                    b"first"
+                )
+                .unwrap()
+        );
+    }
+    assert!(
+        !state
+            .register_relation_journal("relations", 21, "journal/21", Some(b"unknown"), b"second")
+            .unwrap()
+    );
+    assert!(
+        state
+            .register_relation_journal("relations", 17, "journal/17", Some(b"first"), b"second")
+            .unwrap()
+    );
+    drop(state);
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    assert_eq!(
+        state.get_metadata("relations").unwrap().unwrap(),
+        b"[17,42]"
+    );
+    assert_eq!(
+        state.get_metadata("journal/17").unwrap().unwrap(),
+        b"second"
+    );
+    assert!(state.get_metadata("journal/21").unwrap().is_none());
+}
+
+#[test]
+fn stale_snapshot_route_cannot_orphan_a_prepared_generation() {
+    let dir = tempdir().unwrap();
+    let state = StateStore::open(dir.path(), identity(), 1024).unwrap();
+    let first = state
+        .prepare_with_route("first", 7, 10, "schema", Some(("route", None)))
+        .unwrap();
+    assert_eq!(
+        state
+            .prepare_with_route("first", 7, 10, "schema", Some(("route", Some(b"first"))))
+            .unwrap(),
+        first
+    );
+    assert!(
+        state
+            .prepare_with_route("stale", 7, 20, "schema", Some(("route", None)))
+            .is_err()
+    );
+    assert!(state.generation("stale").unwrap().is_none());
+    assert_eq!(state.get_metadata("route").unwrap().unwrap(), b"first");
+    state.abort_generation("first").unwrap();
+    assert!(
+        state
+            .prepare_with_route("first", 7, 10, "schema", Some(("other", None)))
+            .is_err()
+    );
+    assert!(state.get_metadata("other").unwrap().is_none());
 }
 
 #[test]

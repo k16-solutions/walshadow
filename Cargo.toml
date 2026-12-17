@@ -150,6 +150,9 @@ name = "toastdb"
 harness = false
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 walshadow = { path = ".", features = ["test-support"] }
 # Pre-main tracing subscriber for tests
 ctor = "1.0.13"

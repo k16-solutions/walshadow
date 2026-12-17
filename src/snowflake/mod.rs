@@ -5,8 +5,19 @@
 //! The files under `src/snowflake/ext/` are not part of this module. Each
 //! extends the upstream module at the same path as its `snowflake` child
 //! module; see FORK.md.
+macro_rules! crash_at {
+    ($step:ident) => {{
+        #[cfg(feature = "test-support")]
+        crate::crash_test::hit_now(crate::crash_test::Point::Snowflake(
+            crate::snowflake::crash::Step::$step,
+        ));
+    }};
+}
+
 pub mod changes;
 pub mod config;
+#[cfg(feature = "test-support")]
+pub mod crash;
 mod credential;
 pub mod generation;
 pub mod http;

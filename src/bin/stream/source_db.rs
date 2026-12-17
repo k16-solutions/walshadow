@@ -162,6 +162,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
     }
     let refresher = refresh_mapping(config_rx.clone(), mapping.clone());
     match input.tasks {
+        _ if cfg.snowflake.is_some() => {}
         Some(tasks) => tasks.spawn("mapping refresher", refresher),
         // Ends once the tenant drops its resolver
         None => task_scope::detach(refresher),

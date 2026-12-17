@@ -23,6 +23,9 @@ impl BootTables {
                     if hidden {
                         runtime.defer_publication(&desc)?;
                     }
+                    if runtime.defer_truncate_setup(&desc)? {
+                        return Ok(());
+                    }
                     runtime.ensure_table(&desc).await
                 },
             )
@@ -99,6 +102,31 @@ impl DdlApplicator {
         cfg: &DdlConfig,
     ) -> Result<(), EmitterError> {
         match event {
+            SchemaEvent::Added { desc } if snowflake.recovered_descriptor(desc.oid, commit_lsn) => {
+                if let Some(resolver) = self.resolver.clone()
+                    && let Some(row) = resolver.take_pending_decl(&desc.rel_name).await
+                    && self.owns_destination(desc)?
+                    && let Some(mapping) = self.snowflake_opt_in_mapping(
+                        desc,
+                        row.target_database.as_deref(),
+                        row.target_table.as_deref(),
+                    )?
+                {
+                    resolver.materialize_prepared_opt_in(desc, mapping).await;
+                    return Ok(());
+                }
+                let excluded = self.is_excluded(desc).await;
+                if let Some((_, Some(mapping))) = predict_snowflake_route_effect(
+                    cfg,
+                    &self.mapping.snapshot(),
+                    event,
+                    excluded,
+                    snowflake,
+                )? {
+                    self.register_mapping(desc, mapping).await;
+                }
+                Ok(())
+            }
             SchemaEvent::Added { desc } => self.apply_added(desc, cfg).await,
             SchemaEvent::Changed { old, new, diff } => {
                 let renamed_table = old.rel_name != new.rel_name;
@@ -133,10 +161,12 @@ impl DdlApplicator {
                     fold_diff_into_mapping(&mut mapped, new, diff, &[], &cfg.column_rules);
                 }
                 validate_snowflake_route(new, &mapped, snowflake)?;
-                snowflake
-                    .apply_schema_at(event, commit_lsn)
-                    .await
-                    .map_err(|e| EmitterError::Config(e.to_string()))?;
+                if !snowflake.before_recovered_barrier(old.oid, commit_lsn, commit_lsn) {
+                    snowflake
+                        .apply_schema_at(event, commit_lsn)
+                        .await
+                        .map_err(|e| EmitterError::Config(e.to_string()))?;
+                }
                 if renamed_table {
                     if let Some(resolver) = &self.resolver {
                         resolver
@@ -254,6 +284,11 @@ impl DdlApplicator {
             boot.tables
                 .entry(desc.oid)
                 .or_insert_with(|| (desc.clone(), false));
+        } else if snowflake
+            .defer_truncate_setup(desc)
+            .map_err(|e| EmitterError::Config(e.to_string()))?
+        {
+            return Ok(());
         } else {
             snowflake
                 .ensure_table(desc)
@@ -508,6 +543,170 @@ mod tests {
                 .iter()
                 .all(|request| !request.contains("REPLACE VIEW"))
         );
+    }
+
+    async fn applicator(runtime: Arc<SnowflakeRuntime>) -> DdlApplicator {
+        let config = EmitterConfig {
+            snowflake: crate::snowflake::slot::RuntimeSlot::of(runtime),
+            replicate_all: true,
+            ..Default::default()
+        };
+        let resolved = Arc::new(ResolvedConfig::default());
+        let ddl = DdlConfig::from_resolved(&resolved, DdlBoot::from_emitter(&config));
+        DdlApplicator::new(
+            DestEmitter::new(Arc::new(config), None),
+            ddl,
+            crate::mapping::mapping_handle(HashMap::default()),
+            watch::channel(resolved).1,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn unfinished_truncate_defers_only_physical_opt_in_setup() -> anyhow::Result<()> {
+        use crate::snowflake::runtime::tests::{SETUP, STAGE_DESC};
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        let (runtime, requests) =
+            SnowflakeRuntime::for_test(dir.path(), vec![(200, SETUP), (200, STAGE_DESC)]).await;
+        let runtime = Arc::new(runtime);
+        let mut ddl = applicator(runtime.clone()).await;
+        let mut table = desc("records", vec![attr(1, "id", INT4OID)], Some(vec![1]));
+        runtime.lineage_with_truncate_barrier(&table)?;
+        let oid = table.oid;
+        let hash = hex::encode(Sha256::digest(format!("truncate/1/{oid}/100")));
+        let op = format!("truncate_{}", &hash[..40]);
+        let barrier = serde_json::json!({
+            "operation_id": op, "record_lsn": 100, "old_physical": format!("{:?}", table.rfn),
+            "new_physical": null
+        });
+        let barrier = serde_json::to_vec(&barrier)?;
+        runtime
+            .state
+            .put_metadata(&format!("truncate-barrier/{oid}"), &barrier)?;
+        runtime
+            .state
+            .put_metadata(&format!("truncate-generation/{op}"), &100u64.to_le_bytes())?;
+        table.rfn.rel_node += 1;
+        runtime.prewarm_table(&table).await?;
+        let mut mapping = ddl.snowflake_opt_in_mapping(&table, None, None)?.unwrap();
+        ddl.ensure_ch_table(&table).await?;
+        ddl.snowflake_ensure_mapped(&table, &mapping, &runtime)
+            .await?;
+        assert_eq!(ddl.stats.creates_applied, 0);
+        ddl.defer_snowflake_boot();
+        ddl.defer_snowflake_publication(&table)?;
+        ddl.ensure_ch_table(&table).await?;
+        let key = format!("publication-pending/{oid}");
+        assert!(runtime.state.get_metadata(&key)?.is_none());
+        ddl.snowflake_boot.take().unwrap().prepare().await?;
+        assert_eq!(runtime.state.get_metadata(&key)?.unwrap(), b"1");
+        let requests = requests.await?;
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("DESC STAGE"));
+        mapping.columns.clear();
+        assert!(
+            ddl.snowflake_ensure_mapped(&table, &mapping, &runtime)
+                .await
+                .is_err()
+        );
+        assert!(runtime.lineage_with_truncate_barrier(&table).is_err());
+        runtime.state.prepare_generation(&op, oid, 101, "schema")?;
+        assert!(runtime.defer_truncate_setup(&table).is_err());
+        Ok(())
+    }
+
+    async fn after_truncate(runtime: SnowflakeRuntime, oid: u32) -> DdlApplicator {
+        runtime
+            .state
+            .prepare_generation("cut", oid, 100, "schema")
+            .unwrap();
+        runtime.state.mark_generation_loaded("cut").unwrap();
+        runtime.state.mark_generation_published("cut").unwrap();
+        runtime.state.mark_generation_replayed("cut").unwrap();
+        runtime.state.put_metadata(
+            &format!("truncate-barrier/{oid}"),
+            br#"{"operation_id":"cut","record_lsn":100,"old_physical":"old","new_physical":"new"}"#,
+        ).unwrap();
+        runtime.recover_schema_changes().await.unwrap();
+        applicator(Arc::new(runtime)).await
+    }
+
+    #[tokio::test]
+    async fn replay_validates_parked_opt_ins_without_recreating_retired_storage() {
+        use crate::runtime_config::TableRow;
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let table = Arc::new(desc("records", vec![attr(1, "id", INT4OID)], Some(vec![1])));
+        let ddl = after_truncate(runtime, table.oid).await;
+        let (resolver, _rx) = ConfigResolver::new(
+            &EmitterConfig::default(),
+            Default::default(),
+            None,
+            Default::default(),
+            ddl.mapping.clone(),
+            Default::default(),
+        );
+        let mut ddl = ddl.with_resolver(resolver.clone());
+        let event = SchemaEvent::Added {
+            desc: table.clone(),
+        };
+        let at = Stamp {
+            lsn: 90,
+            ..Default::default()
+        };
+        for (database, target) in [(Some("wrong"), None), (None, Some("wrong")), (None, None)] {
+            let row = TableRow {
+                replicate: Some(true),
+                target_database: database.map(String::from),
+                target_table: target.map(String::from),
+                ..Default::default()
+            };
+            resolver
+                .park_pending_decl(table.rel_name.clone(), row)
+                .await;
+            let result = ddl.apply_at(&event, None, at).await;
+            if database.is_some() || target.is_some() {
+                assert!(result.unwrap_err().to_string().contains("override"));
+                assert!(ddl.mapping.snapshot().is_empty());
+            } else {
+                result.unwrap();
+                let mapping = ddl.mapping_for(&table.rel_name).unwrap();
+                assert_eq!(mapping.target, TableTarget::new("public", "records"));
+                assert_eq!(mapping.columns[0].target_name, "id");
+            }
+        }
+        assert_eq!(resolver.pending_decl_count(), 0);
+        assert_eq!(ddl.stats.creates_applied, 0);
+        assert!(requests.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_an_invalid_historical_mapping_without_recreating_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, requests) = SnowflakeRuntime::for_test(dir.path(), vec![]).await;
+        let descriptor = desc(
+            "records",
+            vec![attr(1, "ID", INT4OID), attr(2, "id", TEXTOID)],
+            Some(vec![1]),
+        );
+        let mut applicator = after_truncate(runtime, descriptor.oid).await;
+        let event = SchemaEvent::Added {
+            desc: Arc::new(descriptor),
+        };
+        let stamp = Stamp {
+            lsn: 90,
+            ..Default::default()
+        };
+        let error = applicator.apply_at(&event, None, stamp).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate Snowflake column name")
+        );
+        assert!(applicator.mapping.snapshot().is_empty());
+        assert!(requests.await.unwrap().is_empty());
     }
 
     #[test]

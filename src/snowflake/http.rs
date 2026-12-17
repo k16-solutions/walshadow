@@ -325,7 +325,13 @@ impl SnowflakeHttp {
     }
 
     fn url(&self, path: &str) -> Result<Url> {
-        Ok(self.cfg().account_url.join(path)?)
+        let config = self.cfg();
+        #[cfg(feature = "test-support")]
+        if config.account_url.host_str() == Some("local.walshadow.invalid") {
+            let port = config.account_url.port().context("missing mock port")?;
+            return Ok(Url::parse(&format!("http://127.0.0.1:{port}/"))?.join(path)?);
+        }
+        Ok(config.account_url.join(path)?)
     }
 
     async fn send(
@@ -784,6 +790,10 @@ impl SnowflakeHttp {
 
     fn ingest_url(&self, host: &str, path: &str) -> Result<Url> {
         let mut url = self.cfg().account_url.clone();
+        #[cfg(feature = "test-support")]
+        if url.host_str() == Some("local.walshadow.invalid") {
+            return self.url(path);
+        }
         url.set_host(Some(host))?;
         Ok(url.join(path)?)
     }

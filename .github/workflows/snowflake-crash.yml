@@ -1,0 +1,43 @@
+name: Snowflake crash recovery
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/snowflake-crash.yml
+  schedule:
+    - cron: '39 6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  crash:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      WALSHADOW_REQUIRE_TOOLS: "1"
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install Rust and PostgreSQL
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libclang-dev liblz4-dev libzstd-dev \
+            postgresql-16 postgresql-client-16 postgresql-server-dev-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+      - name: Build the PostgreSQL bridge
+        run: |
+          initdb --version | grep -Eq '\) 16\.'
+          make -C pgext test-deps with_llvm=no PG_CONFIG=/usr/lib/postgresql/16/bin/pg_config
+      - name: Compare source and mock warehouse after each crash and restart
+        run: cargo test --locked --test snowflake_crash -- --test-threads=1

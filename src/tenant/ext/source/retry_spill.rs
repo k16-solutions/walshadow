@@ -1,5 +1,6 @@
 use super::*;
 use crate::record::{AffectedOid, BoundaryInfo, BoundaryKind, Route};
+use crate::snowflake::config::AckAfter;
 use crate::snowflake::retry::RetryStats;
 use crate::xact::spill::{
     Cursor, RawRecord, decode_raw, encode_raw_into, push_u8, push_u16, push_u32, push_u64,
@@ -18,6 +19,7 @@ pub(in crate::source::queueing_record_sink) struct Overflow(Arc<OnceLock<Arc<Spi
 
 pub(in crate::source::queueing_record_sink) struct Spill {
     directory: PathBuf,
+    ack_after: AckAfter,
     status: watch::Receiver<RetryStats>,
     prescan: Option<Prescan>,
     pending: AtomicU64,
@@ -27,7 +29,12 @@ pub(in crate::source::queueing_record_sink) struct Spill {
 }
 
 impl QueueingRecordSink {
-    pub fn enable_retry_spill(&mut self, directory: PathBuf, status: watch::Receiver<RetryStats>) {
+    pub fn enable_retry_spill(
+        &mut self,
+        directory: PathBuf,
+        status: watch::Receiver<RetryStats>,
+        ack_after: AckAfter,
+    ) {
         if let Some(registry) = self.span_registry.take() {
             let prescan = self.prescan.take();
             self.prescan = Some(Arc::new(move |record| {
@@ -42,6 +49,7 @@ impl QueueingRecordSink {
         self.overflow.0.get_or_init(|| {
             Arc::new(Spill {
                 directory,
+                ack_after,
                 status,
                 prescan: self.prescan.clone(),
                 pending: AtomicU64::new(0),
@@ -102,6 +110,10 @@ impl Overflow {
             return Ok(tokio::time::timeout(idle, rx.recv()).await);
         };
         loop {
+            if spill.ack_after == AckAfter::Apply && spill.status.borrow().transient != 0 {
+                let mut status = spill.status.clone();
+                let _ = status.wait_for(|s| s.transient == 0 || s.failed != 0).await;
+            }
             if spill.pending.load(Ordering::Acquire) > 0 && rx.is_empty() {
                 return spill.read().await.map(|batch| Ok(Some(batch)));
             }
@@ -449,7 +461,7 @@ mod tests {
         let mut sink =
             QueueingRecordSink::spawn_with_idle(Idle, 1, 1, Duration::from_secs(60), None);
         let (_tx, status) = watch::channel(RetryStats::default());
-        sink.enable_retry_spill(dir.path().to_owned(), status);
+        sink.enable_retry_spill(dir.path().to_owned(), status, AckAfter::Apply);
         tokio::task::yield_now().await;
         sink.in_flight.fetch_add(2, Ordering::Relaxed);
         sink.overflow

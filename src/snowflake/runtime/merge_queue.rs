@@ -75,12 +75,12 @@ pub(super) async fn select(
 
 /// Routing fields of a durable payload; serde skips the row array.
 #[derive(Deserialize)]
-struct PayloadHeader {
+pub(super) struct PayloadHeader {
     schema: TableSchema,
     #[serde(default)]
-    snapshot: Option<SnapshotTarget>,
+    pub(super) snapshot: Option<SnapshotTarget>,
     #[serde(default)]
-    pending_generation: Option<u64>,
+    pub(super) pending_generation: Option<u64>,
 }
 
 pub(super) fn request_id(state_table: &str, batches: &[VerifiedBatch]) -> Uuid {

@@ -19,6 +19,7 @@ pub enum Point {
     AfterAck,
     AfterManifest,
     BootstrapHandoff,
+    Snowflake(crate::snowflake::crash::Step),
 }
 
 #[cfg(coverage)]

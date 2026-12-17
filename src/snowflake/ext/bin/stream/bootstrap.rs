@@ -69,7 +69,7 @@ pub(super) async fn prepare_snowflake_greenfield(
             skip_initial.insert(rel.desc.rel_name.clone());
         }
     }
-    *routes = plan.mapping.snapshot();
+    *routes = plan.source_mapping.clone();
     emitter.snowflake_snapshots = Arc::new(plan.operations.clone());
     Ok(Some(SnowflakeGreenfield {
         plan,

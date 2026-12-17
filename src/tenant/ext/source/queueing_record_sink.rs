@@ -47,6 +47,7 @@ impl QueueingRecordSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snowflake::config::AckAfter;
     use tokio::sync::Semaphore;
 
     struct GatedSink {
@@ -84,10 +85,9 @@ mod tests {
         let _guard = crate::ops::trace::SAMPLE_TEST_GUARD.lock().await;
         crate::ops::trace::set_sample_ratio(1.0);
         let reg = TxnSpanRegistry::new();
-        let gate = Arc::new(Semaphore::new(0));
         let mut sink = QueueingRecordSink::spawn(
             GatedSink {
-                gate: gate.clone(),
+                gate: Arc::new(Semaphore::new(3)),
                 fail: false,
             },
             1,
@@ -101,15 +101,18 @@ mod tests {
         let (tx, status) =
             tokio::sync::watch::channel(crate::snowflake::retry::RetryStats::default());
         tx.send_modify(|s| s.transient = 1);
-        sink.enable_retry_spill(dir.path().to_owned(), status);
+        sink.enable_retry_spill(dir.path().to_owned(), status, AckAfter::Apply);
         for xid in 1..=3 {
             let mut record = rec(xid);
             record.parsed.header.xact_id = xid as u32;
             sink.on_record(&record).await.unwrap();
         }
+        let counters = sink.counters();
+        assert_eq!(counters.processed(), 0);
         assert!(!reg.is_sampled(3));
-        gate.add_permits(3);
+        tx.send_modify(|s| s.transient = 0);
         sink.close().await.unwrap();
+        assert_eq!(counters.processed(), 3);
         for xid in 1..=3 {
             assert!(reg.txn_span(xid).is_some());
         }
@@ -137,7 +140,7 @@ mod tests {
             } else {
                 dir.path().join("missing")
             };
-            sink.enable_retry_spill(directory, status);
+            sink.enable_retry_spill(directory, status, AckAfter::Outbox);
             sink.on_record(&rec(1)).await.unwrap();
             tokio::task::yield_now().await;
             sink.on_record(&rec(2)).await.unwrap();

@@ -851,6 +851,60 @@ async fn outbox_retries_a_rejected_batch_and_fences_ddl_and_producers_until_it_a
 }
 
 #[tokio::test]
+async fn background_retry_keeps_accepting_wal_into_the_outbox() {
+    use crate::queueing_record_sink::QueueingRecordSink;
+    use crate::record::{Record, RecordSink, SinkError};
+    use crate::snowflake::config::AckAfter;
+
+    struct Writer(Arc<SnowflakeRuntime>);
+    impl RecordSink for Writer {
+        fn on_record<'a>(
+            &'a mut self,
+            record: &'a Record<'a>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), SinkError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.0
+                    .deliver(schema(), vec![event(record.source_lsn)])
+                    .await
+                    .map_err(SinkError::ctx("enqueue"))
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut runtime, requests) =
+        SnowflakeRuntime::for_test(dir.path(), vec![(503, "offline")]).await;
+    runtime.config.ack_after = AckAfter::Outbox;
+    runtime.config.max_in_flight = 1;
+    runtime
+        .ready
+        .lock()
+        .await
+        .insert(table_key(&schema()), serde_json::to_vec(&schema()).unwrap());
+    let runtime = Arc::new(runtime);
+    runtime.spawn_appliers().unwrap();
+    runtime.deliver(schema(), vec![event(1)]).await.unwrap();
+    let mut status = runtime.retry_status();
+    timeout(WAIT, status.wait_for(|s| s.transient == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    requests.await.unwrap();
+    let mut queue = QueueingRecordSink::spawn(Writer(runtime.clone()), 1, 1, None);
+    queue.enable_retry_spill(dir.path().to_owned(), status, runtime.config.ack_after);
+    queue
+        .on_record_owned(Record {
+            source_lsn: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    timeout(WAIT, queue.close()).await.unwrap().unwrap();
+    assert_eq!(runtime.state.pending().unwrap(), [live(1), live(2)]);
+    runtime.stop_retries();
+}
+
+#[tokio::test]
 async fn interrupted_outbox_preserves_only_durable_rows_and_probes_receipts_on_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let batch = live(1);
