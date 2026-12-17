@@ -657,7 +657,7 @@ mod tests {
                 .state
                 .prepare_generation("copy", desc.oid, 42, "v1")
                 .unwrap();
-            let cluster = MemoryBudget::cluster(4 << 20);
+            let cluster = MemoryBudget::cluster(4 << 20, 2);
             let output = TenantOutput::new(cluster.clone()).snowflake(Arc::default());
             let held = output.admit(output.admission_max()).await;
             let (tx, rx) = mpsc::channel(1);
@@ -917,7 +917,7 @@ mod tests {
             .unwrap();
         let first = sample_rows(&schema, &desc, &tuple, &runtime, generation.generation_id).await;
         let bytes = first[0].staged_bytes();
-        let cluster = MemoryBudget::cluster(8192).with_batch_max(bytes + 1);
+        let cluster = MemoryBudget::cluster(8192, 2).with_batch_max(bytes + 1);
         let output = TenantOutput::new(cluster.clone()).snowflake(Arc::default());
         let (tx, rx) = mpsc::channel(1);
         tx.try_send(vec![tuple.clone(), tuple]).unwrap();
@@ -1063,7 +1063,7 @@ mod tests {
             .state
             .prepare_generation("copy", desc.oid, 42, "wrong-schema")
             .unwrap();
-        let pool = MemoryBudget::cluster(4 << 20).with_batch_max(512 << 10);
+        let pool = MemoryBudget::cluster(4 << 20, 2).with_batch_max(512 << 10);
         let output = TenantOutput::new(pool.clone()).snowflake(Arc::default());
         let (tx, rx) = mpsc::channel(1);
         let mut slab = vec![with_body(&tuple, 600_000)];
@@ -1115,7 +1115,7 @@ mod tests {
             .unwrap();
         let runtime = Arc::new(runtime);
         for (count, limit) in [(0, 1024), (1, 1024), (2, 128)] {
-            let pool = MemoryBudget::cluster(4096).with_batch_max(limit);
+            let pool = MemoryBudget::cluster(4096, 2).with_batch_max(limit);
             let (tx, rx) = mpsc::channel(1);
             tx.try_send(vec![tuple.clone(); count]).unwrap();
             drop(tx);
@@ -1163,7 +1163,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_snapshot_waits_for_its_tenant_and_releases_the_next_table() {
         let stats = EmitterStats::default();
-        let pool = MemoryBudget::cluster(4096).with_batch_max(512);
+        let pool = MemoryBudget::cluster(4096, 2).with_batch_max(512);
         let tenant = TenantOutput::new(pool.clone());
         let output = tenant.snowflake(stats.output_resident_bytes.clone());
         let mut batch = SnapshotBatch::new(
@@ -1194,7 +1194,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_batches_cut_on_staged_bytes() {
-        let cluster = MemoryBudget::cluster(4 << 20).with_batch_max(512 << 10);
+        let cluster = MemoryBudget::cluster(4 << 20, 2).with_batch_max(512 << 10);
         let output = TenantOutput::new(cluster.clone()).snowflake(Arc::default());
         let mut batch = SnapshotBatch::new(3, SNAPSHOT_BATCH_BYTES, Some(output.clone()));
         let mut input = [row(512 << 10)].into_iter().peekable();
@@ -1270,7 +1270,7 @@ mod tests {
         // forcing a re-reserve before the second row re-renders
         let batch_limit = 2 * row_bytes - 10;
         assert!(batch_limit > row_bytes);
-        let cluster = MemoryBudget::cluster(8192).with_batch_max(batch_limit);
+        let cluster = MemoryBudget::cluster(8192, 2).with_batch_max(batch_limit);
         let output = TenantOutput::new(cluster.clone()).snowflake(Arc::default());
 
         let (tx, rx) = mpsc::channel(1);

@@ -166,6 +166,7 @@ struct Inner {
     admission_waiters: AtomicUsize,
     reclaimers: Mutex<Vec<Weak<dyn Reclaim>>>,
     cluster: Option<Arc<Inner>>,
+    tenant_admission_max: usize,
     batch_max: usize,
 }
 
@@ -216,6 +217,7 @@ impl MemoryBudget {
                 admission_waiters: AtomicUsize::new(0),
                 reclaimers: Mutex::new(Vec::new()),
                 cluster: None,
+                tenant_admission_max: admission_max,
                 batch_max: admission_max,
             }),
         }

@@ -903,7 +903,7 @@ mod tests {
             let (runtime, _queued) =
                 crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), &schema).await;
             let stats = Arc::new(EmitterStats::default());
-            let cluster = MemoryBudget::cluster(4096);
+            let cluster = MemoryBudget::cluster(4096, 2);
             let limits = BatchLimits {
                 rows,
                 bytes: 1024,
@@ -1000,7 +1000,7 @@ mod tests {
         };
         let (runtime, outbox_rx) =
             crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), &schema).await;
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let sf_cfg = EmitterConfig {
             snowflake: RuntimeSlot::of(runtime.clone()),
             tenant_output: Some(Arc::new(crate::budget::TenantOutput::new(cluster.clone()))),

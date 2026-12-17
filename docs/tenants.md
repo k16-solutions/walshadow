@@ -258,8 +258,9 @@ When upgrading from per-database COPY limits, check `[bootstrap] copy_concurrenc
 The default now allows eight concurrent row COPY sessions across the entire
 daemon, even without a memory cap. New attaches, retries and backup fallbacks
 can queue behind another tenant's load. Allow one additional source session
-for TOAST seeds. Live apply waits for a table's seed at opt-in, so seeds
-share a separate slot and can run while all row COPY slots are busy.
+per tenant for TOAST seeds. Live apply waits for a table's seed at opt-in.
+Each tenant can seed one table at a time while other tenants seed or all
+row COPY slots are busy.
 
 Set `[tenants] capacity` to at most 256 before upgrading. Larger values
 exceed the bridge worker limit and now fail startup.
@@ -278,9 +279,10 @@ memory limits. Restart to change either shared limit, or to change
   Each reserves half for work needed to finish an admitted batch. The
   daemon reduces drain, TOAST body, live and snapshot batch sizes to fit. The payload
   admission share must exceed the 16 MiB TOAST spool threshold.
-- Each tenant can reserve at most half the admission bytes in each pool,
-  shared across its workers and concurrent loads. Smaller local limits still
-  apply. When a shared pool fills, a tenant holding less
+- With `capacity = 1`, the tenant can reserve all admission bytes in each
+  pool. With higher capacity, each tenant can reserve at most half, shared
+  across its workers and concurrent loads. Smaller local limits still apply.
+  When a shared pool fills, a tenant holding less
   memory can pass a heavier waiter once. The existing stall and lag limits
   still apply to a tenant that stops making progress.
 

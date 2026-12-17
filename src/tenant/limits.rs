@@ -14,7 +14,8 @@ use crate::xact::xact_buffer::{TOAST_BODY_SPOOL_MEM_MAX, XactBufferConfig};
 
 #[derive(Clone)]
 pub struct LoadLimits {
-    pub copy_slots: CopySlots,
+    row_slots: Arc<RowSlots>,
+    copy_input_bytes: usize,
     pub xact_buffer_max: usize,
     memory: Option<ClusterMemory>,
 }
@@ -34,7 +35,8 @@ impl LoadLimits {
         xact_buffer_max: usize,
     ) -> Result<Self> {
         let mut limits = Self {
-            copy_slots: CopySlots::new(emitter.and_then(|e| e.bootstrap.copy_concurrency))?,
+            row_slots: RowSlots::new(emitter.and_then(|e| e.bootstrap.copy_concurrency))?,
+            copy_input_bytes: usize::MAX,
             xact_buffer_max,
             memory: None,
         };
@@ -43,7 +45,7 @@ impl LoadLimits {
         {
             limits.xact_buffer_max = xact_buffer_max.min(max.get() / 3 / tenants.capacity);
             let bytes = max.get() - limits.xact_buffer_max * tenants.capacity;
-            let payload = MemoryBudget::cluster(bytes / 2);
+            let payload = MemoryBudget::cluster(bytes / 2, tenants.capacity);
             let admission = payload.admission_max();
             let share = payload.tenant_admission_max();
             let toast = TOAST_BODY_SPOOL_MEM_MAX.min(share.div_ceil(3));
@@ -54,15 +56,20 @@ impl LoadLimits {
                 batch_max > 0,
                 "[tenants] max_resident_bytes too small for TOAST and two drain batches"
             );
-            limits.copy_slots.input_bytes = admission / limits.copy_slots.inner.max;
+            limits.copy_input_bytes = admission / limits.row_slots.max;
             limits.memory = Some(ClusterMemory {
                 max: max.get(),
                 batch_max,
                 payload,
-                output: MemoryBudget::cluster(bytes / 2).with_batch_max(batch_max),
+                output: MemoryBudget::cluster(bytes / 2, tenants.capacity)
+                    .with_batch_max(batch_max),
             });
         }
         Ok(limits)
+    }
+
+    pub fn tenant_copy_slots(&self) -> CopySlots {
+        self.row_slots.for_tenant(self.copy_input_bytes)
     }
 
     pub fn configure_emitter(&self, cfg: &mut EmitterConfig) {
@@ -75,7 +82,7 @@ impl LoadLimits {
             cfg.toast.put_batch_bytes = NonZeroUsize::new(
                 put_bytes
                     .min(m.batch_max)
-                    .min((self.copy_slots.input_bytes / 2).max(1)),
+                    .min((self.copy_input_bytes / 2).max(1)),
             );
             cfg.tenant_output = Some(Arc::new(TenantOutput::new(m.output.clone())));
         }
@@ -102,7 +109,7 @@ impl LoadLimits {
     }
 
     pub fn metrics(&self, xact_bytes: u64) -> TenantLoadMetrics {
-        let slots = &self.copy_slots.inner;
+        let slots = &self.row_slots;
         TenantLoadMetrics {
             copy_limit: slots.max as u64,
             copy_active: (slots.max - slots.permits.available_permits()) as u64,
@@ -125,19 +132,19 @@ impl LoadLimits {
 
 #[derive(Clone)]
 pub struct CopySlots {
-    inner: Arc<Slots>,
+    inner: Arc<RowSlots>,
+    seed: Arc<Semaphore>,
     pub(crate) input_bytes: usize,
 }
 
-struct Slots {
+struct RowSlots {
     max: usize,
     permits: Semaphore,
-    seed: Semaphore,
     waits: AtomicU64,
 }
 
-impl CopySlots {
-    pub fn new(concurrency: Option<NonZeroUsize>) -> std::io::Result<Self> {
+impl RowSlots {
+    fn new(concurrency: Option<NonZeroUsize>) -> std::io::Result<Arc<Self>> {
         let slots = crate::tenant::copy_concurrency(concurrency);
         if slots > Semaphore::MAX_PERMITS {
             return Err(std::io::Error::new(
@@ -145,20 +152,29 @@ impl CopySlots {
                 "[bootstrap] copy_concurrency exceeds the semaphore limit",
             ));
         }
-        Ok(Self {
-            inner: Arc::new(Slots {
-                max: slots,
-                permits: Semaphore::new(slots),
-                seed: Semaphore::new(1),
-                waits: AtomicU64::new(0),
-            }),
-            input_bytes: usize::MAX,
-        })
+        Ok(Arc::new(Self {
+            max: slots,
+            permits: Semaphore::new(slots),
+            waits: AtomicU64::new(0),
+        }))
+    }
+
+    fn for_tenant(self: &Arc<Self>, input_bytes: usize) -> CopySlots {
+        CopySlots {
+            inner: self.clone(),
+            seed: Arc::new(Semaphore::new(1)),
+            input_bytes,
+        }
+    }
+}
+
+impl CopySlots {
+    pub fn new(concurrency: Option<NonZeroUsize>) -> std::io::Result<Self> {
+        Ok(RowSlots::new(concurrency)?.for_tenant(usize::MAX))
     }
 
     pub(crate) async fn acquire_seed(&self) -> SemaphorePermit<'_> {
-        self.inner
-            .seed
+        self.seed
             .acquire()
             .await
             .expect("TOAST seed slot stays open")
@@ -249,7 +265,7 @@ mod tests {
         assert!(output.try_admit(4 << 20).is_some());
         assert_eq!(output.overshoots_total(), 0);
         assert_eq!(cfg.toast.put_batch_bytes, NonZeroUsize::new(1536 << 10));
-        assert_eq!(limits.copy_slots.input_bytes, 12 << 20);
+        assert_eq!(limits.tenant_copy_slots().input_bytes, 12 << 20);
         assert_eq!(limits.memory.as_ref().unwrap().output.total(), 192 << 20);
         let xact = limits.xact_config("scratch".into(), None);
         assert_eq!(xact.toast_body_mem_max, cfg.drain_batch_bytes);
@@ -275,6 +291,29 @@ mod tests {
         assert_eq!(cfg.drain_batch_bytes, 2 << 20);
         assert_eq!(cfg.toast.put_batch_bytes, NonZeroUsize::new(1280 << 10));
         assert!(limits.pipeline_budget(&cfg, 2).is_ok());
+    }
+
+    #[tokio::test]
+    async fn single_tenant_can_use_all_admission_and_preserves_drain_headroom() {
+        let tenants = config("capacity = 1\nmax_resident_bytes = 603979776");
+        let limits = LoadLimits::new(Some(&tenants), None, 512 << 20).unwrap();
+        let mut cfg = EmitterConfig::default();
+        limits.configure_emitter(&mut cfg);
+        let payload = limits.pipeline_budget(&cfg, 2).unwrap();
+        let output = cfg
+            .tenant_output
+            .as_ref()
+            .unwrap()
+            .snowflake(Arc::default());
+        assert_eq!(output.batch_max(), 40 << 20);
+        for budget in [payload, output] {
+            assert_eq!(budget.admission_max(), 96 << 20);
+            let full = budget.admit(96 << 20).await;
+            assert!(budget.try_admit(1).is_none());
+            assert!(budget.acquire(1 << 20).now_or_never().is_some());
+            assert_eq!(budget.overshoots_total(), 0);
+            drop(full);
+        }
     }
 
     #[tokio::test]
@@ -349,8 +388,9 @@ mod tests {
         let tenants = config("capacity = 64\nmax_resident_bytes = 3221225472");
         let cfg = EmitterConfig::from_toml_str("[bootstrap]\ncopy_concurrency = 1").unwrap();
         let limits = LoadLimits::new(Some(&tenants), Some(&cfg), 512 << 20).unwrap();
-        let slot = limits.copy_slots.acquire().await;
-        assert!(limits.copy_slots.acquire().now_or_never().is_none());
+        let slots = limits.tenant_copy_slots();
+        let slot = slots.acquire().await;
+        assert!(slots.acquire().now_or_never().is_none());
         let a = limits.pipeline_budget(&cfg, 2).unwrap();
         let b = limits.pipeline_budget(&cfg, 2).unwrap();
         let held = a.admit(a.admission_max()).await;
@@ -402,14 +442,18 @@ mod tests {
             8
         );
         assert!(CopySlots::new(NonZeroUsize::new(Semaphore::MAX_PERMITS + 1)).is_err());
-        let slots = CopySlots::new(NonZeroUsize::new(2)).unwrap();
-        let other = slots.clone();
+        let cfg = EmitterConfig::from_toml_str("[bootstrap]\ncopy_concurrency = 2").unwrap();
+        let limits = LoadLimits::new(None, Some(&cfg), 1234).unwrap();
+        let slots = limits.tenant_copy_slots();
+        let other = limits.tenant_copy_slots();
+        let same = slots.clone();
         let first = slots.acquire().await;
         let second = other.acquire().await;
         let seed = slots.acquire_seed().now_or_never().unwrap();
-        assert!(other.acquire_seed().now_or_never().is_none());
-        drop(seed);
         assert!(other.acquire_seed().now_or_never().is_some());
+        assert!(same.acquire_seed().now_or_never().is_none());
+        drop(seed);
+        assert!(same.acquire_seed().now_or_never().is_some());
         assert!(other.acquire().now_or_never().is_none());
         drop(first);
         let next = slots.acquire().now_or_never().unwrap();
