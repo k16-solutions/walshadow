@@ -129,9 +129,9 @@ pub(crate) struct TenantBoot<'a> {
     /// single-database layout only
     pub toastdb: Option<(ToastDb, SourceIdentity)>,
     pub limits: LoadLimits,
-    /// Spill a full queue during destination retries. Only lag eviction
-    /// bounds the spill, so this needs a lag limit
-    pub retry_spill: bool,
+    /// Lag limit that bounds spilling a full queue during destination
+    /// retries. `None` blocks the queue instead
+    pub retry_spill: Option<u64>,
 }
 
 /// Session parts every tenant shares, cloned into each [`TenantBoot`]
@@ -234,7 +234,7 @@ impl SessionShared {
             metrics: self.metrics.clone(),
             toastdb: None,
             limits: self.limits.clone(),
-            retry_spill: false,
+            retry_spill: None,
         }
     }
 
@@ -364,6 +364,9 @@ pub(crate) struct Tenant {
     pub gc_fatal: Fatal,
     _snowflake_maintenance: Option<AbortOnDropHandle<()>>,
     ready: Option<Arc<AtomicBool>>,
+    /// Lag limit the tenant armed retry spill with, kept so a reload that
+    /// drops `max_lag_bytes` still bounds the spill
+    spill_lag_limit: Option<u64>,
 }
 
 pub(crate) async fn stop_while_parked(
@@ -986,8 +989,8 @@ pub(crate) async fn open_tenant(
         )
     }
     .with_prescan(prescan);
-    let pump_spans = if retry_spill
-        && ready.is_some()
+    let spill_lag_limit = retry_spill.filter(|_| ready.is_some() && snowflake.is_some());
+    let pump_spans = if spill_lag_limit.is_some()
         && let Some(runtime) = &snowflake
     {
         decoder_xact.enable_retry_spill(scratch, runtime.retry_status());
@@ -1099,6 +1102,7 @@ pub(crate) async fn open_tenant(
             gc_fatal,
             _snowflake_maintenance: snowflake_maintenance,
             ready,
+            spill_lag_limit,
         },
         sink,
     ))
@@ -1213,7 +1217,7 @@ impl Supervisor {
         emitter: BootDb,
         decl: &TenantDecl,
         p0: u64,
-        lag_limited: bool,
+        lag_limit: Option<u64>,
     ) -> Result<(Tenant, BoundaryHoldSink)> {
         use walshadow::tenant::{Phase, tenant_dir};
         let dir = tenant_dir(&args.spill_dir, &decl.id);
@@ -1229,7 +1233,7 @@ impl Supervisor {
             Pos::new(p0),
         );
         boot.priming = true;
-        boot.retry_spill = lag_limited;
+        boot.retry_spill = lag_limit;
         let mut cfg = boot.source_conn.to_pg_config();
         cfg.database = decl.dbname.clone();
         let (t, sink) = open_tenant(boot, None).await?;
@@ -1734,7 +1738,7 @@ impl SessionRefs<'_> {
         boot.expect_log = true;
         boot.min_commit_lsn = state.start_lsn;
         boot.activation_opt_ins = start_opt_ins(&state.start_tables);
-        boot.retry_spill = tenants.lag_limit(&decl.id).is_some();
+        boot.retry_spill = tenants.lag_limit(&decl.id);
         let (t, sink) = open_tenant(boot, None).await?;
         if t.db_oid != state.db_oid {
             let (id, now, was) = (t.id.clone(), t.db_oid, state.db_oid);
@@ -1856,7 +1860,7 @@ impl SessionRefs<'_> {
                     emitter,
                     decl,
                     p0,
-                    tcfg.lag_limit(&decl.id).is_some(),
+                    tcfg.lag_limit(&decl.id),
                 )
                 .await?;
             if let Some(r) = &t.config_resolver {
@@ -2023,7 +2027,7 @@ pub(crate) async fn evict_tenants(
     let mut evict = ctx.router.evictions();
     let head = ctx.router.last_record_end();
     for t in ctx.tenants.iter() {
-        if let Some(limit) = tcfg.lag_limit(&t.id)
+        if let Some(limit) = tcfg.lag_limit(&t.id).or(t.spill_lag_limit)
             && !evict.iter().any(|(id, _)| id == &t.id)
             && let Some(reason) = Eviction::lag(head, t.resume_safe().await.get(), limit)
         {

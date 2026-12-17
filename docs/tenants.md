@@ -343,7 +343,9 @@ records from the retained WAL. Size the scratch volume for up to
 `max_lag_bytes` of backlog. The lag limit evicts a tenant whose outage
 outlasts it, and a failed spill or a stalled tenant with a hard apply error
 can still cause eviction. Without a lag limit the queue blocks and
-`stall_timeout_secs` applies. The tenant reads its limit when it opens.
+`stall_timeout_secs` applies. The tenant arms spill with the limit it
+opens with, and that limit keeps evicting it if a reload removes
+`max_lag_bytes`.
 
 At startup the daemon retries transient source, shadow and destination
 failures in rounds. While no saved tenant can resume, it keeps the original
