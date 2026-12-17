@@ -758,6 +758,7 @@ pub(crate) async fn open_tenant(
         // concurrent backup pass
         let pipeline_budget =
             limits.pipeline_budget(&emitter_cfg, emitter_cfg.decoder_pool_size)?;
+        let copy_slots = limits.tenant_copy_slots();
         if let Some((store, resume_source)) = toastdb
             && emitter_cfg.toast.migrates_to_local()
         {
@@ -772,7 +773,7 @@ pub(crate) async fn open_tenant(
                             SeedDatabase {
                                 oid: conn.oid,
                                 source,
-                                copy_slots: limits.copy_slots.clone(),
+                                copy_slots: copy_slots.clone(),
                             }
                         })
                         .collect(),
@@ -827,10 +828,11 @@ pub(crate) async fn open_tenant(
                 system_id: sysid_num,
                 pending_rows: &pending_rows,
                 tasks: tasks.as_deref_mut(),
+                backfills: backfills.scope(),
                 tenant: (!legacy).then_some(id.as_str()),
                 activation: activation.clone(),
-                copy_slots: limits.copy_slots.clone(),
-                backfills: &backfills,
+                copy_slots: copy_slots.clone(),
+                backfill_tasks: &backfills,
             })
             .await
             .with_context(|| format!("tenant {id}: wire source database {}", conn.name))?;

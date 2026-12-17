@@ -513,8 +513,9 @@ impl TableOutput<'_> {
             }
         }
         let mut through = through.into_iter().peekable();
-        let mut start = 0;
-        while start < changes.len() {
+        let mut pending = changes.iter();
+        while !pending.as_slice().is_empty() {
+            let start = changes.len() - pending.len();
             let mut charge = None;
             let mut remaining = None;
             if let Some(pool) = &self.limits.output {
@@ -529,12 +530,17 @@ impl TableOutput<'_> {
                 remaining = Some((rows, bytes));
             }
             let (rows, ends) =
-                render_chunk(&schema, &rel, &changes[start..], lineage, oracle, remaining).await?;
+                render_chunk(&schema, &rel, &mut pending, lineage, oracle, remaining).await?;
             let mut rows = rows.into_iter();
             let mut taken = 0;
             let stop = start + ends.len();
             while let Some((seq, weight, end)) = through.next_if(|&(_, _, end)| end <= stop) {
-                let end_row = (end - start).checked_sub(1).map_or(taken, |i| ends[i]);
+                let end_row = ends
+                    .iter()
+                    .take(end - start)
+                    .next_back()
+                    .copied()
+                    .unwrap_or(taken);
                 let input = SnowflakeInputRows {
                     seq,
                     weight,
@@ -558,7 +564,6 @@ impl TableOutput<'_> {
                     self.deliver().await?;
                 }
             }
-            start = stop;
         }
         Ok(())
     }
@@ -898,7 +903,7 @@ mod tests {
             let (runtime, _queued) =
                 crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), &schema).await;
             let stats = Arc::new(EmitterStats::default());
-            let cluster = MemoryBudget::cluster(4096);
+            let cluster = MemoryBudget::cluster(4096, 2);
             let limits = BatchLimits {
                 rows,
                 bytes: 1024,
@@ -997,7 +1002,7 @@ mod tests {
         };
         let (runtime, outbox_rx) =
             crate::snowflake::runtime::tests::test_outbox_runtime(dir.path(), &schema).await;
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let sf_cfg = EmitterConfig {
             snowflake: RuntimeSlot::of(runtime.clone()),
             tenant_output: Some(Arc::new(crate::budget::TenantOutput::new(cluster.clone()))),

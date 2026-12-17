@@ -17,7 +17,7 @@ use walshadow::pos::{Floor, Pos, RawStart};
 use walshadow::schema::RelName;
 use walshadow::shadow_catalog::ShadowCatalog;
 use walshadow::source_db::{DbLink, SourceDb};
-use walshadow::task_scope;
+use walshadow::task_scope::TaskScope;
 
 use crate::args::{Args, cli_base};
 use crate::runtime_cfg::{apply_toml_initial_loads, load_runtime_config, refresh_mapping};
@@ -47,13 +47,14 @@ pub(crate) struct SourceDbInputs<'a> {
     pub(crate) pending_rows: &'a walshadow::visibility_pending::SharedPendingLedger,
     /// Session-lifetime tasks; `None` for a tenant, whose tasks end with it
     pub(crate) tasks: Option<&'a mut SessionTasks>,
+    pub(crate) backfills: &'a TaskScope,
     /// Declared tenant this database serves: its resolver reloads through
     /// the tenant's `[tenant.<id>]` view
     pub(crate) tenant: Option<&'a str>,
     /// Scope a tenant attached mid-stream holds over what the config says
     pub(crate) activation: walshadow::config::Activation,
     pub(crate) copy_slots: walshadow::tenant::limits::CopySlots,
-    pub(crate) backfills: &'a walshadow::copy_backfill::BackfillTasks,
+    pub(crate) backfill_tasks: &'a walshadow::copy_backfill::BackfillTasks,
 }
 
 pub(crate) struct BuiltSourceDb {
@@ -164,7 +165,7 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
     match input.tasks {
         Some(tasks) => tasks.spawn("mapping refresher", refresher),
         // Ends once the tenant drops its resolver
-        None => task_scope::detach(refresher),
+        None => walshadow::task_scope::detach(refresher),
     }
     {
         let rc = config_rx.borrow();
@@ -223,12 +224,12 @@ pub(crate) async fn build_source_db(input: SourceDbInputs<'_>) -> anyhow::Result
             input.source_major,
             input.system_id,
             input.pending_rows.clone(),
-            input.backfills.scope(),
+            input.backfills.clone(),
         )
         .await
         .context("load backfill ledger")?
         .with_copy_slots(input.copy_slots)
-        .with_backfill_tasks(input.backfills)
+        .with_backfill_tasks(input.backfill_tasks)
         .with_replica(replica)
         .with_backup_loads(input.primary),
     );

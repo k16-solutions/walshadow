@@ -35,9 +35,14 @@ impl TenantOutput {
 }
 
 impl MemoryBudget {
-    pub(crate) fn cluster(bytes: usize) -> Self {
+    pub(crate) fn cluster(bytes: usize, capacity: usize) -> Self {
         let units = (bytes / GRANULARITY).min(UNIT_MASK as usize);
-        Self::with_leaf_reserve(units * GRANULARITY, units / 2 * GRANULARITY)
+        let mut budget = Self::with_leaf_reserve(units * GRANULARITY, units / 2 * GRANULARITY);
+        if capacity > 1 {
+            let pool = Arc::get_mut(&mut budget.inner).expect("fresh cluster budget");
+            pool.tenant_admission_max = pool.admission_max / (2 * GRANULARITY) * GRANULARITY;
+        }
+        budget
     }
 
     pub(crate) fn with_batch_max(mut self, bytes: usize) -> Self {
@@ -52,7 +57,7 @@ impl MemoryBudget {
     }
 
     pub(crate) fn tenant_admission_max(&self) -> usize {
-        self.admission_max() / (2 * GRANULARITY) * GRANULARITY
+        self.inner.tenant_admission_max
     }
 
     pub(crate) fn with_cluster(mut self, cluster: Option<&Self>) -> Self {
@@ -274,7 +279,7 @@ mod tests {
 
     #[tokio::test]
     async fn encoded_growth_charges_available_units_and_never_waits_on_its_own_batch() {
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let a = budget(&cluster);
         let b = budget(&cluster);
         let mut batch = a.admit(1).await;
@@ -296,7 +301,7 @@ mod tests {
 
     #[test]
     fn leaf_and_mixed_permits_reject_growth_without_charging() {
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let pool = budget(&cluster);
         let mut held = pool.try_acquire(256).unwrap();
         assert!(!held.try_grow(256));
@@ -313,7 +318,7 @@ mod tests {
 
     #[tokio::test]
     async fn light_tenant_goes_first_under_pressure_without_starving_a_busy_one() {
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let busy = budget(&cluster);
         let light = budget(&cluster);
         let another = budget(&cluster);
@@ -335,7 +340,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_cluster_backpressures_admission_without_blocking_leaf_work() {
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let a = budget(&cluster);
         let b = budget(&cluster);
         let held = a.admit(1024).await;
@@ -358,7 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_wait_returns_local_and_shared_units_in_both_compartments() {
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let a = budget(&cluster);
         let b = budget(&cluster);
         let initial = b.inner.state.0.load(Ordering::Acquire);
@@ -379,7 +384,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_values_share_one_slot_and_other_values_can_progress() {
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let a = budget(&cluster);
         let b = budget(&cluster);
         let mut big = a.acquire(2500).await;
@@ -395,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_large_value_releases_both_slots_before_any_bytes_are_free() {
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let a = budget(&cluster);
         let b = budget(&cluster);
         let values = (a.acquire(2048).await, cluster.acquire(2048).await);
@@ -418,7 +423,7 @@ mod tests {
                 self.0.lock().unwrap().take();
             }
         }
-        let cluster = MemoryBudget::cluster(4096);
+        let cluster = MemoryBudget::cluster(4096, 2);
         let a = budget(&cluster);
         let b = budget(&cluster);
         let speculative = Arc::new(Speculation(Mutex::new(a.try_speculate(1024))));
@@ -442,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_budget_still_applies_with_spare_cluster_capacity() {
-        let cluster = MemoryBudget::cluster(16_384);
+        let cluster = MemoryBudget::cluster(16_384, 2);
         let a = budget(&cluster);
         let b = budget(&cluster);
         let held = a.admit(2048).await;

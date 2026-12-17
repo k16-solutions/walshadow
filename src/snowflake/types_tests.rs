@@ -750,10 +750,11 @@ async fn render_chunk_batches_oracle_cells_and_stops_after_numeric_expansion() {
     let schema = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
     let id = build::int8(1);
     let changes = [b"a", b"b", b"c"].map(|raw| insert(vec![id.view(), DatumRef::Send(raw)]));
+    let mut pending = changes.iter();
     let (rows, ends) = render_chunk(
         &schema,
         &d,
-        &changes,
+        &mut pending,
         lineage(),
         Some(&oracle),
         Some((2, 4096)),
@@ -761,16 +762,19 @@ async fn render_chunk_batches_oracle_cells_and_stops_after_numeric_expansion() {
     .await
     .unwrap();
     assert_eq!(ends, [1, 2]);
+    assert_eq!(pending.len(), 1);
     assert_eq!(rows[1].values[1], SnowflakeValue::Text("b".into()));
 
     d.attributes[1] = attr(2, "amount", NUMERICOID, false);
     let schema = TableSchema::from_descriptor(&d, "DB", "T", &[]).unwrap();
     let number = crate::decode::codecs::numeric_body(false, 25_000, 0, &[1]);
     let changes = [0, 1].map(|_| insert(vec![id.view(), DatumRef::Varlena(&number)]));
-    let (rows, ends) = render_chunk(&schema, &d, &changes, lineage(), None, Some((2, 4096)))
+    let mut pending = changes.iter();
+    let (rows, ends) = render_chunk(&schema, &d, &mut pending, lineage(), None, Some((2, 4096)))
         .await
         .unwrap();
     assert_eq!(ends, [1]);
+    assert_eq!(pending.len(), 1);
     assert!(rows[0].staged_bytes() > 100_000);
 }
 
