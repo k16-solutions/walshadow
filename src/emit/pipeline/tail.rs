@@ -228,10 +228,13 @@ impl Stages {
 
 impl Drop for Stages {
     fn drop(&mut self) {
+        // Uncounted, nothing waits on the stages: they abort on drop here
+        let Some(writer) = self.writer.take() else {
+            return;
+        };
         let Some(parts) = self.parts.take() else {
             return;
         };
-        let writer = self.writer.take();
         if parts.all_ended() {
             return;
         }

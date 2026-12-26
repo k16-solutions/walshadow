@@ -36,7 +36,7 @@ Fork-owned files are ours. Edit them freely; upstream has no copy of them.
 | `bench/src/snowflake.rs`, `bench/src/qualification.rs`, `bench/src/bin/snowflake_qualify.rs` | Snowflake benchmarks |
 | `charts/walshadow/**`, `.github/workflows/chart.yml` | Helm chart |
 | `.github/dependabot.yml` | Digest and SHA bumps for the image's base images and builder workflow |
-| `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/api.md`, `docs/branching.md`, `plans/snowflake*.md`, `plans/http_api.md`, `FORK.md` | Fork config examples and docs |
+| `config/snowflake.toml`, `docs/snowflake.md`, `docs/tenants.md`, `docs/api.md`, `docs/branching.md`, `plans/snowflake*.md`, `FORK.md` | Fork config examples and docs |
 
 Every other file is upstream-owned. Change it only to add a hook, and keep the
 hook as small as you can.

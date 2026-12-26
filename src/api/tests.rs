@@ -1106,6 +1106,56 @@ async fn idle_and_crowding_connections_are_closed() {
     server.abort();
 }
 
+#[test]
+fn ipv6_peers_share_a_slot_count_per_slash_64() {
+    let key = |ip: &str| super::peer_key(ip.parse().unwrap());
+    assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+    assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+    assert_eq!(
+        key("192.0.2.7"),
+        "192.0.2.7".parse::<std::net::IpAddr>().unwrap()
+    );
+}
+
+/// Requests refused before authorization do not keep a connection open;
+/// authorized ones do
+#[tokio::test]
+async fn only_authorized_requests_keep_a_connection_open() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    let api = Api::new(false, generous()).await;
+    let (addr, server) = serve(api.state.clone()).await.unwrap();
+    tokio::time::pause();
+    for (auth, stays_open) in [("", false), (api.admin.as_str(), true)] {
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let request = if auth.is_empty() {
+            "GET /v1/whoami HTTP/1.1\r\nHost: api\r\n\r\n".to_string()
+        } else {
+            format!("GET /v1/whoami HTTP/1.1\r\nHost: api\r\nAuthorization: Bearer {auth}\r\n\r\n")
+        };
+        let mut open = true;
+        // Past the 30 s idle limit, one request every 5 s
+        for _ in 0..9 {
+            if conn.write_all(request.as_bytes()).await.is_err() {
+                open = false;
+                break;
+            }
+            let mut buf = [0; 4096];
+            match tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf)).await {
+                Ok(Ok(0) | Err(_)) => {
+                    open = false;
+                    break;
+                }
+                Ok(Ok(_)) => tokio::time::sleep(Duration::from_secs(5)).await,
+                Err(_) => {}
+            }
+        }
+        assert_eq!(open, stays_open, "auth {:?}", !auth.is_empty());
+    }
+    tokio::time::resume();
+    server.abort();
+}
+
 /// A throwaway CA, and a `localhost` leaf it signed: `(ca, leaf, key)`
 fn self_signed(dir: &Path) -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
     let run = |args: &[&str]| -> Option<()> {

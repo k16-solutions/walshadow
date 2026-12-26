@@ -122,7 +122,7 @@ restored
 Every change, from `ctl`, SIGHUP or the [HTTP API](api.md), goes through
 one reload at a time: the merged config is read once, applied to every
 resolver, then published as a numbered revision the session reconciles.
-Control-socket mutations are recorded in the audit log,
+With `--api-bind`, control-socket mutations are recorded in the audit log,
 `<spill-dir>/api/audit/audit.jsonl` (`--api-state-dir` moves it), with the
 caller's uid
 

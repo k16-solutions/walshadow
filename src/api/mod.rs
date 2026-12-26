@@ -116,8 +116,13 @@ async fn guard(State(state): State<ApiState>, mut req: Request, next: Next) -> R
                     .expect("authorized request context")
                     .clone();
                 let route = ctx.route.expect("authorized route");
+                let touch = req.extensions().get::<Touch>().cloned();
                 let mut resp = next.run(req).await;
                 drop(permit);
+                // Only an authorized request keeps its connection from idling
+                if let Some(Touch(activity)) = touch {
+                    activity.touch();
+                }
                 if resp.status().is_client_error()
                     && !resp
                         .headers()
@@ -336,9 +341,17 @@ const PER_PEER_CONNECTIONS: usize = 32;
 /// its protocol: one that sends nothing holds no slot for longer
 const IDLE_CONNECTION: Duration = Duration::from_secs(30);
 
-/// Open connections per peer address
+/// Open connections per peer: an IPv4 address, or an IPv6 /64, which one
+/// client holds whole
 #[derive(Default)]
 struct Peers(std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>);
+
+fn peer_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+    }
+}
 
 /// One connection's place in [`Peers`], given back when it closes
 struct Seat {
@@ -356,6 +369,7 @@ impl Peers {
                 ip: None,
             });
         }
+        let ip = peer_key(ip);
         let mut open = self
             .0
             .lock()
@@ -391,7 +405,8 @@ impl Drop for Seat {
     }
 }
 
-/// Requests in flight on one connection, and when the last one ended
+/// Requests in flight on one connection, and when the last authorized one
+/// ended
 struct Activity {
     in_flight: std::sync::atomic::AtomicUsize,
     last: std::sync::Mutex<tokio::time::Instant>,
@@ -406,23 +421,29 @@ impl Default for Activity {
     }
 }
 
-/// A request in flight; ending it marks the connection active now
+/// A request in flight on the connection
 struct Busy(Arc<Activity>);
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        *self
-            .0
-            .last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = tokio::time::Instant::now();
         self.0
             .in_flight
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
+/// The connection's [`Activity`], for the guard to mark once a request passes
+#[derive(Clone)]
+struct Touch(Arc<Activity>);
+
 impl Activity {
+    fn touch(&self) {
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = tokio::time::Instant::now();
+    }
+
     fn start(self: &Arc<Self>) -> Busy {
         self.in_flight
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -518,6 +539,7 @@ pub async fn serve(state: ApiState) -> Result<(SocketAddr, tokio::task::JoinHand
                     move |req: hyper::Request<hyper::body::Incoming>| {
                         let mut req = req.map(Body::new);
                         req.extensions_mut().insert(ConnectInfo(peer));
+                        req.extensions_mut().insert(Touch(tracked.clone()));
                         let busy = tracked.start();
                         let response = tower::ServiceExt::oneshot(app.clone(), req);
                         async move {
